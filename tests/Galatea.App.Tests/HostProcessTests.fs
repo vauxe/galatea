@@ -13,6 +13,7 @@ open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Agent
+open Galatea.App.Common
 open Galatea.App.Backend
 open Galatea.App.Providers
 open Galatea.App.Tools
@@ -44,7 +45,7 @@ let private text name (value: JsonElement) =
 let private hasId id (value: JsonElement) =
     Galatea.Tui.ClientJson.notificationId value = Some id
 
-let private alive pid =
+let private procfsAlive pid =
     let path = $"/proc/%d{pid}/stat"
 
     try
@@ -59,6 +60,33 @@ let private alive pid =
     | :? DirectoryNotFoundException -> false
     // procfs can lose the process after opening stat but before reading it.
     | :? IOException when not (Directory.Exists(Path.GetDirectoryName path)) -> false
+
+let private alive pid =
+    if OperatingSystem.IsMacOS() then
+        let gone () =
+            kill (pid, 0) = -1 && Marshal.GetLastPInvokeError() = 3 // ESRCH
+
+        if gone () then
+            false
+        else
+            let info =
+                ProcessStartInfo("/bin/ps", $"-p %d{pid} -o state=", RedirectStandardOutput = true)
+
+            use ps = Process.Start info |> nonNull
+
+            if not (ps.WaitForExit 3000) then
+                ps.Kill()
+                ps.WaitForExit()
+                failtestf "Timed out inspecting PID %d" pid
+
+            let state = ps.StandardOutput.ReadToEnd().Trim()
+
+            match ps.ExitCode, state with
+            | 0, value when value.Length > 0 && not (Seq.exists Char.IsWhiteSpace value) -> value[0] <> 'Z'
+            | 1, "" when gone () -> false
+            | code, _ -> failtestf "ps failed to inspect PID %d (exit %d, state %A)" pid code state
+    else
+        procfsAlive pid
 
 let private start = Fixtures.startApp
 
@@ -292,6 +320,68 @@ let private answered (store: Galatea.Agent.Store) (session: Galatea.Agent.Sessio
         match message.body with
         | Galatea.Agent.MessageBody.Assistant _ -> true
         | _ -> false)
+
+let private helperProcessTests =
+    testList
+        "helper launch/unit"
+        [ testCase "dotnet uses the running host even beside a native apphost"
+          <| fun () ->
+              Fixtures.withDirectorySync "helper-host-" (fun directory ->
+                  let apphost = Path.Combine(directory, "Galatea.App")
+                  let dll = apphost + ".dll"
+                  File.WriteAllText(apphost, "")
+
+                  for host in [ "/custom SDK/dotnet"; "/custom SDK/DOTNET" ] do
+                      Expect.equal
+                          (HelperProcess.launchTarget (Some host) dll true)
+                          (host, [ dll ])
+                          "host and assembly")
+          testCase "an aliased muxer uses the installed host/fxr directory"
+          <| fun () ->
+              Fixtures.withDirectorySync "helper-muxer-" (fun directory ->
+                  let host = Path.Combine(directory, "sdk-host")
+                  let dll = Path.Combine(directory, "app", "Galatea.App.dll")
+                  Directory.CreateDirectory(Path.Combine(directory, "host", "fxr")) |> ignore
+                  File.WriteAllText(host, "")
+                  Expect.equal (HelperProcess.launchTarget (Some host) dll true) (host, [ dll ]) "muxer and assembly")
+          testCase "an apphost named dotnet beside the assembly launches directly"
+          <| fun () ->
+              Fixtures.withDirectorySync "helper-named-dotnet-" (fun directory ->
+                  let host = Path.Combine(directory, "dotnet")
+                  let dll = Path.Combine(directory, "Galatea.App.dll")
+                  File.WriteAllText(host, "")
+                  Expect.equal (HelperProcess.launchTarget (Some host) dll true) (host, []) "native host")
+          testCase "single-file helper launch requires the Galatea entry assembly and its executable path"
+          <| fun () ->
+              for path, isEntry in [ Some "/other/runner", false; None, true; None, false ] do
+                  Expect.throwsT<InvalidOperationException>
+                      (fun () -> HelperProcess.launchTarget path "" isEntry |> ignore)
+                      "single-file executable unavailable"
+          testCase "native and single-file launches reuse the current executable"
+          <| fun () ->
+              Fixtures.withDirectorySync "helper-native-" (fun directory ->
+                  let apphost = Path.Combine(directory, "galatea")
+                  File.WriteAllText(apphost, "")
+
+                  for assembly in [ Path.Combine(directory, "Galatea.App.dll"); "" ] do
+                      Expect.equal
+                          (HelperProcess.launchTarget (Some apphost) assembly true)
+                          (apphost, [])
+                          "native host")
+          testCase "a foreign or unknown host uses the sibling apphost when present and dotnet otherwise"
+          <| fun () ->
+              Fixtures.withDirectorySync "helper-fallback-" (fun directory ->
+                  let apphost = Path.Combine(directory, "Galatea.App")
+                  let dll = apphost + ".dll"
+
+                  let target host =
+                      HelperProcess.launchTarget host dll false
+
+                  for host in [ None; Some "/other/runner" ] do
+                      Expect.equal (target host) ("dotnet", [ dll ]) "missing sibling"
+
+                  File.WriteAllText(apphost, "")
+                  Expect.equal (target (Some "/other/runner")) (apphost, []) "sibling apphost") ]
 
 let private cliTests =
     testList
@@ -2250,6 +2340,7 @@ let tests =
     testList
         "host processes"
         [ debugRequestTests
+          helperProcessTests
           cliTests
           testList "print admission/unit" [ printAdmissionTests ]
           printOutputTests

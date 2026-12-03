@@ -16,7 +16,7 @@ open Galatea.Terminal
 open Galatea.Tui
 
 let private options =
-    { Model = Path.Combine(Path.GetTempPath(), "unused-worker-model.pmx")
+    { Model = Path.Combine(AppContext.BaseDirectory, "unused-worker-model.pmx")
       Display = (AvatarDisplay.Cell CellDisplay.Chars)
       Color = StageColor.Color }
 

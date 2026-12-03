@@ -396,7 +396,8 @@ module internal SocketInput =
                             try
                                 listener.Bind(UnixDomainSocketEndPoint staging)
                                 File.SetUnixFileMode(staging, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
-                                listener.Listen maximumClients
+                                // Discovery probes can queue ahead of clients before accept runs.
+                                listener.Listen(max 16 maximumClients)
                                 File.Move(staging, path, overwrite = true)
                                 published <- true
                                 ready ()

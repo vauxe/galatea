@@ -2091,42 +2091,45 @@ let private credentialRegressionTests =
                       Expect.isFalse error.started "no generation started"
                   | Ok _ -> failtest "invalid credentials were accepted"
               }
-          testCase "Interactive OAuth opens the exact URL with all Unix opener streams detached"
+          testCaseTask "Interactive OAuth opens the exact URL with all Unix opener streams detached"
           <| fun () ->
-              Fixtures.withDirectorySync "wizard-opener" (fun directory ->
-                  let opener = Path.Combine(directory, "test opener")
-                  let received = Path.Combine(directory, "received")
+              Fixtures.withDirectory "wizard-opener" (fun directory ->
+                  task {
+                      let opener = Path.Combine(directory, "test opener")
+                      let received = opener + ".received"
 
-                  File.WriteAllLines(
-                      opener,
-                      [| "#!/bin/sh"
-                         """for fd in 0 1 2; do test /dev/fd/"$fd" -ef /dev/null || exit 1; done"""
-                         """printf '%s' "$1" > "$0.received" """
-                         """echo "$1" """
-                         """echo "$1" >&2""" |]
-                  )
+                      File.WriteAllLines(
+                          opener,
+                          [| "#!/bin/sh"
+                             """for fd in 0 1 2; do test /dev/fd/"$fd" -ef /dev/null || exit 1; done"""
+                             """printf '%s' "$1" > "$0.tmp" && mv "$0.tmp" "$0.received" || exit 1"""
+                             """echo "$1" """
+                             """echo "$1" >&2""" |]
+                      )
 
-                  File.SetUnixFileMode(
-                      opener,
-                      UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-                  )
+                      File.SetUnixFileMode(
+                          opener,
+                          UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                      )
 
-                  let url = "http://127.0.0.1:1234/continue/path?x=$HOME&y='a b'"
+                      let url = "http://127.0.0.1:1234/continue/path?x=$HOME&y='a b'"
 
-                  let prompt resolve =
-                      ChatGptLogin.openBrowserInteractiveWith false resolve Diagnostics.Process.Start url
+                      let prompt resolve =
+                          ChatGptLogin.openBrowserInteractiveWith false resolve Diagnostics.Process.Start url
 
-                  let launched = prompt (fun () -> Some opener)
-                  Expect.isTrue launched.browserOpened "opener exited successfully with detached descriptors"
-                  Expect.equal (File.ReadAllText(opener + ".received")) url "URL arrives as a single literal argument"
+                      let launched = prompt (fun () -> Some opener)
+                      Expect.isTrue launched.browserOpened "opener launched"
+                      do! Fixtures.eventually 5. "opener published the URL" (fun () -> File.Exists received)
+                      Expect.equal (File.ReadAllText received) url "URL arrives as a single literal argument"
 
-                  for resolver in [ (fun () -> None); (fun () -> Some received) ] do
-                      let manual = prompt resolver
+                      for resolver in [ (fun () -> None); (fun () -> Some(Path.Combine(directory, "missing"))) ] do
+                          let manual = prompt resolver
 
-                      Expect.equal
-                          (manual.browserOpened, manual.sshCommand, manual.url)
-                          (false, None, url)
-                          "manual link for unavailable opener")
+                          Expect.equal
+                              (manual.browserOpened, manual.sshCommand, manual.url)
+                              (false, None, url)
+                              "manual link for unavailable opener"
+                  })
           testCaseTask "Wizard OAuth distinguishes the browser deadline from user cancellation"
           <| fun () ->
               Fixtures.withDirectory "wizard-oauth" (fun directory ->

@@ -158,7 +158,11 @@ module McpToolAdapters =
         { new IAsyncDisposable with
             member _.DisposeAsync() = ValueTask(release ()) }
 
-    type private Connection(client: McpClient, release: unit -> Task, http: HttpClient option) =
+    type private TransportOwner =
+        | Stdio of ICommandProcess
+        | Http of HttpClient
+
+    type private Connection(client: McpClient, release: unit -> Task, owner: TransportOwner) =
         let mutable retired = false
         member _.Client = client
         member _.IsClosed = Volatile.Read(&retired) || client.Completion.IsCompleted
@@ -166,24 +170,26 @@ module McpToolAdapters =
 
         member _.Close(cancellation: CancellationToken) : Task =
             task {
-                use cleanup = CancellationTokenSource.CreateLinkedTokenSource cancellation
-                // The SDK sends DELETE without a cancellation token. Disposing this session's HTTP client aborts it.
-                use _abort =
-                    match http with
-                    | Some client ->
-                        cleanup.CancelAfter(TimeSpan.FromSeconds 1.)
-                        cleanup.Token.Register(fun () -> client.Dispose())
-                    | None -> new CancellationTokenRegistration()
-
-                use _transport = asyncResource release
-                do! client.DisposeAsync()
+                match owner with
+                | Stdio child ->
+                    use _transport = asyncResource release
+                    use _client = client
+                    // EOF can make the server exit and orphan descendants before tree termination.
+                    child.Stop()
+                | Http http ->
+                    use cleanup = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                    // The SDK sends DELETE without a cancellation token. Disposing this session's HTTP client aborts it.
+                    cleanup.CancelAfter(TimeSpan.FromSeconds 1.)
+                    use _abort = cleanup.Token.Register(fun () -> http.Dispose())
+                    use _transport = asyncResource release
+                    do! client.DisposeAsync()
             }
 
     let private connect environment (options: McpMountOptions) (cancellation: CancellationToken) =
         task {
             cancellation.ThrowIfCancellationRequested()
 
-            let transport, release, http =
+            let transport, release, owner =
                 match options.transport with
                 | McpMountTransport.Stdio(maximum, command, args, passed) ->
                     let child, input =
@@ -204,14 +210,14 @@ module McpToolAdapters =
                         task {
                             use _child = child
                             use _output = output
-                            input.Dispose()
                             child.Stop()
+                            input.Dispose()
                             let! _ = exited.WaitAsync ResourceCleanup.timeout
                             do! stderr.WaitAsync ResourceCleanup.timeout
                         }
                         :> Task
 
-                    StreamClientTransport(input, output) :> IClientTransport, release, None
+                    StreamClientTransport(input, output) :> IClientTransport, release, Stdio child
                 | McpMountTransport.Http(maximum, url) ->
                     let endpoint = Uri url
 
@@ -233,7 +239,7 @@ module McpToolAdapters =
                         )
 
                     let transport = new HttpClientTransport(settings, http, ownsHttpClient = true)
-                    transport :> IClientTransport, (fun () -> transport.DisposeAsync().AsTask()), Some http
+                    transport :> IClientTransport, (fun () -> transport.DisposeAsync().AsTask()), Http http
 
             try
                 let clientOptions =
@@ -244,7 +250,7 @@ module McpToolAdapters =
                 | McpMountTransport.Http _ -> ()
 
                 let! client = McpClient.CreateAsync(transport, clientOptions, cancellationToken = cancellation)
-                return Connection(client, release, http)
+                return Connection(client, release, owner)
             // boundary: failed SDK initialization releases the transport before propagating.
             with failure ->
                 do! release ()

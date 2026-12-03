@@ -1478,7 +1478,16 @@ let private shellBoundary =
                 let child =
                     ShellTool.create sandbox (fun _ -> set [ "CC" ], Set.empty) (fun () -> true) ShellAccess.ReadOnly
 
-                let command = $"curl --silent --show-error --max-time 2 telnet://127.0.0.1:%d{port}"
+                let curl endpoint =
+                    $"curl --silent --show-error --max-time 2 telnet://{endpoint}"
+
+                let loopback = $"127.0.0.1:%d{port}"
+                // Seatbelt permits host loopback offline. Bubblewrap isolates it in a network namespace.
+                let offlineEndpoint =
+                    if OperatingSystem.IsMacOS() then
+                        "192.0.2.1:1"
+                    else
+                        loopback
 
                 let initialCC = Environment.GetEnvironmentVariable "CC"
                 let initialToken = Environment.GetEnvironmentVariable "GALATEA_TEST_API_TOKEN"
@@ -1493,9 +1502,9 @@ let private shellBoundary =
                             h
                             {| command =
                                 """test -z "$CC" && test -z "$GALATEA_TEST_API_TOKEN" && test -n "$PATH" && printf built > local && """
-                                + command |}
+                                + curl offlineEndpoint |}
 
-                    Expect.stringContains (returnedText offline) "Exit code: 7" "offline connection fails"
+                    Expect.stringEnds (returnedText offline) "Exit code: 7" "offline connection fails"
 
                     Expect.equal
                         (File.ReadAllText(Path.Combine(h.directory, "local")))
@@ -1506,11 +1515,13 @@ let private shellBoundary =
                         run
                             child
                             h
-                            {| command = "find . -name local; if touch unintended; then exit 90; fi; " + command |}
+                            {| command =
+                                "find . -name local; if touch unintended; then exit 90; fi; "
+                                + curl offlineEndpoint |}
 
                     let output = returnedText denied
                     Expect.stringContains output "./local" "read-only shell can inspect the workspace"
-                    Expect.stringContains output "Exit code: 7" "child has no network"
+                    Expect.stringEnds output "Exit code: 7" "child has no network"
                     Expect.isFalse (File.Exists(Path.Combine(h.directory, "unintended"))) "kernel blocks child writes"
 
                     use local =
@@ -1527,7 +1538,7 @@ let private shellBoundary =
                             {| command =
                                 $"curl --silent --show-error --max-time 2 --unix-socket '%s{socketPath}' http://localhost/" |}
 
-                    Expect.stringContains
+                    Expect.stringEnds
                         (returnedText localConnection)
                         "Exit code: 7"
                         "offline socket calls cannot reach a host service"
@@ -1536,12 +1547,19 @@ let private shellBoundary =
                     Expect.stringContains (failedText incompatible) "network" "child rejects the network argument"
 
                     let accepted = listener.AcceptTcpClientAsync()
-                    let running = run regular h {| command = command; network = true |}
+
+                    let running =
+                        run
+                            regular
+                            h
+                            {| command = curl loopback
+                               network = true |}
+
                     use! connection = accepted.WaitAsync(TimeSpan.FromSeconds 5.)
                     connection.Dispose()
                     let! online = running
 
-                    Expect.stringContains
+                    Expect.stringEnds
                         (returnedText online)
                         "Exit code: 0"
                         "explicit network access reaches the listener"

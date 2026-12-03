@@ -280,22 +280,44 @@ let private integration =
                       use _claim = BackendDiscovery.claimSupervisor directory |> ok
                       let path = leaveStaleSocket directory
 
+                      let inode () =
+                          match BackendDiscovery.verifySocket directory path |> ok with
+                          | Some(struct (inode, _)) -> inode
+                          | None -> failtest "expected a private socket at the published path"
+
+                      let stale = inode ()
+                      let staging = BackendDiscovery.prepareSocketStaging path |> ok
+                      Expect.equal (Path.GetDirectoryName staging) directory "stage in the publication directory"
+
+                      let listening =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
                       let renamed =
                           TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
 
+                      let deleted =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
                       use watcher =
                           new FileSystemWatcher(directory, "*", NotifyFilter = NotifyFilters.FileName)
+
+                      watcher.Deleted.Add(fun change ->
+                          if change.FullPath = path then
+                              deleted.TrySetResult() |> ignore)
 
                       watcher.Renamed.Add(fun change ->
                           if change.FullPath = path then
                               renamed.TrySetResult change.OldFullPath |> ignore)
 
-                      watcher.EnableRaisingEvents <- true
+                      // Linux reports both sides of the rename. FSEvents can coalesce the replacement.
+                      watcher.EnableRaisingEvents <- OperatingSystem.IsLinux()
 
                       use release = new ManualResetEventSlim()
                       use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
 
                       let ready () =
+                          listening.SetResult()
+
                           if not (release.Wait(TimeSpan.FromSeconds 5.)) then
                               failtest "the socket observer did not release the ready callback"
 
@@ -309,13 +331,21 @@ let private integration =
                           withAsyncCleanup
                               (fun () ->
                                   task {
-                                      let! staging = renamed.Task.WaitAsync stop.Token
+                                      do! waitForListening listening.Task server stop.Token
 
-                                      Expect.equal
-                                          (Path.GetDirectoryName staging)
-                                          (Path.GetDirectoryName path)
-                                          "same directory"
+                                      if watcher.EnableRaisingEvents then
+                                          let! source = renamed.Task.WaitAsync stop.Token
 
+                                          Expect.isFalse
+                                              deleted.Task.IsCompleted
+                                              "the stale socket stayed present until the rename"
+
+                                          Expect.equal
+                                              source
+                                              staging
+                                              "the private staging socket is renamed into place"
+
+                                      Expect.notEqual (inode ()) stale "publication replaces the stale socket inode"
                                       Expect.isFalse (File.Exists staging) "publication moves the staging node"
 
                                       Expect.equal
@@ -323,27 +353,15 @@ let private integration =
                                           (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
                                           "the endpoint is private immediately on publication"
 
-                                      use probe =
-                                          new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-
-                                      do! probe.ConnectAsync(UnixDomainSocketEndPoint path, stop.Token)
+                                      use! stream = connectSocket path stop.Token
                                       release.Set()
+                                      let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
+                                      let! hello = receive reader stop.Token
 
-                                      let! attached = SocketClientConnection.Attach(directory, path, stop.Token)
-                                      let connection = attached |> ok
-
-                                      do!
-                                          withAsyncCleanup
-                                              (fun () ->
-                                                  task {
-                                                      let! notification = connection.Read stop.Token
-
-                                                      Expect.equal
-                                                          notification
-                                                          (Some(Ok(greeting transport.Instance)))
-                                                          "the new listener greets clients"
-                                                  })
-                                              (fun () -> task { do! connection.Close() })
+                                      Expect.equal
+                                          hello
+                                          (Protocol.encode (greeting transport.Instance))
+                                          "the connection queued at publication receives the new listener's greeting"
                                   })
                               (fun () ->
                                   task {

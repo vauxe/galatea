@@ -1,6 +1,11 @@
 <Project>
   <Target Name="AnalyzeFSharpProject" Condition="'$(PkgG-Research_FSharp_Analyzers)' != ''">
+    <PropertyGroup>
+      <DOTNET_gcServer Condition="'$(DOTNET_gcServer)' == ''">0</DOTNET_gcServer>
+      <DOTNET_GCHeapHardLimit Condition="'$(DOTNET_GCHeapHardLimit)' == ''">0x80000000</DOTNET_GCHeapHardLimit>
+    </PropertyGroup>
     <Exec WorkingDirectory="$(MSBuildThisFileDirectory)"
+          EnvironmentVariables="DOTNET_gcServer=$(DOTNET_gcServer);DOTNET_GCHeapHardLimit=$(DOTNET_GCHeapHardLimit)"
           Command="dotnet fsharp-analyzers --project &quot;$(MSBuildProjectFullPath)&quot; --analyzers-path &quot;$(PkgG-Research_FSharp_Analyzers)/analyzers/dotnet/fs&quot; --code-root . --treat-as-error GRA-STRING-001 GRA-STRING-002" />
   </Target>
 </Project>

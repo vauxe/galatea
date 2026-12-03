@@ -5034,6 +5034,7 @@ let private terminalTests =
                               } }
 
               let device = TestTerminalDevice(columns, rows)
+              device.Environment <- device.Environment.Add("SSH_TTY", "/dev/pts/1")
               let terminal = TerminalInteractionTests.TestPresentation(device)
 
               let! _ =
