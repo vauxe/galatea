@@ -2,6 +2,7 @@ namespace Galatea.Tui
 
 open System
 open System.IO
+open System.Threading.Tasks
 open System.Text
 open System.Text.Json
 open System.Text.Json.Serialization
@@ -84,25 +85,6 @@ module ClientPreferences =
         | :? NotSupportedException
         | :? UnauthorizedAccessException as failure -> Error failure.Message
 
-    let private readFile (path: string) =
-        try
-            let attributes = File.GetAttributes path
-
-            if attributes.HasFlag FileAttributes.ReparsePoint then
-                Error "Preferences file cannot be a link."
-            elif attributes.HasFlag FileAttributes.Directory then
-                Ok None
-            else
-                BoundedIO.readDirectFile 65_536 "Preferences" path |> Utf8.decode |> Some |> Ok
-        with
-        | :? FileNotFoundException
-        | :? DirectoryNotFoundException -> Ok None
-        | :? DecoderFallbackException -> Error "Preferences must be valid UTF-8."
-        | :? InvalidDataException -> Error "Preferences exceed 64 KiB."
-        | :? IOException
-        | :? NotSupportedException
-        | :? UnauthorizedAccessException as failure -> Error failure.Message
-
     let private fromFile (file: File) : Result<ClientPreferences, string> =
         result {
             let! avatar =
@@ -138,36 +120,59 @@ module ClientPreferences =
                   backdropDim = dim }
         }
 
+    let private parse text =
+        result {
+            let! root = StrictJson.parseObject "Preferences" text
+
+            match root.TryGetProperty "backdrop_dim" with
+            | true, value when value.ValueKind <> JsonValueKind.Number || not (fst (value.TryGetInt32())) ->
+                do! Error backdropDimError
+            | _ -> ()
+
+            let normalized =
+                match root.TryGetProperty "companion" with
+                | true, value when value.ValueKind = JsonValueKind.Null ->
+                    // Older preferences used null for the default companion.
+                    root.EnumerateObject()
+                    |> Seq.choose (fun field ->
+                        if field.Name = "companion" then
+                            None
+                        else
+                            Some(field.Name, field.Value))
+                    |> dict
+                    |> JsonSerializer.SerializeToElement
+                | _ -> root
+
+            let! file = StrictJson.decodeElement<File> normalized
+            return! fromFile file
+        }
+
+    let private readContents path =
+        try
+            BoundedIO.readDirectFile 65_536 "Preferences" path |> Utf8.decode |> parse
+        with
+        | :? DecoderFallbackException -> Error "Preferences must be valid UTF-8."
+        | :? InvalidDataException -> Error "Preferences exceed 64 KiB."
+
     let load path =
         result {
             do! requireAbsolute path
 
-            match! readFile path with
-            | None -> return defaults
-            | Some text ->
-                let! root = StrictJson.parseObject "Preferences" text
+            try
+                let attributes = File.GetAttributes path
 
-                match root.TryGetProperty "backdrop_dim" with
-                | true, value when value.ValueKind <> JsonValueKind.Number || not (fst (value.TryGetInt32())) ->
-                    do! Error backdropDimError
-                | _ -> ()
-
-                let normalized =
-                    match root.TryGetProperty "companion" with
-                    | true, value when value.ValueKind = JsonValueKind.Null ->
-                        // Older preferences used null for the default companion.
-                        root.EnumerateObject()
-                        |> Seq.choose (fun field ->
-                            if field.Name = "companion" then
-                                None
-                            else
-                                Some(field.Name, field.Value))
-                        |> dict
-                        |> JsonSerializer.SerializeToElement
-                    | _ -> root
-
-                let! file = StrictJson.decodeElement<File> normalized
-                return! fromFile file
+                if attributes.HasFlag FileAttributes.ReparsePoint then
+                    return! Error "Preferences file cannot be a link."
+                elif attributes.HasFlag FileAttributes.Directory then
+                    return defaults
+                else
+                    return! readContents path
+            with
+            | :? FileNotFoundException
+            | :? DirectoryNotFoundException -> return defaults
+            | :? IOException
+            | :? NotSupportedException
+            | :? UnauthorizedAccessException as failure -> return! Error failure.Message
         }
 
     let save path (preferences: ClientPreferences) =
@@ -260,3 +265,110 @@ module ClientPreferences =
                         | :? UnauthorizedAccessException as failure -> return! Error failure.Message
                     })
         }
+
+    let private lockPreferences path =
+        let elapsed = Diagnostics.Stopwatch.StartNew()
+
+        let rec acquire () =
+            result {
+                let! _ = checkWritableTarget path
+
+                try
+                    return
+                        new FileStream(
+                            path,
+                            FileStreamOptions(
+                                Mode = FileMode.OpenOrCreate,
+                                Access = FileAccess.ReadWrite,
+                                Share = FileShare.None,
+                                UnixCreateMode = Nullable(UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                            )
+                        )
+                with :? IOException as failure ->
+                    // FileShare.None reports EAGAIN on contention (or a sharing violation).
+                    match failure.HResult &&& 0xffff with
+                    | (11 | 35 | 32) when elapsed.Elapsed < TimeSpan.FromSeconds 2. ->
+                        Threading.Thread.Sleep 20
+                        return! acquire ()
+                    | _ -> return! Error failure.Message
+            }
+
+        acquire ()
+
+    let update path edit =
+        result {
+            do! requireAbsolute path
+
+            try
+                let parent = Path.GetDirectoryName path |> nonNull
+
+                Directory.CreateDirectory(
+                    parent,
+                    UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                )
+                |> ignore
+
+                use! _held = lockPreferences (path + ".lock")
+                let! exists = checkWritableTarget path
+
+                let latest =
+                    if exists then
+                        try
+                            readContents path |> Result.defaultValue defaults
+                        with :? IOException as failure when BoundedIO.isMissing failure ->
+                            defaults
+                    else
+                        defaults
+
+                let updated = edit latest
+                do! save path updated
+                return updated
+            with
+            | :? IOException
+            | :? ArgumentException
+            | :? NotSupportedException
+            | :? UnauthorizedAccessException as failure -> return! Error failure.Message
+        }
+
+    let mergeEdit (baseline: ClientPreferences) (edited: ClientPreferences) (latest: ClientPreferences) =
+        let field before after current =
+            if after = before then current else after
+
+        let before, after, current = baseline.companion, edited.companion, latest.companion
+
+        { avatar = field baseline.avatar edited.avatar latest.avatar
+          notifications = field baseline.notifications edited.notifications latest.notifications
+          backdropDim = field baseline.backdropDim edited.backdropDim latest.backdropDim
+          companion =
+            { Mode = field before.Mode after.Mode current.Mode
+              Display = field before.Display after.Display current.Display
+              Color = field before.Color after.Color current.Color
+              Emotes = field before.Emotes after.Emotes current.Emotes } }
+
+    /// Only the UI loop submits writes. Queue their replies in the same order as their disk updates.
+    type internal Writer() =
+        let mutable last = Task.CompletedTask
+
+        member _.Enqueue
+            (write: unit -> Result<ClientPreferences, string>, deliver: Result<ClientPreferences, string> -> Task<unit>)
+            =
+            let previous = last
+
+            last <-
+                task {
+                    do! previous
+
+                    let! result =
+                        Task.Run(fun () ->
+                            try
+                                write ()
+                            with
+                            | :? ArgumentException
+                            | :? IOException
+                            | :? InvalidDataException
+                            | :? UnauthorizedAccessException as failure -> Error failure.Message)
+
+                    do! deliver result
+                }
+
+            last

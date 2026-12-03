@@ -210,6 +210,13 @@ module TerminalKeys =
 
         bindAction bindings KeyActionId.PanelAccept accept
 
+    let configureLineEditing (editor: TextEditor) onChange bindings =
+        bindAction bindings KeyActionId.ComposerStartLine (fun () -> onChange (editor.MoveLineStart()))
+        bindAction bindings KeyActionId.ComposerEndLine (fun () -> onChange (editor.MoveLineEnd()))
+        bindAction bindings KeyActionId.ComposerDeleteBefore (fun () -> onChange (editor.DeleteToLineStart()))
+        bindAction bindings KeyActionId.ComposerDeleteAfter (fun () -> onChange (editor.DeleteToLineEnd()))
+        bindAction bindings KeyActionId.ComposerDeleteWord (fun () -> onChange (editor.DeleteWordBackward()))
+
     let configureEditing (editor: TextEditor) onChange interrupt exit dismiss (bindings: Bindings) =
         for press in ClientKeys.composerPresses do
             removePress bindings press
@@ -221,10 +228,6 @@ module TerminalKeys =
         bindAction bindings KeyActionId.ComposerInterrupt interrupt
         bindAction bindings KeyActionId.ComposerExit exit
         bindAction bindings KeyActionId.ComposerNewline (fun () -> onChange (editor.Insert "\n"))
-        bindAction bindings KeyActionId.ComposerStartLine (fun () -> onChange (editor.MoveLineStart()))
-        bindAction bindings KeyActionId.ComposerEndLine (fun () -> onChange (editor.MoveLineEnd()))
-        bindAction bindings KeyActionId.ComposerDeleteBefore (fun () -> onChange (editor.DeleteToLineStart()))
-        bindAction bindings KeyActionId.ComposerDeleteAfter (fun () -> onChange (editor.DeleteToLineEnd()))
-        bindAction bindings KeyActionId.ComposerDeleteWord (fun () -> onChange (editor.DeleteWordBackward()))
+        configureLineEditing editor onChange bindings
         bindAction bindings KeyActionId.ComposerUndo (fun () -> onChange (editor.Undo()))
         bindAction bindings KeyActionId.PanelDismiss dismiss

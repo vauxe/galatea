@@ -52,16 +52,7 @@ let private formTests =
                     |> PanelRouter.openPanel (
                         PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.Edit("reviewer", None)))
                     )),
-                ClientAction.Detail DetailAction.Save
-                "QuickSetup",
-                (fun () ->
-                    initial ()
-                    |> PanelRouter.openPanel (
-                        PanelPage.QuickSetup(
-                            QuickSetupModel.Create(Some settings, Galatea.App.Common.ProviderPresets.openAi)
-                        )
-                    )),
-                ClientAction.SaveQuickSetup ] do
+                ClientAction.Detail DetailAction.Save ] do
               testCase ("Ctrl+S saves from every control in " + label)
               <| fun () ->
                   let state = create ()
@@ -78,6 +69,471 @@ let private formTests =
                           (actions |> Seq.toList |> List.collect actionsOnly)
                           [ expected ]
                           ("exactly one save from " + control.Key)
+          testCase "Config effort follows active model capabilities and opens manual settings for unknown models"
+          <| fun () ->
+              let field = FormField.Session SettingField.ReasoningEffort
+
+              let state model effort =
+                  config ()
+                  |> ClientConversations.change "draft" (fun view ->
+                      view
+                      |> ConversationState.modelChoice (BindingChoice.Explicit model)
+                      |> ConversationState.effortChoice (BindingChoice.Inherited effort))
+
+              let choices = SettingsActions.settingChoices field
+
+              let live: AvailableModel =
+                  { slug = "gpt-4o"
+                    display_name = "Proxy"
+                    reasoning_levels = Some [ "small"; "large" ]
+                    default_reasoning_level = Some "small" }
+
+              let cached =
+                  state live.slug None
+                  |> ClientState.cacheModels (Some settings) "openai" [ live ]
+
+              let expected current levels =
+                  Some(SettingChoice.Effort current, List.map SettingChoice.Effort levels)
+
+              Expect.equal (choices cached) (expected "small" [ "small"; "large" ]) "live tiers and real default"
+
+              let refreshed =
+                  state live.slug (Some "xhigh")
+                  |> ClientState.cacheModels
+                      (Some settings)
+                      "openai"
+                      [ { live with
+                            reasoning_levels = Some [ "low"; "high" ] } ]
+
+              Expect.equal (choices refreshed) (expected "xhigh" [ "low"; "high" ]) "only live choices"
+
+              Expect.stringContains
+                  (fst (frame 110 40 ignore refreshed))
+                  "xhigh (unsupported)"
+                  "stale binding is visible"
+
+              let tone state =
+                  let spec = list state
+
+                  let index =
+                      spec.Items |> List.findIndex (fun row -> row.StartsWith "Reasoning effort")
+
+                  spec.ValueColumns[index] |> Option.get |> snd
+
+              Expect.equal (tone refreshed) ListValueTone.Attention "stale effort has the warning tone"
+
+              let picker, _ = SettingsActions.openSettingChoice field refreshed
+
+              match picker.panel.Value.state with
+              | PanelPage.ChoicePicker choices ->
+                  Expect.equal
+                      (choices.options |> List.map _.key, choices.selected)
+                      ([ "low"; "high" ], Some "low")
+                      "Enter opens on a supported tier"
+              | _ -> failtest "Expected live tier choices"
+
+              for delta, expected in [ -1, "high"; 1, "low" ] do
+                  let stepped, _ = SettingsActions.actStepSetting field delta refreshed
+                  Expect.equal (ClientState.conversation stepped).effort (Some expected) "step into the valid list"
+
+              for model, label, expectedTone in
+                  [ "gpt-4o", "Not supported", ListValueTone.Muted
+                    "private", "Manual", ListValueTone.Accent ] do
+                  let current = state model None
+                  let screen, _ = frame 100 40 ignore current
+                  Expect.stringContains screen label "visible effort row"
+                  Expect.equal (tone current) expectedTone label
+                  Expect.isNone (choices current) "no synthetic choice ring"
+
+              let screen, _ = frame 100 40 ignore (state "private" (Some "custom"))
+              Expect.stringContains screen "custom ›" "manual effort opens advanced settings"
+
+          testCase "Config, its choices, Model, the horizon and Status render the active effort style"
+          <| fun () ->
+              let field = FormField.Session SettingField.ReasoningEffort
+              let tiers = [ "none"; "minimal"; "low"; "medium"; "high"; "xhigh"; "max"; "ultra" ]
+
+              let model: AvailableModel =
+                  { slug = "echo"
+                    display_name = "Echo"
+                    reasoning_levels = Some tiers
+                    default_reasoning_level = Some "low" }
+
+              let configured =
+                  config ()
+                  |> ClientState.cacheModels (Some settings) "openai" [ model ]
+                  |> ClientConversations.change
+                      "draft"
+                      (ConversationState.effortChoice (BindingChoice.Explicit "ultra"))
+
+              let picker, _ = SettingsActions.openSettingChoice field configured
+              let modelPicker = openPicker configured
+              let status = configured |> apply (ClientAction.OpenPanel PanelKind.Status)
+
+              for background in [ Some(18uy, 20uy, 26uy); Some(250uy, 250uy, 250uy); None ] do
+                  let palette = TerminalTheme.createForBackground background
+                  let expected = TerminalTheme.reasoningEffortStyle palette "ultra"
+
+                  let expectCell (buffer: CellBuffer) x y (style: Style) label =
+                      let cell = buffer[x, y]
+
+                      Expect.equal
+                          (cell.Style.Foreground, cell.Style.Attributes)
+                          (style.Foreground, style.Attributes)
+                          label
+
+                  let expectRow state (label: string) (value: string) =
+                      let buffer, _ = drawFrame palette 120 48 ignore state
+
+                      let y =
+                          [ 0 .. buffer.Height - 1 ]
+                          |> List.find (fun y -> (buffer.RowText y).Contains label && (buffer.RowText y).Contains value)
+
+                      let row = buffer.RowText y
+
+                      let col =
+                          TextWidth.measure (row.Substring(0, row.IndexOf(value, StringComparison.Ordinal)))
+
+                      expectCell buffer col y (TerminalTheme.reasoningEffortStyle palette value) label
+
+                  expectRow configured "Reasoning effort" "ultra"
+                  expectRow modelPicker "Reasoning effort" "ultra"
+                  expectRow status "Reasoning effort" "ultra"
+
+                  let defaultEffort =
+                      ClientConversations.change
+                          "draft"
+                          (ConversationState.effortChoice (BindingChoice.Inherited None))
+                          status
+
+                  expectRow defaultEffort "Reasoning effort" "low"
+                  let horizon = BottomChrome.horizonSpans palette 120 0 configured
+
+                  Expect.equal
+                      (horizon |> List.find (fun span -> span.Text = "ultra")).Style
+                      expected
+                      "horizon preserves weight"
+
+                  let buffer, tree = drawFrame palette 120 48 ignore picker
+                  let node = find (PanelKeys.list PanelKind.ChoicePicker "") tree
+
+                  match node.Element.Node with
+                  | ListBox spec ->
+                      let expectedColumns =
+                          tiers
+                          |> List.map (fun effort ->
+                              Some(0, ListValueTone.Styled(TerminalTheme.reasoningEffortStyle palette effort)))
+
+                      Expect.equal
+                          (spec.Items, spec.ValueColumns)
+                          (tiers, expectedColumns)
+                          "every choice styles its full label"
+
+                      let view = UiPrepare.update picker.interaction.terminal.View tree
+
+                      for offset in 0 .. node.Bounds.Height - 1 do
+                          let index = view.ListIndexAt(node.Element.Key, spec, offset)
+                          let effort = tiers[index]
+                          let x, y = node.Bounds.X + 2, node.Bounds.Y + offset
+
+                          let tier = TerminalTheme.reasoningEffortStyle palette effort
+                          let cell = buffer[x, y]
+                          Expect.equal cell.Text (string effort[0]) effort
+
+                          if
+                              index = spec.Selected
+                              && node.Element.Key = picker.interaction.terminal.FocusedKey
+                          then
+                              let selection = (TerminalTheme.theme palette).ListSelected
+
+                              if selection.Attributes.HasFlag TextAttributes.Reverse then
+                                  Expect.equal cell.Style selection "ANSI selection keeps reverse video"
+                              else
+                                  Expect.equal cell.Style.Background palette.SelectionTint effort
+                                  Expect.isTrue (cell.Style.Attributes.HasFlag TextAttributes.Bold) effort
+
+                                  Expect.isGreaterThanOrEqual
+                                      (TerminalTheme.contrast cell.Style.Foreground palette.SelectionTint)
+                                      4.5
+                                      effort
+
+                                  Expect.notEqual
+                                      cell.Style.Foreground
+                                      selection.Foreground
+                                      "selection keeps tier color"
+                          else
+                              expectCell buffer x y tier effort
+                  | _ -> failtest "Expected a choice list"
+
+          testCase "Focused Model effort keeps its tier color and Enter applies the chosen tier"
+          <| fun () ->
+              let model: AvailableModel =
+                  { slug = "echo"
+                    display_name = "Echo"
+                    reasoning_levels = Some [ "low"; "medium"; "high" ]
+                    default_reasoning_level = Some "low" }
+
+              let picker =
+                  config ()
+                  |> ClientState.cacheModels (Some settings) "openai" [ model ]
+                  |> openPicker
+
+              let key = PanelWidgets.buttonKey picker.panel.Value "reasoning"
+
+              for r, g, b in [ 18uy, 20uy, 26uy; 250uy, 250uy, 250uy ] do
+                  let palette = TerminalTheme.createForBackground (Some(r, g, b))
+
+                  let mutable current =
+                      ClientTransition.commitTerminal
+                          { picker.interaction.terminal with
+                              FocusedKey = key }
+                          picker
+
+                  for tier, nextKey in
+                      [ "low", "Right"
+                        "medium", "Left"
+                        "low", "Right"
+                        "medium", "Space"
+                        "high", "Enter" ] do
+                      let dispatch action = current <- apply action current
+                      let buffer, tree = drawFrame palette 120 48 dispatch current
+                      let button = find key tree
+                      Expect.equal current.interaction.terminal.FocusedKey key "effort retains focus"
+                      let row = buffer.RowText button.Bounds.Y
+                      let offset = row.IndexOf("‹ " + tier + " ›", StringComparison.Ordinal)
+                      Expect.isGreaterThanOrEqual offset 0 tier
+                      let col = TextWidth.measure (row.Substring(0, offset)) + 2
+                      let style = buffer[col, button.Bounds.Y].Style
+                      let expected = TerminalTheme.reasoningEffortStyle palette tier
+
+                      Expect.equal
+                          style
+                          { expected with
+                              Attributes = expected.Attributes ||| TextAttributes.Bold ||| TextAttributes.Underline }
+                          tier
+
+                      Expect.isGreaterThanOrEqual (TerminalTheme.contrast style.Foreground (Rgb(r, g, b))) 4.5 tier
+
+                      Expect.stringContains
+                          (String.concat "\n" [ for y in 0 .. buffer.Height - 1 -> buffer.RowText y ])
+                          "←→ effort"
+                          "footer explains effort keys"
+
+                      press nextKey button
+
+                  Expect.isFalse
+                      (current.panel |> Option.exists (fun panel -> panel.name = PanelKind.ModelPicker))
+                      "Enter closes the model picker"
+
+                  let view = ClientState.conversation current
+
+                  Expect.equal
+                      (view.model, view.effort)
+                      (Some model.slug, Some "high")
+                      "Enter applies the highlighted model and chosen tier"
+
+          testCase "Enter on focused effort opens the highlighted custom model editor"
+          <| fun () ->
+              let model: AvailableModel =
+                  { slug = "echo"
+                    display_name = "Echo"
+                    reasoning_levels = Some [ "low"; "high" ]
+                    default_reasoning_level = Some "low" }
+
+              let mutable current =
+                  config ()
+                  |> ClientState.cacheModels (Some settings) "openai" [ model ]
+                  |> openPicker
+
+              let sent = ResizeArray<Request>()
+
+              let dispatch action =
+                  let next, effects = act action current
+                  current <- next
+                  sent.AddRange(requests effects)
+
+              let _, tree = frame 120 48 dispatch current
+
+              match (find pickerKey tree).Element.Node with
+              | ListBox list -> list.OnFocus(list.Items |> List.findIndex ((=) "Custom model…"))
+              | _ -> failtest "Expected the model list"
+
+              let key = PanelWidgets.buttonKey current.panel.Value "reasoning"
+
+              current <-
+                  ClientTransition.commitTerminal
+                      { current.interaction.terminal with
+                          FocusedKey = key }
+                      current
+
+              let before = ClientState.conversation current
+              let _, tree = frame 120 48 dispatch current
+              Expect.isTrue (tryPressFocused "Enter" key tree) "focused effort handles Enter"
+              Expect.equal current.panel.Value.settingField (Some FormField.CustomModel) "custom editor is open"
+
+              Expect.equal
+                  (ClientState.conversation current).modelChoice
+                  before.modelChoice
+                  "draft binding is unchanged"
+
+              Expect.isEmpty sent "opening the editor sends no default write"
+
+          testCase "Status distinguishes a Session's active, stale and default effort"
+          <| fun () ->
+              let model: AvailableModel =
+                  { slug = "echo"
+                    display_name = "Echo"
+                    reasoning_levels = Some [ "low"; "high" ]
+                    default_reasoning_level = Some "high" }
+
+              let snapshot = QueryResponseFixtures.snapshot "root"
+              let palette = TerminalTheme.createForBackground (Some(250uy, 250uy, 250uy))
+              let styled = TerminalTheme.reasoningEffortStyle palette
+
+              let unsupported =
+                  { model with
+                      reasoning_levels = Some []
+                      default_reasoning_level = None }
+
+              for discovered, effort, label, expected in
+                  [ model, Some "high", "high", styled "high"
+                    model, Some "xhigh", "xhigh (unsupported)", Style.foreground palette.Attention
+                    unsupported, Some "high", "high (unsupported)", Style.foreground palette.Attention
+                    model, None, "high (default)", styled "high" ] do
+                  let state =
+                      withSession
+                          { snapshot with
+                              binding =
+                                  { snapshot.binding with
+                                      provider = Some "openai"
+                                      model = model.slug
+                                      reasoning_effort = effort } }
+                      |> ClientState.cacheModels (Some settings) "openai" [ discovered ]
+                      |> apply (ClientAction.OpenPanel PanelKind.Status)
+
+                  let buffer, _ = drawFrame palette 120 48 ignore state
+
+                  let y =
+                      [ 0 .. buffer.Height - 1 ]
+                      |> List.find (fun y -> (buffer.RowText y).Contains "Reasoning effort")
+
+                  let row = buffer.RowText y
+
+                  let start =
+                      row.IndexOf("Reasoning effort", StringComparison.Ordinal)
+                      + "Reasoning effort".Length
+
+                  let value = row.Substring(start).Trim().TrimEnd('│').TrimEnd()
+                  Expect.equal value label "full Session effort label"
+
+                  let x =
+                      TextWidth.measure (row.Substring(0, row.IndexOf(label, start, StringComparison.Ordinal)))
+
+                  for i in 0 .. label.Length - 1 do
+                      Expect.equal buffer[x + i, y].Style expected label
+
+          testCase "Unknown model effort editor submits and clears only the selected Session or draft binding"
+          <| fun () ->
+              let active = QueryResponseFixtures.snapshot "root"
+
+              let bound =
+                  { active with
+                      binding =
+                          { active.binding with
+                              model = "team/private"
+                              reasoning_effort = Some "prior" } }
+
+              let sessionState =
+                  withSession bound
+                  |> apply (ClientAction.OpenPanel PanelKind.Settings)
+                  |> PanelRouter.update (ClientPanel.acceptSettings settings)
+
+              let draft =
+                  config ()
+                  |> ClientConversations.change "draft" (fun view ->
+                      view
+                      |> ConversationState.modelChoice (BindingChoice.Explicit "team/private")
+                      |> ConversationState.effortChoice (BindingChoice.Explicit "prior"))
+
+              for initial in [ draft; sessionState ] do
+                  let selected = select (FormField.Session SettingField.ReasoningEffort).key initial
+                  let actions = ResizeArray<ClientAction>()
+                  let _, tree = frame 110 40 actions.Add selected
+                  press "Enter" (find listKey tree)
+                  let editing = actions |> Seq.fold (fun state action -> apply action state) selected
+                  let entry = field ConfigFieldId.SessionEffort
+                  Expect.equal (ClientState.pageText entry "" editing) "prior" "editor shows the conversation binding"
+
+                  for text, expected in [ " new-tier ", Some "new-tier"; "  ", None ] do
+                      let updated, effects =
+                          editing |> set entry text |> act (ClientAction.Detail DetailAction.Save)
+
+                      Expect.equal
+                          updated.conversationDefaults
+                          initial.conversationDefaults
+                          "global settings stay intact"
+
+                      match (ClientState.conversation initial).session, requests effects with
+                      | Some session, [ Request.Control(_, ControlRequest.Bind(target, patch)) ] ->
+                          Expect.equal
+                              (target, patch)
+                              (session,
+                               { BindingRequest.empty with
+                                   reasoning_effort = Some expected })
+                              "only Session effort changes"
+                      | None, [] ->
+                          Expect.equal
+                              (ClientState.conversation updated).effortChoice.patch
+                              (Some expected)
+                              "draft effort patch"
+                      | other -> failtestf "Unexpected save %A" other
+
+          testCase "Omni model selection reconciles the active Session effort with the target tiers"
+          <| fun () ->
+              let active = QueryResponseFixtures.snapshot "root"
+
+              let snapshot =
+                  { active with
+                      binding =
+                          { active.binding with
+                              provider = Some "openai"
+                              model = "gpt-5.5"
+                              reasoning_effort = Some "high" } }
+
+              let models = [ "gpt-4o"; "gpt-6-astra"; "team/private"; "proxy-limited" ]
+
+              let configured =
+                  { settings with
+                      provider_models = Map.ofList [ "openai", models ] }
+
+              let limited: AvailableModel =
+                  { slug = "proxy-limited"
+                    display_name = "Limited"
+                    reasoning_levels = Some [ "tiny" ]
+                    default_reasoning_level = None }
+
+              let state =
+                  { withSession snapshot with
+                      conversationDefaults = Some configured }
+                  |> ClientState.cacheModels (Some configured) "openai" [ limited ]
+
+              for model, expected in
+                  [ "gpt-4o", None
+                    "gpt-6-astra", Some "high"
+                    "team/private", None
+                    "proxy-limited", Some "tiny" ] do
+                  let _, effects =
+                      state
+                      |> apply ClientAction.OpenOmniPalette
+                      |> apply (ClientAction.SetOmniEditor(TextEditor("Model: " + model)))
+                      |> act (ClientAction.AcceptOmni None)
+
+                  let _, patch = binding effects
+
+                  Expect.equal
+                      (patch.model, patch.reasoning_effort)
+                      (Some model, Some expected)
+                      "Session receives an explicit reconciled effort"
           for label, create in
               [ "Providers", (fun () -> config () |> detail (SettingsDetail.Collection SettingsCollection.Providers))
                 "SessionProfile", (fun () -> config () |> detail (SettingsDetail.SessionProfile []))
@@ -143,39 +599,6 @@ let private formTests =
                       "Enter directly saves once"
 
                   Expect.stringContains screen "↑↓ field · Enter/Ctrl+S save" "scalar keybar"
-          testCase "Enter saves directly from every QuickSetup text field"
-          <| fun () ->
-              let state =
-                  initial ()
-                  |> PanelRouter.openPanel (
-                      PanelPage.QuickSetup(
-                          QuickSetupModel.Create(Some settings, Galatea.App.Common.ProviderPresets.openAi)
-                      )
-                  )
-
-              let actions = ResizeArray<ClientAction>()
-              let screen, tree = frame 110 50 actions.Add state
-
-              let entries =
-                  nodes tree
-                  |> Seq.filter (fun node ->
-                      match node.Element.Node with
-                      | Edit _ -> true
-                      | _ -> false)
-                  |> Seq.toList
-
-              Expect.isNonEmpty entries "setup has text fields"
-
-              for entry in entries do
-                  actions.Clear()
-                  Expect.isTrue (tryPressFocused "Enter" entry.Element.Key tree) "field handles Enter"
-
-                  Expect.equal
-                      (actions |> Seq.toList |> List.collect actionsOnly)
-                      [ ClientAction.SaveQuickSetup ]
-                      "Enter saves setup once"
-
-              Expect.stringContains screen "↑↓ field · ←→ preset · Enter/Ctrl+S save" "setup keybar"
           for key, expected in
               [ "Left", "chatgpt"
                 "Right", "openai-compat"
@@ -225,7 +648,7 @@ let private formTests =
                       nodes tree
                       |> Seq.filter (fun node ->
                           match node.Element.Node with
-                          | Edit spec -> not spec.Multiline
+                          | Edit(spec, _) -> not spec.Multiline
                           | _ -> false)
                       |> Seq.toList
 
@@ -246,7 +669,7 @@ let private formTests =
                           (nodes border
                            |> Seq.exists (fun node ->
                                match node.Element.Node with
-                               | Edit spec -> spec.Multiline
+                               | Edit(spec, _) -> spec.Multiline
                                | _ -> false))
                           "borders only enclose multiline wells"
           for target, id, _ in multilineTargets do
@@ -256,7 +679,7 @@ let private formTests =
                   let screen, tree = frame 110 40 ignore state
 
                   match (find (PanelKeys.entry PanelKind.SettingsDetail (field id)) tree).Element.Node with
-                  | Edit spec ->
+                  | Edit(spec, _) ->
                       Expect.equal spec.MinimumRows 5 "five-row contract"
 
                       Expect.isGreaterThanOrEqual
@@ -293,7 +716,7 @@ let private formTests =
                   (find (PanelKeys.entry PanelKind.SettingsDetail (field ConfigFieldId.Instructions)) normal)
                       .Element.Node
               with
-              | Edit spec -> Expect.equal spec.MinimumRows 5 "normal viewport retains five-row well"
+              | Edit(spec, _) -> Expect.equal spec.MinimumRows 5 "normal viewport retains five-row well"
               | _ -> failtest "expected instructions editor"
           testCase "short terminal clamps wells and keeps actions and keybar visible"
           <| fun () ->
@@ -580,7 +1003,7 @@ let private externalTests =
               Expect.stringContains screen "[Edit in $EDITOR]" "profile has editor action"
 
               match (find (PanelKeys.entry PanelKind.ProfileDetail key) tree).Element.Node with
-              | Edit spec -> Expect.equal spec.MinimumRows 5 "profile well minimum"
+              | Edit(spec, _) -> Expect.equal spec.MinimumRows 5 "profile well minimum"
               | _ -> failtest "expected profile well" ]
 
 let private runtimeTest =

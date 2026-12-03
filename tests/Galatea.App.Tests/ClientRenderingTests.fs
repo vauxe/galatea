@@ -125,7 +125,237 @@ let tests =
         "client rendering"
         [ testList
               "unit"
-              [ testCase "conversation styles preserve avatar cells and the divider is non-selectable"
+              [ testCase
+                    "reasoning efforts have eight distinct readable styles on reported backgrounds and ANSI palettes"
+                <| fun () ->
+                    for background in
+                        [ Some(13uy, 17uy, 23uy)
+                          Some(18uy, 20uy, 26uy)
+                          Some(104uy, 104uy, 104uy)
+                          Some(192uy, 192uy, 192uy)
+                          Some(250uy, 250uy, 250uy)
+                          Some(255uy, 255uy, 255uy)
+                          None ] do
+                        let palette = TerminalTheme.createForBackground background
+
+                        let efforts =
+                            [ "none", palette.Muted, false
+                              "minimal", palette.Accent, false
+                              "low", palette.Literal, false
+                              "medium", palette.Function, false
+                              "high", palette.Attention, false
+                              "xhigh", palette.Number, background.IsNone
+                              "max", palette.SecondaryAccent, false
+                              "ultra", palette.Keyword, true ]
+
+                        let styles =
+                            [ for effort, color, bold in efforts do
+                                  let style = TerminalTheme.reasoningEffortStyle palette effort
+                                  let expected = Style.foreground color
+
+                                  Expect.equal
+                                      style
+                                      (if bold then
+                                           Style.withAttributes TextAttributes.Bold expected
+                                       else
+                                           expected)
+                                      effort
+
+                                  for r, g, b in Option.toList background do
+                                      Expect.isGreaterThanOrEqual
+                                          (TerminalTheme.contrast style.Foreground (Rgb(r, g, b)))
+                                          4.5
+                                          effort
+
+                                  yield style ]
+
+                        Expect.equal (List.distinct styles).Length 8 "every tier is distinguishable"
+
+                        Expect.equal
+                            (TerminalTheme.reasoningEffortStyle palette " XHIGH ")
+                            styles[5]
+                            "normalized provider value"
+
+                        Expect.equal
+                            (TerminalTheme.reasoningEffortStyle palette "custom")
+                            (Style.foreground palette.Foreground)
+                            "provider-defined tier"
+                testCase "ANSI-16 output preserves all eight effort tiers regardless of OSC 11"
+                <| fun () ->
+                    let tiers = [ "none"; "minimal"; "low"; "medium"; "high"; "xhigh"; "max"; "ultra" ]
+                    let ansi = TerminalTheme.createForBackground None
+
+                    for background in [ None; Some(18uy, 20uy, 26uy); Some(250uy, 250uy, 250uy) ] do
+                        let caps =
+                            { TerminalCapabilities.Unknown with
+                                Background = background
+                                Output =
+                                    { TerminalCapabilities.Unknown.Output with
+                                        ColorDepth = Palette16 } }
+
+                        let palette = TerminalTheme.createForCapabilities caps
+                        let canvas = TerminalTheme.createForBackground background
+
+                        Expect.equal
+                            palette
+                            { ansi with
+                                RecessedWell = canvas.RecessedWell
+                                Scrim = canvas.Scrim }
+                            "only stage and scrim colors follow OSC 11"
+
+                        let cells = CellBuffer(tiers.Length, 1)
+
+                        for x, tier in List.indexed tiers do
+                            cells.Write(x, 0, "X", TerminalTheme.reasoningEffortStyle palette tier)
+                            |> ignore
+
+                        let screen = VirtualTerminal(tiers.Length, 1)
+                        screen.Apply(FrameOutput.render caps.Output ValueNone { Cells = cells; Cursor = ValueNone })
+
+                        let pairs =
+                            [ for x, tier in List.indexed tiers do
+                                  let cell = screen[x, 0]
+                                  Expect.equal cell.Text "X" tier
+                                  Expect.equal cell.Style (TerminalTheme.reasoningEffortStyle ansi tier) tier
+                                  yield cell.Style.Foreground, cell.Style.Attributes ]
+
+                        Expect.equal (List.distinct pairs).Length 8 "distinct emitted slots and attributes"
+
+                testCase "Selected and hovered list values retain legible tier colors and interaction cues"
+                <| fun () ->
+                    let bounds = { X = 0; Y = 0; Width = 20; Height = 3 }
+                    let tiers = [ "low"; "medium"; "high"; "xhigh"; "max"; "ultra" ]
+
+                    for background in
+                        [ Some(18uy, 20uy, 26uy)
+                          Some(250uy, 250uy, 250uy)
+                          Some(104uy, 104uy, 104uy)
+                          Some(119uy, 119uy, 119uy)
+                          None ] do
+                        let palette = TerminalTheme.createForBackground background
+                        let theme = TerminalTheme.theme palette
+                        let colors = ResizeArray<Color * Color>()
+
+                        for tier in tiers do
+                            let style = TerminalTheme.reasoningEffortStyle palette tier
+
+                            let list =
+                                Ui.listBox
+                                    { Items = [ tier; tier ]
+                                      ValueColumns = List.replicate 2 (Some(0, ListValueTone.Styled style))
+                                      SectionHeaders = Set.empty
+                                      Dividers = Set.empty
+                                      ActivateOnClick = true
+                                      ActiveWhenUnfocused = false
+                                      ViewKey = None
+                                      Selected = 0
+                                      OnFocus = ignore
+                                      OnActivate = ignore }
+                                |> Ui.key "list"
+                                |> Ui.fixedHeight 2
+
+                            let controls =
+                                Ui.vertical [ list; Ui.inlineButton style tier ignore |> Ui.key "button" ]
+
+                            let tree = UiLayout.arrange UiViewState.Empty "list" controls bounds bounds
+
+                            let hover y =
+                                let buffer = CellBuffer(bounds.Width, bounds.Height)
+
+                                UiDraw.draw
+                                    theme
+                                    (UiPrepare.update UiViewState.Empty tree)
+                                    "list"
+                                    (Collections.Generic.HashSet<Arranged>(HashIdentity.Reference))
+                                    (ValueSome(struct (3, y)))
+                                    Style.Default
+                                    buffer
+                                    tree
+                                |> ignore
+
+                                buffer
+
+                            let buffer = hover 1
+                            Expect.equal ((buffer.RowText 1).Trim()) tier "the whole hovered label is visible"
+
+                            for y, row in [ 0, theme.ListSelected; 1, theme.Hover ] do
+                                for x in 2 .. 1 + tier.Length do
+                                    let actual = buffer[x, y].Style
+
+                                    if row.Attributes.HasFlag TextAttributes.Reverse then
+                                        Expect.equal actual row "reverse selection"
+                                    else
+                                        Expect.equal actual.Background row.Background tier
+                                        Expect.equal actual.Attributes (style.Attributes ||| row.Attributes) tier
+
+                                        if
+                                            row.Background = Default
+                                            || TerminalTheme.contrast style.Foreground row.Background >= 4.5
+                                        then
+                                            Expect.equal actual.Foreground style.Foreground "preserve readable tier"
+
+                                        if row.Background <> Default then
+                                            Expect.isGreaterThanOrEqual
+                                                (TerminalTheme.contrast actual.Foreground row.Background)
+                                                4.5
+                                                tier
+
+                            colors.Add(buffer[2, 0].Style.Foreground, buffer[2, 1].Style.Foreground)
+                            let buffer = hover 2
+                            Expect.equal buffer[0, 2].Text (string tier[0]) "inline button under pointer"
+                            Expect.equal buffer[2, 1].Style style "leaving restores the tier"
+
+                            Expect.equal
+                                buffer[0, 2].Style
+                                (Style.withAttributes TextAttributes.Underline style)
+                                "inline hover"
+
+                        if background = Some(18uy, 20uy, 26uy) || background = Some(250uy, 250uy, 250uy) then
+                            for foreground in [ fst; snd ] do
+                                Expect.equal
+                                    (colors |> Seq.map foreground |> Seq.distinct |> Seq.length)
+                                    tiers.Length
+                                    "all six tier hues remain distinct"
+
+                testCase "Unfocused border titles use muted text and keep hairline edges"
+                <| fun () ->
+                    for rgb in [ (18uy, 20uy, 26uy); (250uy, 250uy, 250uy) ] do
+                        let palette = TerminalTheme.createForBackground (Some rgb)
+                        let theme = TerminalTheme.theme palette
+                        let bounds = { X = 0; Y = 0; Width = 18; Height = 3 }
+
+                        let border =
+                            Ui.border
+                                { Style = theme.Border
+                                  FocusedStyle = Some theme.Accent
+                                  Title = "Claude" }
+                                Ui.empty
+
+                        let tree = UiLayout.arrange UiViewState.Empty "" border bounds bounds
+                        let buffer = CellBuffer(bounds.Width, bounds.Height)
+
+                        UiDraw.draw
+                            theme
+                            UiViewState.Empty
+                            ""
+                            (Collections.Generic.HashSet<Arranged>(HashIdentity.Reference))
+                            ValueNone
+                            Style.Default
+                            buffer
+                            tree
+                        |> ignore
+
+                        Expect.stringContains (buffer.RowText 0) "╭─ Claude " "titled border"
+                        Expect.equal buffer[1, 0].Style theme.Border "hairline edge"
+                        Expect.equal buffer[3, 0].Style theme.Muted "muted title"
+                        let r, g, b = rgb
+
+                        Expect.isGreaterThanOrEqual
+                            (TerminalTheme.contrast buffer[3, 0].Style.Foreground (Rgb(r, g, b)))
+                            4.5
+                            "title contrast"
+
+                testCase "conversation styles preserve avatar cells and the divider is non-selectable"
                 <| fun () ->
                     let palette = TerminalTheme.avatarPalette
                     let avatarColor = Color.Rgb(32uy, 44uy, 56uy)
@@ -188,6 +418,124 @@ let tests =
 
                     let prompt = buffer[2, 1]
                     Expect.equal prompt.Style.Foreground palette.Accent "Rewind keeps a foreground cue"
+
+                testCase
+                    "one-row panel editors and read-only fields keep distinct styles on known and unknown backgrounds"
+                <| fun () ->
+                    let state =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> PanelRouter.openPanel (PanelPage.Search(SearchState.init ()))
+
+                    let native = TerminalTheme.createForBackground None
+                    Expect.equal native.Surface Color.Default "unreported backgrounds use the native input surface"
+
+                    let monochrome =
+                        { native with
+                            Muted = Color.Default
+                            Accent = Color.Default }
+
+                    let capabilities = TerminalCapabilities.Unknown
+
+                    let nord16 =
+                        TerminalTheme.createForCapabilities
+                            { capabilities with
+                                Background = Some(46uy, 52uy, 64uy)
+                                Output =
+                                    { capabilities.Output with
+                                        ColorDepth = Palette16 } }
+
+                    Expect.equal nord16.Surface Color.Default "16-color wells preserve the OSC 11 background"
+                    Expect.equal nord16.SelectionTint Color.Default "16-color selection uses reverse video"
+
+                    for palette in
+                        [ TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
+                          TerminalTheme.createForBackground (Some(250uy, 248uy, 245uy))
+                          nord16
+                          native
+                          monochrome ] do
+                        let frame =
+                            { state = state
+                              panel = state.panel.Value
+                              palette = palette
+                              width = 60
+                              height = 3
+                              terminalLink = None
+                              dispatch = ignore }
+
+                        let row =
+                            PanelWidgets.renderEditorRowWith
+                                false
+                                frame
+                                None
+                                "entry"
+                                false
+                                "Title:"
+                                ""
+                                ((TextEditor "Draft").MoveDocumentEnd().MoveLeft(extend = true))
+                                ignore
+
+                        let grid =
+                            PanelWidgets.kvGrid palette frame.width [ "State", PanelWidgets.plain "Ready" ]
+
+                        let emptyRow =
+                            PanelWidgets.renderEditorRowWith
+                                false
+                                frame
+                                None
+                                "empty"
+                                false
+                                ""
+                                "Enter a value"
+                                (TextEditor "")
+                                ignore
+
+                        let bounds =
+                            { X = 0
+                              Y = 0
+                              Width = frame.width
+                              Height = frame.height }
+
+                        Expect.equal (UiMeasure.height row frame.width) 1 "dense editor occupies one row"
+
+                        let tree =
+                            UiLayout.arrange UiViewState.Empty "" (Ui.vertical [ row; grid; emptyRow ]) bounds bounds
+
+                        let buffer = CellBuffer(frame.width, frame.height)
+
+                        UiDraw.draw
+                            (TerminalTheme.theme palette)
+                            UiViewState.Empty
+                            ""
+                            (Collections.Generic.HashSet<Arranged>(HashIdentity.Reference))
+                            ValueNone
+                            Style.Default
+                            buffer
+                            tree
+                        |> ignore
+
+                        let check y (text: string) foreground background dim =
+                            let x = (buffer.RowText y).IndexOf(text, StringComparison.Ordinal)
+                            Expect.isGreaterThanOrEqual x 0 text
+                            let style = buffer[x, y].Style
+
+                            Expect.equal
+                                (style.Foreground, style.Background, style.Attributes.HasFlag TextAttributes.Dim)
+                                (foreground, background, dim)
+                                text
+
+                        check 0 "Title" palette.Muted Color.Default true
+                        check 0 "▸" palette.Accent palette.Surface false
+                        check 0 "Draft" palette.Foreground palette.Surface false
+                        let selectedX = (buffer.RowText 0).IndexOf("Draft", StringComparison.Ordinal) + 4
+
+                        Expect.equal
+                            buffer[selectedX, 0].Style
+                            (TerminalTheme.theme palette).Selected
+                            "selection remains visible inside the input"
+
+                        check 1 "State" palette.Muted Color.Default true
+                        check 1 "Ready" palette.Foreground Color.Default false
+                        check 2 "Enter a value" palette.Muted palette.Surface (palette = monochrome)
 
                 testCase "only one active block receives the spinner and settlement swaps it in place"
                 <| fun () ->
@@ -939,24 +1287,154 @@ let tests =
                     let gapHorizon = BottomChrome.horizonSpans palette 96 0 historyGap |> spanText
                     Expect.stringContains gapHorizon "History gap" "horizon shows history sync gap badge"
 
-                    let noEffortSession = makeSession SessionRunState.Idle 0L None None None 1000L
-
-                    let idleSilent =
-                        makeState
-                            { noEffortSession with
-                                binding =
-                                    { noEffortSession.binding with
-                                        reasoning_effort = None } }
-                            []
-
-                    Expect.isFalse
-                        ((BottomChrome.horizonSpans palette 96 0 idleSilent |> spanText).Contains("effort"))
-                        "horizon stays free of effort label when reasoning effort is unset"
-
                     Expect.stringContains
                         (BottomChrome.supporting 80 idleZero).hints
                         "? keys"
                         "datum advertises the inline shortcut tray"
+
+                testCase "Selected list labels meet 4.5:1 on reported backgrounds"
+                <| fun () ->
+                    for background in
+                        [ (18uy, 20uy, 26uy)
+                          (250uy, 250uy, 250uy)
+                          (192uy, 192uy, 192uy)
+                          (104uy, 104uy, 104uy) ] do
+                        let palette = TerminalTheme.createForBackground (Some background)
+                        let selected = (TerminalTheme.theme palette).ListSelected
+
+                        Expect.isGreaterThanOrEqual
+                            (TerminalTheme.contrast selected.Foreground selected.Background)
+                            4.5
+                            "selected label"
+
+                        if TerminalTheme.contrast palette.Foreground selected.Background >= 4.5 then
+                            Expect.equal selected.Foreground palette.Foreground "preserve a readable foreground"
+
+                testCase "Welcome model line and horizon respect a draft's cleared effort"
+                <| fun () ->
+                    let defaults = SettingsFixtures.defaults
+
+                    let saved =
+                        { defaults.saved.Value with
+                            reasoning_effort = Some "high" }
+
+                    let state =
+                        { ClientState.create "/project" "draft" with
+                            conversationDefaults = Some { defaults with saved = Some saved } }
+
+                    let state =
+                        ClientConversations.change
+                            "draft"
+                            (fun _ ->
+                                ClientState.draft state "/project"
+                                |> ConversationState.modelChoice (BindingChoice.Explicit "gpt-4o")
+                                |> ConversationState.effortChoice BindingChoice.Cleared)
+                            state
+
+                    let palette = TerminalTheme.createForBackground None
+                    let buffer, _ = ClientConfigTestFixture.drawFrame palette 100 36 ignore state
+                    let screen = Array.init buffer.Height buffer.RowText |> String.concat "\n"
+
+                    Expect.stringContains
+                        screen
+                        ("gpt-4o · " + (ClientState.permissionMode None state).key)
+                        "welcome line"
+
+                    let horizon = BottomChrome.horizonSpans palette 100 0 state |> spanText
+                    Expect.stringContains horizon "gpt-4o" "horizon model"
+
+                    for text in [ screen; horizon ] do
+                        Expect.isFalse (text.Contains "high") "saved effort stays cleared"
+
+                testCase "Welcome model line and horizon paint the same effort on the same frame"
+                <| fun () ->
+                    let model = "gpt-6.2-astra"
+
+                    for background in [ Some(18uy, 20uy, 26uy); Some(250uy, 250uy, 250uy); None ] do
+                        let palette = TerminalTheme.createForBackground background
+
+                        for effort in [ "ultra"; "   " ] do
+                            let state =
+                                ClientState.create "/project" "draft"
+                                |> ClientConversations.change "draft" (fun view ->
+                                    view
+                                    |> ConversationState.modelChoice (BindingChoice.Explicit model)
+                                    |> ConversationState.effortChoice (BindingChoice.Explicit effort))
+
+                            let buffer, _ =
+                                Galatea.App.ClientConfigTestFixture.drawFrame palette 100 36 ignore state
+
+                            let rows = Array.init buffer.Height buffer.RowText
+                            let mode = (ClientState.permissionMode None state).key
+                            let showEffort = not (String.IsNullOrWhiteSpace effort)
+
+                            let expected =
+                                if showEffort then
+                                    model + " · " + effort + " · " + mode
+                                else
+                                    model + " · " + mode
+
+                            let y = rows |> Array.findIndex (fun row -> row.Contains expected)
+                            let x = rows[y].IndexOf(model, StringComparison.Ordinal)
+                            Expect.equal buffer[x, y].Style.Foreground palette.Foreground "model"
+                            Expect.equal buffer[x + model.Length + 1, y].Style.Foreground palette.Muted "separator"
+                            Expect.equal buffer[x + expected.Length - 1, y].Style.Foreground palette.Foreground "mode"
+
+                            if showEffort then
+                                let tier = TerminalTheme.reasoningEffortStyle palette effort
+                                let horizon = rows |> Array.findIndexBack (fun row -> row.Contains effort)
+                                Expect.isGreaterThan horizon y "horizon below the hero"
+
+                                for i in 0 .. effort.Length - 1 do
+                                    Expect.equal buffer[x + model.Length + 3 + i, y].Style tier "welcome effort"
+
+                                    Expect.equal
+                                        buffer[rows[horizon].IndexOf(effort, StringComparison.Ordinal) + i, horizon]
+                                            .Style
+                                        tier
+                                        "horizon effort"
+
+                testCase "horizon fits full or compact effort with its tier style and omits blank segments"
+                <| fun () ->
+                    let palette = TerminalTheme.createForBackground None
+                    let session = makeSession SessionRunState.Idle 0L None None None 1000L
+
+                    let horizon effort width =
+                        let snapshot =
+                            { session with
+                                title = None
+                                binding =
+                                    { session.binding with
+                                        model = "m"
+                                        reasoning_effort = effort } }
+
+                        BottomChrome.horizonSpans palette width 0 (makeState snapshot [])
+
+                    for effort in [ None; Some ""; Some "   " ] do
+                        let text = horizon effort 96 |> spanText
+                        Expect.isFalse (text.Contains "high") "previous tier is absent"
+                        Expect.equal (text.TrimStart('─').Trim()) "m" "no empty segment or dangling separator"
+
+                    for tier, compact in [ "minimal", "min"; "medium", "med"; "xhigh", "xh" ] do
+                        let style = TerminalTheme.reasoningEffortStyle palette tier
+
+                        if tier = "xhigh" then
+                            Expect.isTrue (style.Attributes.HasFlag TextAttributes.Bold) "ANSI xhigh carries bold"
+
+                        // Two margins, the one-cell model, and its three-cell separator.
+                        for room, expected in
+                            [ tier.Length, Some tier
+                              tier.Length - 1, Some compact
+                              compact.Length, Some compact
+                              compact.Length - 1, None ] do
+                            let spans = horizon (Some tier) (6 + room)
+                            let text = (spanText spans).TrimStart('─').Trim()
+
+                            match expected with
+                            | None -> Expect.equal text "m" "no room for a tier or separator"
+                            | Some label ->
+                                Expect.equal text ("m · " + label) "first label that fits"
+                                Expect.equal (spans |> List.find (fun span -> span.Text = label)).Style style label
 
                 testCase "backdrop diagnostics and hidden-stage hints use the configured dim"
                 <| fun () ->

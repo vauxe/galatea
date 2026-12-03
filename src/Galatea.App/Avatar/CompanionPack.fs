@@ -3,6 +3,7 @@ namespace Galatea.Avatar
 open System
 open System.IO
 open System.IO.Compression
+open System.Net.Http
 open System.Security.Cryptography
 open System.Runtime.InteropServices
 open System.ComponentModel
@@ -27,6 +28,16 @@ type CompanionOptions =
       Emotes: bool }
 
 module internal CompanionValidation =
+    let matching modelMatch packs value =
+        value
+        |> Option.bind (fun (value: string) ->
+            packs
+            |> List.tryFind (fun pack ->
+                modelMatch pack
+                |> List.exists (fun (pattern: string) ->
+                    pattern.Length > 0
+                    && value.Contains(pattern, StringComparison.OrdinalIgnoreCase))))
+
     let validId (value: string) =
         let alnum c =
             (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
@@ -510,20 +521,12 @@ module CompanionCatalog =
             | :? IOException as error -> [], [ error.Message ]
             | :? UnauthorizedAccessException as error -> [], [ error.Message ]
 
-    let resolve mode activeModel activeProvider defaultCharacterId (packs: CompanionPack list) =
+    let internal resolveWith idOf patternsOf mode activeModel activeProvider defaultCharacterId packs =
         let byId id =
             packs
-            |> List.tryFind (fun pack -> String.Equals(pack.Id, id, StringComparison.OrdinalIgnoreCase))
+            |> List.tryFind (fun pack -> String.Equals(idOf pack, id, StringComparison.OrdinalIgnoreCase))
 
-        let matching value =
-            value
-            |> Option.bind (fun (value: string) ->
-                packs
-                |> List.tryFind (fun pack ->
-                    pack.ModelMatch
-                    |> List.exists (fun pattern ->
-                        pattern.Length > 0
-                        && value.Contains(pattern, StringComparison.OrdinalIgnoreCase))))
+        let matching = CompanionValidation.matching patternsOf packs
 
         match mode with
         | CompanionMode.Off -> None
@@ -535,15 +538,111 @@ module CompanionCatalog =
             |> Option.orElseWith (fun () -> byId "deepseek")
             |> Option.orElseWith (fun () -> List.tryHead packs)
 
+    let resolve mode activeModel activeProvider defaultCharacterId (packs: CompanionPack list) =
+        resolveWith _.Id _.ModelMatch mode activeModel activeProvider defaultCharacterId packs
+
 type PackReleaseSpec =
     { Id: string
       Version: string
+      DisplayName: string
+      Author: string
+      Bytes: int64
+      ModelMatch: string list
       ArchiveUri: Uri
       Sha256: string
       License: string }
 
+module CompanionReleaseCatalog =
+    let private pinned id displayName author license bytes sha256 modelMatch =
+        { Id = id
+          Version = "v1"
+          DisplayName = displayName
+          Author = author
+          Bytes = bytes
+          ModelMatch = modelMatch
+          ArchiveUri =
+            Uri(
+                "https://github.com/vauxe/galatea/releases/download/companions-v1/"
+                + id
+                + "-v1.zip"
+            )
+          Sha256 = sha256
+          License = license }
+
+    let private shared id displayName =
+        pinned id displayName "ZipZipPipe" "ZipZipPipe author sharing statement (BV1bARXBYEZz)"
+
+    let private deepSeek =
+        pinned
+            "deepseek"
+            "DeepSeek Whale-girl"
+            "ZipZipPipe (original prototype: 上善无形)"
+            "CC-BY-NC-SA-4.0"
+            2748214L
+            "241eacad4ebe70b898bd8681c73ad31d734d1ba276f16db4865d2fa279fa1044"
+            [ "deepseek" ]
+
+    let all =
+        [ shared
+              "claude"
+              "Claude"
+              2812439L
+              "2c9a28696d5660c3f6beb86d3bffb4dfaf70b317ee65c2f7314dcfe9fbce4efc"
+              [ "claude"; "anthropic" ]
+          deepSeek
+          shared
+              "gemini"
+              "Gemini Cat-girl"
+              3212069L
+              "d5732ccd187ad2dfe2b43daaa936db86fa23c06a0a145596080d054d9409fb48"
+              [ "gemini"; "google" ]
+          shared
+              "glm"
+              "GLM Wolf-girl"
+              2732228L
+              "d66dda779a5a9a4d261d0328bc20e57078076a431b359d9d581c759532c30d4c"
+              [ "glm"; "zhipu"; "chatglm"; "bigmodel" ]
+          shared
+              "gpt"
+              "GPT Dragon-girl"
+              2837214L
+              "799f41319e67f9f314f3ce651b32d90eadc007f6c46a095111d2cb7ad3e6bf62"
+              [ "gpt"; "openai"; "chatgpt"; "o1-"; "o3-"; "o4-" ]
+          shared
+              "grok"
+              "Grok"
+              3002909L
+              "07646f130266e0bd584c73534a934e405caf12d58e106696d39edb04b4a09421"
+              [ "grok"; "xai"; "x-ai" ]
+          shared
+              "kimi"
+              "Kimi"
+              3242916L
+              "e7373c12221ca180f95f46b6a7762558de515be8e1fb0a299f8431671aa89718"
+              [ "kimi"; "moonshot" ]
+          shared
+              "qwen"
+              "Qwen"
+              3128681L
+              "b6d5b36f0e3d468b7902ae993f9480cf7e36fce590dcb399ae465afa51730ff4"
+              [ "qwen"; "tongyi"; "dashscope" ] ]
+
+    let resolveRecommended activeModel activeProvider =
+        let matching = CompanionValidation.matching _.ModelMatch all
+
+        matching activeModel
+        |> Option.orElseWith (fun () -> matching activeProvider)
+        |> Option.defaultValue deepSeek
+
+type CompanionDownloadProgress =
+    { DownloadedBytes: int64
+      TotalBytes: int64 option }
+
 module CompanionPackInstaller =
     open ResultWorkflow
+
+    let private archiveLimit = 16L * 1024L * 1024L
+    let private oversized = "Companion archive exceeds 16 MiB."
 
     let verifySha256 (expectedHex: string) (bytes: byte array) =
         if expectedHex.Length <> 64 || not (expectedHex |> Seq.forall Uri.IsHexDigit) then
@@ -598,11 +697,12 @@ module CompanionPackInstaller =
         | :? IOException -> ()
         | :? UnauthorizedAccessException -> ()
 
-    let internal publishValidated staging source destination validate =
+    let internal publishValidated (cancellation: CancellationToken) staging source destination validate =
         let mutable backupRetained = false
 
         try
             let replacing = Directory.Exists destination
+            cancellation.ThrowIfCancellationRequested()
             publish source destination
             backupRetained <- replacing
             let validated = attempt (fun () -> validate destination)
@@ -622,16 +722,21 @@ module CompanionPackInstaller =
             if not backupRetained then
                 cleanup staging
 
-    let installZipBytes companionsRoot (spec: PackReleaseSpec) (archiveBytes: byte array) =
+    let private installZip
+        (cancellation: CancellationToken)
+        companionsRoot
+        (spec: PackReleaseSpec)
+        (archiveBytes: byte array)
+        =
         result {
-            do! check (archiveBytes.Length <= 16 * 1024 * 1024) "Companion archive exceeds 16 MiB."
+            do! check (archiveBytes.LongLength <= archiveLimit) oversized
             do! verifySha256 spec.Sha256 archiveBytes
             do! check (CompanionValidation.validId spec.Id) "Invalid release character ID."
             let! root = CompanionValidation.plainPath companionsRoot
             let staging = Path.Combine(root, ".stage-" + Guid.NewGuid().ToString("N"))
             let destination = Path.Combine(root, spec.Id)
 
-            let prepared =
+            let prepare () =
                 attempt (fun () ->
                     result {
                         Directory.CreateDirectory root |> ignore
@@ -643,6 +748,8 @@ module CompanionPackInstaller =
                         let buffer = Array.zeroCreate<byte> 81920
 
                         for entry in archive.Entries do
+                            cancellation.ThrowIfCancellationRequested()
+
                             do!
                                 check
                                     ((entry.ExternalAttributes >>> 16 &&& 0xF000) <> 0xA000
@@ -671,6 +778,7 @@ module CompanionPackInstaller =
                                 let mutable reading = true
 
                                 while reading do
+                                    cancellation.ThrowIfCancellationRequested()
                                     let count = source.Read(buffer, 0, buffer.Length)
                                     total <- total + int64 count
 
@@ -696,12 +804,128 @@ module CompanionPackInstaller =
                         return sourceRoot
                     })
 
+
             return!
-                match prepared with
-                | Error error ->
+                try
+                    match prepare () with
+                    | Error error ->
+                        cleanup staging
+                        Error error
+                    | Ok source ->
+                        attempt (fun () -> publishValidated cancellation staging source destination CompanionPack.load)
+                with :? OperationCanceledException ->
                     cleanup staging
-                    Error error
-                | Ok source -> attempt (fun () -> publishValidated staging source destination CompanionPack.load)
+                    reraise ()
+        }
+
+    let installZipBytes companionsRoot spec archiveBytes =
+        installZip CancellationToken.None companionsRoot spec archiveBytes
+
+    let private isHttps (uri: Uri) =
+        uri.IsAbsoluteUri && uri.Scheme = Uri.UriSchemeHttps
+
+    let private readResponse (response: HttpResponseMessage) onProgress (cancellation: CancellationToken) =
+        task {
+            let length = response.Content.Headers.ContentLength
+            let total = if length.HasValue then Some length.Value else None
+
+            if total |> Option.exists (fun size -> size > archiveLimit) then
+                return Error oversized
+            else
+                use! source = response.Content.ReadAsStreamAsync cancellation
+                let mutable downloaded = 0L
+
+                let read (buffer: Memory<byte>) =
+                    ValueTask<int>(
+                        task {
+                            cancellation.ThrowIfCancellationRequested()
+                            let count = min buffer.Length (int (archiveLimit - downloaded + 1L))
+                            let! count = source.ReadAsync(buffer.Slice(0, count), cancellation)
+                            downloaded <- downloaded + int64 count
+
+                            if count > 0 && downloaded <= archiveLimit then
+                                onProgress
+                                    { DownloadedBytes = downloaded
+                                      TotalBytes = total }
+
+                            return count
+                        }
+                    )
+
+                let! bytes =
+                    BoundedIO.readStreamUsing archiveLimit (fun () -> InvalidDataException oversized) read _.ToArray()
+
+                cancellation.ThrowIfCancellationRequested()
+                return Ok bytes
+        }
+
+    let internal downloadArchiveUsing (client: HttpClient) uri onProgress (cancellation: CancellationToken) =
+        let rec download redirects uri =
+            task {
+                cancellation.ThrowIfCancellationRequested()
+
+                if not (isHttps uri) then
+                    return Error "Companion releases and redirects require HTTPS."
+                else
+                    let! step =
+                        task {
+                            use request = new HttpRequestMessage(HttpMethod.Get, uri)
+
+                            use! response =
+                                client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
+
+                            match int response.StatusCode with
+                            | 301
+                            | 302
+                            | 303
+                            | 307
+                            | 308 ->
+                                if redirects = 5 then
+                                    return Error "Companion download exceeded five redirects."
+                                else
+                                    match response.Headers.Location with
+                                    | NonNull location ->
+                                        match Uri.TryCreate(uri, location) with
+                                        | true, NonNull next -> return Ok(Choice1Of2 next)
+                                        | _ -> return Error "Invalid companion download redirect."
+                                    | _ -> return Error "Invalid companion download redirect."
+                            | _ when response.IsSuccessStatusCode ->
+                                let! archive = readResponse response onProgress cancellation
+                                return archive |> Result.map Choice2Of2
+                            | status -> return Error $"Companion download failed with HTTP %d{status}."
+                        }
+
+                    match step with
+                    | Error reason -> return Error reason
+                    | Ok(Choice1Of2 next) -> return! download (redirects + 1) next
+                    | Ok(Choice2Of2 archive) -> return Ok archive
+            }
+
+        task {
+            try
+                return! download 0 uri
+            with
+            | :? InvalidDataException as error -> return Error error.Message
+            | :? HttpRequestException
+            | :? IOException -> return Error "Could not download the companion archive."
+        }
+
+    let downloadArchive uri onProgress (cancellation: CancellationToken) =
+        task {
+            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            deadline.CancelAfter(TimeSpan.FromMinutes 2.)
+
+            // Disposing an over-limit response aborts its body instead of draining it.
+            use client =
+                new HttpClient(
+                    new SocketsHttpHandler(AllowAutoRedirect = false, UseCookies = false, MaxResponseDrainSize = 0),
+                    Timeout = Timeout.InfiniteTimeSpan
+                )
+
+            try
+                return! downloadArchiveUsing client uri onProgress deadline.Token
+            with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
+                return Error "Companion download timed out."
         }
 
     let installFromRelease
@@ -711,12 +935,15 @@ module CompanionPackInstaller =
         (cancellation: CancellationToken)
         =
         task {
-            if
-                not spec.ArchiveUri.IsAbsoluteUri
-                || spec.ArchiveUri.Scheme <> Uri.UriSchemeHttps
-            then
+            cancellation.ThrowIfCancellationRequested()
+
+            if not (isHttps spec.ArchiveUri) then
                 return Error "Companion releases require HTTPS."
             else
                 let! downloaded = fetch spec.ArchiveUri cancellation
-                return downloaded |> Result.bind (installZipBytes companionsRoot spec)
+                cancellation.ThrowIfCancellationRequested()
+                return downloaded |> Result.bind (installZip cancellation companionsRoot spec)
         }
+
+    let installFromReleaseWithProgress companionsRoot spec onProgress cancellation =
+        installFromRelease (fun uri -> downloadArchive uri onProgress) companionsRoot spec cancellation

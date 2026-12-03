@@ -17,6 +17,7 @@ AGENTS.md                    # optional user instructions
 memory/<workspace>/MEMORY.md # optional workspace memory
 skills/<skill>/SKILL.md      # installed Skills
 profiles/<name>.md           # root Session templates
+keys/<provider>-<id>.key     # owner-only (0600) API key files (when used)
 chatgpt/default.json         # ChatGPT registration (when used)
 chatgpt/host-id
 provider-scope.key           # private HMAC key for cross-process API-key replay
@@ -82,7 +83,8 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 
 | command | behavior |
 |---|---|
-| `galatea` | In an interactive terminal, opens the TUI on a new chat in the background host (starting it if needed). |
+| `galatea` | In an interactive terminal, opens the TUI on a new chat in the background host (starting it if needed). Opens the setup wizard once per unconfigured launch (press `Esc` to skip). |
+| `galatea setup` | Runs the interactive four-step setup wizard before opening a workspace (without starting a background host). Requires an interactive terminal. |
 | `galatea attach [session]` | Attaches the TUI to an existing Session (by selector from `galatea list`), starting the background host if needed. |
 | `galatea -p [prompt]` | Runs one turn on the shared host, starting it if needed. |
 | `galatea -c` or `galatea --continue` | Opens the most recently active open root Session in the current working directory. Use `--workdir` to search another directory. |
@@ -162,13 +164,22 @@ The host refuses excess live connections. When a peer has closed, the host finis
 {}
 ```
 
-With no `model` configured, the Landing Canvas offers Quick Setup. Press `Enter` on the empty composer or run `/setup`.
+The interactive client opens the setup wizard automatically once per unconfigured launch (press `Esc` to skip to the Landing Canvas). You can also run `galatea setup`, press `Enter` on an empty unconfigured composer, or run `/setup`.
 
-### Quick setup
+### Setup wizard
 
-Quick Setup edits provider preset, provider name, model ID, credential reference, and base URL in one form, sharing the five starter presets (**Anthropic**, **OpenAI**, **DeepSeek**, **OpenAI-Compatible**, and **ChatGPT**) with the **Providers** collection in `/config`. It saves `providers` and `model` together with a versioned settings update. An empty `/model` picker and the **Setup** section of `/config` also open this form when no model is configured.
+The four-step setup wizard configures an optional 2D companion, provider, credentials, and default model in one flow shared by `galatea setup` and `/setup` (also reachable from the **Setup** section of `/config` and an empty `/model` picker):
 
-Host credential indicators perform local checks without contacting remote endpoints. For API-key providers, `provider_readiness` reports whether the referenced environment variable is nonblank. For ChatGPT providers, `provider_readiness` and `default_chatgpt` perform a bounded read-only check of the registration file (without following symlinks or exposing tokens) to distinguish missing, signed-out, missing-consent, refreshable, expired, refresh-in-progress-or-interrupted, invalid, and locally ready registrations (with an optional sanitized account email and next-step `galatea auth` command). `preset_env_present` lists present standard credential references (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, and `CHATGPT_AUTH_FILE`) for setup. Custom references show **Checked on save** before saving, then use the host's returned readiness. When ChatGPT is selected in Quick Setup and the default registration is locally ready, Quick Setup queries visible account models on demand while still allowing manual entry. Export missing API-key variables before restarting the host with `/stop-host` and relaunching.
+1. **Choose a companion (optional)**: Automatically skipped when a 3D PMX avatar is configured. While checking local packs, setup displays a compact scan state without flashing a download prompt. On a fresh install with no local packs, opens an awakening card showing archive size (~22.6 MiB), the eight included companions, artist attribution, and license terms before asking whether to download all eight pinned `companions-v1` release packs (up to four concurrent downloads, aggregated progress bar, progressive tile-by-tile silhouette unlocking with live hover color preview on installed tiles in grid (≥ 60×26) or strip (≥ 180×14) viewports, SHA-256 verification, and `Esc` cancellation) or skip straight to text-only setup. Once packs are installed, renders an interactive silhouette roster (`3×3` grid on standard and portrait terminals ≥ 60×26, `1×9` vertical strip at ≥ 180×14, or a compact picker on shorter screens) with **Other / Custom model** at the center surrounded by the eight character tiles. Unselected tiles render as dark silhouettes; hovering or focusing a tile lights it up in full color, updates the center dossier, and supports live `chars`/`pixel`/`braille` (`m`) and `color`/`mono` switching plus **Text only**. Companion preferences save independently to `tui.json`; selecting a character pre-fills its matching provider, official endpoint, and starter model, while selecting **Other / Custom** leaves companion matching on `auto`.
+2. **Choose provider**: Reuse a saved provider or select **Anthropic**, **ChatGPT**, **DeepSeek**, **Gemini**, **GLM**, **Grok**, **Kimi**, **OpenAI**, **Qwen**, or **OpenAI-Compatible**, even if you skipped the companion. With 2D companions enabled, highlighting a provider previews its installed character immediately. If there is no match, setup keeps your pinned character or uses automatic matching. Continuing with a different matched character updates your pinned choice in `tui.json`. **Other / Custom** stays automatic and **Text only** keeps the stage hidden. Every API-key preset shows an editable **Base URL** below the list. DeepSeek, Gemini, GLM, Grok, Kimi, and Qwen prefill their official URL. For Qwen, Kimi, and GLM, the **Region** button switches **Base URL** between China and International. Editing the URL to point to a proxy shows **Custom**. Anthropic and OpenAI show their default URLs as placeholders. Leave these fields empty to omit `base_url` and retain default-endpoint features. For a custom server, select OpenAI-Compatible and enter its URL. ChatGPT uses browser OAuth and needs no API key. Select **Custom provider name** to name a new provider. To use separate ChatGPT accounts, set each provider’s `auth_file` in `config.json` or under **Providers** in `/config`. Setup reuses the path of a saved provider.
+3. **Configure credentials**. Paste an API key into the masked field. Setup writes it to an owner-only (`0600`) file under `<GALATEA_HOME>/keys/` and stores its path in `key_file`. For a saved provider, setup shows whether its existing `key_file` or `key_env` is ready. Keep it to change only the model, or replace it with a pasted local key. To configure an environment variable (`key_env`), use `config.json` or **Providers** in `/config`. ChatGPT sign-in and plan consent keep the wizard and companion visible. Step 3 shows the sign-in link for five minutes and opens your browser when available. Drag to copy part of the link or SSH command, or double-click either to copy it in full. Terminals with OSC 8 support can open the link directly. Over SSH or on a headless Linux host, copy the tunnel command to your local machine, replace `user@server` with your SSH destination, and keep the tunnel open while you follow the link.
+4. **Select model & launch**: All provider kinds query available models. Type in the model field to filter by ID or display name. Pressing Enter on a partial match fills in the first matching model ID. Press Enter again to save. With no matches, Enter saves the typed ID. **Save & finish** and `Ctrl+S` always save the ID in the field. When the model offers reasoning levels, Step 4 selects its saved or recommended level. Use the Reasoning control to change it. Saving records the displayed level with the model. Press `r` outside the model editor to refresh the list. If discovery fails or returns no models, choose **Refresh models** to retry. Starter and configured suggestions appear alongside discovered models. Saving writes `providers` and `model` atomically via versioned `Settings.Update` when a host is running (auto-binding the active TUI Session or draft) or under `supervisor.lock` when standalone `galatea setup` runs without a host. Pending key files are cleaned up on confirmed refusal, and external changes to a provider's endpoint or credential reference require fresh review before retry. Inside the TUI, completing setup pre-warms the full-screen `Proud`/`Sparkle` backdrop frame and drops directly into the focused composer.
+
+With a companion preview, tall and narrow terminals with at least 26 rows show the avatar above a centered form. Wide landscape terminals show the preview beside the form.
+
+Use `Esc` to go back one step or skip setup at the first available step. On a companion download confirmation, `Esc` returns to the roster. `Alt+Left` goes back from lists and buttons. Inside a text field it moves the cursor one word left. `Ctrl+C` exits directly from any editable step. During downloads, either `Esc` or `Ctrl+C` cancels the active transfers and waits for cleanup. During ChatGPT sign-in, press `Esc` or choose **Cancel sign-in** to return to the credential step. If the exchange has already succeeded, setup continues with the signed-in account.
+
+Host credential indicators perform local checks without contacting remote endpoints. For API-key providers, `provider_readiness` reports whether `key_env` is nonblank in the host or whether `key_file` is a valid owner-only (`0600`/`0400`) regular file without links. For ChatGPT providers, `provider_readiness` and `default_chatgpt` perform a bounded read-only check of the registration file (without following symlinks or exposing tokens) to distinguish missing, signed-out, missing-consent, refreshable, expired, refresh-in-progress-or-interrupted, invalid, and locally ready registrations (with an optional sanitized account email and next-step `galatea auth` command). `preset_env_present` lists the standard credential variables present in the host environment. Export missing `key_env` variables before restarting the host with `/stop-host` and relaunching; `key_file` updates take effect immediately on the next request without restarting the host.
 
 Config organizes settings into one scrollable grouped list: **Setup** (shown only when no model is configured), **Session**, **Providers & extensions**, and **Client**. [Terminal client](terminal-client.md#panels-and-drawers) owns list filtering, `ChoicePicker` docks, covered collection views and forms, and unified model and permission pickers.
 
@@ -178,25 +189,27 @@ Config organizes settings into one scrollable grouped list: **Setup** (shown onl
 {
   "providers": {
     "primary": {"kind": "openai", "key_env": "OPENAI_API_KEY"},
-    "review": {"kind": "anthropic", "key_env": "ANTHROPIC_API_KEY"}
+    "review": {"kind": "anthropic", "key_file": "/home/user/.galatea/keys/anthropic-0123456789abcdef.key"}
   },
   "model": {"provider": "primary", "model": "your-model-id"},
   "classifier_model": {"provider": "review", "model": "your-review-model-id", "max_tokens": 1024}
 }
 ```
 
-`provider_models` suggestions come from explicitly configured default, classifier, and project model bindings. Custom model IDs stay verbatim. The bundled `models.json` catalog serves image-capability lookup only and does not supply picker suggestions. Quick Setup supplies small dialect-specific starter suggestions. `openai-compat` does not inherit OpenAI model IDs.
+`provider_models` suggestions come from explicitly configured default, classifier, and project model bindings. Custom model IDs stay verbatim. The bundled `models.json` catalog supplies image capabilities and fallback reasoning levels for matching model IDs. All provider kinds can supply model IDs and effort tiers through live discovery. The setup wizard supplies small dialect-specific starter suggestions. `openai-compat` does not inherit OpenAI model IDs.
 
 Provider names use 1 to 64 ASCII letters, digits, underscores, or hyphens. Each provider defines its dialect, endpoint, and credential reference. Multiple names can use the same dialect.
 
 | `kind` | credential | default endpoint |
 |---|---|---|
-| `anthropic` | `key_env` | `https://api.anthropic.com` |
-| `openai` | `key_env` | `https://api.openai.com/v1` |
-| `openai-compat` | `key_env` | `https://api.openai.com/v1` |
+| `anthropic` | `key_env` or `key_file` (mutually exclusive) | `https://api.anthropic.com` |
+| `openai` | `key_env` or `key_file` (mutually exclusive) | `https://api.openai.com/v1` |
+| `openai-compat` | `key_env` or `key_file` (mutually exclusive) | `https://api.openai.com/v1` |
 | `chatgpt` | `auth_file` (optional absolute path) | `https://api.openai.com/v1` |
 
-API keys come from the environment variable named in `key_env`. ChatGPT uses a registration file and defaults to `chatgpt/default.json` under application data. API-key providers accept `base_url` with HTTP or HTTPS and without user information, query, or fragment; endpoints are normalized once (trimmed whitespace, lowercase host, default port omitted, trailing slash removed) for endpoint matching, request URLs, and replay scope. ChatGPT uses its default endpoint. Use `openai-compat` for Chat Completions endpoints and include any required path prefix in `base_url`. The default Anthropic endpoint posts to `/v1/messages`. A custom Anthropic endpoint needs the path prefix before `/messages`. See [Providers](providers.md#dialects).
+`key_env` accepts any valid environment variable name. Standard starter names are `ANTHROPIC_API_KEY`, `DASHSCOPE_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `MOONSHOT_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, and `ZHIPU_API_KEY`.
+
+API keys come from either the environment variable named in `key_env` or an absolute owner-only (`0600` or `0400`, ≤ 16 KiB UTF-8, no symlinks) regular file named in `key_file` (the two fields are mutually exclusive, and `key_file` is read live per request). ChatGPT uses a registration file and defaults to `chatgpt/default.json` under application data. API-key providers accept `base_url` with HTTP or HTTPS and without user information, query, or fragment; endpoints are normalized once (trimmed whitespace, lowercase host, default port omitted, trailing slash removed) for endpoint matching, request URLs, and replay scope. ChatGPT uses its default endpoint. Use `openai-compat` for Chat Completions endpoints and include any required path prefix in `base_url`. The default Anthropic endpoint posts to `/v1/messages`. A custom Anthropic endpoint needs the path prefix before `/messages`. See [Providers](providers.md#dialects).
 
 Each model section requires a configured `provider` name and a nonblank `model` ID. Optional `max_tokens` defaults to 8192 and must be below `context_window`, which defaults to 128000. API adapters send the output limit. ChatGPT applies its own limit. `reasoning_effort` is optional and interpreted by the provider. Optional `reasoning_summary` is validated per provider kind: `openai` and `chatgpt` accept `auto`, `concise`, `detailed`, or `none` (omitted by default on `openai`, `"auto"` on `chatgpt`; `none` also hides visible summary display while retaining encrypted replay), `anthropic` accepts `summarized` or `omitted` (sending adaptive thinking with that display mode on both default and custom endpoints), and `openai-compat` requires omitting it. Automatic [compaction](agent.md#context) runs when estimated input plus reserved output reaches the context window.
 
@@ -299,7 +312,7 @@ Other auth actions include `auth status` for account, plan consent, and expiry s
 
 Pass an absolute registration path to manage another account. Without a path, the command uses `providers.<name>.auth_file` for the provider selected by `model.provider`, or falls back to `chatgpt/default.json`. The command rejects Codex credential files.
 
-For a remote server without a browser:
+`galatea auth login` and `galatea auth consent` print browser instructions to stderr. For a remote server without a browser:
 
 1. Run `galatea auth login` on the server.
 2. On your local machine, run the printed `ssh -o ExitOnForwardFailure=yes -N -L 127.0.0.1:<port>:127.0.0.1:<port> user@server` command with matching ports.

@@ -55,41 +55,10 @@ module TerminalTheme =
         let r, g, b = value
         Rgb(r, g, b)
 
-    let private channels (color: Color) =
-        match color with
-        | Rgb(r, g, b) -> r, g, b
-        | Indexed index -> ColorPalette.rgbOfIndex index
-        | Default -> 0uy, 0uy, 0uy
-
     let private hex value =
         Rgb(byte (value >>> 16 &&& 255), byte (value >>> 8 &&& 255), byte (value &&& 255))
 
-    let private luminance (color: Color) =
-        let r, g, b = channels color
-
-        let linear (channel: byte) =
-            let value = float channel / 255.
-
-            if value <= 0.04045 then
-                value / 12.92
-            else
-                ((value + 0.055) / 1.055) ** 2.4
-
-        0.2126 * linear r + 0.7152 * linear g + 0.0722 * linear b
-
-    /// The WCAG contrast ratio between two colors.
-    let contrast a b =
-        let a, b = luminance a, luminance b
-        (max a b + 0.05) / (min a b + 0.05)
-
-    let private blend (a: Color) (b: Color) amount =
-        let r1, g1, b1 = channels a
-        let r2, g2, b2 = channels b
-
-        let mix (x: byte) (y: byte) =
-            byte (Math.Round(float x * (1. - amount) + float y * amount))
-
-        Rgb(mix r1 r2, mix g1 g2, mix b1 b2)
+    let contrast = ColorPalette.contrast
 
     /// Native terminal canvas with semantic foreground roles. When the terminal
     /// reports its background via OSC 11, roles adapt to dark or light luminance;
@@ -146,27 +115,49 @@ module TerminalTheme =
                 else
                     ink
 
-            let shaded amount = blend background foreground amount
+            let shaded amount =
+                ColorPalette.blend background foreground amount
 
             let recessedWell =
-                if not light && luminance background > 0.015 then
-                    blend background black 0.25
+                if not light && ColorPalette.luminance background > 0.015 then
+                    ColorPalette.blend background black 0.25
                 else
                     shaded 0.04
 
             let surface = shaded 0.07
             let floatingSurface = shaded 0.14
-            let muted = hex (if light then 0x4A6570 else 0x8AAEC4)
-            let hairline = blend background foreground 0.22
-            let accent = hex (if light then 0x007A72 else 0x63E0C8)
-            let secondaryAccent = hex (if light then 0xC81460 else 0xFF5CA2)
-            let selectionTint = blend background accent (if light then 0.18 else 0.22)
-            let selection = hex (if light then 0x289089 else 0x1C6B65)
+
+            let hover =
+                if contrast foreground floatingSurface >= 4.5 then
+                    floatingSurface
+                else
+                    let awayFromText =
+                        if ColorPalette.luminance foreground > ColorPalette.luminance background then
+                            black
+                        else
+                            white
+
+                    ColorPalette.blend background awayFromText 0.14
+
+            let readable value =
+                ColorPalette.ensureReadable background ink (hex value)
+
+            let muted = readable (if light then 0x4A6570 else 0x8AAEC4)
+            let hairline = ColorPalette.blend background foreground 0.22
+            let accent = readable (if light then 0x007A72 else 0x63E0C8)
+            let secondaryAccent = readable (if light then 0xC81460 else 0xFF5CA2)
+
+            let selectionTint =
+                ColorPalette.blend background accent (if light then 0.18 else 0.22)
+
+            let selection = hex (if light then 0x1B7A73 else 0x1C6B65)
             let selectedText = if light then white else hex 0xF4FFFD
-            let addedBackground = blend background (hex 0x22c55e) (if light then 0.12 else 0.16)
+
+            let addedBackground =
+                ColorPalette.blend background (hex 0x22c55e) (if light then 0.12 else 0.16)
 
             let removedBackground =
-                blend background (hex 0xef4444) (if light then 0.12 else 0.16)
+                ColorPalette.blend background (hex 0xef4444) (if light then 0.12 else 0.16)
 
             let added = hex (if light then 0x0F764A else 0x5CE0B8)
             let removed = hex (if light then 0xB91C1C else 0xFF758F)
@@ -180,20 +171,20 @@ module TerminalTheme =
               Accent = accent
               SecondaryAccent = secondaryAccent
               Hairline = hairline
-              ComposerBorder = blend background foreground (if light then 0.55 else 0.58)
+              ComposerBorder = ColorPalette.blend background foreground (if light then 0.55 else 0.58)
               Muted = muted
-              Attention = hex (if light then 0x9A5B00 else 0xFFC857)
+              Attention = readable (if light then 0x9A5B00 else 0xFFC857)
               Error = hex (if light then 0xC91C1C else 0xFF6B7A)
               Selection = selection
               SelectedText = selectedText
               SelectionTint = selectionTint
-              Hover = shaded 0.14
-              Keyword = hex (if light then 0x7C3AED else 0xD29BF0)
-              Literal = hex (if light then 0x0F764A else 0x6BE6B9)
+              Hover = hover
+              Keyword = readable (if light then 0x7C3AED else 0xD29BF0)
+              Literal = readable (if light then 0x0F764A else 0x6BE6B9)
               Comment = muted
-              Number = hex (if light then 0xB45309 else 0xFFAB70)
+              Number = readable (if light then 0xB45309 else 0xFFAB70)
               TypeName = accent
-              Function = hex (if light then 0x1D4ED8 else 0x82B8FF)
+              Function = readable (if light then 0x1D4ED8 else 0x82B8FF)
               Link = accent
               Added = added
               Removed = removed
@@ -239,11 +230,16 @@ module TerminalTheme =
 
         struct (backdrop, foreground)
 
+    let internal ansi16WithBackdrop backdrop =
+        { createPalette None None with
+            RecessedWell = backdrop.RecessedWell
+            Scrim = backdrop.Scrim }
+
     let createForCapabilities (capabilities: TerminalCapabilities) =
         let palette = createPalette capabilities.Background capabilities.Foreground
 
         if capabilities.Output.ColorDepth = Palette16 then
-            { palette with SelectionTint = Default }
+            ansi16WithBackdrop palette
         else
             palette
 
@@ -252,13 +248,13 @@ module TerminalTheme =
     let avatarPalette =
         let palette = createForBackground (Some(10uy, 15uy, 21uy))
         let white = hex 0xFFFFFF
-        let brightestScrim = blend white palette.Scrim 0.72
+        let brightestScrim = ColorPalette.blend white palette.Scrim 0.72
 
         let readable color =
             if contrast color brightestScrim >= 4.5 then
                 color
             else
-                blend color white 0.6
+                ColorPalette.blend color white 0.6
 
         { palette with
             ComposerBorder = readable palette.ComposerBorder
@@ -272,6 +268,38 @@ module TerminalTheme =
             Removed = readable palette.Removed }
 
     let foreground color = Style.foreground color
+
+    let reasoningEffortStyle (palette: TerminalPalette) (effort: string) =
+        match effort.Trim().ToLowerInvariant() with
+        | "none" -> foreground palette.Muted
+        | "minimal" -> foreground palette.Accent
+        | "low" -> foreground palette.Literal
+        | "medium" -> foreground palette.Function
+        | "high" -> foreground palette.Attention
+        | "xhigh" ->
+            let style = foreground palette.Number
+
+            if palette.Number = palette.Attention then
+                style |> Style.withAttributes TextAttributes.Bold
+            else
+                style
+        | "max" -> foreground palette.SecondaryAccent
+        | "ultra" -> foreground palette.Keyword |> Style.withAttributes TextAttributes.Bold
+        | _ -> foreground palette.Foreground
+
+    let fieldLabel (palette: TerminalPalette) =
+        foreground palette.Muted |> Style.withAttributes TextAttributes.Dim
+
+    let fieldLabelSpan palette text = Ui.span text (fieldLabel palette)
+
+    let inputWell (palette: TerminalPalette) (child: Element) =
+        if palette.Surface = Default then
+            child
+        else
+            Ui.paint
+                { Style.Default with
+                    Background = palette.Surface }
+                child
 
     /// Paint a selected text range using `SelectionTint` so legible syntax
     /// foregrounds survive selection instead of inverting to monochrome.
@@ -304,6 +332,22 @@ module TerminalTheme =
         let unknown = palette.Foreground = Default && palette.Background = Default
         let noColor = unknown && palette.Accent = Default && palette.Muted = Default
 
+        let listForeground =
+            let tint = palette.SelectionTint
+
+            if tint = Default || contrast palette.Foreground tint >= 4.5 then
+                palette.Foreground
+            else
+                let black, white = hex 0x000000, hex 0xFFFFFF
+
+                let ink =
+                    if contrast black tint > contrast white tint then
+                        black
+                    else
+                        white
+
+                ColorPalette.ensureReadable tint ink palette.Foreground
+
         { Text = foreground palette.Foreground
           Muted =
             if noColor then
@@ -333,7 +377,7 @@ module TerminalTheme =
                         TextAttributes.Bold }
           ListSelected =
             { Style.Default with
-                Foreground = palette.Foreground
+                Foreground = listForeground
                 Background = palette.SelectionTint
                 Attributes =
                     TextAttributes.Bold

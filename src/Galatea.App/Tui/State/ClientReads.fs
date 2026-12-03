@@ -22,6 +22,22 @@ module internal ClientReads =
             else
                 None)
 
+    let loadingOffset target entry field (state: ClientSnapshot) =
+        state.pending
+        |> Map.values
+        |> Seq.tryPick (fun pending ->
+            match pending.recordRead with
+            | Some read when
+                pending.current
+                && pending.target = target
+                && read.source.entry = entry
+                && read.field = field
+                ->
+                state.recordProgress.TryFind(target, read.source, field)
+                |> Option.map fst
+                |> Option.orElse (Some read.offset)
+            | _ -> None)
+
     let private automatic (pending: PendingRequest) =
         match pending.context with
         | RequestContext.ConversationBody _ -> true

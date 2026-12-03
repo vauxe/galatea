@@ -89,6 +89,15 @@ module internal ConfigDetailPanel =
             settings
             |> Option.map (collection frame target)
             |> Option.defaultValue PanelContent.empty
+        | SettingsDetail.SessionProfile _ when frame.panel.request.IsSome ->
+            PanelContent.build { yield mutedNote frame "Loading profiles…" }
+        | SettingsDetail.SessionProfile [] when
+            frame.panel.notice
+            |> Option.exists (function
+                | PanelNotice.Attention _ -> true
+                | _ -> false)
+            ->
+            PanelContent.empty
         | SettingsDetail.SessionProfile names ->
             PanelContent.build {
                 let select name =
@@ -151,6 +160,7 @@ module internal ConfigDetailPanel =
             | SettingsDetail.Mount _ -> "MCP mount"
             | SettingsDetail.Model false -> "Default model"
             | SettingsDetail.Model true -> "Classifier model"
+            | SettingsDetail.SessionEffort -> "Session reasoning effort"
             | SettingsDetail.TokenBudget -> "Token budget"
             | SettingsDetail.Rules -> "Permission rules"
             | SettingsDetail.Shell -> "Shell pass_env"
@@ -164,4 +174,4 @@ module internal ConfigDetailPanel =
             | _ -> TerminalKeys.bind bindings "Ctrl+S" (fun () -> action frame DetailAction.Save)
 
         settings frame detail snapshot
-        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.Title(title, "")) "↑↓ select · Enter open" shortcuts
+        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.Title(title, "")) "" shortcuts

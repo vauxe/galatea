@@ -13,6 +13,7 @@ let defaults: SettingsSnapshot =
           model = "echo"
           base_url = "https://api.openai.com/v1"
           key_env = None
+          key_file = None
           auth_file = None
           context_window = 32_768L
           max_tokens = 4096L

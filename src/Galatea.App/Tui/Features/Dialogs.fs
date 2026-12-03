@@ -109,8 +109,16 @@ module internal Dialogs =
             { presentation
                   "Rename"
                   "Enter rename"
-                  [ Ui.text (DisplayText.sanitize true (Some '�') ("Current Session: " + session))
-                    Ui.horizontal [ Ui.text "Title" |> Ui.fixedWidth labelWidth; entry |> Ui.fillWidth ]
+                  [ Ui.spans
+                        Clip
+                        [ [ TerminalTheme.fieldLabelSpan context.palette "Current Session: "
+                            Ui.span
+                                (DisplayText.sanitize true (Some '�') session)
+                                (TerminalTheme.foreground context.palette.Foreground) ] ]
+                    Ui.horizontal
+                        [ Ui.styled (TerminalTheme.fieldLabel context.palette) "Title"
+                          |> Ui.fixedWidth labelWidth
+                          entry |> TerminalTheme.inputWell context.palette |> Ui.fillWidth ]
                     |> Ui.fixedHeight 1
                     button context "rename" "Rename" RenameMsg.Submit ] with
                 bindShortcuts = fun bindings -> TerminalKeys.bind bindings "Ctrl+S" submit }
@@ -133,7 +141,7 @@ module internal Dialogs =
                 "Close session"
                 "Enter confirm"
                 [ Ui.horizontal
-                      [ Ui.spans Clip [ [ TerminalTheme.secondary context.palette "  Session" ] ]
+                      [ Ui.spans Clip [ [ TerminalTheme.fieldLabelSpan context.palette "  Session" ] ]
                         |> Ui.fixedWidth labelWidth
                         Ui.spans
                             Wrap

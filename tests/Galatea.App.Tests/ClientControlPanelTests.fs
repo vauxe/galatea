@@ -634,7 +634,7 @@ let private existingTests =
                                     start
                                 |> PanelRouter.update (fun panel ->
                                     { panel with
-                                        notice = Some "Unexpected form value." })
+                                        notice = Some(PanelNotice.Attention "Unexpected form value.") })
                             )
 
                         do! shown presentation token "Unexpected form value."
@@ -811,7 +811,7 @@ let private existingTests =
                                 config =
                                     { config with
                                         providers = Some(config.providers.Value.Add("remote", other)) }
-                                provider_models = Map.ofList [ "openai", [ "fixture" ]; "remote", [ "target-model" ] ] }
+                                provider_models = Map.ofList [ "openai", [ "fixture" ]; "remote", [ "grok-3-mini" ] ] }
                     )
 
                 inspect state (fun presentation token _ _ snapshot ->
@@ -835,12 +835,12 @@ let private existingTests =
                             (binding ()).Value
                             { BindingRequest.empty with
                                 provider = Some "remote"
-                                model = Some "target-model"
-                                reasoning_effort = Some(Some "low") }
+                                model = Some "grok-3-mini"
+                                reasoning_effort = Some(Some "high") }
                             "the target provider, model, and effort travel together"
                     })
 
-            testCaseTask "The Model command applies a listed model without changing effort"
+            testCaseTask "The Model command clears effort for a different unknown model"
             <| fun () ->
                 let catalog =
                     { SettingsFixtures.defaults with
@@ -879,8 +879,10 @@ let private existingTests =
                             (sent ())
                             (Some
                                 { BindingRequest.empty with
-                                    model = Some "next" })
-                            "only the model changes"
+                                    provider = Some "openai"
+                                    model = Some "next"
+                                    reasoning_effort = Some None })
+                            "unknown model clears stale effort"
                     })
 
             testCaseTask "tool markers survive narrow layouts and CJK details wrap and scroll"
@@ -1069,82 +1071,106 @@ let private existingTests =
                 Expect.isNone closed.panel "second Escape closes Tools"
                 Expect.equal closed.focusOrigin.region FocusRegion.Composer "direct Tools returns to the composer"
 
-            testCaseTask "the model picker loads the focused ChatGPT group and applies a listed slug"
-            <| fun () ->
-                task {
-                    let saved = SettingsFixtures.defaults
+            for kind in [ "chatgpt"; "anthropic"; "openai"; "openai-compat" ] do
+                testCaseTask ("the model picker discovers " + kind + " tiers and applies a listed slug")
+                <| fun () ->
+                    task {
+                        let saved = SettingsFixtures.defaults
 
-                    let providers =
-                        saved.config.providers.Value.Add(
-                            "z-plan",
-                            { kind = "chatgpt"
-                              base_url = None
-                              key_env = None
-                              auth_file = None }
-                        )
+                        let providers =
+                            saved.config.providers.Value.Add(
+                                "z-plan",
+                                { kind = kind
+                                  base_url = None
+                                  key_env = None
+                                  key_file = None
+                                  auth_file = None }
+                            )
 
-                    let state =
-                        initial PanelKind.ModelPicker
-                        |> ClientConversations.change "draft" (fun view ->
-                            view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture")))
-                        |> PanelRouter.update (
-                            ClientPanel.acceptSettings
-                                { saved with
-                                    config =
-                                        { saved.config with
-                                            providers = Some providers }
-                                    provider_models = Map.ofList [ "openai", [ "fixture" ]; "z-plan", [ "local-plan" ] ] }
-                        )
+                        let state =
+                            initial PanelKind.ModelPicker
+                            |> ClientConversations.change "draft" (fun view ->
+                                view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture")))
+                            |> PanelRouter.update (
+                                ClientPanel.acceptSettings
+                                    { saved with
+                                        config =
+                                            { saved.config with
+                                                providers = Some providers }
+                                        provider_models =
+                                            Map.ofList [ "openai", [ "fixture" ]; "z-plan", [ "local-plan" ] ] }
+                            )
 
-                    do!
-                        inspect state (fun presentation token _ replace snapshot ->
-                            task {
-                                do! shown presentation token "1. fixture · ✓"
-                                do! shown presentation token "1. local-plan"
-                                let key = PanelKeys.list PanelKind.ModelPicker ""
-                                do! presentation.TabToMetric(key, token)
-                                presentation.Push "\u001b[B\u001b[B"
-                                do! shown presentation token "Loading ChatGPT models…"
+                        do!
+                            inspect state (fun presentation token _ replace snapshot ->
+                                task {
+                                    do! shown presentation token "1. fixture · ✓"
+                                    do! shown presentation token "1. local-plan"
+                                    let key = PanelKeys.list PanelKind.ModelPicker ""
+                                    do! presentation.TabToMetric(key, token)
+                                    presentation.Push "\u001b[B\u001b[B"
+                                    do! shown presentation token "Loading models from z-plan…"
 
-                                let current, effects = snapshot ()
+                                    let current, effects = snapshot ()
 
-                                let request =
-                                    effects
-                                    |> List.pick (function
-                                        | ClientEffect.Send(Request.Settings(id,
-                                                                             SettingsRequest.AvailableModels(Some "z-plan"))) ->
-                                            Some id
-                                        | _ -> None)
+                                    let request =
+                                        effects
+                                        |> List.pick (function
+                                            | ClientEffect.Send(Request.Settings(id,
+                                                                                 SettingsRequest.AvailableModels(Some "z-plan"))) ->
+                                                Some id
+                                            | _ -> None)
 
-                                let reply =
-                                    { provider = Some "z-plan"
-                                      models =
-                                        [ { slug = "remote-plan"
-                                            display_name = "Remote plan model" } ] }
+                                    let reply =
+                                        { provider = Some "z-plan"
+                                          models =
+                                            [ { slug = "remote-plan"
+                                                display_name = "Remote plan model"
+                                                reasoning_levels = Some [ "small"; "large" ]
+                                                default_reasoning_level = Some "large" } ] }
 
-                                let updated, _ =
-                                    ClientTransition.update
-                                        0L
-                                        (ClientEvent.Received(Notification.AvailableModels(request, reply)))
-                                        current
+                                    let updated, _ =
+                                        ClientTransition.update
+                                            0L
+                                            (ClientEvent.Received(Notification.AvailableModels(request, reply)))
+                                            current
 
-                                do! replace updated
-                                do! shown presentation token "Remote plan model · remote-plan"
-                                do! absent presentation token "1. local-plan"
+                                    Expect.equal
+                                        ((snd updated.modelCapabilities["z-plan"]).TryFind "remote-plan")
+                                        (List.tryHead reply.models)
+                                        "cache ready for Config"
 
-                                presentation.Push "\r"
+                                    do! replace updated
+                                    do! shown presentation token "Remote plan model · remote-plan"
+                                    do! absent presentation token "1. local-plan"
+                                    do! shown presentation token "‹ large ›"
 
-                                let submitted () =
-                                    snd (snapshot ())
-                                    |> List.exists (function
-                                        | ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", binding))) ->
-                                            binding.provider = Some "z-plan" && binding.model = Some "remote-plan"
-                                        | _ -> false)
+                                    presentation.Push "/"
+                                    let filterKey = PanelKeys.entry PanelKind.ModelPicker FormField.ModelFilter
+                                    do! presentation.WaitForBounds(filterKey, token) :> Task
+                                    do! presentation.TabToMetric(filterKey, token)
+                                    presentation.Push "ReMoTe"
+                                    do! absent presentation token "1. fixture"
+                                    do! shown presentation token "Remote plan model"
+                                    presentation.Push "\u001b"
+                                    do! shown presentation token "1. fixture"
+                                    do! presentation.TabToMetric(key, token)
 
-                                let! bound = TestWait.Until(submitted, 2000)
-                                Expect.isTrue bound "Enter applies the listed slug"
-                            })
-                }
+                                    presentation.Push "\r"
+
+                                    let submitted () =
+                                        snd (snapshot ())
+                                        |> List.exists (function
+                                            | ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", binding))) ->
+                                                binding.provider = Some "z-plan"
+                                                && binding.model = Some "remote-plan"
+                                                && binding.reasoning_effort = Some(Some "large")
+                                            | _ -> false)
+
+                                    let! bound = TestWait.Until(submitted, 2000)
+                                    Expect.isTrue bound "Enter applies the listed slug"
+                                })
+                    }
 
             testCaseTask "Enter applies the catalog or custom model and saves both defaults"
             <| fun () ->
@@ -1152,26 +1178,26 @@ let private existingTests =
                     let state =
                         initial PanelKind.ModelPicker
                         |> ClientConversations.change "draft" (fun view ->
-                            (view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "fixture"))))
+                            (view |> ConversationState.modelChoice (BindingChoice.Inherited(Some "gpt-5.4"))))
                         |> PanelRouter.update (
                             ClientPanel.acceptSettings
                                 { SettingsFixtures.defaults with
-                                    provider_models = Map.ofList [ "openai", [ "fixture"; "next" ] ]
-                                    model_choices = [ "fixture"; "next" ] }
+                                    provider_models = Map.ofList [ "openai", [ "gpt-5.4"; "gpt-5.1" ] ]
+                                    model_choices = [ "gpt-5.4"; "gpt-5.1" ] }
                         )
 
-                    for model in [ "next"; "custom-id" ] do
+                    for model in [ "gpt-5.1"; "custom-id" ] do
                         do!
                             inspect state (fun presentation token _ _ snapshot ->
                                 task {
                                     let key = PanelKeys.list PanelKind.ModelPicker ""
                                     do! shown presentation token "[x] Also save as default for new chats"
-                                    do! shown presentation token "1. fixture · ✓"
+                                    do! shown presentation token "1. gpt-5.4 · ✓"
                                     do! presentation.TabToMetric(key, token)
                                     presentation.Push "\u001b[C"
-                                    do! shown presentation token "effort: low (←/→)"
+                                    do! shown presentation token "‹ high ›"
 
-                                    if model = "next" then
+                                    if model = "gpt-5.1" then
                                         presentation.Push "\u001b[B\r"
                                     else
                                         presentation.Push "\u001b[B\u001b[B\r"
@@ -1182,18 +1208,28 @@ let private existingTests =
                                         do! presentation.TabToMetric(custom, token)
                                         presentation.Push "\u0001\u000bcustom-id\r"
 
-                                    let! applied = TestWait.Until((fun () -> (snd (snapshot ())).Length = 1), 2000)
+                                    let mutations effects =
+                                        effects
+                                        |> List.filter (function
+                                            | ClientEffect.Send(Request.Settings(_, SettingsRequest.AvailableModels _)) ->
+                                                false
+                                            | _ -> true)
+
+                                    let! applied =
+                                        TestWait.Until((fun () -> not ((mutations (snd (snapshot ()))).IsEmpty)), 2000)
+
                                     Expect.isTrue applied "Enter issues the Session binding first"
                                     let pending, effects = snapshot ()
 
                                     let id, change =
-                                        match effects with
+                                        match mutations effects with
                                         | [ ClientEffect.Send(Request.Control(id, ControlRequest.Bind("root", change))) ] ->
                                             id, change
-                                        | _ -> failtestf "Expected only Bind, got %A" effects
+                                        | _ -> failtestf "Expected only Bind alongside discovery, got %A" effects
 
                                     Expect.equal change.model (Some model) "Session binding model"
-                                    Expect.equal change.reasoning_effort (Some(Some "low")) "Session effort"
+                                    let expectedEffort = if model = "gpt-5.1" then Some "high" else None
+                                    Expect.equal change.reasoning_effort (Some expectedEffort) "Session effort"
 
                                     let accepted, saves =
                                         ClientTransition.update
@@ -1212,7 +1248,7 @@ let private existingTests =
                                                       Some
                                                           { SettingsFixtures.defaults.config.model.Value with
                                                               model = model
-                                                              reasoning_effort = Some "low" }
+                                                              reasoning_effort = expectedEffort }
                                                   ) ])
                                             "defaults saved after acceptance"
                                     | _ -> failtestf "Expected follow-up default save, got %A" saves
@@ -1435,7 +1471,11 @@ let private existingTests =
                                 do! replace status
                                 do! shown presentation token "Child charged tokens"
                                 do! shown presentation token "Root charged tokens"
-                                let rows = StatusPanel.sections status |> List.collect snd |> Map.ofList
+
+                                let rows =
+                                    StatusPanel.sections (TerminalTheme.createForBackground None) status
+                                    |> List.collect snd
+                                    |> Map.ofList
 
                                 Expect.equal rows["Child charged tokens"].text "100" "child spend has its own scope"
 

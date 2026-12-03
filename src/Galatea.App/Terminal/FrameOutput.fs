@@ -79,6 +79,67 @@ module ColorPalette =
         let struct (r, g, b) = rgbValue index
         byte r, byte g, byte b
 
+    let private channels (color: Color) =
+        match color with
+        | Rgb(r, g, b) -> r, g, b
+        | Indexed index -> rgbOfIndex index
+        | Default -> 0uy, 0uy, 0uy
+
+    let internal luminance (color: Color) =
+        let r, g, b = channels color
+
+        let linear (channel: byte) =
+            let value = float channel / 255.
+
+            if value <= 0.04045 then
+                value / 12.92
+            else
+                ((value + 0.055) / 1.055) ** 2.4
+
+        0.2126 * linear r + 0.7152 * linear g + 0.0722 * linear b
+
+    /// The WCAG contrast ratio between two colors.
+    let internal contrast a b =
+        let a, b = luminance a, luminance b
+        (max a b + 0.05) / (min a b + 0.05)
+
+    let internal blend (a: Color) (b: Color) amount =
+        let r1, g1, b1 = channels a
+        let r2, g2, b2 = channels b
+
+        let mix (x: byte) (y: byte) =
+            byte (Math.Round(float x * (1. - amount) + float y * amount))
+
+        Rgb(mix r1 r2, mix g1 g2, mix b1 b2)
+
+    let internal ensureReadable background ink color =
+        let readable candidate = contrast candidate background >= 4.5
+
+        if readable color then
+            color
+        else
+            let ink =
+                if readable ink then
+                    ink
+                elif contrast (Rgb(0uy, 0uy, 0uy)) background >= 4.5 then
+                    Rgb(0uy, 0uy, 0uy)
+                else
+                    Rgb(255uy, 255uy, 255uy)
+
+            // Keep the readable end of the interval through RGB channel rounding.
+            let rec search remaining low high =
+                if remaining = 0 then
+                    blend color ink high
+                else
+                    let mid = (low + high) / 2.
+
+                    if readable (blend color ink mid) then
+                        search (remaining - 1) low mid
+                    else
+                        search (remaining - 1) mid high
+
+            search 12 0. 1.
+
     let private nearestCube channel =
         let mutable best = 0
         let mutable difference = abs (cube[0] - channel)

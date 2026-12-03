@@ -21,7 +21,7 @@ type internal ModelThinking =
 type internal Services =
     {
         model: ModelThinking -> Settings -> ModelAdapter
-        availableModels: string -> CancellationToken -> Task<Result<AvailableModel list, string>>
+        availableModels: ProviderDefinition -> CancellationToken -> Task<Result<AvailableModel list, string>>
         toolSnapshot: ToolSnapshot
         liveTools: ToolSet option
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
@@ -106,7 +106,7 @@ module internal Composition =
 
             let scopeKey = cachedScopeKey (fun () -> ProviderScope.loadKey directory)
 
-            let availableModels path cancellation =
+            let chatGptModels path cancellation =
                 task {
                     use deadline =
                         CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
@@ -123,13 +123,32 @@ module internal Composition =
                             if deadline.IsCancellationRequested then
                                 return Error "ChatGPT model discovery timed out."
                             else
-                                return
-                                    models
-                                    |> Result.map (List.map (fun (slug, name) -> { slug = slug; display_name = name }))
-                                    |> Result.mapError (fun (error, _) -> error.message)
+                                return models |> Result.mapError (fun (error, _) -> error.message)
                     with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
                         return Error "ChatGPT model discovery timed out."
                 }
+
+            let availableModels (provider: ProviderDefinition) cancellation =
+                match provider.kind, provider.auth with
+                | ProviderKind.ChatGpt, ProviderAuth.ChatGptAuthFile path -> chatGptModels path cancellation
+                | (ProviderKind.Anthropic | ProviderKind.OpenAi | ProviderKind.OpenAiCompat), auth ->
+                    let key =
+                        match auth with
+                        | ProviderAuth.ApiKeyEnv name -> ApiKeyStore.environmentKey name
+                        | ProviderAuth.ApiKeyFile path -> ApiKeyStore.read path
+                        | ProviderAuth.ChatGptAuthFile _ -> Error "Expected a provider API key."
+
+                    match key with
+                    | Ok secret ->
+                        let query =
+                            if provider.kind = ProviderKind.Anthropic then
+                                AnthropicModels.queryModels
+                            else
+                                OpenAiModels.queryModels
+
+                        query (ProviderKinds.apiBase provider.kind (provider.baseUrl.Trim())) secret cancellation
+                    | Error reason -> Task.FromResult(Error reason)
+                | _ -> Task.FromResult(Error "Expected a ChatGPT registration.")
 
             let secretEnvironment config =
                 Set.union initialSecrets (Config.secretEnvironment config)

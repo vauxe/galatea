@@ -462,7 +462,7 @@ module private SheetGeometry =
     open Galatea.Terminal
     open Galatea.Tui
 
-    open Galatea.App.ClientQuickSetupTestFixture
+    open Galatea.App.ClientPanelScreenTestFixture
 
     let tests =
         testList
@@ -525,20 +525,16 @@ module private SheetGeometry =
                       Expect.equal (geometry loading) baseline "loading does not move chrome"
               testCase "embedded rules without right tokens reach the edge without a trailing gap"
               <| fun () ->
-                  for state in [ openSetup (); initial () |> apply (ClientAction.OpenPanel PanelKind.Context) ] do
-                      let screen, _ = frame 84 24 ignore state
-                      let rules = screen.Split('\n') |> Array.filter (fun row -> row.StartsWith("── "))
-                      Expect.isGreaterThan rules.Length 0 "embedded chrome is present"
+                  let state = initial () |> apply (ClientAction.OpenPanel PanelKind.Context)
+                  let screen, _ = frame 84 24 ignore state
+                  let rules = screen.Split('\n') |> Array.filter (fun row -> row.StartsWith("── "))
+                  Expect.isGreaterThan rules.Length 0 "embedded chrome is present"
 
-                      Expect.isTrue (rules[0].EndsWith("────")) "the heading rule reaches the right edge"
+                  Expect.isTrue (rules[0].EndsWith("────")) "the heading rule reaches the right edge"
 
-                      Expect.isTrue
-                          (rules[rules.Length - 1].EndsWith("[Esc Close]"))
-                          "the keybar ends at its close target"
+                  Expect.isTrue (rules[rules.Length - 1].EndsWith("[Esc Close]")) "the keybar ends at its close target"
 
-                      Expect.isFalse
-                          ((BottomChrome.supporting 84 state).hints.Contains "Esc Back")
-                          "sheet owns dismissal" ]
+                  Expect.isFalse ((BottomChrome.supporting 84 state).hints.Contains "Esc Back") "sheet owns dismissal" ]
 
 
 let tests = testList "panel layout" (existingTests @ [ SheetGeometry.tests ])

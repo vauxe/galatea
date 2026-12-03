@@ -10,6 +10,7 @@ type ProviderDto =
     { kind: string
       base_url: string option
       key_env: string option
+      key_file: string option
       auth_file: string option }
 
 type ModelDto =
@@ -146,7 +147,7 @@ module SettingsRequest =
                         (provider.Length >= 1
                          && provider.Length <= 64
                          && Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_' || c = '-') provider)
-                        "$.provider must name a configured ChatGPT provider."
+                        "$.provider must name a configured ChatGPT or Anthropic provider."
             | _ -> ()
 
             return request
@@ -161,6 +162,7 @@ type ProviderSettings =
       model: string
       base_url: string
       key_env: string option
+      key_file: string option
       auth_file: string option
       context_window: int64
       max_tokens: int64
@@ -183,7 +185,7 @@ type ChatGptReadiness =
       can_query: bool
       email: string option }
 
-type AvailableModel = { slug: string; display_name: string }
+type AvailableModel = Galatea.App.Common.AvailableModel
 
 type AvailableModelsReply =
     { provider: string option

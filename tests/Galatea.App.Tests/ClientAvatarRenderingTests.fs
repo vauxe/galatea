@@ -255,7 +255,7 @@ let private companionTests =
                           Interlocked.Exchange(&timestamp, int64 (now * float Stopwatch.Frequency))
                           |> ignore
 
-                          view.Publish(80, 24, avatar, snapshot)
+                          view.Publish(80, 24, avatar, snapshot, palette)
                           Expect.equal view.Output.Value.Lip expectedLip "the director keeps its original lip cadence"
                           let before = requests.Count
                           let! _ = view.RenderBackdropReadyAsync(80, 24, avatar, ignore, palette)
@@ -342,7 +342,7 @@ let private companionTests =
                               Interlocked.Exchange(&timestamp, milliseconds * Stopwatch.Frequency / 1000L)
                               |> ignore
 
-                              view.Publish(80, 24, interaction, snapshot)
+                              view.Publish(80, 24, interaction, snapshot, palette)
                               let! _ = view.RenderBackdropReadyAsync(80, 24, interaction, ignore, palette)
                               Expect.isTrue view.Output.Value.Speaking "the director still observes streaming"
                               Expect.equal view.Output.Value.FaceKey face "the director selects the expected face"

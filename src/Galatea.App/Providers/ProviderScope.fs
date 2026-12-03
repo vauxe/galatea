@@ -87,12 +87,15 @@ module internal Credentials =
         else
             [ bearer ]
 
-    let missingKey (name: string) : ProviderError =
+    let apiKeyError message : ProviderError =
         { kind = ProviderErrorKind.Authentication
-          message =
-            $"Credential environment variable is not set: %s{name}. Set it in the environment that starts the backend, then restart the backend. Galatea does not load .env files automatically."
+          message = message
           started = false
           retryAfter = None }
+
+    let missingKey (name: string) =
+        apiKeyError
+            $"Credential environment variable is not set: %s{name}. Set it in the environment that starts the backend, then restart the backend. Galatea does not load .env files automatically."
 
     let missingRegistration (path: string) : ProviderError =
         { kind = ProviderErrorKind.Authentication
@@ -301,6 +304,15 @@ module ProviderScope =
         (files: SessionId -> FileRef -> byte array)
         (sources: RegistrationSources)
         =
+        let apiKey scope reference (key: string) =
+            let identity =
+                keyMaterial ()
+                |> Option.map (fun material ->
+                    let digest = HMACSHA256.HashData(material, Encoding.UTF8.GetBytes key)
+                    [ scope; reference; Convert.ToHexStringLower digest ])
+
+            Credentials.apiKeyHeaders configuration key, identity
+
         let authorize
             (cancellation: CancellationToken)
             : Task<Result<(string * string) list * string list option, ProviderError>> =
@@ -327,19 +339,13 @@ module ProviderScope =
             | ProviderAuth.ApiKeyEnv name ->
                 match Environment.GetEnvironmentVariable name with
                 | NonNull key when not (String.IsNullOrWhiteSpace key) ->
-                    let identity =
-                        keyMaterial ()
-                        |> Option.map (fun material ->
-                            HMACSHA256.HashData(material, Encoding.UTF8.GetBytes key)
-                            |> Convert.ToHexStringLower)
-
-                    Task.FromResult(
-                        Ok(
-                            Credentials.apiKeyHeaders configuration key,
-                            identity |> Option.map (fun digest -> [ "api-key-env"; name; digest ])
-                        )
-                    )
+                    Task.FromResult(Ok(apiKey "api-key-env" name key))
                 | _ -> Task.FromResult(Error(Credentials.missingKey name))
+            | ProviderAuth.ApiKeyFile path ->
+                ApiKeyStore.read path
+                |> Result.map (apiKey "api-key-file" path)
+                |> Result.mapError Credentials.apiKeyError
+                |> Task.FromResult
 
         /// The imperative shell of one request: credentials, image files, transport, and delta delivery.
         let native

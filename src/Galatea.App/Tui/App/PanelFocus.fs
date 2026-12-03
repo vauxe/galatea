@@ -41,7 +41,6 @@ module internal PanelFocus =
                     | _ -> entry (FormField.Detail field.id))
                 |> Option.toList
         | PanelPage.BackdropDim _ -> [ entry FormField.BackdropDim ]
-        | PanelPage.QuickSetup _ -> [ button ("detail:choice:provider:kind") ]
         | PanelPage.ModelPicker { customModel = Some _ } -> [ entry FormField.CustomModel; list "" ]
         | PanelPage.ModelPicker _
         | PanelPage.ChoicePicker _ -> [ list "" ]

@@ -56,19 +56,25 @@ module internal Question =
         PanelContent.build {
 
             for id, _, question, answer in pendingDisplay do
+                let submitting = state.connected && not state.pending[id].unconfirmed
+
                 yield
                     (display
                         id
                         (ReaderSlot.Recovered id)
-                        "Answer awaiting confirmation"
+                        (if submitting then
+                             "Submitting answer…"
+                         else
+                             "Answer awaiting confirmation")
                         ("Question: " + question + "\n\n" + answer))
 
-                yield
-                    (if state.connected then
-                         button (("retry-answer:" + id)) "Retry answer" (fun () ->
-                             dispatch (ClientAction.RetryPending id))
-                     else
-                         button (("reconnect-answer:" + id)) "Reconnect" (fun () -> dispatch ClientAction.Reconnect))
+                if not submitting then
+                    yield
+                        (if state.connected then
+                             button (("retry-answer:" + id)) "Retry answer" (fun () ->
+                                 dispatch (ClientAction.RetryPending id))
+                         else
+                             button (("reconnect-answer:" + id)) "Reconnect" (fun () -> dispatch ClientAction.Reconnect))
 
             match target with
             | Some(session, question) ->
@@ -236,10 +242,16 @@ module internal Question =
                     ))
             | _ -> ()
 
-            let visible = Option.map snd target
+            let targetSubmitting =
+                match target with
+                | Some(sid, question) ->
+                    pendingDisplay
+                    |> List.exists (fun (_, session, id, _) -> sid = session && question.id = id)
+                | None -> not pendingDisplay.IsEmpty
 
             let hint =
-                match visible with
+                match Option.map snd target with
+                | _ when targetSubmitting -> "Esc dismiss"
                 | Some q when QuestionSnapshot.isApproval q && not q.options.IsEmpty ->
                     let digits =
                         match min 9 q.options.Length with

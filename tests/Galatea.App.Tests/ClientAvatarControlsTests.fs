@@ -299,6 +299,87 @@ let private hintTests =
                       Expect.sequenceEqual actions [ action ] "restore key"
                       Expect.isFalse (act action snapshot).interaction.avatar.Value.uiHidden "restore leaves the stage"
 
+          testCase "The hidden stage reserves space for copy feedback and restores the subtitle after expiry"
+          <| fun () ->
+              let idle =
+                  state false
+                  |> withItems [ item "answer" ItemKind.Assistant ItemState.Complete "Standing by." None ]
+                  |> ClientPresentation.present (Set.singleton "main") None
+
+              let hidden =
+                  { idle with
+                      interaction =
+                          { idle.interaction with
+                              avatar = Some { interaction with uiHidden = true } } }
+
+              let stageBar width snapshot =
+                  TerminalClientView.render
+                      { columns = width
+                        lines = 24
+                        palette = palette
+                        pulse = 0
+                        dispatch = ignore
+                        terminalLink = None
+                        nextCompanionDisplay = _.Next
+                        nextCompanionCharacter = Some "claude"
+                        renderAvatar = Some(fun _ _ _ -> Some(Ui.empty |> Ui.fill, None)) }
+                      snapshot
+
+              let expectBar width (message: string) tone snapshot =
+                  let cells = stageBar width snapshot |> draw width 24
+                  let row = cells.RowText 23
+                  Expect.stringContains row (" · " + message) "the notice is visible in the bottom bar"
+
+                  Expect.equal
+                      cells[row.IndexOf(message, StringComparison.Ordinal), 23].Style.Foreground
+                      tone
+                      "notice color"
+
+              let update event snapshot =
+                  ClientTransition.update 0L event snapshot |> fst
+
+              let pending = update (ClientEvent.ClipboardStarted("copy", "main", None)) hidden
+
+              let finish result =
+                  update (ClientEvent.ClipboardFinished("copy", "main", result)) pending
+
+              let copied = finish (Ok ClipboardDelivery.Native)
+              expectBar 36 "Copied." palette.Accent copied
+              let id = ClientFeedback.confirmationId copied.feedback |> Option.get
+              expectBar 80 "Standing by." palette.Foreground (update (ClientEvent.ConfirmationExpired id) copied)
+              expectBar 80 "Copy request sent to terminal." palette.Accent (finish (Ok ClipboardDelivery.Terminal))
+
+              let failed = finish (Error "Clipboard busy.")
+              expectBar 36 "Clipboard busy." palette.Error failed
+
+              let retry =
+                  update (ClientEvent.FrameCopyRetryChanged(Some("main", "selection"))) failed
+
+              for width in 36..43 do
+                  let element = stageBar width retry
+                  let row = (draw width 24 element).RowText 23
+                  Expect.stringContains row "[Esc show UI] [Retry copy] · Clip" "both actions and the error fit"
+
+                  let bounds =
+                      { X = 0
+                        Y = 0
+                        Width = width
+                        Height = 24 }
+
+                  let tree = UiLayout.arrange UiViewState.Empty "" element bounds bounds
+                  let x = row.IndexOf("[Retry copy]", StringComparison.Ordinal)
+
+                  for column in x .. x + "[Retry copy]".Length - 1 do
+                      let hit = UiLayout.pathAt column 23 tree |> Option.get |> List.last
+                      Expect.equal hit.Element.Key "copy.frame.retry" "the visible chip is clickable"
+
+              expectBar
+                  80
+                  "Standing by."
+                  palette.Foreground
+                  { failed with
+                      feedback = ClientFeedback.dismiss failed.feedback }
+
           testCase "2D Tab stays bound in fallback and after the last chip is clipped"
           <| fun () ->
               let idle = state false
@@ -355,7 +436,71 @@ let private hintTests =
 let private settingsTests =
     testList
         "config"
-        [ testCase "client choices cycle sorted packs display and emotes and persist atomically"
+        [ testCaseTask "Concurrent setup and client preference edits merge on the latest locked file"
+          <| fun () ->
+              Fixtures.withDirectory "preferences-merge" (fun directory ->
+                  task {
+                      let path = Path.Combine(directory, "tui.json")
+                      let baseline = ClientPreferences.defaults
+
+                      let pin =
+                          { baseline.companion with
+                              Mode = CompanionMode.Character "claude" }
+
+                      let edited =
+                          { baseline with
+                              notifications = NotificationMode.Off
+                              backdropDim = 30
+                              companion =
+                                  { baseline.companion with
+                                      Display = CellDisplay.Pixel
+                                      Color = StageColor.Mono
+                                      Emotes = false } }
+
+                      use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                      use release = new ManualResetEventSlim()
+
+                      let locked =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let client =
+                          Task.Run(fun () ->
+                              ClientPreferences.update path (fun disk ->
+                                  locked.SetResult()
+                                  release.Wait(timeout.Token)
+                                  ClientPreferences.mergeEdit baseline edited disk))
+
+                      do! locked.Task.WaitAsync timeout.Token
+
+                      let started =
+                          TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let setup =
+                          Task.Run(fun () ->
+                              started.SetResult()
+                              (SetupCommand.services directory false).saveCompanion baseline.companion pin)
+
+                      do! started.Task.WaitAsync timeout.Token
+                      do! Task.Delay(75, timeout.Token)
+                      release.Set()
+                      let! first = client
+                      Expect.equal first (Ok edited) "client edits saved"
+                      let! merged = setup
+
+                      let expected =
+                          { edited with
+                              companion =
+                                  { edited.companion with
+                                      Mode = pin.Mode } }
+
+                      Expect.equal merged (Ok expected) "setup merges its pin after the active transaction"
+                      Expect.equal (ClientPreferences.load path) (Ok expected) "all field edits survive on disk"
+
+                      File.Delete(path + ".lock")
+                      File.CreateSymbolicLink(path + ".lock", path) |> ignore
+                      Expect.isError (ClientPreferences.update path id) "refuses a linked lock file"
+                  })
+          testCase "client choices cycle sorted packs display and emotes and persist atomically"
           <| fun () ->
               use packs = new Packs()
 
@@ -379,7 +524,7 @@ let private settingsTests =
                   ClientPreferences.save packs.Preferences updated |> ok
 
                   snapshot <-
-                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok())) pending
+                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok updated)) pending
                       |> fst
 
                   Expect.equal (ClientPreferences.load packs.Preferences |> ok) snapshot.preferences "persisted"

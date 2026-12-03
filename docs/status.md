@@ -20,12 +20,12 @@ This page records compatibility baselines, known limits, and verification bounda
 - The Linux offline seccomp filter covers x86-64 and arm64. macOS Seatbelt execution still requires a host run.
 - Background shell commands terminate when the host exits and recover as `Unknown` (their output files remain readable).
 - Third-party Chat Completions endpoints and live providers—including ChatGPT browser login, account eligibility, subscription inference, and SSH port forwarding—are not yet qualified.
-- ChatGPT browser sign-in, consent, and sign-out stay in the CLI (`galatea auth`); the terminal client surfaces read-only local registration status, copyable next-step commands, and on-demand visible model discovery.
+- Wizard fixtures cover Step 3 sign-in with a copyable URL, an SSH tunnel command for remote sessions, and cancellation with `Esc` while the TUI stays active. They also exercise saved multi-account `auth_file` paths managed through `config.json` or **Providers** in `/config`. The separate `galatea auth login` flow prints its prompt to stderr.
 - Provider image capabilities come from a bundled catalog without remote refresh or config overrides, and Anthropic `pause_turn` server-tool continuation is not implemented.
 
 ## Client
 
-TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock and trays, embedded-rule sheets and Quick Setup, Config and model-picker forms, panel external editing, unified browsers and Compact Docks, and the shared avatar director with 2D companion TUI and Config wiring. [Terminal client](terminal-client.md) defines the interaction contract. The companion engine loads local packs and includes a pinned-digest release installer. Downloadable GitHub Release character art packs and their user-facing download workflow remain pending. Hardware GPU and real-terminal acceptance of the unified director and companion wiring remain pending.
+TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock and trays, embedded-rule sheets, the four-step setup wizard (`galatea setup` and `/setup`) with the 3×3 silhouette companion roster and `key_file` support, Config and model-picker forms, panel external editing, unified browsers and Compact Docks, and the shared avatar director with 2D companion TUI, Config wiring, and pinned `companions-v1` GitHub Release downloads (verified end-to-end against the public release in a tmux PTY). [Terminal client](terminal-client.md) defines the interaction contract. Real desktop terminal OAuth/resize runs and hardware GPU acceptance of the unified director and companion wiring remain pending.
 
 - Pending room deliveries check `agent.sqlite` attachment on startup recovery without automatically replaying turns that may have external side effects; startup also discards unattached isolated input.
 - Session snapshots include the profile name but omit `raw_prompt` and original instructions, so the Settings drawer marks both as set at creation once a Session is live.
@@ -61,7 +61,7 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 | Managed suites | Verified on Linux/WSL2 (`lint`, `unit`, and `full`, including real PTY and Unix-socket IPC fixtures); earlier full runs also passed on macOS arm64 and Linux arm64 containers. |
 | Shell execution | Bubblewrap mount and PID-namespace isolation and unsandboxed `setsid` process-group termination verified on Linux/WSL2; macOS Seatbelt and macOS process-tree termination require a host run. |
 | Native avatar and GPU | Verified on a discrete GPU under Linux/WSL2 (`avatar-native`, `check-renderer`, `check-stability`, `check-glyphs`, `check-lifetime`, `check-studio`) plus Vulkan `llvmpipe`; integrated GPUs and macOS remain unqualified. |
-| Providers | Verified against local fake HTTP/SSE servers and fixtures; live-provider runs predate current code. |
+| Providers | Local HTTP fixtures cover standalone and host-backed model discovery, including gateway catalogs larger than 200 entries. Live-provider runs predate current code. |
 | Terminal UI | Automated virtual-terminal and Linux PTY journeys pass; real desktop terminal, IME, clipboard, and screen-reader checks remain open (see [real-terminal acceptance](testing.md#real-terminal-acceptance)). |
 
 Automated checks do not establish real-model quality, compaction handoff quality, provider reliability, or physical screen refresh rates. Commit or publish CI benchmark/capture artifacts before citing them in docs.

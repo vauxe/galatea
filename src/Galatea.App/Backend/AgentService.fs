@@ -425,17 +425,18 @@ type internal AgentService
     member _.Store = store
 
     member _.AvailableModels(provider, cancellation) =
-        let registration =
+        let definition =
             match provider with
-            | None -> Ok(AgentDirectory.chatGptAuthPath directory)
-            | Some name ->
-                match configuration.Current.providers.TryFind name |> Option.map _.auth with
-                | Some(ProviderAuth.ChatGptAuthFile path) -> Ok path
-                | _ -> Error "Choose a configured ChatGPT provider."
+            | None ->
+                Some
+                    { kind = ProviderKind.ChatGpt
+                      baseUrl = ProviderKind.ChatGpt.defaultBaseUrl
+                      auth = ProviderAuth.ChatGptAuthFile(AgentDirectory.chatGptAuthPath directory) }
+            | Some name -> configuration.Current.providers.TryFind name
 
-        match registration with
-        | Error reason -> Task.FromResult(Error reason)
-        | Ok path -> services.availableModels path cancellation
+        match definition with
+        | Some item -> services.availableModels item cancellation
+        | None -> Task.FromResult(Error "Choose a configured provider.")
 
     member _.Configuration = configuration
 

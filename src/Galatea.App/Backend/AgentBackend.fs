@@ -54,8 +54,12 @@ module internal AgentRequests =
 
             let provider = choose setup.provider _.provider
             let model = choose setup.model _.model
-            let effort = choose setup.reasoning_effort _.reasoning_effort
-            let! selected = Config.selectModel config defaults provider model (Option.map Some effort)
+
+            let effort =
+                setup.reasoning_effort
+                |> Option.orElseWith (fun () -> profile |> Option.bind _.reasoning_effort |> Option.map Some)
+
+            let! selected = Config.selectModel config defaults provider model effort
             let whitelist = choose setup.tools _.tools |> Option.map Set.ofList
             let available = service.RootToolNames
 
@@ -68,7 +72,10 @@ module internal AgentRequests =
                 { providerProfile = Config.snapshotModel selected
                   instructions = choose setup.instructions (fun role -> Some role.system_prompt)
                   model = selected |> Option.map _.model |> Option.orElse model |> Option.defaultValue ""
-                  effort = selected |> Option.bind _.reasoningEffort |> Option.orElse effort
+                  effort =
+                    selected
+                    |> Option.bind _.reasoningEffort
+                    |> Option.orElse (Option.flatten effort)
                   directory = full
                   tools = defaultArg whitelist available
                   mode =
@@ -122,7 +129,7 @@ module internal AgentRequests =
                         raw_prompt = if spec.chat_only then Some true else None
                         provider = spec.provider
                         model = spec.model
-                        reasoning_effort = spec.reasoning_effort }
+                        reasoning_effort = Option.map Some spec.reasoning_effort }
 
                 let! settings, binding, title = prepareSession service setup
                 let selector = spec.handle + "-" + Guid.NewGuid().ToString("N")
@@ -174,7 +181,11 @@ module internal AgentRequests =
             stringValue selector
             optional stringValue setup.workdir
             optional stringValue setup.model
-            optional stringValue setup.reasoning_effort
+            // Keep existing request digests for omissions and values. Explicit null has its own tag.
+            match setup.reasoning_effort with
+            | Some None -> number 2
+            | effort -> optional stringValue (Option.flatten effort)
+
             optional stringValue setup.provider
             optional stringValue setup.instructions
 

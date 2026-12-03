@@ -55,7 +55,8 @@ module internal FormWidgets =
                   renderButton frame (("detail:browse:" + fieldKey)) "Browse" (fun () -> browse key)
                   |> Ui.fixedWidth 10 ]
             |> Ui.fixedHeight 1
-        | DetailInput.Choices [] -> mutedNote frame field.label
+        | DetailInput.Choices [] ->
+            Ui.spans Wrap [ [ TerminalTheme.fieldLabelSpan frame.palette (safeDisplay field.label) ] ]
         | DetailInput.Choices choices ->
             let selected =
                 choices |> List.tryFindIndex (fst >> (=) value) |> Option.defaultValue 0
@@ -76,7 +77,8 @@ module internal FormWidgets =
             let valueWidth = min (max 5 (TextWidth.measure label)) (available - labelWidth)
 
             Ui.horizontal
-                [ text field.label |> Ui.fixedWidth labelWidth
+                [ Ui.spans Clip [ [ TerminalTheme.fieldLabelSpan frame.palette (safeDisplay field.label) ] ]
+                  |> Ui.fixedWidth labelWidth
                   previous
                   (if compact then
                        renderButton frame (("detail:choice:" + fieldKey)) label (step 1)

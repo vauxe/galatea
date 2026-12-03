@@ -182,6 +182,7 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
     member val Paste: (string -> bool) option = None with get, set
     member val internal AcceptClick: MouseArgs -> bool = (fun _ -> true) with get, set
     member val Click: (MouseArgs -> unit) option = None with get, set
+    member val HoverEnter: (unit -> unit) option = None with get, set
     member val DoubleClick: (MouseArgs -> unit) option = None with get, set
     member val RightClick: (MouseArgs -> unit) option = None with get, set
 
@@ -347,12 +348,13 @@ type ButtonSpec =
       Style: Style option
       Activate: unit -> unit }
 
-[<RequireQualifiedAccess; Struct>]
+[<RequireQualifiedAccess>]
 type ListValueTone =
     | Accent
     | SecondaryAccent
     | Muted
     | Attention
+    | Styled of Style
 
 /// A list with one highlighted item. `Selected` is the owner's current choice;
 /// the list follows it whenever it changes, and reports keyboard or pointer
@@ -364,12 +366,13 @@ type ListSpec =
         SectionHeaders: Set<int>
         Dividers: Set<int>
         ActivateOnClick: bool
-        /// Optional `(valueStartIndex, tone)` per item for right-aligned value coloring.
+        /// Optional `(valueStartIndex, tone)` per item for coloring a suffix, or the whole label at index zero.
         ValueColumns: (int * ListValueTone) option list
         /// Draw the active selection marker even while focus is elsewhere.
         ActiveWhenUnfocused: bool
         /// Optional owner identity for retained view state, independent of the focus key.
         ViewKey: string option
+        /// A list with no matching selection uses -1 until the user selects a row.
         Selected: int
         OnFocus: int -> unit
         OnActivate: int -> unit
@@ -477,7 +480,7 @@ and Node =
     | Canvas of CanvasSpec
     | Button of ButtonSpec
     | ListBox of ListSpec
-    | Edit of EditSpec
+    | Edit of spec: EditSpec * masked: bool
     /// Vertical scrolling for content taller than the area.
     | Scroll of Element
     /// Place the child at an offset within a layer, at its own size.
@@ -605,7 +608,16 @@ module Ui =
         buttonElement false (Some style) label activate
 
     let listBox spec = element (ListBox spec)
-    let editor spec = element (Edit spec)
+    let editor spec = element (Edit(spec, false))
+
+    let maskedEditor spec =
+        element (
+            Edit(
+                { spec with
+                    Editor = spec.Editor.WithoutUndo() },
+                true
+            )
+        )
 
     let pointerTransparent (element: Element) =
         { element with

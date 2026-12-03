@@ -87,6 +87,18 @@ module internal StageController =
 
         let mutable companionDiscoveryProgress: ClientProgress option = None
 
+        let stagePalette backdropActive =
+            if backdropActive && palette.RecessedWell = Color.Default then
+                match terminalCapabilities with
+                | Some caps when caps.Output.ColorDepth = Palette16 ->
+                    TerminalTheme.ansi16WithBackdrop TerminalTheme.avatarPalette
+                | _ ->
+                    { TerminalTheme.avatarPalette with
+                        SelectionTint = palette.SelectionTint
+                        Surface = palette.Surface }
+            else
+                palette
+
         let framePalette (state: ClientSnapshot) =
             let struct (columns, lines) = device.Size
 
@@ -98,17 +110,7 @@ module internal StageController =
                     state.interaction.avatar
                     |> Option.exists (fun interaction -> companion.CanRenderBackdrop(columns, lines, interaction))
 
-            let current =
-                if backdropActive && palette.RecessedWell = Color.Default then
-                    TerminalTheme.avatarPalette
-                else
-                    palette
-
-            if palette.SelectionTint = Color.Default then
-                { current with
-                    SelectionTint = Color.Default }
-            else
-                current
+            stagePalette backdropActive
 
         let takeAvatar () =
             let current = avatar
@@ -140,7 +142,7 @@ module internal StageController =
 
                 trackRetirement running)
 
-        let publish (state: ClientSnapshot) =
+        let publishWorkspace (state: ClientSnapshot) =
             match avatar, state.interaction.avatar with
             | Some(value, _), Some interaction ->
                 let struct (columns, lines) = device.Size
@@ -162,6 +164,7 @@ module internal StageController =
             | _ -> ()
 
             if state.preferences.avatar.IsSome then
+                companion.RequestGallery([])
                 companion.Suspend()
             else
                 if resolved.IsSome && state.interaction.avatar.IsNone then
@@ -170,8 +173,14 @@ module internal StageController =
                 match state.interaction.avatar with
                 | Some interaction ->
                     let struct (columns, lines) = device.Size
-                    companion.Publish(columns, lines, interaction, state)
-                | None -> companion.Suspend()
+                    companion.Publish(columns, lines, interaction, state, stagePalette true)
+                | None ->
+                    companion.RequestGallery([])
+                    companion.Suspend()
+
+        let publish state =
+            if state.setup.IsNone then
+                publishWorkspace state
 
         let companionDiscovery =
             CompanionDiscovery(
@@ -252,6 +261,24 @@ module internal StageController =
             | None -> ()
 
             TerminalTheme.theme (framePalette state)
+
+        member _.PrepareSetup(drawing, dispatch, state, wizard) =
+            let preview = SetupWizard.preview wizard
+
+            if drawing then
+                preview |> Option.iter (snd >> companion.IncludeInstalled)
+
+            let active =
+                match wizard.step with
+                | SetupWizard.Companion _ -> SetupWizard.hasRelease wizard
+                | _ ->
+                    let struct (columns, rows) = device.Size
+
+                    preview
+                    |> Option.exists (fun (options, pack) -> companion.CanPreview(columns, rows, options, pack))
+
+            let current = stagePalette active
+            current, SetupWizardRunner.view device.Size current companion drawing dispatch state wizard
 
         member _.PrepareFrame(state: ClientSnapshot, drawing) =
             let struct (columns, lines) = device.Size

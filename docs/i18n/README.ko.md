@@ -25,7 +25,7 @@ dotnet build galatea.slnx --no-restore -v quiet -graphBuild
 dotnet run --project src/Galatea.App --no-build
 ```
 
-실행 후 `/config`에서 모델과 인증을 설정. `Ctrl+P`는 명령어, `galatea -p`는 스크립트용. ……완료.
+모델이 설정되지 않은 첫 실행 시 설정 마법사가 자동으로 열립니다(`Esc`로 건너뛰기). `galatea setup` 또는 `/setup`으로 모델, 인증, 2D 컴패니언을 설정할 수 있습니다. `Ctrl+P`는 명령어, `galatea -p`는 스크립트용. ……완료.
 
 ## 문서
 

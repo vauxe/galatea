@@ -23,6 +23,7 @@ let private input =
       HasDestructiveConfirm = false
       HasQuestion = false
       HasSetupPrompt = false
+      SetupCue = None
       IsThinking = false
       IsRunningTool = false
       IsExploringWebOrMcp = false

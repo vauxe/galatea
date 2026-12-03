@@ -6,7 +6,7 @@ For rendering internals, material profiles, secondary motion schemas, native bui
 
 ## Use a 2D companion
 
-Place each pack in `<GALATEA_HOME>/companions/<id>/`, normally `~/.galatea/companions/<id>/` beside `tui.json`. The client only discovers this explicit preferences directory. It does not search the working directory. Restart, reload Config, or change the **Companion** character in Config to rediscover installed packs. Invalid packs are skipped with a warning.
+Install packs through Step 1 of the [setup wizard](configuration.md#setup-wizard) (`galatea setup` or `/setup`, which displays size, artist attribution, and license before downloading pinned `companions-v1` release archives over HTTPS with SHA-256 verification and a cancellable progress bar), or manually place each pack in `<GALATEA_HOME>/companions/<id>/`, normally `~/.galatea/companions/<id>/` beside `tui.json`. Galatea never auto-downloads art packs on startup. The client only discovers this explicit preferences directory. It does not search the working directory. Restart, reload Config, or change the **Companion** character in Config to rediscover installed packs. Invalid packs are skipped with a warning.
 
 Run `/config` and scroll to the **Client** section (or press `/` to filter):
 

@@ -41,7 +41,13 @@ module internal AlertsPanel =
             for id, recovered in visible do
                 yield (display (ReaderSlot.Recovered id) "Recovered message" recovered.editor.Text)
 
-                yield (text (sprintf "Delivery: %s" recovered.admission.label))
+                yield
+                    Ui.spans
+                        Clip
+                        [ [ TerminalTheme.fieldLabelSpan context.palette "Delivery: "
+                            Ui.span
+                                (safeDisplay recovered.admission.label)
+                                (TerminalTheme.foreground context.palette.Foreground) ] ]
 
                 yield button ("restore-recovered:" + id) "Restore to empty composer" (AlertsMsg.RestoreDraft id)
 
@@ -54,11 +60,10 @@ module internal AlertsPanel =
                     else
                         yield (text "Reconnect before sending this message again.")
 
-            if
-                not state.connected
-                && (state.pending
-                    |> Map.exists (fun id pending -> (ClientState.unconfirmedText state id pending).IsSome))
-            then
+            if state.reconnecting then
+                yield note "Reconnecting…"
+
+            elif not state.connected then
                 yield button "reconnect" "Reconnect" AlertsMsg.Reconnect
 
         }

@@ -9,21 +9,14 @@ module internal PanelCommands =
         | SettingsMsg.OpenDetail detail -> ClientAction.Detail(DetailAction.Open detail)
         | SettingsMsg.OpenModelPicker -> ClientAction.OpenModelSettings
         | SettingsMsg.OpenTools -> ClientAction.BrowseTools
-        | SettingsMsg.OpenQuickSetup -> ClientAction.OpenPanel PanelKind.QuickSetup
+        | SettingsMsg.OpenSetup -> ClientAction.OpenSetup
 
     let backdropDim BackdropDimMsg.Save = ClientAction.SubmitBackdropDim
-
-    let quickSetup =
-        function
-        | QuickSetupMsg.StepPreset delta -> ClientAction.StepSetupDialect delta
-        | QuickSetupMsg.Save -> ClientAction.SaveQuickSetup
-        | QuickSetupMsg.SelectModel slug -> ClientAction.SelectSetupModel slug
-        | QuickSetupMsg.Refresh -> ClientAction.RefreshAvailableModels
 
     let modelPicker =
         function
         | ModelPickerMsg.Edit action -> ClientAction.ModelPicker action
-        | ModelPickerMsg.QuickSetup -> ClientAction.OpenPanel PanelKind.QuickSetup
+        | ModelPickerMsg.Setup -> ClientAction.OpenSetup
         | ModelPickerMsg.Advanced -> ClientAction.Detail(DetailAction.Open(SettingsDetail.Model false))
         | ModelPickerMsg.Refresh -> ClientAction.RefreshAvailableModels
 

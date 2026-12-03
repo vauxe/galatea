@@ -110,7 +110,7 @@ type CompanionView with
         }
 
     member this.PublishScenario(width, height, avatar, snapshot) =
-        this.Publish(width, height, avatar, prepareScenario this snapshot)
+        this.Publish(width, height, avatar, prepareScenario this snapshot, TerminalTheme.avatarPalette)
 
 type AvatarView with
     member this.PublishScenario(width, height, avatar, snapshot, ?palette, ?scrimsFollow) =

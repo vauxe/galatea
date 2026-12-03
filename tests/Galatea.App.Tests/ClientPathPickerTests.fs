@@ -372,7 +372,10 @@ let private existingTests =
                     | _ -> failtest "Expected a preference save"
 
                 let configured =
-                    ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok())) configured
+                    ClientTransition.update
+                        0L
+                        (ClientEvent.PreferencesSaved(id, Ok configured.preferencesPending.Value.preferences))
+                        configured
                     |> fst
 
                 let reading, _ = openAvatar model configured
@@ -437,6 +440,28 @@ let private existingTests =
                 let busy, _ = browse PathPickerAction.Home emptyState
                 let covered = PanelRouter.cover busy |> PanelRouter.pop
                 Expect.isNone (stateOf covered).reading "returning to a covered picker releases the canceled read"
+
+            testCase "uncovering an interrupted initial read reopens the same setting and fallback"
+            <| fun () ->
+                let path = Path.Combine(directory, "avatar.pmx")
+
+                let configured =
+                    { initial () with
+                        preferences =
+                            { ClientPreferences.defaults with
+                                avatar = Some(AvatarSettingFields.defaultsForModel path) } }
+
+                let loading, effects = openAvatar model configured
+                let original = read effects |> snd
+
+                Expect.equal
+                    original
+                    (PathPickerRead.Start(PathPickerKind.File [ ".pmx" ], path, directory))
+                    "configured path and fallback"
+
+                let covered, _ = act (ClientAction.OpenPanel PanelKind.Notice) loading
+                let _, replay = act ClientAction.ClosePanel covered
+                Expect.equal (read replay |> snd) original "resume replays Start"
 
             testCase "folder and Model actions stay on one row at compact and standard widths"
             <| fun () ->

@@ -42,7 +42,12 @@ module internal PathPickerView =
 
         let renderList height rows =
             if List.isEmpty rows then
-                note "No matching items."
+                note (
+                    if picker.reading.IsSome || picker.notice.IsSome then
+                        ""
+                    else
+                        "No matching items."
+                )
                 |> Ui.focusable
                 |> Ui.key (context.scope.key PathPicker.listKey.terminalKey)
                 |> Ui.bind TerminalKeys.configureControl
@@ -170,9 +175,8 @@ module internal PathPickerView =
                   match picker.notice with
                   | Some notice ->
                       Ui.spans
-                          Ellipsis
+                          Wrap
                           [ [ Ui.span (safeDisplay notice) (TerminalTheme.foreground context.palette.Attention) ] ]
-                      |> Ui.fixedHeight 1
                   | None -> note status
 
               if rows.Length > 0 then

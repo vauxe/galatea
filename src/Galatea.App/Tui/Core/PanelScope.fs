@@ -43,14 +43,12 @@ type TranscriptOverlay =
 type PanelMeta =
     { destructive: bool
       transcriptOverlay: TranscriptOverlay
-      quickSetup: bool
       browsing: bool }
 
 module PanelMeta =
     let standard =
         { destructive = false
           transcriptOverlay = TranscriptOverlay.Preserve
-          quickSetup = false
           browsing = true }
 
 type PanelFocusRequest = { scope: PanelKeyScope; local: string }

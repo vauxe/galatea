@@ -1,5 +1,6 @@
 namespace Galatea.App.Common
 
+open System
 open System.Text.Json.Serialization
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
@@ -11,6 +12,13 @@ type ProviderKind =
 
     member this.key = WireValues.key this
 
+    member this.defaultBaseUrl =
+        match this with
+        | ProviderKind.Anthropic -> "https://api.anthropic.com"
+        | ProviderKind.OpenAi
+        | ProviderKind.OpenAiCompat
+        | ProviderKind.ChatGpt -> "https://api.openai.com/v1"
+
     static member tryParse value =
         WireValues.tryParse<ProviderKind> value
         |> ResultWorkflow.ofOption "Unknown model dialect."
@@ -21,6 +29,26 @@ type ProviderKind =
         static member parse value =
             ProviderKind.tryParse value
             |> Result.mapError (fun _ -> "is not a known model dialect.")
+
+module ProviderKind =
+    let normalizeEndpoint (endpoint: string) =
+        match Uri.TryCreate(endpoint.Trim(), UriKind.Absolute) with
+        | true, NonNull uri when
+            (uri.Scheme = "http" || uri.Scheme = "https")
+            && uri.UserInfo = ""
+            && uri.Query = ""
+            && uri.Fragment = ""
+            ->
+            let origin = uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped)
+            Some(origin + uri.AbsolutePath.TrimEnd('/'))
+        | _ -> None
+
+    let matchesOfficialEndpoint endpoint =
+        let normalized = normalizeEndpoint endpoint
+
+        fun official ->
+            normalized
+            |> Option.exists (fun url -> String.Equals(url, official, StringComparison.Ordinal))
 
 [<RequireQualifiedAccess>]
 type ReasoningSummary =

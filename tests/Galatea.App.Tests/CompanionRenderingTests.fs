@@ -52,6 +52,8 @@ let private renderRequest pack =
       PreviousFaceKey = None
       DissolveProgress = 1.f
       Emote = EmoteOverlay.NoEmote
+      FitCanvas = false
+      Silhouette = false
       EmotesEnabled = true
       Columns = 12
       Rows = 6
@@ -206,6 +208,7 @@ let private encoderAlgorithmTests =
                   8
                   CellDisplay.Pixel
                   StageColor.Color
+                  false
                   dark
                   ink
                   cells
@@ -683,6 +686,44 @@ let private rendererTests =
 
                             let struct (r, g, b) = backdrop
                             let paper = Rgb(r, g, b)
+                            let shadowRequest = { request with Silhouette = true }
+                            let shadow = renderer.Render shadowRequest
+                            Expect.equal renderer.CacheMisses 3L "the natural silhouette has its own cache key"
+
+                            Expect.isTrue
+                                (obj.ReferenceEquals(shadow, renderer.Render shadowRequest))
+                                "repeat hover reuses shadow"
+
+                            let shadowCells = cellBuffer shadow
+                            Expect.notEqual (cellStyles shadow) (cellStyles colored) "sprite loses its original color"
+                            let mutable tinted = false
+
+                            for y in 0 .. shadow.Height - 1 do
+                                for x in 0 .. shadow.Width - 1 do
+                                    Expect.equal
+                                        (shadow.Hit(x, y))
+                                        (colored.Hit(x, y))
+                                        "alpha coverage survives tinting"
+
+                                    for channel in
+                                        [ shadowCells[x, y].Style.Foreground; shadowCells[x, y].Style.Background ] do
+                                        if channel <> paper then
+                                            match channel with
+                                            | Rgb(red, green, blue) ->
+                                                let target = if int r * 3 + int g * 6 + int b < 1280 then 255. else 0.
+
+                                                for before, after in [ r, red; g, green; b, blue ] do
+                                                    let blend = (float after - float before) / (target - float before)
+
+                                                    Expect.isTrue
+                                                        (blend >= -0.025 && blend <= 0.32)
+                                                        "restrained light or dark shadow"
+
+                                                if abs (int red - int r) > 25 then
+                                                    tinted <- true
+                                            | _ -> failtest "Expected encoded RGB shadow"
+
+                            Expect.isTrue tinted "opaque sprite cells survive"
                             let coloredCells = cellBuffer colored
                             let monoCells = cellBuffer mono
 

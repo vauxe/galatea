@@ -210,14 +210,13 @@ module internal TranscriptPane =
     let internal transcriptTip (reader: TranscriptState) (state: ClientSnapshot) =
         let view = ClientState.conversation state
 
-        if
-            not state.connected
-            || not reader.Follow
-            || state.activeChannel.IsSome
-            || view.shellMode
-        then
-            None
-        else
+        match state.activeChannel with
+        | _ when not state.connected || not reader.Follow -> None
+        | Some room when ClientState.runningChannelMembers room > 0 && room.streams.IsEmpty -> Some "Working…"
+        | Some _ -> None
+        | None when ClientState.hasPendingCancel state.selected state -> Some "Stopping…"
+        | None when view.shellMode -> None
+        | None ->
             let step =
                 ClientState.selectedSession state
                 |> Option.map (fun session ->
@@ -335,34 +334,54 @@ module internal TranscriptPane =
     let private landingHero (palette: TerminalPalette) (snapshot: ClientSnapshot) focusable =
         let view = ClientState.conversation snapshot
 
-        let inherited = ClientState.draft snapshot view.workdir
-        let model = view.model |> Option.orElse inherited.model
-        let effort = view.effort |> Option.orElse inherited.effort
+        let model, effort =
+            match ClientState.selectedSession snapshot with
+            | Some session -> Some session.binding.model, session.binding.reasoning_effort
+            | None -> view.model, view.effort
+
+        let span color text =
+            Ui.span text (TerminalTheme.foreground color)
+
+        let separator = span palette.Muted " · "
 
         let lines =
-            [ "◇ Galatea", palette.Accent
-              DisplayText.sanitize true None (workspaceName view.workdir)
-              + (ClientState.gitBranch snapshot
-                 |> Option.map (fun branch -> " · ⌥ " + branch)
-                 |> Option.defaultValue ""),
-              palette.Muted
+            [ [ span palette.Accent "◇ Galatea" ]
+              [ span
+                    palette.Muted
+                    (workspaceName view.workdir
+                     + (ClientState.gitBranch snapshot
+                        |> Option.map (fun branch -> " · ⌥ " + branch)
+                        |> Option.defaultValue "")) ]
               match model with
               | Some model ->
-                  model
-                  + (effort |> Option.map (fun effort -> " · " + effort) |> Option.defaultValue "")
-                  + " · "
-                  + (ClientState.permissionMode None snapshot).key,
-                  palette.Foreground
+                  [ span palette.Foreground model
+                    match effort with
+                    | Some value when not (String.IsNullOrWhiteSpace value) ->
+                        separator
+                        Ui.span value (TerminalTheme.reasoningEffortStyle palette value)
+                    | _ -> ()
+                    separator
+                    span palette.Foreground (ClientState.permissionMode None snapshot).key ]
               | None when ClientState.modelUnconfigured snapshot ->
-                  "No model configured. …standing by.", palette.Attention
-                  "Press Enter or /setup (or edit ~/.galatea/config.json).", palette.Muted
+                  [ span palette.Attention "No model configured. …standing by." ]
+                  [ span palette.Muted "Press Enter or /setup (or edit ~/.galatea/config.json)." ]
               | None ->
-                  (if snapshot.connected then
-                       "Loading model settings…"
-                   else
-                       "Offline · reconnect to load settings"),
-                  palette.Muted
-              "/ commands · @ files · ! shell · ? shortcuts", palette.Muted ]
+                  [ span
+                        palette.Muted
+                        (if not snapshot.connected then
+                             "Offline · reconnect to load settings"
+                         elif
+                             snapshot.pending
+                             |> Map.exists (fun _ pending ->
+                                 pending.target = snapshot.selected
+                                 && pending.context = RequestContext.Configuration
+                                 && ClientState.currentDefaults pending snapshot)
+                         then
+                             "Loading model settings…"
+                         else
+                             "Model settings unavailable · /config or /setup") ]
+              if model.IsNone then
+                  [ span palette.Muted "/ commands · @ files · ! shell · ? shortcuts" ] ]
 
         Ui.canvas
             { Focusable = focusable
@@ -377,9 +396,12 @@ module internal TranscriptPane =
 
                     let y = max 0 ((painter.Height - lines.Length) / 2)
 
-                    for index, (line, color) in List.indexed lines do
-                        painter.Write(x, y + index, DisplayText.sanitize true None line, TerminalTheme.foreground color)
-                        |> ignore }
+                    for index, line in List.indexed lines do
+                        let mutable column = x
+
+                        for part in line do
+                            column <-
+                                painter.Write(column, y + index, DisplayText.sanitize true None part.Text, part.Style) }
 
     let private landing palette snapshot showHero setupEnterEligible onBlankClick =
         let focusable = not setupEnterEligible
@@ -410,19 +432,44 @@ module internal TranscriptPane =
         let conversation =
             match snapshot.activeChannel with
             | Some view when view.snapshot.latest_seq = 0L && reader.Entries.IsEmpty ->
-                Ui.wrapped (
-                    if view.snapshot.members.IsEmpty then
-                        "Use Manage to add members."
-                    else
-                        "No messages yet."
-                )
+                Ui.vertical
+                    [ Ui.wrapped (
+                          if view.snapshot.members.IsEmpty then
+                              "Use Manage to add members."
+                          else
+                              "No messages yet."
+                      )
+                      for tip in Option.toList (transcriptTip reader snapshot) do
+                          Ui.text (ClientChrome.pulseGlyph pulse + " " + tip) ]
                 |> Ui.key "conversation"
             | _ when showsLanding snapshot ->
                 let hero =
                     landing palette snapshot (not backdropActive) (Composer.setupEnterEligible snapshot) (fun () ->
                         dispatch (ClientAction.FocusRegion FocusRegion.Composer))
 
-                if backdropActive then Ui.pointerTransparent hero else hero
+                let hero = if backdropActive then Ui.pointerTransparent hero else hero
+
+                if Composer.showsStarter snapshot then
+                    let keys =
+                        if backdropActive then
+                            "@ files  ·  / commands  ·  Alt+V hide/show UI"
+                        else
+                            "@ files  ·  / commands"
+
+                    Ui.vertical
+                        [ hero
+                          Ui.vertical
+                              [ Ui.wrapped keys
+                                Ui.button Composer.starterPrompt (fun () ->
+                                    dispatch (
+                                        ClientAction.AppendToComposer(snapshot.active.target, Composer.starterPrompt)
+                                    ))
+                                |> Ui.key "conversation:starter"
+                                |> Ui.inRegion FocusRegion.Conversation ]
+                          |> (if backdropActive then scrim else id) ]
+                    |> Ui.fill
+                else
+                    hero
             | _ -> conversationWidget palette dispatch pulse snapshot
 
         let strip =
@@ -445,6 +492,27 @@ module internal TranscriptPane =
             [ for strip in Option.toList strip do
                   let row = strip |> Ui.pad 1 1 0 0 |> Ui.fixedHeight 1
                   yield row
+              match snapshot.activeChannel with
+              | Some room ->
+                  let cid = room.snapshot.room_id
+
+                  if room.historyRequest.IsSome then
+                      yield Ui.text "Loading room messages…"
+                  else
+                      match ClientChannels.historyFailure cid snapshot with
+                      | Some condition ->
+                          yield
+                              Ui.horizontal
+                                  [ Ui.text ("Room history unavailable. " + ClientChrome.singleLine condition.text)
+                                    |> Ui.fillWidth
+                                    if snapshot.connected then
+                                        ClientChrome.hintControl palette "room.retry-history" "Retry history" (fun () ->
+                                            dispatch (ClientAction.RetryRoomHistory cid)) ]
+                      | None -> ()
+
+                  if ClientChannels.sendingPost cid snapshot then
+                      yield Ui.text "Sending…"
+              | None -> ()
               yield padded ]
         |> Ui.fill
         |> (if occupied then scrim else id)

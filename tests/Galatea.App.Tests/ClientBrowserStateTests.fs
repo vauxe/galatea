@@ -308,7 +308,7 @@ let tests =
                             None
                             state
                             { state.panel.Value with
-                                notice = Some "Snapshot copy" }
+                                notice = Some(PanelNotice.Info "Snapshot copy") }
                             68
                             18
                         |> fun element ->

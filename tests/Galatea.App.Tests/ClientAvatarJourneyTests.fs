@@ -881,7 +881,7 @@ let private journeys =
 
                           do! presentation.WaitForFocusedMetric(ComposerControl.Editor.key, cancellation.Token)
                           presentation.Push "\r"
-                          do! presentation.WaitFor("◇ Quick setup", cancellation.Token)
+                          do! presentation.WaitFor("◇ Galatea", cancellation.Token)
                           presentation.Push "\u001b"
                           do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
                           presentation.Push "\u001bv"

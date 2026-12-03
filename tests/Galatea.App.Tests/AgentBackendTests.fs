@@ -10,6 +10,7 @@ open Expecto
 open FsCheck
 open FsCheck.FSharp
 open Galatea.Protocol
+open Galatea.App.Common
 open Galatea.Tui
 open Galatea.Agent
 open Galatea.TestSupport
@@ -2252,7 +2253,11 @@ let private e2eTests =
                       field ConfigFieldId.ShellPassEnv "VALID_NAME\ninvalid-name"
                       let! rejected = detail DetailAction.Save |> roundTrip
                       let error = problemOf rejected
-                      Expect.equal state.panel.Value.notice (Some error) "host validator error remains inline"
+
+                      Expect.equal
+                          state.panel.Value.notice
+                          (Some(PanelNotice.Attention error))
+                          "host validator error remains inline"
 
                       Expect.equal
                           (DetailForms.read state.panel.Value ConfigFieldId.ShellPassEnv)
@@ -2283,7 +2288,7 @@ let private e2eTests =
                       Expect.isEmpty (detail DetailAction.Save) "invalid name is rejected before sending"
 
                       Expect.stringContains
-                          state.panel.Value.notice.Value
+                          state.panel.Value.notice.Value.text
                           "lowercase ASCII"
                           "inline validation explains the name rule"
 
@@ -2705,6 +2710,26 @@ let private e2eTests =
                                       (resolved.provider, resolved.model, resolved.keyEnvironment)
                                       ("small", "alternate-main", Some "SMALL_KEY")
                                       "next call resolves the new binding"
+
+                                  File.WriteAllText(path, File.ReadAllText(path).Replace("SMALL_KEY", "ROTATED_KEY"))
+
+                                  let! rebound =
+                                      client.Ask(Request.Control("rebind", ControlRequest.Bind(session, bind)))
+
+                                  acceptedOf rebound |> ignore
+                                  model.Reply("using the rotated credential reference", [])
+                                  let! sent = client.Ask(toSession "rotated" session "Hello again")
+                                  let _, _, position = acceptedOf sent
+                                  let! _ = client.Idle(session, position + 1L)
+
+                                  let profile =
+                                      Config.sessionModel (List.last model.Requests).settings
+                                      |> Result.defaultWith failtest
+
+                                  Expect.equal
+                                      profile.Value.keyEnvironment
+                                      (Some "ROTATED_KEY")
+                                      "same-name bind resolves the edited provider"
 
                                   let! _ = client.Subscribe(Some "explicit")
                                   model.Reply("explicit provider", [])
@@ -4876,8 +4901,8 @@ let private configTests =
 
                   Expect.equal
                       snapshot.reasoning_choices
-                      [ "low"; "medium"; "high"; "custom" ]
-                      "standard and configured effort choices")
+                      [ "custom" ]
+                      "unknown project model offers only its configured effort")
 
           testCase "attachment plans validate, bound and normalize images"
           <| fun () ->
@@ -5812,16 +5837,25 @@ let private sideQuestionTransportTests =
         let release =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-        let query path (cancellation: CancellationToken) =
+        let query
+            (provider: Providers.ProviderDefinition)
+            (cancellation: CancellationToken)
+            : Task<Result<AvailableModel list, string>> =
             task {
-                Expect.equal path (Path.Combine(root, "host", "chatgpt", "default.json")) "host owns default auth path"
+                Expect.equal
+                    provider.auth
+                    (Providers.ProviderAuth.ChatGptAuthFile(Path.Combine(root, "host", "chatgpt", "default.json")))
+                    "host owns default auth path"
+
                 entered.SetResult()
                 do! release.Task.WaitAsync cancellation
 
                 return
                     Ok
                         [ { slug = "remote"
-                            display_name = "Remote model" } ]
+                            display_name = "Remote model"
+                            reasoning_levels = None
+                            default_reasoning_level = None } ]
             }
 
         query, entered.Task, release
@@ -5890,7 +5924,9 @@ let private sideQuestionTransportTests =
                 Expect.equal
                     reply.models
                     [ { slug = "remote"
-                        display_name = "Remote model" } ]
+                        display_name = "Remote model"
+                        reasoning_levels = None
+                        default_reasoning_level = None } ]
                     "remote reply"
             | other -> failtestf "Expected correlated model discovery, got %A" other
 

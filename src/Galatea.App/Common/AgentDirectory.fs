@@ -29,6 +29,22 @@ module AgentDirectory =
 
     let defaultChatGptAuthPath () = chatGptAuthPath (defaultPath ())
 
+    let internal validProviderName (name: string) =
+        name.Length >= 1
+        && name.Length <= 64
+        && Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_' || c = '-') name
+
+    let apiKeyPath directory provider =
+        if validProviderName provider then
+            Ok(Path.Combine(directory, "keys", provider + "-" + Guid.NewGuid().ToString("N") + ".key"))
+        else
+            Error "Invalid provider name for an API key file."
+
+    let internal openDefaultConfig () =
+        System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream "Galatea.default-config.json"
+        |> Option.ofObj
+        |> Option.defaultWith (fun () -> invalidOp "Missing bundled configuration.")
+
     let internal installDefaults path =
         Directory.CreateDirectory(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
         |> ignore
@@ -40,11 +56,7 @@ module AgentDirectory =
 
             try
                 do
-                    use source =
-                        System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream
-                            "Galatea.default-config.json"
-                        |> Option.ofObj
-                        |> Option.defaultWith (fun () -> invalidOp "Missing bundled configuration.")
+                    use source = openDefaultConfig ()
 
                     use output =
                         new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)

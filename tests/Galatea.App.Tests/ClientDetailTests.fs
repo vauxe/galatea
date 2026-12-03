@@ -1,6 +1,7 @@
 module Galatea.App.ClientDetailTests
 
 open System
+open System.IO
 open Expecto
 open Galatea.Protocol
 open Galatea.App.Common
@@ -158,6 +159,68 @@ let private existingTests =
                     returned.focusOrigin.key
                     (Some(returned.panel.Value.keyScope.key (collectionList.terminalKey)))
                     "focus returns to the collection list"
+            testCase "adding a compatible provider requires a Base URL before sending settings"
+            <| fun () ->
+                let add preset =
+                    config SettingsFixtures.unconfigured
+                    |> openDetail (SettingsDetail.Collection SettingsCollection.Providers)
+                    |> openDetail (SettingsDetail.AddProvider preset)
+
+                for preset in [ ProviderPresets.gemini; ProviderPresets.compatible ] do
+                    let adding =
+                        add preset
+                        |> field
+                            (ConfigFieldId.Provider ProviderField.KeyEnvironment)
+                            (defaultArg preset.keyEnvironment "TEAM_KEY")
+                        |> field (ConfigFieldId.Provider ProviderField.BaseUrl) ""
+
+                    let refused, effects = detail DetailAction.Save adding
+                    Expect.isEmpty (sent effects) "no settings write can send the key to a fallback endpoint"
+
+                    Expect.equal
+                        refused.panel.Value.notice
+                        (Some(PanelNotice.Attention "Enter the Base URL for this compatible provider."))
+                        "inline refusal"
+
+                for preset in [ ProviderPresets.anthropic; ProviderPresets.openAi ] do
+                    let _, (_, _, patch) = save (add preset)
+                    let saved = snapshotWith patch SettingsFixtures.unconfigured
+                    Expect.isNone saved.config.providers.Value[preset.name].base_url "native endpoint remains implicit"
+
+            testCase "provider form rejects two API key sources and round-trips a file reference"
+            <| fun () ->
+                Fixtures.withDirectorySync "galatea-key-form-" (fun directory ->
+                    let path =
+                        ApiKeyStore.write directory "openai" "fixture-form-secret"
+                        |> Fixtures.requireOk "key"
+
+                    let keyEnv = ConfigFieldId.Provider ProviderField.KeyEnvironment
+                    let keyFile = ConfigFieldId.Provider ProviderField.KeyFile
+                    let initial = HostJson.serialize example.config
+                    File.WriteAllText(Config.configurationPath directory, initial)
+
+                    let host =
+                        ClientSettings.State(directory, Config.parse initial |> Fixtures.requireOk "config")
+
+                    let snapshot = host.Get None |> Fixtures.requireOk "settings"
+
+                    let openProvider =
+                        openDetail (SettingsDetail.Collection SettingsCollection.Providers)
+                        >> openDetail (SettingsDetail.Provider(Some "openai"))
+
+                    let conflicting = config snapshot |> openProvider |> field keyFile path
+                    let refused, effects = detail DetailAction.Save conflicting
+                    Expect.isEmpty (sent effects) "conflicting credentials are rejected before sending"
+                    Expect.isSome refused.panel.Value.notice "the form shows an inline refusal"
+
+                    let saving, (id, version, patch) = refused |> field keyEnv "" |> save
+                    let updated = host.Update(version, patch) |> Fixtures.requireOk "save"
+                    let returned, _ = receive (Notification.Settings(id, updated)) saving
+                    let reopened = openDetail (SettingsDetail.Provider(Some "openai")) returned
+                    Expect.equal (DetailForms.read reopened.panel.Value keyFile) path "reopened file path"
+                    Expect.equal (DetailForms.read reopened.panel.Value keyEnv) "" "environment field stays empty"
+                    Expect.equal (updated.saved |> Option.bind _.key_file) (Some path) "host saved the file reference")
+
             testCase "provider CRUD updates both model references in the same versioned write"
             <| fun () ->
                 let snapshot =
@@ -190,7 +253,10 @@ let private existingTests =
                     "primary"
                     "host refusal keeps edited fields"
 
-                Expect.equal refused.panel.Value.notice (Some "The configuration changed.") "host error is inline"
+                Expect.equal
+                    refused.panel.Value.notice
+                    (Some(PanelNotice.Attention "The configuration changed."))
+                    "host error is inline"
 
                 let updated, _ = receive (Notification.Settings(id, renamed)) saving
 
@@ -217,6 +283,7 @@ let private existingTests =
                     { kind = "chatgpt"
                       key_env = None
                       base_url = None
+                      key_file = None
                       auth_file = Some "/work/auth.json" }
                     "ChatGPT saves only its own credentials fields"
 
@@ -321,16 +388,19 @@ let private existingTests =
                       { kind = "openai"
                         base_url = None
                         key_env = Some "OPENAI_API_KEY"
+                        key_file = None
                         auth_file = None }
                       "chatgpt",
                       { kind = "chatgpt"
                         base_url = None
                         key_env = None
+                        key_file = None
                         auth_file = None }
                       "anthropic",
                       { kind = "anthropic"
                         base_url = None
                         key_env = Some "ANTHROPIC_API_KEY"
+                        key_file = None
                         auth_file = None } ]
                     |> Map.ofList
 
@@ -1265,9 +1335,9 @@ let private existingTests =
                 let id = sent effects |> List.exactlyOne |> Request.id
                 let picker, _ = receive (Notification.Settings(id, example)) opened
 
-                for picker, effort in
-                    [ picker, None
-                      act (ClientAction.ModelPicker(ModelPickerAction.StepEffort 1)) picker |> fst, Some(Some "low") ] do
+                for picker in
+                    [ picker
+                      act (ClientAction.ModelPicker(ModelPickerAction.StepEffort 1)) picker |> fst ] do
                     let _, effects =
                         act
                             (ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(Some "openai", "new-model")))
@@ -1282,9 +1352,10 @@ let private existingTests =
                     Expect.equal
                         bindings
                         [ { BindingRequest.empty with
+                              provider = Some "openai"
                               model = Some "new-model"
-                              reasoning_effort = effort } ]
-                        "same-provider selection omits the provider field"
+                              reasoning_effort = Some None } ]
+                        "same-provider selection asks the host to resolve its current definition"
 
             testCase "successful Profiles and Host Status retries resolve their previous refusal"
             <| fun () ->
@@ -1487,7 +1558,7 @@ module private ReadOnlyPanels =
     open Galatea.Terminal
     open Galatea.Tui
 
-    open Galatea.App.ClientQuickSetupTestFixture
+    open Galatea.App.ClientPanelScreenTestFixture
 
     let tests =
         testList

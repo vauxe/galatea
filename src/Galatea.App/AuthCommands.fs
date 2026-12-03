@@ -88,6 +88,7 @@ module internal AuthCommands =
                     { kind = ProviderKind.ChatGpt.key
                       base_url = None
                       key_env = None
+                      key_file = None
                       auth_file = Some path }
                 )
 
@@ -240,7 +241,7 @@ module internal AuthCommands =
                     try
                         let! models = ChatGptLogin.models path token
                         token.ThrowIfCancellationRequested()
-                        return Ok models
+                        return Ok(models |> List.map (fun model -> model.slug, model.display_name))
                     with ProviderErrors.Failure(error, _) ->
                         token.ThrowIfCancellationRequested()
                         return Error error.message
@@ -319,8 +320,8 @@ module internal AuthCommands =
                             eprintfn
                                 "No visible models were returned for this account. Check account eligibility and plan permission with galatea auth status."
                         else
-                            for slug, name in models do
-                                printfn "%s\t%s" slug name
+                            for model in models do
+                                printfn "%s\t%s" model.slug model.display_name
                 }
 
             try

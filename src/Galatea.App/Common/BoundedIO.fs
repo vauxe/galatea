@@ -22,6 +22,14 @@ module internal BoundedIO =
             | _ -> false
         | _ -> false
 
+    let private loopError () =
+        if OperatingSystem.IsMacOS() then 62 else 40
+
+    let isSymlinkLoop (failure: exn) =
+        match failure.InnerException with
+        | :? Win32Exception as error -> error.NativeErrorCode = loopError ()
+        | _ -> false
+
     let tryFile action =
         try
             Ok(action ())
@@ -91,6 +99,15 @@ module internal BoundedIO =
         [<DllImport("libc", EntryPoint = "open", SetLastError = true)>]
         extern int openFile(string path, int flags)
 
+        [<DllImport("libc", SetLastError = true)>]
+        extern int openat(int dirfd, string pathname, int flags)
+
+        [<DllImport("libc", SetLastError = true)>]
+        extern nativeint readlinkat(int dirfd, string pathname, byte[] buffer, unativeint size)
+
+        [<DllImport("libc")>]
+        extern int close(int fd)
+
     let private validateLimit maxBytes =
         if maxBytes <= 0 then
             invalidArg (nameof maxBytes) "the byte limit must be positive"
@@ -98,43 +115,90 @@ module internal BoundedIO =
     let private tooLarge label maxBytes =
         InvalidDataException(sprintf "%s exceeds the configured limit of %d bytes" label maxBytes)
 
-    // A normal Unix FileStream open can wait indefinitely for a FIFO peer. Open non-blocking and optionally
-    // refuse a final symlink for direct-entry boundaries.
-    let private openUnixFile refuseFinalLink path =
-        let nonBlocking, noFollow, closeOnExec =
-            if OperatingSystem.IsLinux() then
-                0x800, 0x20000, 0x80000
-            elif OperatingSystem.IsMacOS() then
-                0x4, 0x100, 0x1000000
-            else
-                raise (PlatformNotSupportedException "bounded non-blocking file input is unsupported on this OS")
+    let private unixFlags () =
+        if OperatingSystem.IsMacOS() then
+            0x4, 0x100, 0x100000, 0x1000000
+        elif OperatingSystem.IsLinux() then
+            match RuntimeInformation.ProcessArchitecture with
+            | Architecture.Arm64
+            | Architecture.Arm -> 0x800, 0x8000, 0x4000, 0x80000
+            | Architecture.X64
+            | Architecture.X86 -> 0x800, 0x20000, 0x10000, 0x80000
+            | _ -> raise (PlatformNotSupportedException "unsupported Linux file-open flags")
+        else
+            raise (PlatformNotSupportedException "bounded non-blocking file input is unsupported on this OS")
 
-        let flags =
-            nonBlocking ||| closeOnExec ||| (if refuseFinalLink then noFollow else 0)
+    let private openError (code: int) =
+        IOException("could not open bounded file input", Win32Exception code)
 
-        let descriptor = NativeFile.openFile (path, flags)
+    let private checkDescriptor fd =
+        if fd < 0 then
+            raise (openError (Marshal.GetLastPInvokeError()))
 
-        if descriptor < 0 then
-            let error = Marshal.GetLastPInvokeError()
-            raise (IOException("could not open bounded file input", Win32Exception error))
+        fd
 
+    let private seekableStream descriptor =
         let handle = new SafeFileHandle(nativeint descriptor, true)
 
-
         try
-            new FileStream(handle, FileAccess.Read)
+            let stream = new FileStream(handle, FileAccess.Read)
+
+            if stream.CanSeek then
+                stream
+            else
+                stream.Dispose()
+                raise (NotSupportedException "bounded file input must be seekable")
         with _ ->
             handle.Dispose()
             reraise ()
 
-    let private openFile refuseFinalLink (path: string) =
-        let stream = openUnixFile refuseFinalLink path
+    let private openFile refuseFinalLink path =
+        let nonBlock, noFollow, _, closeOnExec = unixFlags ()
+        let flags = nonBlock ||| closeOnExec ||| (if refuseFinalLink then noFollow else 0)
+        NativeFile.openFile (path, flags) |> checkDescriptor |> seekableStream
 
-        if stream.CanSeek then
-            stream
-        else
-            stream.Dispose()
-            raise (NotSupportedException "bounded file input must be seekable")
+    let openDirectNoFollowPath (path: string) =
+        if
+            not (Path.IsPathFullyQualified path)
+            || path.Contains '\u0000'
+            || Path.EndsInDirectorySeparator path
+            || Path.GetFullPath path <> path
+        then
+            invalidArg (nameof path) "Expected a normalized absolute file path."
+
+        let nonBlock, noFollow, directory, closeOnExec = unixFlags ()
+        // Ancestors only need search permission. Linux O_PATH and Darwin O_SEARCH supply a dirfd for openat.
+        let search = if OperatingSystem.IsMacOS() then 0x40000000 else 0x200000
+        let parentFlags = search ||| directory ||| closeOnExec
+        let parts = path.Substring(1).Split('/')
+
+        let mutable parent = NativeFile.openFile ("/", parentFlags) |> checkDescriptor
+
+        try
+            for index in 0 .. parts.Length - 2 do
+                let segment = parts[index]
+
+                let next = NativeFile.openat (parent, segment, parentFlags ||| noFollow)
+
+                if next < 0 then
+                    let code = Marshal.GetLastPInvokeError()
+                    // Linux returns ENOTDIR for O_DIRECTORY | O_NOFOLLOW on an intermediate symlink.
+                    if
+                        code = 20
+                        && NativeFile.readlinkat (parent, segment, Array.zeroCreate 1, 1un) >= 0n
+                    then
+                        raise (openError (loopError ()))
+
+                    raise (openError code)
+
+                NativeFile.close parent |> ignore
+                parent <- next
+
+            NativeFile.openat (parent, Array.last parts, nonBlock ||| noFollow ||| closeOnExec)
+            |> checkDescriptor
+            |> seekableStream
+        finally
+            NativeFile.close parent |> ignore
 
     let openBoundedFile path = openFile false path
     let openDirectFile path = openFile true path

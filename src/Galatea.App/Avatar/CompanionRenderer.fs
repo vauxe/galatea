@@ -18,6 +18,8 @@ type CompanionRenderRequest =
       CellPixelWidth: int
       CellPixelHeight: int
       Mode: CellDisplay
+      FitCanvas: bool
+      Silhouette: bool
       Color: StageColor
       BackdropColor: struct (byte * byte * byte)
       ForegroundColor: struct (byte * byte * byte) }
@@ -44,6 +46,8 @@ type private CompanionFrameKey =
       CellWidth: int
       CellHeight: int
       Mode: CellDisplay
+      FitCanvas: bool
+      Silhouette: bool
       Color: StageColor
       Backdrop: struct (byte * byte * byte)
       Foreground: struct (byte * byte * byte) }
@@ -323,6 +327,8 @@ type CompanionRenderer
                 req.CellPixelWidth,
                 req.CellPixelHeight,
                 req.Mode,
+                req.FitCanvas,
+                req.Silhouette,
                 req.Color,
                 req.BackdropColor,
                 req.ForegroundColor)
@@ -353,6 +359,8 @@ type CompanionRenderer
           CellWidth = req.CellPixelWidth
           CellHeight = req.CellPixelHeight
           Mode = req.Mode
+          FitCanvas = req.FitCanvas
+          Silhouette = req.Silhouette
           Color = req.Color
           Backdrop = req.BackdropColor
           Foreground = req.ForegroundColor }
@@ -376,7 +384,15 @@ type CompanionRenderer
 
         let w = float32 (req.Columns * req.CellPixelWidth)
         let h = float32 (req.Rows * req.CellPixelHeight)
-        let placement = CompanionRenderer.placement req.Pack w h
+
+        let placement =
+            if req.FitCanvas then
+                let scale = min (w / float32 working.Width) (h / float32 working.Height)
+                let width, height = float32 working.Width * scale, float32 working.Height * scale
+                SKRect.Create((w - width) * 0.5f, (h - height) * 0.5f, width, height)
+            else
+                CompanionRenderer.placement req.Pack w h
+
         let geometry = frameGeometry req
         let mutable next = recent.First
         let mutable previous = ValueNone
@@ -432,6 +448,7 @@ type CompanionRenderer
                 req.CellPixelHeight
                 req.Mode
                 req.Color
+                req.Silhouette
                 req.BackdropColor
                 req.ForegroundColor
                 cells

@@ -228,7 +228,7 @@ let private landingClickTest name startingFocus draft =
                         "click routes typing to the composer"
 
                 view.Push "\r"
-                do! view.WaitFor("◇ Quick setup", token)
+                do! view.WaitFor("Download 8 companions", token)
             })
 
 let private todoJourney =
@@ -323,10 +323,7 @@ let tests =
         [ todoJourney
           testList
               "integration"
-              [ landingClickTest
-                    "landing click from the composer keeps Enter on Quick Setup"
-                    ComposerControl.Editor.key
-                    ""
+              [ landingClickTest "landing click from the composer keeps Enter on Setup" ComposerControl.Editor.key ""
                 landingClickTest "landing click from Details returns Enter to the composer" "footer.details" ""
                 landingClickTest "landing click accepts the typed /setup command" "footer.details" "/setup"
                 testCaseTask
@@ -545,6 +542,20 @@ let tests =
                                 do! respond writer "settings" id settings cancellation
                             | other -> failtestf "Expected model picker settings, got %A" other
 
+                            match! read reader cancellation with
+                            | Request.Settings(id, SettingsRequest.AvailableModels(Some "openai")) ->
+                                do!
+                                    send
+                                        writer
+                                        (Notification.AvailableModels(
+                                            id,
+                                            { provider = Some "openai"
+                                              models = [] }
+                                        ))
+                                        cancellation
+                            | other -> failtestf "Expected OpenAI discovery, got %A" other
+
+                            do! presentation.WaitFor("No models returned by openai", cancellation)
                             do! presentation.WaitFor("Select model", cancellation) |> waitUnit
                             do! presentation.WaitForFocusedMetric("model-picker:list", cancellation)
                             presentation.Push("\u001b[Z")
@@ -2303,8 +2314,8 @@ let tests =
                                           state = SessionRunState.Running
                                           stepping = true
                                           binding =
-                                            { provider = None
-                                              model = "echo"
+                                            { provider = Some "openai"
+                                              model = "gpt-5.5"
                                               reasoning_effort = Some "high"
                                               workdir = Path.GetTempPath()
                                               tools = []
@@ -2450,8 +2461,8 @@ let tests =
                                     | Request.Control(_, ControlRequest.Bind("sess-root", change)) ->
                                         Expect.equal
                                             change.reasoning_effort
-                                            (Some None)
-                                            "Right clears reasoning effort"
+                                            (Some(Some "xhigh"))
+                                            "Right selects the next supported tier"
                                     | other -> failtestf "Expected reasoning effort binding, got %A" other
 
                                     do!
@@ -2461,14 +2472,14 @@ let tests =
                                                 { rootSession with
                                                     binding =
                                                         { rootSession.binding with
-                                                            reasoning_effort = None } })
+                                                            reasoning_effort = Some "xhigh" } })
                                             cancellation
 
                                     do!
-                                        eventually presentation cancellation "effort cleared in Config" (fun () ->
+                                        eventually presentation cancellation "updated effort in Config" (fun () ->
                                             presentation.Screen.Split('\n')
                                             |> Array.exists (fun row ->
-                                                row.Contains "Reasoning effort" && row.Contains "default"))
+                                                row.Contains "Reasoning effort" && row.Contains "xhigh"))
 
                                     presentation.Push("\u001b[A\r")
                                     do! presentation.WaitFor("[x] Also save as default for new chats", cancellation)

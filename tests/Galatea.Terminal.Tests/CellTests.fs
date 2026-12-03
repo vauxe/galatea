@@ -73,6 +73,113 @@ let tests =
                         expected
                         "snapshot survives reuse of the composed buffer"
 
+                testCase "selection starting in a wrapped margin skips padding and preserves a selectable side column"
+                <| fun () ->
+                    let buffer = CellBuffer(12, 2)
+                    buffer.Write(4, 0, "first", Style.Default) |> ignore
+                    buffer.MarkSoftWrap(8, 0, 4, 0)
+                    buffer.Write(11, 0, "│", Style.Default, noSelect = true) |> ignore
+                    buffer.Write(4, 1, "second", Style.Default) |> ignore
+                    let anchor, endpoint = struct (1, 1), struct (9, 1)
+                    let snapshot = CellSelection.Snapshot buffer
+                    Expect.equal (snapshot.Extract(anchor, endpoint)) (Some "second") "copy starts at the text"
+                    snapshot.Highlight(buffer, anchor, endpoint, Style.withAttributes TextAttributes.Reverse)
+
+                    let selected =
+                        [ for x in 0..11 do
+                              if buffer[x, 1].Style <> Style.Default then
+                                  yield x ]
+
+                    Expect.equal selected [ 4..9 ] "only text is highlighted"
+
+                    buffer.Write(2, 1, "X", Style.Default) |> ignore
+                    let withSide = CellSelection.Snapshot buffer
+                    Expect.equal (withSide.Extract(anchor, endpoint)) (Some " X second") "selected margin contains text"
+
+                testCase "selection ending on a wide glyph highlights both screen cells"
+                <| fun () ->
+                    let buffer = CellBuffer(5, 1)
+                    buffer.Write(1, 0, "中", Style.Default) |> ignore
+                    let snapshot = CellSelection.Snapshot buffer
+                    let selected = Style.withAttributes TextAttributes.Reverse
+                    snapshot.Highlight(buffer, struct (1, 0), struct (1, 0), selected)
+                    Expect.equal buffer[1, 0].Style (selected Style.Default) "wide lead"
+                    Expect.equal buffer[2, 0].Style (selected Style.Default) "wide continuation"
+                    Expect.equal buffer[3, 0].Style Style.Default "following space"
+
+                testCase "wrapped links highlight only their text in padded landscape and portrait cards"
+                <| fun () ->
+                    let url = "https://example.test/" + String.replicate 50 "x"
+                    let link = { Style.Default with Link = url }
+
+                    for columns, rows, cardWidth, left, top in [ 160, 45, 58, 11, 20; 90, 60, 66, 12, 42 ] do
+                        let bounds =
+                            { X = 0
+                              Y = 0
+                              Width = columns
+                              Height = rows }
+
+                        let buffer = CellBuffer(columns, rows)
+
+                        let card =
+                            Ui.spans Wrap [ [ Ui.span url link ] ]
+                            |> Ui.pad 1 1 0 0
+                            |> Ui.border
+                                { Title = ""
+                                  Style = Style.Default
+                                  FocusedStyle = None }
+                            |> Ui.fixedWidth cardWidth
+                            |> Ui.fixedHeight 4
+                            |> Ui.placed left top
+
+                        let tree = UiLayout.arrange UiViewState.Empty "" card bounds bounds
+
+                        UiDraw.draw
+                            Theme.Plain
+                            UiViewState.Empty
+                            ""
+                            (System.Collections.Generic.HashSet())
+                            ValueNone
+                            Style.Default
+                            buffer
+                            tree
+                        |> ignore
+
+                        let snapshot = CellSelection.Snapshot buffer
+                        let anchor = struct (left + 2, top + 1)
+                        let endpoint = struct (columns - 1, top + 2)
+                        Expect.equal (snapshot.Extract(endpoint, anchor)) (Some url) "wrapped link without margins"
+                        Expect.isTrue buffer[left + cardWidth - 3, top + 1].SoftWrapped "first row ends in a soft wrap"
+                        snapshot.Highlight(buffer, endpoint, anchor, Style.withAttributes TextAttributes.Reverse)
+
+                        for y = top + 1 to top + 2 do
+                            for x = 0 to columns - 1 do
+                                let cell = buffer[x, y]
+
+                                Expect.equal
+                                    (cell.Style.Attributes.HasFlag TextAttributes.Reverse)
+                                    (cell.Style.Link = url)
+                                    $"highlight at (%d{x}, %d{y})"
+
+                testCase "single-row highlighting preserves selected spaces through the last text cell"
+                <| fun () ->
+                    let highlight start final =
+                        let buffer = CellBuffer(12, 1)
+                        buffer.Write(2, 0, "a b", Style.Default) |> ignore
+                        let snapshot = CellSelection.Snapshot buffer
+                        let a, b = struct (start, 0), struct (final, 0)
+                        snapshot.Highlight(buffer, a, b, Style.withAttributes TextAttributes.Reverse)
+
+                        let selected =
+                            [ for x in 0..11 do
+                                  if buffer[x, 0].Style.Attributes.HasFlag TextAttributes.Reverse then
+                                      x ]
+
+                        snapshot.Extract(a, b), selected
+
+                    Expect.equal (highlight 1 11) (Some " a b", [ 1..4 ]) "explicit leading and internal spaces survive"
+                    Expect.equal (highlight 6 11) (None, []) "empty padding has no highlight"
+
                 testCase "wrapped labels recover word gaps, long paths and hard blank rows"
                 <| fun () ->
                     let bounds = { X = 0; Y = 0; Width = 13; Height = 7 }
@@ -136,6 +243,53 @@ let tests =
 
                     let copied = (CellSelection.Snapshot buffer).Extract(struct (0, 0), struct (7, 7))
                     Expect.equal copied (Some source) "wrap and empty editor padding add no extra newline"
+
+                testCase "masked editor draws one non-selectable cell per grapheme and omits copy metadata"
+                <| fun () ->
+                    let source = "A中👨‍👩‍👧é\nZ"
+                    let bounds = { X = 0; Y = 0; Width = 4; Height = 2 }
+                    let buffer = CellBuffer(bounds.Width, bounds.Height)
+
+                    let editor =
+                        Ui.maskedEditor
+                            { Editor = TextEditor(source).SetCursor(0, true)
+                              OnChange = ignore
+                              Prompt = ""
+                              PromptStyle = Style.Default
+                              ShowPlaceholderWhenFocused = false
+                              Placeholder = ""
+                              Wrap = true
+                              Multiline = true
+                              MinimumRows = 1
+                              MaximumRows = 2 }
+                        |> Ui.key "masked"
+
+                    let tree = UiLayout.arrange UiViewState.Empty "masked" editor bounds bounds
+
+                    UiDraw.draw
+                        Theme.Plain
+                        UiViewState.Empty
+                        "masked"
+                        (System.Collections.Generic.HashSet())
+                        ValueNone
+                        Style.Default
+                        buffer
+                        tree
+                    |> ignore
+
+                    Expect.equal
+                        (row buffer 0)
+                        (List.replicate 4 ("•", 1))
+                        "wide and combined graphemes each take one cell"
+
+                    Expect.equal (row buffer 1) [ "•", 1; "•", 1; " ", 1; " ", 1 ] "line break is masked too"
+
+                    for cell in buffer.RawCells do
+                        Expect.isTrue cell.NoSelect "the masked area cannot be selected as frame text"
+
+                    let copied = (CellSelection.Snapshot buffer).Extract(struct (0, 0), struct (3, 1))
+                    Expect.isNone copied "frame copy is empty"
+                    Expect.isEmpty (UiLayout.controlMetadata UiViewState.Empty tree |> snd) "editor copy is unavailable"
 
                 testCase "soft wraps preserve leading spaces and non-breaking spaces"
                 <| fun () ->
@@ -276,6 +430,45 @@ let tests =
                     Expect.isFalse
                         (snapshot.Matches(after, anchor, endpoint))
                         "a newly selectable overlay invalidates it"
+
+                testCase "double-click follows only unbroken soft wraps in both directions"
+                <| fun () ->
+                    let url = "https://example.test/path?q=a%20b"
+                    let buffer = CellBuffer(18, 6)
+                    let chunks = url |> Seq.chunkBySize 10 |> Seq.map System.String |> Seq.toArray
+
+                    for row, chunk in Array.indexed chunks do
+                        buffer.Write(3, row + 1, chunk, Style.Default) |> ignore
+                        buffer.Write(15, row + 1, "│", Style.Default, noSelect = true) |> ignore
+
+                        if row < chunks.Length - 1 then
+                            buffer.MarkSoftWrap(2 + chunk.Length, row + 1, 3, 0)
+
+                    buffer.Write(3, 0, "prefix", Style.Default) |> ignore
+                    buffer.MarkSoftWrap(8, 0, 3, 1)
+                    buffer.Write(3, 5, "suffix", Style.Default) |> ignore
+                    let snapshot = CellSelection.Snapshot buffer
+                    let endpoint = struct (2 + (Array.last chunks).Length, chunks.Length)
+
+                    for row in 1 .. chunks.Length do
+                        let range = snapshot.WordAt(struct (4, row))
+                        Expect.equal range (Some(struct (3, 1), endpoint)) "same full range from every row"
+                        Expect.equal (range |> Option.bind snapshot.Extract) (Some url) "exact URL"
+
+                testCase "a selectable side column interrupts a word across soft wraps"
+                <| fun () ->
+                    let buffer = CellBuffer(12, 2)
+                    buffer.Write(0, 0, "abcde", Style.Default) |> ignore
+                    buffer.MarkSoftWrap(4, 0, 0, 0)
+                    buffer.Write(0, 1, "fghij", Style.Default) |> ignore
+
+                    for excluded in [ false; true ] do
+                        buffer.Write(6, 0, "SIDE", Style.Default, noSelect = excluded) |> ignore
+                        let snapshot = CellSelection.Snapshot buffer
+
+                        for y, separate in [ 0, "abcde"; 1, "fghij" ] do
+                            let word = snapshot.WordAt(struct (2, y)) |> Option.bind snapshot.Extract
+                            Expect.equal word (Some(if excluded then "abcdefghij" else separate)) "word from either row"
 
                 testCase "frame words preserve path characters and select one CJK grapheme"
                 <| fun () ->

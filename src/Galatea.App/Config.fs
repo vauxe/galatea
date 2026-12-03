@@ -117,17 +117,22 @@ module Config =
                 |> Result.mapError (fun _ -> path + ".kind must be a known model dialect.")
 
             let! auth =
-                match kind, provider.key_env, provider.auth_file with
-                | ProviderKind.ChatGpt, Some _, _ -> fail (path + ".key_env") "is not used by this provider."
-                | ProviderKind.ChatGpt, None, file ->
+                match kind, provider.key_env, provider.key_file, provider.auth_file with
+                | ProviderKind.ChatGpt, Some _, _, _ -> fail (path + ".key_env") "is not used by this provider."
+                | ProviderKind.ChatGpt, _, Some _, _ -> fail (path + ".key_file") "is not used by this provider."
+                | ProviderKind.ChatGpt, None, None, file ->
                     let file = Option.defaultWith ChatGptCredentials.defaultAuthPath file
 
                     absolute (path + ".auth_file") file
                     |> Result.map (fun () -> ProviderAuth.ChatGptAuthFile file)
-                | _, _, Some _ -> fail (path + ".auth_file") "is not used by this provider."
-                | _, Some name, None when environmentName name -> Ok(ProviderAuth.ApiKeyEnv name)
-                | _, Some _, None -> fail (path + ".key_env") "must name an environment variable."
-                | _, None, None -> fail (path + ".key_env") "is required."
+                | _, _, _, Some _ -> fail (path + ".auth_file") "is not used by this provider."
+                | _, Some name, None, None when environmentName name -> Ok(ProviderAuth.ApiKeyEnv name)
+                | _, Some _, None, None -> fail (path + ".key_env") "must name an environment variable."
+                | _, None, Some file, None ->
+                    ApiKeyStore.validatePath file
+                    |> Result.map ProviderAuth.ApiKeyFile
+                    |> Result.mapError (fun reason -> path + ".key_file " + reason)
+                | _ -> fail path "requires exactly one of key_env or key_file."
 
             let! baseUrl =
                 match provider.base_url with
@@ -200,6 +205,7 @@ module Config =
                     { kind = model.kind.key
                       base_url = Some model.baseUrl
                       key_env = model.keyEnvironment
+                      key_file = model.keyFile
                       auth_file = model.authFile }
                   max_tokens = model.maxOutputTokens
                   context_window = model.contextWindow
@@ -426,9 +432,7 @@ module Config =
                             require
                                 "$.providers"
                                 "names must use 1 to 64 ASCII letters, digits, underscores, or hyphens."
-                                (name <> ""
-                                 && name.Length <= 64
-                                 && Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_' || c = '-') name)
+                                (AgentDirectory.validProviderName name)
 
                         let! validated = validateProvider ("$.providers." + name) definition
                         return name, validated

@@ -32,20 +32,31 @@ module SessionDisplay =
 type BindingChoice =
     | Inherited of string option
     | Explicit of string
+    | Cleared
 
     member this.value =
         match this with
+        | BindingChoice.Cleared -> None
         | BindingChoice.Inherited value -> value
         | BindingChoice.Explicit value -> Some value
 
-    member this.explicitValue =
+    member this.patch =
         match this with
         | BindingChoice.Inherited _ -> None
-        | BindingChoice.Explicit value -> Some value
+        | BindingChoice.Explicit value -> Some(Some value)
+        | BindingChoice.Cleared -> Some None
+
+    member this.explicitValue = Option.flatten this.patch
+
+    static member effort value =
+        value
+        |> Option.map BindingChoice.Explicit
+        |> Option.defaultValue BindingChoice.Cleared
 
     member this.withDefault value =
         match this with
         | BindingChoice.Inherited _ -> BindingChoice.Inherited value
+        | BindingChoice.Cleared
         | BindingChoice.Explicit _ -> this
 
     member this.choose value =
@@ -85,7 +96,6 @@ type PanelPage =
     | Workspace of WorkspaceModel
     | RoomEditor of ChannelDetail
     | Question of QuestionModel
-    | QuickSetup of QuickSetupModel
     | Settings of SettingsModel
     | ModelPicker of ModelPickerModel
     | ChoicePicker of ChoicePickerState
@@ -112,7 +122,6 @@ type PanelPage =
         | PanelPage.Workspace _ -> PanelKind.Workspace
         | PanelPage.RoomEditor _ -> PanelKind.RoomEditor
         | PanelPage.Question _ -> PanelKind.Question
-        | PanelPage.QuickSetup _ -> PanelKind.QuickSetup
         | PanelPage.Settings _ -> PanelKind.Settings
         | PanelPage.SettingsDetail _ -> PanelKind.SettingsDetail
         | PanelPage.Profiles _ -> PanelKind.Profiles
@@ -143,7 +152,6 @@ type PanelPage =
         | PanelPage.ModelPicker _
         | PanelPage.ChoicePicker _
         | PanelPage.BackdropDim _ -> (PanelSurface.Dock None)
-        | PanelPage.QuickSetup _
         | PanelPage.Settings _
         | PanelPage.SettingsDetail _
         | PanelPage.Profiles _
@@ -175,10 +183,6 @@ type PanelPage =
                 transcriptOverlay = TranscriptOverlay.Cover }
         | PanelPage.Close -> Dialogs.Close.meta
         | PanelPage.Leave -> Dialogs.Leave.meta
-        | PanelPage.QuickSetup _ ->
-            { PanelMeta.standard with
-                quickSetup = true
-                transcriptOverlay = TranscriptOverlay.Cover }
         | PanelPage.ProfileDetail { mode = ProfileDetail.ConfirmDelete _ } ->
             { PanelMeta.standard with
                 destructive = true
@@ -219,13 +223,22 @@ type PanelMsg =
     | Config of SettingsMsg
     | ConfigDetail of DetailAction
     | BackdropDim of BackdropDimMsg
-    | QuickSetup of QuickSetupMsg
     | ModelPicker of ModelPickerMsg
     | Profiles of DetailAction
     | Tools of ToolsMsg
     | PathPicker of PathPickerAction
     | ChoicePicker of ChoicePickerAction
     | Read of ReaderSlot * ReaderAction
+
+[<RequireQualifiedAccess>]
+type PanelNotice =
+    | Info of string
+    | Attention of string
+
+    member this.text =
+        match this with
+        | PanelNotice.Info text
+        | PanelNotice.Attention text -> text
 
 /// Navigation metadata is shared; each panel variant owns its accepted data.
 type ClientPanel =
@@ -235,7 +248,7 @@ type ClientPanel =
       owner: string
       state: PanelPage
       request: string option
-      notice: string option }
+      notice: PanelNotice option }
 
     member this.name = this.state.kind
     member this.keyScope: PanelKeyScope = { id = this.scope }
@@ -251,7 +264,6 @@ type ClientPanel =
 
     member this.settings =
         match this.state with
-        | PanelPage.QuickSetup model -> model.settings
         | PanelPage.Settings model -> model.settings
         | PanelPage.ModelPicker model -> model.settings
         | PanelPage.SettingsDetail model -> model.settings
@@ -259,14 +271,12 @@ type ClientPanel =
 
     member this.availableModels =
         match this.state with
-        | PanelPage.QuickSetup model -> model.availableModels
         | PanelPage.ModelPicker model -> model.availableModels
-        | _ -> None
+        | _ -> Map.empty
 
     member this.editors =
         match this.state with
         | PanelPage.Settings model -> model.fields
-        | PanelPage.QuickSetup model -> model.fields
         | PanelPage.SettingsDetail model -> model.fields
         | PanelPage.ProfileDetail model -> model.fields
         | _ -> Map.empty
@@ -275,6 +285,7 @@ type ClientPanel =
         match this.state, field with
         | PanelPage.RoomEditor(ChannelDetail.Edit model), FormField.Room field -> model.fields.TryFind field
         | PanelPage.Workspace model, FormField.WorkspaceQuery -> Some model.filter
+        | PanelPage.ModelPicker model, FormField.ModelFilter -> Some model.filter
         | PanelPage.Settings model, FormField.SettingsFilter -> Some model.filter
         | PanelPage.Tools model, FormField.CapabilityQuery -> Some model.filter
         | PanelPage.Profiles model, FormField.ProfileFilter -> Some model.filter
@@ -342,9 +353,6 @@ module ClientPanel =
         | PanelPage.Settings model ->
             { panel with
                 state = PanelPage.Settings { model with fields = editors } }
-        | PanelPage.QuickSetup model ->
-            { panel with
-                state = PanelPage.QuickSetup { model with fields = editors } }
         | PanelPage.SettingsDetail model ->
             { panel with
                 state = PanelPage.SettingsDetail { model with fields = editors } }
@@ -366,6 +374,13 @@ module ClientPanel =
         | PanelPage.Workspace model, FormField.WorkspaceQuery ->
             { panel with
                 state = PanelPage.Workspace { model with filter = editor } }
+        | PanelPage.ModelPicker model, FormField.ModelFilter ->
+            { panel with
+                state =
+                    PanelPage.ModelPicker
+                        { model with
+                            filter = editor
+                            customModel = None } }
         | PanelPage.Settings model, FormField.SettingsFilter ->
             { panel with
                 state = PanelPage.Settings { model with filter = editor } }
@@ -394,9 +409,24 @@ module ClientPanel =
     let acceptSettings settings panel =
         let page =
             match panel.state with
-            | PanelPage.QuickSetup model -> PanelPage.QuickSetup { model with settings = Some settings }
             | PanelPage.Settings model -> PanelPage.Settings { model with settings = Some settings }
-            | PanelPage.ModelPicker model -> PanelPage.ModelPicker { model with settings = Some settings }
+            | PanelPage.ModelPicker model ->
+                let removed =
+                    model.customModel
+                    |> Option.bind fst
+                    |> Option.exists (fun name ->
+                        settings.config.providers |> Option.forall (Map.containsKey name >> not))
+
+                PanelPage.ModelPicker(
+                    if removed then
+                        { model with
+                            settings = Some settings
+                            customModel = None
+                            effort = None
+                            selected = None }
+                    else
+                        { model with settings = Some settings }
+                )
             | PanelPage.SettingsDetail({ detail = SettingsDetail.Collection _ } as model) ->
                 PanelPage.SettingsDetail { model with settings = Some settings }
             | page -> page
@@ -413,7 +443,6 @@ module ClientPanel =
     let setAvailableModels value panel =
         let page =
             match panel.state with
-            | PanelPage.QuickSetup model -> PanelPage.QuickSetup { model with availableModels = value }
             | PanelPage.ModelPicker model -> PanelPage.ModelPicker { model with availableModels = value }
             | page -> page
 
@@ -445,7 +474,13 @@ module internal PanelInteraction =
                     state = PanelPage.Profiles { local with selected = Some value } }
             | PanelPage.ModelPicker local, "" ->
                 { panel with
-                    state = PanelPage.ModelPicker { local with selected = Some value } }
+                    state =
+                        PanelPage.ModelPicker
+                            { local with
+                                selected = Some value
+                                customModel =
+                                    local.customModel
+                                    |> Option.filter (fun (provider, _) -> value = ModelPickerModel.customKey provider) } }
             | PanelPage.PathPicker local, "" ->
                 { panel with
                     state = PanelPage.PathPicker { local with selectedPath = Some value } }
@@ -508,8 +543,7 @@ type RequestContext =
     | RoomCandidates of append: bool
     | RoomProfile of draft: int
     | ChannelAnswer of channelId: string
-    | UnconfirmedChannelPost
-    | QuickSetupSave of provider: string * model: string
+    | SetupBind
     | SettingsRead of panel: PanelKind
     | CapabilitySearch of followUp: string option
     | DetailSettingsSave of selectRow: string option
@@ -526,6 +560,7 @@ type PendingRequest =
         context: RequestContext
         /// Latest request for this operation and source; older receipts still retire independently.
         current: bool
+        unconfirmed: bool
         request: Request
     }
 
@@ -921,10 +956,8 @@ type ClientAction =
     | OpenModelSettings
     | FocusPanelFilter of FormField
     | FocusPanelList of string
-    | StepSetupDialect of int
-    | SaveQuickSetup
+    | OpenSetup
     | RefreshAvailableModels
-    | SelectSetupModel of string
     | ReloadSettings
     | OpenSettingChoice of FormField
     | SubmitBackdropDim
@@ -936,6 +969,7 @@ type ClientAction =
     | ReturnToRoomOrParent
     | Navigate of SpatialNavigation
     | PostRoomNote
+    | RetryRoomHistory of string
     | ChannelContinue
     | ChannelQuestion of int
     | OpenRoomQuestion of session: string
@@ -1010,6 +1044,7 @@ type ClientAction =
     | LoadHistory of cursor: string option * around: HistoryTarget option
     | LoadRecordText of displayId: string * field: RecordField
     | ToggleDetails of string
+    | SwitchModel of string
     | SetBinding of workdir: string option * model: string option * effort: string option
     | SetShellMode of bool
     | SetShellSharing of bool
@@ -1219,16 +1254,23 @@ type ClientSnapshot =
         messageOrder: string list
         drafts: Map<string, PromptDraft>
         metadataRefresh: string list
+        compactingSessions: Set<string>
         recordProgress: Map<string * RetainedEntry * RecordField, int64 * ClientText>
         pendingCopy: PendingCopy option
+        modelCapabilities: Map<string, ProviderDto * Map<string, AvailableModel>>
         conversationDefaults: SettingsSnapshot option
         companionCharacter: string option
         companionPacks: string list
         preferences: ClientPreferences
         preferencesPending: PreferencesPending option
+        setup: SetupWizard.Model option
+        setupAutoOpen: bool
+        setupCompletedAt: int64 option
+        starterDismissed: bool
         panel: ClientPanel option
         coveredPanels: (ClientPanel * ClientFocus) list
         interaction: TerminalInteractionState
+        reconnecting: bool
         connected: bool
         feedback: ClientFeedback
         attention: Set<string>
@@ -1276,6 +1318,7 @@ type ClientSnapshot =
 [<RequireQualifiedAccess>]
 type ClientEvent =
     | Act of ClientAction
+    | Setup of SetupWizard.Msg
     | LoadConfiguration
     | LoadInitialSession
     | Received of Notification
@@ -1285,6 +1328,7 @@ type ClientEvent =
     | ChannelSubscriptionFailed of channelId: string * ProtocolProblem
     | Disconnected of string
     | Reconnected
+    | ReconnectFailed of string
     /// Local paths found for a reference query, relative to the conversation's working directory.
     | PathsFound of id: string * paths: string list
     | PathPickerRead of id: string * Result<PathPickerReadResult, string>
@@ -1300,13 +1344,14 @@ type ClientEvent =
     | CompanionResolved of string option
     | CompanionPacksDiscovered of string list
     | PreferencesLoaded of Result<ClientPreferences, string>
-    | PreferencesSaved of operation: string * result: Result<unit, string>
+    | PreferencesSaved of operation: string * result: Result<ClientPreferences, string>
 
 [<RequireQualifiedAccess>]
 type ClientEffect =
     /// Lists local paths under a directory whose relative path contains the query.
     | SearchPaths of id: string * directory: string * query: string * delayMs: int
     | ReadPathPicker of id: string * PathPickerRead
+    | Setup of SetupWizard.Effect
     | Send of Request
     | Copy of target: string * text: string
     | CopyFrameText of text: string

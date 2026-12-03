@@ -483,38 +483,77 @@ module internal CellSelection =
 
                 i > last
 
+        member private this.IterRows(anchor, endpoint, visit) =
+            let struct (first, last) = this.Range(anchor, endpoint)
+            let firstRow = first / width
+
+            let isTrailingPadding i =
+                let cell = cells[i]
+                cell.NoSelect || cell.Width = 0 || (cell.Text = " " && cell.SoftWrap.IsNone)
+
+            let mutable precedingWrap =
+                if firstRow = 0 then
+                    ValueNone
+                else
+                    let previousStart = (firstRow - 1) * width
+                    let mutable tail = previousStart + width - 1
+
+                    while tail >= previousStart && isTrailingPadding tail do
+                        tail <- tail - 1
+
+                    if tail >= previousStart then
+                        cells[tail].SoftWrap
+                    else
+                        ValueNone
+
+            for row = firstRow to last / width do
+                let rowStart = row * width
+                let final = min last (rowStart + width - 1)
+                let start = max first rowStart
+
+                let start =
+                    match precedingWrap with
+                    | ValueSome(struct (indent, _)) when start < rowStart + indent ->
+                        let marginEnd = rowStart + indent
+                        let mutable i = start
+
+                        while i < marginEnd
+                              && (cells[i].NoSelect || cells[i].Width = 0 || cells[i].Text = " ") do
+                            i <- i + 1
+
+                        if i = marginEnd then min (final + 1) marginEnd else start
+                    | _ -> start
+
+                let mutable finalText = final
+                let mutable hasDecoration = false
+                let mutable explicitBlank = false
+
+                // The wrap marker also identifies the last source cell before padding.
+                while finalText >= start && isTrailingPadding finalText do
+                    hasDecoration <- hasDecoration || cells[finalText].NoSelect
+                    explicitBlank <- explicitBlank || cells[finalText].BlankLine
+                    finalText <- finalText - 1
+
+                if finalText >= start || explicitBlank || not hasDecoration then
+                    visit start finalText precedingWrap
+
+                    precedingWrap <-
+                        if finalText >= start then
+                            cells[finalText].SoftWrap
+                        else
+                            ValueNone
+
         member this.Extract(anchor, endpoint) =
             if cells.Length = 0 then
                 None
             else
-                let struct (first, last) = this.Range(anchor, endpoint)
                 let result = Text.StringBuilder()
                 let mutable haveRow = false
-                let mutable precedingWrap = ValueNone
 
-                for row = first / width to last / width do
-                    let rowStart = row * width
-                    let final = min last (rowStart + width - 1)
-                    let start = max first rowStart
-
-                    let start =
-                        match precedingWrap with
-                        | ValueSome(struct (indent, _)) -> max start (rowStart + indent)
-                        | ValueNone -> start
-
-                    let mutable finalText = final
-                    let mutable hasDecoration = false
-                    let mutable explicitBlank = false
-
-                    // The wrap marker also identifies the last source cell before padding.
-                    while finalText >= start
-                          && (let cell = cells[finalText] in
-                              cell.NoSelect || cell.Width = 0 || (cell.Text = " " && cell.SoftWrap.IsNone)) do
-                        hasDecoration <- hasDecoration || cells[finalText].NoSelect
-                        explicitBlank <- explicitBlank || cells[finalText].BlankLine
-                        finalText <- finalText - 1
-
-                    if finalText >= start || explicitBlank || not hasDecoration then
+                this.IterRows(
+                    anchor,
+                    endpoint,
+                    fun start finalText precedingWrap ->
                         if haveRow then
                             match precedingWrap with
                             | ValueSome(struct (_, spaces)) -> result.Append(' ', spaces) |> ignore
@@ -527,28 +566,31 @@ module internal CellSelection =
                                 result.Append(cell.Text) |> ignore
 
                         haveRow <- true
-
-                        precedingWrap <-
-                            if finalText >= start then
-                                cells[finalText].SoftWrap
-                            else
-                                ValueNone
+                )
 
                 let text = result.ToString()
                 if String.IsNullOrWhiteSpace text then None else Some text
 
         member this.Highlight(buffer: CellBuffer, anchor, endpoint, selectionStyle: Style -> Style) =
             if this.Matches(buffer, anchor, endpoint) then
-                let struct (first, last) = this.Range(anchor, endpoint)
                 let target = buffer.RawCells
 
-                for i = first to last do
-                    if not cells[i].NoSelect then
-                        let cell = target[i]
+                this.IterRows(
+                    anchor,
+                    endpoint,
+                    fun start finalText _ ->
+                        if finalText >= start then
+                            let rowEnd = (finalText / width + 1) * width - 1
+                            let highlightEnd = min rowEnd (finalText + max 1 cells[finalText].Width - 1)
 
-                        target[i] <-
-                            { cell with
-                                Style = selectionStyle cell.Style }
+                            for i = start to highlightEnd do
+                                if not cells[i].NoSelect then
+                                    let cell = target[i]
+
+                                    target[i] <-
+                                        { cell with
+                                            Style = selectionStyle cell.Style }
+                )
 
         member _.WordAt(struct (x, y) as position) =
             if uint x >= uint width || uint y >= uint height then
@@ -570,17 +612,50 @@ module internal CellSelection =
                             (Char.IsAsciiLetterOrDigit c || "_/\\.:@%~+-?&=#".Contains c)
                             || (not (Char.IsAscii c) && cell.Width = 1 && Char.IsLetterOrDigit c))
 
-                    let mutable first = i
-                    let mutable last = i
-                    let row = i / width
-                    let start = row * width
-                    let finish = start + width
+                    let isPadding index =
+                        let cell = cells[index]
+                        cell.NoSelect || cell.Width = 0 || cell.Text = " "
 
-                    if isWord i then
+                    let rec wordStart index =
+                        let start = index / width * width
+                        let mutable first = index
+
                         while first > start && isWord (leading (first - 1)) do
                             first <- leading (first - 1)
 
-                        while last + cells[last].Width < finish && isWord (last + cells[last].Width) do
+                        let previousRow = max 0 (start - width)
+                        let mutable previous = start - 1
+
+                        while previous >= previousRow && isPadding previous do
+                            previous <- previous - 1
+
+                        if
+                            previous >= previousRow
+                            && cells[previous].SoftWrap = ValueSome(struct (first - start, 0))
+                            && isWord previous
+                        then
+                            wordStart previous
+                        else
+                            first
+
+                    let rec wordEnd index =
+                        let nextRow = (index / width + 1) * width
+                        let mutable last = index
+
+                        while last + cells[last].Width < nextRow && isWord (last + cells[last].Width) do
                             last <- last + cells[last].Width
 
-                    Some(struct (first - start, row), struct (last - start, row))
+                        match cells[last].SoftWrap with
+                        | ValueSome(struct (indent, 0)) when
+                            nextRow < cells.Length && indent < width && isWord (nextRow + indent)
+                            ->
+                            let mutable after = last + cells[last].Width
+
+                            while after < nextRow && isPadding after do
+                                after <- after + 1
+
+                            if after = nextRow then wordEnd (nextRow + indent) else last
+                        | _ -> last
+
+                    let first, last = if isWord i then wordStart i, wordEnd i else i, i
+                    Some(struct (first % width, first / width), struct (last % width, last / width))

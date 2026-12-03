@@ -40,7 +40,7 @@ All Sessions in one application data directory share history and Session storage
 
 Configure endpoints and credentials through [model providers](docs/configuration.md#model-providers). Trust an endpoint before sending credentials or conversation data to it. Use plain HTTP only for trusted loopback addresses; use HTTPS everywhere else.
 
-Keep secrets out of configuration files and version control, and restrict authentication files and directories to trusted OS accounts. Manage ChatGPT registrations through [ChatGPT auth commands](docs/configuration.md#chatgpt-plan); [Providers](docs/providers.md) specifies token validation and refresh safety.
+Keep secrets out of configuration files and version control, and restrict authentication and key files and directories to trusted OS accounts. Pasted API keys from setup are stored in owner-only `0600` files under `<GALATEA_HOME>/keys/` (`0700`) and referenced by `key_file` rather than placed in `config.json` or settings snapshots. Manage ChatGPT registrations through setup or [ChatGPT auth commands](docs/configuration.md#chatgpt-plan); [Providers](docs/providers.md) specifies token validation and refresh safety.
 
 Provider HTTP clients disable redirects and cookies. Each model request sends instructions, active conversation history, offered tool definitions, and referenced content to the selected provider, whose policies govern data retention and training use.
 

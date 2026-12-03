@@ -36,6 +36,35 @@ let tests =
               finally
                   File.Delete path
 
+          testCase "direct file reads traverse a search-only ancestor on Linux"
+          <| fun () ->
+              if OperatingSystem.IsLinux() then
+                  let root = Directory.CreateTempSubdirectory("galatea-search-only-")
+                  let path = Path.Combine(root.FullName, "input")
+                  File.WriteAllText(path, "ok")
+
+                  try
+                      File.SetUnixFileMode(
+                          root.FullName,
+                          UnixFileMode.UserExecute
+                          ||| UnixFileMode.GroupExecute
+                          ||| UnixFileMode.OtherExecute
+                      )
+
+                      use input = BoundedIO.openDirectNoFollowPath path
+
+                      Expect.equal
+                          (BoundedIO.readOpenFile 2 "input" input |> Utf8.decode)
+                          "ok"
+                          "search permission suffices"
+                  finally
+                      File.SetUnixFileMode(
+                          root.FullName,
+                          UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                      )
+
+                      root.Delete(true)
+
           testCase "native ENOENT is recognized by both read boundaries"
           <| fun () ->
               let path =

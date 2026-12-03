@@ -162,7 +162,12 @@ module internal RoomEditor =
                       command "detail:add-member" "+ Existing session" (ChannelAction.PickExisting None) ]
 
             if picking then
-                if editor.candidates.IsEmpty then
+                if not frame.state.connected then
+                    yield
+                        Ui.spans
+                            Wrap
+                            [ [ Ui.span "Reconnect to load sessions." (TerminalTheme.foreground frame.palette.Attention) ] ]
+                elif editor.candidates.IsEmpty then
                     let label =
                         if frame.panel.request.IsSome then
                             "Loading open sessions…"
@@ -189,11 +194,22 @@ module internal RoomEditor =
                           if baseline.IsSome then
                               command "detail:delete" "Delete room…" ChannelAction.ConfirmDelete ]
 
-            yield renderMenuHint frame "Tab field · Ctrl+S save · Esc back"
+                yield renderMenuHint frame "Tab field · Ctrl+S save · Esc back"
         }
 
     let view frame =
         function
+        | ChannelDetail.Edit _ when
+            frame.panel.request
+            |> Option.bind frame.state.pending.TryFind
+            |> Option.exists (fun pending ->
+                match pending.request with
+                | Request.Room(_, (RoomRequest.Create _ | RoomRequest.Edit _)) -> true
+                | _ -> false)
+            ->
+            PanelContent.build { yield mutedNote frame "Saving room…" }
+        | ChannelDetail.ConfirmDelete _ when frame.panel.request.IsSome ->
+            PanelContent.build { yield mutedNote frame "Deleting room…" }
         | ChannelDetail.Edit editor -> editorView frame editor
         | ChannelDetail.Loading _ ->
             PanelContent.build {

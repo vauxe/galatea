@@ -1,0 +1,1641 @@
+namespace Galatea.Tui
+
+open System
+open System.Threading
+open System.Threading.Tasks
+open Galatea.App.Common
+open Galatea.Avatar
+open Galatea.Protocol
+open Galatea.Terminal
+
+module SetupWizard =
+    type ChatGptState =
+        | Unregistered
+        | SignedOut
+        | ConsentRequired
+        | Refreshable
+        | Expired
+        | RefreshPending
+        | Invalid
+        | Ready
+
+    type Registration =
+        { state: ChatGptState
+          description: string
+          email: string option }
+
+    type LoginPrompt =
+        { url: string
+          sshCommand: string option
+          browserOpened: bool }
+
+    [<RequireQualifiedAccess>]
+    type LoginOutcome =
+        | SignedIn of restartRequired: bool
+        | Cancelled
+        | Failed of string
+
+    [<RequireQualifiedAccess>]
+    type ApiDiscoveryCredential =
+        | Pasted of string
+        | KeyFile of string
+        | Environment of string
+
+    type ModelDiscoverySource =
+        | HostRegistration of provider: string option
+        | LocalRegistration of path: string option
+        | AnthropicApi of baseUrl: string * credential: ApiDiscoveryCredential
+        | OpenAiApi of kind: ProviderKind * baseUrl: string * credential: ApiDiscoveryCredential
+
+    [<RequireQualifiedAccess>]
+    type SaveFailure =
+        | Refused of string
+        | Uncertain of string
+        | Conflict of Result<SettingsSnapshot, string>
+
+    type Services =
+        { settings: CancellationToken -> Task<Result<SettingsSnapshot, string>>
+          writeKey: string -> string -> Result<string, string>
+          discardKey: string -> Result<unit, string>
+          chatGptStatus: string option -> Registration
+          chatGptLogin:
+              (LoginPrompt -> unit)
+                  -> string option
+                  -> bool
+                  -> string option list
+                  -> CancellationToken
+                  -> Task<LoginOutcome>
+          models: ModelDiscoverySource -> CancellationToken -> Task<Result<AvailableModel list, string>>
+          companionPacks: unit -> CompanionPack list * string list
+          install:
+              PackReleaseSpec
+                  -> (CompanionDownloadProgress -> unit)
+                  -> CancellationToken
+                  -> Task<Result<CompanionPack, string>>
+          save: string -> ConfigurationSection list -> CancellationToken -> Task<Result<SettingsSnapshot, SaveFailure>>
+          saveCompanion: CompanionOptions -> CompanionOptions -> Result<ClientPreferences, string>
+          sandboxHint: unit -> string option }
+
+    [<RequireQualifiedAccess>]
+    type ProviderChoice =
+        | Existing of string
+        | Preset of ProviderPreset
+
+    type ProviderForm =
+        { choice: ProviderChoice
+          name: TextEditor
+          endpoint: TextEditor
+          advanced: bool }
+
+    type ApiProvider =
+        { name: string
+          kind: ProviderKind
+          endpoint: string option
+          defaultModel: string option
+          existing: bool }
+
+    type ChatGptProvider =
+        { name: string
+          path: string option
+          existing: bool }
+
+    type ApiCredential =
+        | ExistingEnv of name: string * ready: bool
+        | File of path: string * ready: bool
+        | Paste of TextEditor
+
+    type ChatGptPhase =
+        | Checking of Guid
+        | Registered of Registration
+        | SigningIn of id: Guid * status: Registration * prompt: LoginPrompt option * cancelling: bool
+
+    type Credential<'Registration> =
+        | ApiKey of ApiProvider * ApiCredential
+        | ChatGpt of ChatGptProvider * 'Registration
+
+    type Discovery =
+        | Unrequested
+        | Discovering of Guid
+        | Discovered
+        | DiscoveryFailed of string
+
+    type ModelSave =
+        | Editing
+        | WritingKey of Guid
+        | SavingConfig of Guid * pendingKey: string option
+
+    type ModelForm =
+        { credential: Credential<Registration>
+          model: TextEditor
+          filterText: string option
+          modelEdited: bool
+          reasoningEffort: string option
+          reasoningEdited: bool
+          available: AvailableModel list option
+          discovery: Discovery
+          save: ModelSave }
+
+    type Download =
+        { active: Map<Guid, PackReleaseSpec>
+          pending: PackReleaseSpec list
+          single: bool
+          progress: Map<string, CompanionDownloadProgress>
+          cancelling: bool }
+
+    type CompanionActivity =
+        | OfferDownload
+        | Idle
+        | ConfirmDownload of PackReleaseSpec
+        | Downloading of Download
+        | SavingCompanion of Guid
+
+    type CompanionForm =
+        { options: CompanionOptions
+          focus: int
+          failures: Map<string, string>
+          activity: CompanionActivity }
+
+    type Step =
+        | Provider of ProviderForm
+        | Credential of Credential<ChatGptPhase>
+        | Model of ModelForm
+        | Companion of CompanionForm
+
+    [<RequireQualifiedAccess>]
+    type Reaction =
+        | Idle
+        | Waiting
+        | Error
+
+    type Feedback =
+        | Confirm of string
+        | Notice of string
+        | Problem of string
+        | CopyProblem of string
+
+    type Model =
+        { baseline: SettingsSnapshot option
+          baselineError: string option
+          loading: Guid option
+          packScan: Guid option
+          companionSync: (Guid * CompanionOptions) option
+          providerHint: PackReleaseSpec option option
+          providers: ProviderForm
+          preferences: ClientPreferences
+          packDiagnostics: string list
+          packs: CompanionPack list
+          attached: bool
+          step: Step
+          copyAttempt: Guid option
+          feedback: Feedback option
+          sandbox: string option
+          restart: bool
+          retryModel: TextEditor option }
+
+        member this.error =
+            match this.feedback with
+            | Some(Problem reason)
+            | Some(CopyProblem reason) -> Some reason
+            | _ -> None
+
+    [<RequireQualifiedAccess>]
+    type Field =
+        | Name
+        | Endpoint
+        | Key
+        | ModelId
+
+    [<RequireQualifiedAccess>]
+    type CredentialChoice =
+        | Paste
+        | ExistingFile
+
+    type private SavePlan =
+        | PrivateKey of provider: string * secret: string
+        | SettingsUpdate of version: string * sections: ConfigurationSection list
+
+    [<RequireQualifiedAccess>]
+    type Effect =
+        | Load of Guid
+        | CheckSandbox
+        | DiscoverPacks of Guid
+        | CheckRegistration of Guid * path: string option
+        | Login of Guid * path: string option * consent: bool * configuredPaths: string option list
+        | CancelLogin of Guid
+        | Copy of attemptId: Guid * text: string
+        | DiscoverModels of Guid * ModelDiscoverySource
+        | CancelModelDiscovery of Guid
+        | WriteKey of Guid * provider: string * secret: string
+        | Save of Guid * version: string * sections: ConfigurationSection list * pendingKey: string option
+        | Download of Guid * PackReleaseSpec
+        | CancelDownload of Guid
+        | SaveCompanion of Guid * baseline: CompanionOptions * edited: CompanionOptions
+
+    [<RequireQualifiedAccess>]
+    type Msg =
+        | SelectProvider of ProviderChoice
+        | ToggleAdvanced
+        | ToggleRegion
+        | Edit of Field * TextEditor
+        | SelectCredential of CredentialChoice
+        | CycleReasoning of int
+        | AcceptModelId
+        | SelectModel of int
+        | RefreshModels
+        | Login
+        | Back
+        | Advance
+        | Escape
+        | Cancel
+        | SkipCharacter
+        | ScrollTiles of int
+        | FocusTile of int
+        | PickTile of int
+        | SelectCompanion of CompanionMode
+        | ChangeDisplay of int
+        | ChangeColor
+        | Download
+        | SettingsLoaded of Guid * Result<SettingsSnapshot, string>
+        | SandboxChecked of string option
+        | PacksDiscovered of Guid * CompanionPack list * diagnostics: string list
+        | OperationNotice of string
+        | PackScanFailed of Guid * string
+        | RegistrationFailed of Guid * string
+        | RegistrationChecked of Guid * Registration
+        | LoginPromptReady of Guid * LoginPrompt
+        | CancelLogin
+        | CopyFrameText of text: string
+        | CopyFinished of attemptId: Guid * Result<ClipboardDelivery, string>
+        | LoginFinished of Guid * Registration * LoginOutcome
+        | ModelsLoaded of Guid * Result<AvailableModel list, string>
+        | KeyWritten of Guid * Result<string, string>
+        | Saved of Guid * Result<SettingsSnapshot, SaveFailure> * cleanupNote: string option
+        | DownloadProgress of Guid * CompanionDownloadProgress
+        | DownloadFinished of Guid * Result<CompanionPack, string>
+        | CompanionSaved of Guid * Result<ClientPreferences, string>
+
+    type Outcome =
+        | Continue
+        | ModelSaved of SettingsSnapshot * string * string * effort: string option * restart: bool
+        | PreferencesSaved of ClientPreferences
+        | Cancel
+
+    let private editor value = (TextEditor value).MoveDocumentEnd()
+    let private text (editor: TextEditor) = editor.Text.Trim()
+
+    let private optional value =
+        if String.IsNullOrWhiteSpace value then None else Some value
+
+    let private providers settings =
+        settings
+        |> Option.bind (fun snapshot -> snapshot.config.providers)
+        |> Option.defaultValue Map.empty
+
+    let private unusedName existing (preset: ProviderPreset) =
+        Seq.initInfinite (fun index ->
+            if index = 0 then
+                preset.name
+            else
+                $"%s{preset.name}-%d{index + 1}")
+        |> Seq.find (fun name -> not (Map.containsKey name existing))
+
+    let private providerForm baseline choice =
+        let existing = providers baseline
+
+        let name, endpoint =
+            match choice with
+            | ProviderChoice.Existing name ->
+                let found = existing[name]
+                name, found.base_url
+            | ProviderChoice.Preset preset -> unusedName existing preset, preset.baseUrl
+
+        { choice = choice
+          name = editor name
+          endpoint = editor (defaultArg endpoint "")
+          advanced = false }
+
+    let providerChoices baseline =
+        [ for KeyValue(name, _) in providers baseline do
+              ProviderChoice.Existing name
+          for preset in ProviderPresets.all do
+              ProviderChoice.Preset preset ]
+
+    let private roster activity options =
+        Companion
+            { options = options
+              focus = 4
+              failures = Map.empty
+              activity = activity }
+
+    let start attached preferences baseline =
+        let form = providerForm baseline (providerChoices baseline |> List.head)
+        let loading = if baseline.IsNone then Some(Guid.NewGuid()) else None
+        let packScan = Guid.NewGuid()
+
+        { baseline = baseline
+          baselineError = None
+          loading = loading
+          packScan = Some packScan
+          companionSync = None
+          providerHint = None
+          providers = form
+          preferences = preferences
+          packDiagnostics = []
+          packs = []
+          attached = attached
+          step =
+            if preferences.avatar.IsSome then
+                Provider form
+            else
+                roster OfferDownload preferences.companion
+          copyAttempt = None
+          feedback = None
+          sandbox = None
+          restart = false
+          retryModel = None },
+        [ for id in Option.toList loading do
+              Effect.Load id
+          Effect.DiscoverPacks packScan
+          Effect.CheckSandbox ]
+
+    let private validEndpoint (value: string) =
+        match Uri.TryCreate(value, UriKind.Absolute) with
+        | true, NonNull url ->
+            (url.Scheme = Uri.UriSchemeHttps || url.Scheme = Uri.UriSchemeHttp)
+            && url.Host.Length > 0
+            && url.UserInfo = ""
+            && url.Query = ""
+            && url.Fragment = ""
+        | _ -> false
+
+    let private compatiblePreset name (dto: ProviderDto) (release: PackReleaseSpec option) =
+        ProviderPresets.savedCompatible name dto.base_url
+        |> Option.orElseWith (fun () ->
+            release
+            |> Option.filter (fun spec ->
+                spec.ModelMatch
+                |> List.exists (fun hint ->
+                    name.Contains(hint, StringComparison.OrdinalIgnoreCase)
+                    || (dto.base_url
+                        |> Option.exists (fun url -> url.Contains(hint, StringComparison.OrdinalIgnoreCase)))))
+            |> Option.bind (fun spec -> ProviderPresets.forCharacter spec.Id))
+
+    let private presetFor name dto release =
+        function
+        | ProviderKind.OpenAiCompat ->
+            compatiblePreset name dto release
+            |> Option.defaultValue ProviderPresets.compatible
+        | ProviderKind.Anthropic -> ProviderPresets.anthropic
+        | ProviderKind.OpenAi -> ProviderPresets.openAi
+        | ProviderKind.ChatGpt -> ProviderPresets.chatGpt
+
+    let savedCredential (baseline: SettingsSnapshot) (provider: ApiProvider) =
+        if provider.existing then
+            let dto = (providers (Some baseline))[provider.name]
+
+            let ready =
+                baseline.provider_readiness.TryFind provider.name
+                |> Option.exists _.credential_present
+
+            match dto.key_file, dto.key_env with
+            | Some path, _ -> Some(File(path, ready))
+            | _, Some variable -> Some(ExistingEnv(variable, ready))
+            | _ -> None
+        else
+            None
+
+    let private credentialFrom baseline release (form: ProviderForm) =
+        let name = text form.name
+        let endpoint = text form.endpoint |> optional
+
+        let choose existing authFile (preset: ProviderPreset) =
+            if preset.kind = ProviderKind.ChatGpt then
+                Ok(
+                    ChatGpt(
+                        { name = name
+                          path = authFile
+                          existing = existing },
+                        ()
+                    )
+                )
+            else
+                let provider =
+                    { name = name
+                      kind = preset.kind
+                      endpoint = endpoint
+                      defaultModel = preset.model
+                      existing = existing }
+
+                let credential =
+                    savedCredential baseline provider
+                    |> Option.defaultWith (fun () -> Paste(editor ""))
+
+                Ok(ApiKey(provider, credential))
+
+        match form.choice with
+        | ProviderChoice.Existing name ->
+            let dto = (providers (Some baseline))[name]
+
+            ProviderKind.tryParse dto.kind
+            |> Result.bind (fun kind -> choose true dto.auth_file (presetFor name dto release kind))
+        | ProviderChoice.Preset preset ->
+            if not (AgentDirectory.validProviderName name) then
+                Error "Use 1–64 letters, digits, underscores, or hyphens for the provider name."
+            elif (providers (Some baseline)).ContainsKey name then
+                Error "That provider name is already in use. Choose another name under Custom provider name."
+            elif preset.kind = ProviderKind.OpenAiCompat && endpoint.IsNone then
+                Error "Enter the Base URL for the compatible endpoint."
+            elif endpoint |> Option.exists (validEndpoint >> not) then
+                Error "Enter an HTTP or HTTPS Base URL without credentials, a query, or a fragment."
+            else
+                choose false None preset
+
+    let private ready registration =
+        registration.state = Ready || registration.state = Refreshable
+
+    let private checkRegistration (provider: ChatGptProvider) state =
+        let id = Guid.NewGuid()
+
+        { state with
+            step = Credential(ChatGpt(provider, Checking id))
+            feedback = None },
+        [ Effect.CheckRegistration(id, provider.path) ]
+
+    let private registrationSource attached (provider: ChatGptProvider) =
+        match attached, provider.existing, provider.path with
+        | true, false, None -> HostRegistration None
+        | true, true, _ -> HostRegistration(Some provider.name)
+        | _ -> LocalRegistration provider.path
+
+    let private cancelModelDiscovery form =
+        [ match form.discovery with
+          | Discovering id -> Effect.CancelModelDiscovery id
+          | _ -> () ]
+
+    let discoverySource state credential =
+        match credential with
+        | ChatGpt(provider, _) -> Some(registrationSource state.attached provider)
+        | ApiKey(provider, key) ->
+            match key with
+            | (ExistingEnv _ | File _) when state.attached && provider.existing ->
+                Some(HostRegistration(Some provider.name))
+            | _ ->
+                let credential =
+                    match key with
+                    | ExistingEnv(name, _) -> ApiDiscoveryCredential.Environment name
+                    | File(path, _) -> ApiDiscoveryCredential.KeyFile path
+                    | Paste editor -> ApiDiscoveryCredential.Pasted(text editor)
+
+                let endpoint = defaultArg provider.endpoint provider.kind.defaultBaseUrl
+
+                match provider.kind with
+                | ProviderKind.Anthropic -> Some(AnthropicApi(endpoint, credential))
+                | ProviderKind.OpenAi
+                | ProviderKind.OpenAiCompat -> Some(OpenAiApi(provider.kind, endpoint, credential))
+                | ProviderKind.ChatGpt -> None
+
+    let private discover state form =
+        match discoverySource state form.credential with
+        | Some source ->
+            let id = Guid.NewGuid()
+
+            { state with
+                step = Model { form with discovery = Discovering id } },
+            cancelModelDiscovery form @ [ Effect.DiscoverModels(id, source) ]
+        | None -> { state with step = Model form }, []
+
+    let providerName =
+        function
+        | ApiKey(provider, _) -> provider.name
+        | ChatGpt(provider, _) -> provider.name
+
+    let private presetModel =
+        function
+        | ApiKey(provider, _) -> provider.defaultModel
+        | ChatGpt _ -> None
+
+    let private configuredModels state credential =
+        let name = providerName credential
+
+        state.baseline
+        |> Option.bind (fun snapshot -> snapshot.provider_models.TryFind name)
+        |> Option.defaultValue []
+
+    let private suggestions state credential =
+        List.distinct (configuredModels state credential @ Option.toList (presetModel credential))
+
+    let modelChoices (state: Model) (form: ModelForm) =
+        [ for item in Option.defaultValue [] form.available do
+              item.slug, item.display_name
+          for slug in suggestions state form.credential do
+              slug, slug ]
+        |> List.distinctBy fst
+        |> List.filter (fun (slug, name) ->
+            form.filterText
+            |> Option.forall (fun query -> AvailableModel.matches query slug name))
+
+    let selectedModel options (form: ModelForm) =
+        options
+        |> List.tryFindIndex (fst >> (=) (text form.model))
+        |> Option.defaultValue -1
+
+    let reasoning (form: ModelForm) =
+        let slug = text form.model
+
+        let kind, endpoint =
+            match form.credential with
+            | ApiKey(provider, _) -> provider.kind, provider.endpoint
+            | ChatGpt _ -> ProviderKind.ChatGpt, None
+
+        let live =
+            form.available |> Option.bind (List.tryFind (fun model -> model.slug = slug))
+
+        AvailableModel.reasoning live kind endpoint slug
+
+    let private selectReasoning state form =
+        let saved =
+            state.baseline
+            |> Option.bind _.config.model
+            |> Option.filter (fun model ->
+                model.provider = providerName form.credential && model.model = text form.model)
+            |> Option.bind _.reasoning_effort
+            |> Option.filter ModelReasoning.isEffort
+
+        let effort =
+            match reasoning form with
+            | ReasoningSupport.Supported(levels, preferred) ->
+                (if form.reasoningEdited then form.reasoningEffort else saved)
+                |> Option.filter (fun value -> List.contains value levels)
+                |> Option.defaultValue preferred
+                |> Some
+            | ReasoningSupport.Unknown -> saved
+            | ReasoningSupport.Unsupported -> None
+
+        { form with reasoningEffort = effort }
+
+    let modelBadge state credential slug =
+        let starter =
+            match credential with
+            | ChatGpt _ -> ProviderPresets.chatGpt.model
+            | ApiKey _ -> presetModel credential
+
+        if starter = Some slug then
+            "recommended"
+        elif List.contains slug (configuredModels state credential) then
+            "configured"
+        else
+            ""
+
+    let private modelEntry (state: Model) credential =
+        let initial =
+            suggestions state credential
+            |> List.tryHead
+            |> Option.orElseWith (fun () ->
+                match credential, state.providerHint with
+                | ChatGpt({ existing = false }, _), Some(Some _) -> ProviderPresets.chatGpt.model
+                | _ -> None)
+            |> Option.defaultValue ""
+
+        discover
+            { state with
+                feedback = None
+                retryModel = None }
+            { credential = credential
+              model = defaultArg state.retryModel (editor initial)
+              modelEdited = state.retryModel.IsSome
+              reasoningEffort = None
+              reasoningEdited = false
+              available = None
+              discovery = Unrequested
+              filterText = None
+              save = Editing }
+
+    let credentialReference =
+        function
+        | ApiKey(_, ExistingEnv(name, _)) -> name
+        | ApiKey(_, File(path, _)) -> "Key file · " + path
+        | ApiKey(_, Paste _) -> "Private key file"
+        | ChatGpt(provider, _) -> defaultArg provider.path "ChatGPT registration"
+
+    let tiles =
+        let releases = CompanionReleaseCatalog.all |> List.map Some
+        List.take 4 releases @ [ None ] @ List.skip 4 releases
+
+    let installed (state: Model) (release: PackReleaseSpec) =
+        state.packs |> List.tryFind (fun pack -> pack.Id = release.Id)
+
+    let hasRelease state =
+        CompanionReleaseCatalog.all |> List.exists (installed state >> Option.isSome)
+
+    let tileName (release: PackReleaseSpec) = release.DisplayName.Split(' ')[0]
+
+    let private suggestedProvider baseline (release: PackReleaseSpec option) =
+        let preset =
+            match release |> Option.map _.Id with
+            | Some "claude" -> ProviderPresets.anthropic
+            | Some "gpt" -> ProviderPresets.chatGpt
+            | Some id ->
+                ProviderPresets.forCharacter id
+                |> Option.defaultValue ProviderPresets.compatible
+            | _ -> ProviderPresets.compatible
+
+        let matches (name: string, dto: ProviderDto) =
+            match release with
+            | None -> false
+            | Some _ when preset = ProviderPresets.chatGpt || preset = ProviderPresets.anthropic ->
+                dto.kind = preset.kind.key
+            | Some _ ->
+                dto.kind = ProviderKind.OpenAiCompat.key
+                && compatiblePreset name dto release = Some preset
+
+        let saved = providers baseline |> Map.toList
+
+        saved
+        |> List.tryFind matches
+        |> Option.orElseWith (fun () ->
+            match release with
+            | Some spec when spec.Id = "gpt" ->
+                saved
+                |> List.tryFind (fun (_, dto) ->
+                    dto.kind = ProviderKind.OpenAi.key || dto.kind = ProviderKind.ChatGpt.key)
+            | _ -> None)
+        |> Option.map (fst >> ProviderChoice.Existing)
+        |> Option.defaultValue (ProviderChoice.Preset preset)
+
+    let private characterForChoice
+        (baseline: SettingsSnapshot option)
+        (packs: CompanionPack list)
+        (choice: ProviderChoice)
+        =
+        let hint =
+            match choice with
+            | ProviderChoice.Preset preset ->
+                ProviderPresets.characterForKindAndEndpoint preset.kind preset.name preset.baseUrl
+            | ProviderChoice.Existing name ->
+                (providers baseline).TryFind name
+                |> Option.bind (fun dto ->
+                    ProviderKind.tryParse dto.kind
+                    |> Result.toOption
+                    |> Option.bind (fun kind -> ProviderPresets.characterForKindAndEndpoint kind name dto.base_url))
+
+        match hint, choice with
+        | Some id, _ -> packs |> List.tryFind (fun pack -> pack.Id = id)
+        | None, ProviderChoice.Existing name ->
+            CompanionValidation.matching (fun (pack: CompanionPack) -> pack.ModelMatch) packs (Some name)
+        | _ -> None
+
+    let private desiredCompanion state =
+        state.companionSync
+        |> Option.map snd
+        |> Option.defaultValue state.preferences.companion
+
+    let preview (state: Model) =
+        let options = desiredCompanion state
+        let withOptions pack = options, pack
+
+        let resolve model provider fallback =
+            CompanionCatalog.resolve options.Mode model (Some provider) fallback state.packs
+
+        let credentialPreview model credential =
+            let kind, endpoint =
+                match credential with
+                | ApiKey(provider, _) -> provider.kind, provider.endpoint
+                | ChatGpt _ -> ProviderKind.ChatGpt, None
+
+            let name = providerName credential
+
+            resolve model name (ProviderPresets.characterForKindAndEndpoint kind name endpoint)
+            |> Option.map withOptions
+
+        match state.step with
+        | _ when state.preferences.avatar.IsSome -> None
+        | Companion form ->
+            tiles[form.focus]
+            |> Option.bind (installed state)
+            |> Option.map (fun pack -> form.options, pack)
+        | _ when options.Mode = CompanionMode.Off -> None
+        | Provider form ->
+            characterForChoice state.baseline state.packs form.choice
+            |> Option.orElseWith (fun () ->
+                let model =
+                    match form.choice with
+                    | ProviderChoice.Preset preset -> preset.model
+                    | ProviderChoice.Existing _ -> None
+
+                resolve model (text form.name) None)
+            |> Option.map withOptions
+        | Credential credential -> credentialPreview (presetModel credential) credential
+        | Model form -> credentialPreview (optional (text form.model)) form.credential
+
+    let reaction state =
+        let waiting =
+            state.loading.IsSome
+            || (match state.step with
+                | Credential(ChatGpt(_, (Checking _ | SigningIn _))) -> true
+                | Model { save = WritingKey _ | SavingConfig _ }
+                | Model { discovery = Discovering _ } -> true
+                | Companion { activity = SavingCompanion _ | Downloading _ } -> true
+                | _ -> false)
+
+        if waiting then
+            Reaction.Waiting
+        elif state.error.IsSome then
+            Reaction.Error
+        else
+            match state.step with
+            | Model { discovery = DiscoveryFailed _ }
+            | Credential(ApiKey(_, (File(_, false) | ExistingEnv(_, false))))
+            | Credential(ChatGpt(_, Registered { state = Invalid | Expired | RefreshPending })) -> Reaction.Error
+            | _ -> Reaction.Idle
+
+    let focusKey state =
+        match state.step with
+        | Provider _ when state.baseline.IsSome -> "setup:providers"
+        | Provider _ -> "setup:advance"
+        | Credential(ApiKey(_, Paste _)) -> "setup:Key"
+        | Credential(ChatGpt(_, Checking _)) -> "setup:back"
+        | Credential(ChatGpt(_, SigningIn _)) -> "setup:cancel-login"
+        | Credential _ -> "setup:advance"
+        | Model { available = Some(_ :: _)
+                  save = Editing } -> "setup:models"
+        | Model { save = Editing } -> "setup:ModelId"
+        | Model _ -> "setup:advance"
+        | Companion { activity = Downloading _ } -> "setup:cancel-download"
+        | Companion { activity = Idle; focus = index } -> $"setup:tile-%d{index}"
+        | Companion _ -> "setup:download"
+
+    let stepNumber state =
+        match state.step with
+        | Provider _ -> 2
+        | Credential _ -> 3
+        | Model _ -> 4
+        | Companion _ -> 1
+
+    let pointerScope state =
+        match state.step with
+        | Companion form ->
+            match form.activity with
+            | OfferDownload -> "offer" :> obj
+            | Idle -> "wall" :> obj
+            | ConfirmDownload spec -> spec.Id :> obj
+            | Downloading _ -> "downloading" :> obj
+            | SavingCompanion id -> id :> obj
+        | Credential(ChatGpt(_, SigningIn(id, _, prompt, cancelling))) -> (id, prompt.IsSome, cancelling) :> obj
+        | _ -> (stepNumber state) :> obj
+
+    let focusAfter message previous next =
+        let changedStep =
+            previous |> Option.forall (fun prior -> stepNumber prior <> stepNumber next)
+
+        let changedControls =
+            match message with
+            | Some(Msg.SettingsLoaded _) -> stepNumber next = 2
+            | Some(Msg.PacksDiscovered _) -> stepNumber next = 1
+            | Some(Msg.Back | Msg.Escape) when stepNumber next = 1 -> true
+            | Some(Msg.SelectCredential _)
+            | Some(Msg.RegistrationFailed _)
+            | Some(Msg.RegistrationChecked _)
+            | Some(Msg.LoginFinished _)
+            | Some(Msg.PickTile _)
+            | Some Msg.Download
+            | Some(Msg.DownloadFinished _) -> true
+            | _ -> false
+
+        match message, next.step with
+        | _, Credential(ChatGpt(_, SigningIn(_, _, _, false))) when
+            previous |> Option.forall (fun prior -> focusKey prior <> focusKey next)
+            ->
+            Some(focusKey next)
+        | Some Msg.ToggleAdvanced, Provider { advanced = true } -> Some "setup:Name"
+        | _ when
+            changedStep
+            || (changedControls
+                && (previous |> Option.exists (fun prior -> not (obj.ReferenceEquals(prior, next)))))
+            ->
+            Some(focusKey next)
+        | _ -> None
+
+    let private prepareSave (state: Model) (form: ModelForm) =
+        let model = text form.model
+        let name = providerName form.credential
+        let baseline = state.baseline.Value
+        let existing = providers state.baseline
+
+        let reuse, kind =
+            match form.credential with
+            | ApiKey(provider, _) -> provider.existing, provider.kind
+            | ChatGpt(provider, _) -> provider.existing, ProviderKind.ChatGpt
+
+        let previous = existing.TryFind name
+
+        if model = "" then
+            Error "Enter a model ID."
+        elif not reuse && previous.IsSome then
+            Error "That provider name is now in use. Go back and choose a different name."
+        elif reuse && (previous |> Option.forall (fun provider -> provider.kind <> kind.key)) then
+            Error "The provider was changed or removed. Go back and select a provider."
+        else
+            let setProvider provider =
+                let binding =
+                    baseline.config.model
+                    |> Option.filter (fun binding -> binding.provider = name)
+                    |> Option.map (fun binding -> { binding with model = model })
+                    |> Option.defaultValue
+                        { provider = name
+                          model = model
+                          max_tokens = None
+                          context_window = None
+                          reasoning_effort = None
+                          reasoning_summary = None }
+
+                Ok(
+                    SettingsUpdate(
+                        baseline.version,
+                        [ ConfigurationSection.Providers(Some(existing.Add(name, provider)))
+                          ConfigurationSection.Model(
+                              Some
+                                  { binding with
+                                      reasoning_effort = form.reasoningEffort }
+                          ) ]
+                    )
+                )
+
+            RequestChecks.modelOptions (Some name) (Some model) None
+            |> Result.bind (fun () ->
+                match form.credential with
+                | ApiKey(provider, credential) ->
+                    let endpoint =
+                        if reuse then
+                            previous |> Option.bind _.base_url
+                        else
+                            provider.endpoint
+
+                    let dto env file =
+                        { kind = provider.kind.key
+                          base_url = endpoint
+                          key_env = env
+                          key_file = file
+                          auth_file = None }
+
+                    match credential with
+                    | ExistingEnv(variable, _) -> setProvider (dto (Some variable) None)
+                    | File(path, _) -> setProvider (dto None (Some path))
+                    | Paste value -> Ok(PrivateKey(name, value.Text))
+                | ChatGpt(provider, _) ->
+                    setProvider
+                        { kind = kind.key
+                          base_url = None
+                          key_env = None
+                          key_file = None
+                          auth_file = provider.path })
+
+    let private startSave pendingKey state form =
+        match prepareSave state form with
+        | Error reason ->
+            { state with
+                step = Model { form with save = Editing }
+                feedback = Some(Problem reason) },
+            []
+        | Ok(PrivateKey(provider, secret)) ->
+            let id = Guid.NewGuid()
+
+            { state with
+                step = Model { form with save = WritingKey id }
+                feedback = None },
+            [ Effect.WriteKey(id, provider, secret) ]
+        | Ok(SettingsUpdate(version, sections)) ->
+            let id = Guid.NewGuid()
+
+            { state with
+                step =
+                    Model
+                        { form with
+                            save = SavingConfig(id, pendingKey) }
+                feedback = None },
+            [ Effect.Save(id, version, sections, pendingKey) ]
+
+    let discardPendingKey path failure =
+        match failure with
+        | SaveFailure.Uncertain _ -> false
+        | SaveFailure.Conflict(Ok latest) ->
+            providers (Some latest)
+            |> Map.forall (fun _ provider -> provider.key_file <> Some path)
+        | SaveFailure.Conflict(Error _)
+        | SaveFailure.Refused _ -> true
+
+    let private finishCopy id result state =
+        if state.copyAttempt <> Some id then
+            state
+        else
+            let feedback =
+                match state.feedback, result with
+                | Some(Problem _), _ -> state.feedback
+                | _, Ok ClipboardDelivery.Native -> Some(Confirm "✓ Copied.")
+                | _, Ok ClipboardDelivery.Terminal -> Some(Confirm "✓ Sent to terminal clipboard.")
+                | _, Error reason -> Some(CopyProblem reason)
+
+            { state with
+                copyAttempt = None
+                feedback = feedback }
+
+    let private transition message (state: Model) =
+        let stay next = next, [], Continue
+        let effects (next, commands) = next, commands, Continue
+
+        let error message =
+            stay
+                { state with
+                    feedback = Some(Problem message) }
+
+        let saveSelectionFrom current form hint =
+            let id = Guid.NewGuid()
+
+            let provider =
+                hint
+                |> Option.map (suggestedProvider current.baseline >> providerForm current.baseline)
+                |> Option.defaultValue current.providers
+
+            effects (
+                { current with
+                    step =
+                        Companion
+                            { form with
+                                activity = SavingCompanion id }
+                    providers = provider
+                    companionSync = None
+                    providerHint = hint
+                    feedback = None },
+                [ Effect.SaveCompanion(id, desiredCompanion current, form.options) ]
+            )
+
+        let saveSelection = saveSelectionFrom state
+
+        let schedule (current: Model) form job =
+            let starting, pending =
+                List.splitAt (min (4 - job.active.Count) job.pending.Length) job.pending
+
+            let slots = starting |> List.map (fun spec -> Guid.NewGuid(), spec)
+
+            let active =
+                List.fold (fun (active: Map<_, _>) (id, spec) -> active.Add(id, spec)) job.active slots
+
+            let job =
+                { job with
+                    active = active
+                    pending = pending }
+
+            effects (
+                { current with
+                    step = Companion { form with activity = Downloading job } },
+                List.map Effect.Download slots
+            )
+
+        let download form single releases =
+            schedule
+                { state with feedback = None }
+                form
+                { active = Map.empty
+                  pending = releases
+                  progress = Map.empty
+                  single = single
+                  cancelling = false }
+
+        match message, state.step with
+        | Msg.SettingsLoaded(id, result), _ when state.loading = Some id ->
+            match result with
+            | Ok snapshot ->
+                let form =
+                    state.providerHint
+                    |> Option.map (suggestedProvider (Some snapshot))
+                    |> Option.defaultWith (fun () -> List.head (providerChoices (Some snapshot)))
+                    |> providerForm (Some snapshot)
+
+                stay
+                    { state with
+                        baseline = Some snapshot
+                        baselineError = None
+                        loading = None
+                        step =
+                            (match state.step with
+                             | Provider _ -> Provider form
+                             | other -> other)
+                        providers = form }
+            | Error reason ->
+                stay
+                    { state with
+                        loading = None
+                        baselineError = Some reason
+                        feedback =
+                            match state.step with
+                            | Provider _ -> None
+                            | _ -> Some(Problem reason) }
+        | Msg.CopyFrameText text, _ ->
+            let id = Guid.NewGuid()
+            effects ({ state with copyAttempt = Some id }, [ Effect.Copy(id, text) ])
+        | Msg.CopyFinished(id, result), _ -> stay (finishCopy id result state)
+        | Msg.OperationNotice reason, _ -> error reason
+        | Msg.PackScanFailed(id, reason), _ when state.packScan = Some id ->
+            stay
+                { state with
+                    packScan = None
+                    feedback = Some(Problem reason) }
+        | Msg.RegistrationFailed(id, reason), Credential(ChatGpt(_, Checking pending)) when id = pending ->
+            stay
+                { state with
+                    step = Provider state.providers
+                    feedback = Some(Problem reason) }
+        | Msg.RegistrationFailed(id, reason), Credential(ChatGpt(provider, SigningIn(pending, original, _, _))) when
+            id = pending
+            ->
+            stay
+                { state with
+                    step = Credential(ChatGpt(provider, Registered original))
+                    feedback = Some(Problem reason) }
+        | Msg.SandboxChecked hint, _ -> stay { state with sandbox = hint }
+        | Msg.PacksDiscovered(id, packs, diagnostics), _ when state.packScan = Some id ->
+            let next =
+                { state with
+                    packScan = None
+                    packs = packs
+                    packDiagnostics = diagnostics }
+
+            match next.step with
+            | Companion({ activity = OfferDownload } as form) when hasRelease next ->
+                stay
+                    { next with
+                        step = Companion { form with activity = Idle } }
+            | _ -> stay next
+        | Msg.SelectProvider choice, Provider form when
+            choice <> form.choice && List.contains choice (providerChoices state.baseline)
+            ->
+            let form = providerForm state.baseline choice
+
+            stay
+                { state with
+                    step = Provider form
+                    providers = form
+                    providerHint = None
+                    feedback = None }
+        | Msg.ToggleRegion, Provider({ choice = ProviderChoice.Preset preset } as form) ->
+            match preset.baseUrl, ProviderPresets.internationalEndpoint preset with
+            | Some domestic, Some international ->
+                let matches = ProviderKind.matchesOfficialEndpoint form.endpoint.Text
+
+                let target = if matches international then domestic else international
+
+                let form = { form with endpoint = editor target }
+
+                stay
+                    { state with
+                        step = Provider form
+                        providers = form
+                        feedback = None }
+            | _ -> stay state
+        | Msg.ToggleAdvanced, Provider form ->
+            let form =
+                { form with
+                    advanced = not form.advanced }
+
+            stay
+                { state with
+                    step = Provider form
+                    providers = form }
+        | Msg.Edit(field, value), Provider form ->
+            let next =
+                match field with
+                | Field.Name -> { form with name = value }
+                | Field.Endpoint -> { form with endpoint = value }
+                | _ -> form
+
+            stay
+                { state with
+                    step = Provider next
+                    providers = next
+                    feedback = None }
+        | Msg.Advance, Provider _ when state.baseline.IsNone && state.loading.IsNone ->
+            let id = Guid.NewGuid()
+
+            effects (
+                { state with
+                    loading = Some id
+                    baselineError = None
+                    feedback = None },
+                [ Effect.Load id ]
+            )
+        | Msg.Advance, Provider form when state.baseline.IsSome ->
+            match credentialFrom state.baseline.Value (Option.flatten state.providerHint) form with
+            | Error reason -> error reason
+            | Ok credential ->
+                let next, work =
+                    match credential with
+                    | ChatGpt(provider, _) -> checkRegistration provider state
+                    | ApiKey(provider, key) ->
+                        { state with
+                            step = Credential(ApiKey(provider, key))
+                            feedback = None },
+                        []
+
+                let companion = desiredCompanion state
+
+                match state.preferences.avatar, companion.Mode with
+                | None, CompanionMode.Character currentId ->
+                    match characterForChoice state.baseline state.packs form.choice with
+                    | Some matched when matched.Id <> currentId ->
+                        let id = Guid.NewGuid()
+
+                        let updated =
+                            { companion with
+                                Mode = CompanionMode.Character matched.Id }
+
+                        effects (
+                            { next with
+                                companionSync = Some(id, updated) },
+                            Effect.SaveCompanion(id, companion, updated) :: work
+                        )
+                    | _ -> effects (next, work)
+                | _ -> effects (next, work)
+        | Msg.SelectCredential choice, Credential(ApiKey(provider, current)) ->
+            let next =
+                match choice with
+                | CredentialChoice.Paste -> Paste(editor "")
+                | CredentialChoice.ExistingFile ->
+                    savedCredential state.baseline.Value provider |> Option.defaultValue current
+
+            stay
+                { state with
+                    step = Credential(ApiKey(provider, next))
+                    feedback = None }
+        | Msg.Edit(Field.Key, value), Credential(ApiKey(provider, Paste _)) ->
+            stay
+                { state with
+                    step = Credential(ApiKey(provider, Paste value))
+                    feedback = None }
+        | Msg.Advance, Credential(ApiKey(_, Paste value)) when String.IsNullOrWhiteSpace value.Text ->
+            error "Paste an API key."
+        | Msg.Advance, Credential(ApiKey(provider, apiKey)) -> modelEntry state (ApiKey(provider, apiKey)) |> effects
+        | Msg.RegistrationChecked(id, registration), Credential(ChatGpt(provider, Checking pending)) when id = pending ->
+            stay
+                { state with
+                    step = Credential(ChatGpt(provider, Registered registration)) }
+        | Msg.Advance, Credential(ChatGpt(provider, Registered registration)) when ready registration ->
+            modelEntry state (ChatGpt(provider, registration)) |> effects
+        | (Msg.Advance | Msg.Login), Credential(ChatGpt(provider, Registered registration)) ->
+            let id = Guid.NewGuid()
+
+            effects (
+                { state with
+                    step = Credential(ChatGpt(provider, SigningIn(id, registration, None, false)))
+                    feedback = None },
+                [ let configuredPaths =
+                      [ for KeyValue(_, dto) in providers state.baseline do
+                            if dto.kind = ProviderKind.ChatGpt.key then
+                                yield dto.auth_file ]
+
+                  Effect.Login(id, provider.path, registration.state = ConsentRequired, configuredPaths) ]
+            )
+        | Msg.LoginPromptReady(id, prompt), Credential(ChatGpt(provider, SigningIn(active, status, _, cancelling))) when
+            id = active
+            ->
+            stay
+                { state with
+                    step = Credential(ChatGpt(provider, SigningIn(id, status, Some prompt, cancelling))) }
+        | (Msg.Escape | Msg.Cancel | Msg.CancelLogin),
+          Credential(ChatGpt(provider, SigningIn(id, status, prompt, false))) ->
+            effects (
+                { state with
+                    step = Credential(ChatGpt(provider, SigningIn(id, status, prompt, true))) },
+                [ Effect.CancelLogin id ]
+            )
+        | (Msg.Escape | Msg.Cancel | Msg.CancelLogin), Credential(ChatGpt(_, SigningIn _)) -> stay state
+        | Msg.LoginFinished(id, registration, outcome), Credential(ChatGpt(provider, SigningIn(pending, _, _, _))) when
+            id = pending
+            ->
+            let registered current feedback =
+                stay
+                    { current with
+                        step = Credential(ChatGpt(provider, Registered registration))
+                        feedback = feedback }
+
+            match outcome with
+            | LoginOutcome.Cancelled -> registered state (Some(Notice "Sign-in cancelled."))
+            | LoginOutcome.Failed reason -> registered state (Some(Problem reason))
+            | LoginOutcome.SignedIn restart ->
+                let next =
+                    { state with
+                        restart = state.restart || restart }
+
+                if ready registration then
+                    modelEntry next (ChatGpt(provider, registration)) |> effects
+                else
+                    registered
+                        next
+                        (if registration.state = ConsentRequired then
+                             None
+                         else
+                             Some(Problem registration.description))
+        | (Msg.Back | Msg.Escape), Credential(ApiKey _ | ChatGpt(_, (Checking _ | Registered _))) ->
+            stay
+                { state with
+                    step = Provider state.providers
+                    retryModel = None
+                    feedback = None }
+        | (Msg.Back | Msg.Escape), Model form when form.save = Editing ->
+            let credential =
+                match form.credential with
+                | ApiKey(provider, apiKey) -> ApiKey(provider, apiKey)
+                | ChatGpt(provider, registration) -> ChatGpt(provider, Registered registration)
+
+            effects (
+                { state with
+                    step = Credential credential
+                    feedback = None },
+                cancelModelDiscovery form
+            )
+        | Msg.CycleReasoning delta, Model form when form.save = Editing ->
+            match reasoning form with
+            | ReasoningSupport.Supported(levels, preferred) ->
+                let index =
+                    levels |> List.findIndex ((=) (defaultArg form.reasoningEffort preferred))
+
+                let value = levels[(index + delta % levels.Length + levels.Length) % levels.Length]
+
+                stay
+                    { state with
+                        step =
+                            Model
+                                { form with
+                                    reasoningEffort = Some value
+                                    reasoningEdited = true } }
+            | _ -> stay state
+        | Msg.Edit(Field.ModelId, value), Model form when form.save = Editing ->
+            stay
+                { state with
+                    step =
+                        Model
+                            { form with
+                                model = value
+                                filterText =
+                                    if form.model.Text = value.Text then
+                                        form.filterText
+                                    else
+                                        optional (text value)
+                                modelEdited = form.modelEdited || form.model.Text <> value.Text }
+                    feedback = None }
+        | Msg.SelectModel index, Model form when form.save = Editing ->
+            match modelChoices state form |> List.tryItem index with
+            | Some(slug, _) ->
+                let next =
+                    { form with
+                        modelEdited = true
+                        model = editor slug }
+
+                stay
+                    { state with
+                        step = Model next
+                        feedback = None }
+            | None -> stay state
+        | Msg.RefreshModels, Model form when form.save = Editing ->
+            discover { state with feedback = None } form |> effects
+        | Msg.ModelsLoaded(id, result), Model form when form.discovery = Discovering id ->
+            let discovery =
+                match result with
+                | Ok _ -> Discovered
+                | Error reason -> DiscoveryFailed reason
+
+            let model =
+                match result with
+                | Ok(first :: _ as models) when
+                    form.save = Editing
+                    && (not form.modelEdited || text form.model = "")
+                    && not (models |> List.exists (fun item -> item.slug = text form.model))
+                    ->
+                    editor first.slug
+                | _ -> form.model
+
+            stay
+                { state with
+                    step =
+                        Model
+                            { form with
+                                available = result |> Result.toOption |> Option.orElse form.available
+                                discovery = discovery
+                                model = model } }
+        | Msg.AcceptModelId, Model form when form.save = Editing ->
+            let choices = modelChoices state form
+
+            match form.filterText, choices with
+            | Some _, (slug, _) :: _ when selectedModel choices form < 0 ->
+                stay
+                    { state with
+                        step =
+                            Model
+                                { form with
+                                    model = editor slug
+                                    modelEdited = true
+                                    filterText = None }
+                        feedback = None }
+            | _ -> startSave None state form |> effects
+        | Msg.Advance, Model form when form.save = Editing -> startSave None state form |> effects
+        | Msg.KeyWritten(id, result),
+          Model({ save = WritingKey pending
+                  credential = ApiKey(provider, Paste _) } as form) when id = pending ->
+            match result with
+            | Ok path ->
+                startSave
+                    (Some path)
+                    state
+                    { form with
+                        credential = ApiKey(provider, File(path, true)) }
+                |> effects
+            | Error reason ->
+                stay
+                    { state with
+                        step = Model { form with save = Editing }
+                        feedback = Some(Problem reason) }
+        | Msg.Saved(id, result, cleanupNote), Model({ save = SavingConfig(pending, pendingKey) } as form) when
+            id = pending
+            ->
+            match result with
+            | Error(SaveFailure.Uncertain reason) ->
+                let refresh = Guid.NewGuid()
+                let fallback = providerForm None (List.head (providerChoices None))
+
+                effects (
+                    { state with
+                        baseline = None
+                        loading = Some refresh
+                        providers = fallback
+                        step = Provider fallback
+                        feedback = Some(Problem("Save outcome unknown. Review settings before retrying. " + reason)) },
+                    Effect.Load refresh :: cancelModelDiscovery form
+                )
+            | Error failure ->
+                let baseline, reason =
+                    match failure with
+                    | SaveFailure.Conflict(Ok latest) -> Some latest, "Configuration changed."
+                    | SaveFailure.Conflict(Error reason) ->
+                        state.baseline, "Configuration changed. Couldn't refresh settings. " + reason
+                    | SaveFailure.Refused reason
+                    | SaveFailure.Uncertain reason -> state.baseline, reason
+
+                let withCleanup message =
+                    match cleanupNote with
+                    | Some note -> message + " " + note
+                    | None -> message
+
+                let choice = state.providers.choice
+
+                let changed =
+                    match choice with
+                    | ProviderChoice.Existing name ->
+                        (providers state.baseline).TryFind name <> (providers baseline).TryFind name
+                    | ProviderChoice.Preset _ -> false
+
+                if changed then
+                    let choices = providerChoices baseline
+
+                    let selected =
+                        if List.contains choice choices then
+                            choice
+                        else
+                            List.head choices
+
+                    let provider = providerForm baseline selected
+
+                    effects (
+                        { state with
+                            baseline = baseline
+                            providers = provider
+                            step = Provider provider
+                            feedback =
+                                Some(
+                                    Problem(
+                                        withCleanup
+                                            "The provider changed externally or was removed. Review the provider and credential again."
+                                    )
+                                ) },
+                        cancelModelDiscovery form
+                    )
+                else
+                    match form.credential, pendingKey with
+                    | ApiKey(provider, _), Some path when discardPendingKey path failure ->
+                        stay
+                            { state with
+                                baseline = baseline
+                                retryModel = Some form.model
+                                step = Credential(ApiKey(provider, Paste(editor "")))
+                                feedback = Some(Problem(withCleanup (reason + " Paste the API key again."))) }
+                    | _ ->
+                        stay
+                            { state with
+                                baseline = baseline
+                                step = Model { form with save = Editing }
+                                feedback = Some(Problem(withCleanup (reason + " Review your edits and retry."))) }
+            | Ok settings ->
+                let provider = providerName form.credential
+                let model = text form.model
+
+                { state with
+                    baseline = Some settings
+                    feedback = None },
+                cancelModelDiscovery form,
+                ModelSaved(settings, provider, model, form.reasoningEffort, state.restart)
+        | (Msg.Back | Msg.Escape), Provider _ when state.preferences.avatar.IsNone ->
+            stay
+                { state with
+                    step = roster (if hasRelease state then Idle else OfferDownload) (desiredCompanion state)
+                    feedback = None }
+        | Msg.SkipCharacter, Companion({ activity = Idle | OfferDownload } as form) ->
+            saveSelection
+                { form with
+                    options =
+                        { form.options with
+                            Mode = CompanionMode.Off } }
+                None
+        | Msg.ScrollTiles delta, Companion({ activity = Idle } as form) ->
+            let index = (form.focus + sign delta + tiles.Length) % tiles.Length
+
+            stay
+                { state with
+                    step = Companion { form with focus = index } }
+        | Msg.FocusTile index, Companion({ activity = Idle | Downloading _ } as form) when
+            index >= 0 && index < tiles.Length && index <> form.focus
+            ->
+            stay
+                { state with
+                    step = Companion { form with focus = index } }
+        | Msg.PickTile index, Companion({ activity = Idle } as form) when index >= 0 && index < tiles.Length ->
+            let release = tiles[index]
+
+            let mode =
+                release
+                |> Option.map (fun spec -> CompanionMode.Character spec.Id)
+                |> Option.defaultValue CompanionMode.Auto
+
+            let form =
+                { form with
+                    focus = index
+                    options = { form.options with Mode = mode } }
+
+            match release with
+            | Some spec when (installed state spec).IsNone ->
+                stay
+                    { state with
+                        step =
+                            Companion
+                                { form with
+                                    activity = ConfirmDownload spec }
+                        feedback = None }
+            | _ -> saveSelection form (Some release)
+        | Msg.SelectCompanion(CompanionMode.Auto | CompanionMode.Off as mode), Companion({ activity = Idle } as form) ->
+            saveSelection
+                { form with
+                    options = { form.options with Mode = mode } }
+                None
+        | Msg.ChangeDisplay delta, Companion({ activity = Idle } as form) ->
+            let displays = CellDisplay.Ordered
+            let index = List.findIndex ((=) form.options.Display) displays
+
+            let display =
+                displays[(index + (delta % displays.Length) + displays.Length) % displays.Length]
+
+            stay
+                { state with
+                    step =
+                        Companion
+                            { form with
+                                options = { form.options with Display = display } } }
+        | Msg.ChangeColor, Companion({ activity = Idle } as form) ->
+            stay
+                { state with
+                    step =
+                        Companion
+                            { form with
+                                options =
+                                    { form.options with
+                                        Color = form.options.Color.Next } } }
+        | Msg.Download, Companion form ->
+            match form.activity with
+            | ConfirmDownload spec ->
+                download
+                    { form with
+                        failures = form.failures.Remove spec.Id }
+                    true
+                    [ spec ]
+            | OfferDownload when state.packScan.IsNone ->
+                download { form with failures = Map.empty } false CompanionReleaseCatalog.all
+            | _ -> stay state
+        | Msg.DownloadProgress(id, progress), Companion({ activity = Downloading job } as form) when
+            job.active.ContainsKey id && not job.cancelling
+            ->
+            let spec = job.active[id]
+
+            let job =
+                { job with
+                    progress = job.progress.Add(spec.Id, progress) }
+
+            stay
+                { state with
+                    step = Companion { form with activity = Downloading job } }
+        | Msg.DownloadFinished(id, result), Companion({ activity = Downloading job } as form) when
+            job.active.ContainsKey id
+            ->
+            let spec = job.active[id]
+
+            let next, failures =
+                match result with
+                | Ok pack ->
+                    { state with
+                        packs = pack :: (state.packs |> List.filter (fun old -> old.Id <> pack.Id)) },
+                    form.failures
+                | Error reason when not job.cancelling ->
+                    { state with
+                        feedback = Some(Problem(tileName spec + " · " + reason)) },
+                    form.failures.Add(spec.Id, reason)
+                | Error _ -> state, form.failures
+
+            let form =
+                { form with
+                    activity = Idle
+                    failures = failures }
+
+            let job =
+                { job with
+                    active = job.active.Remove id
+                    progress = job.progress.Remove spec.Id }
+
+            match result with
+            | Ok _ when job.single && not job.cancelling -> saveSelectionFrom next form (Some(Some spec))
+            | _ when job.pending.IsEmpty && job.active.IsEmpty ->
+                let activity =
+                    if
+                        not job.single
+                        && not job.cancelling
+                        && not failures.IsEmpty
+                        && not (hasRelease next)
+                    then
+                        OfferDownload
+                    else
+                        Idle
+
+                stay
+                    { next with
+                        step = Companion { form with activity = activity } }
+            | _ -> schedule next form job
+        | Msg.CompanionSaved(id, result), _ ->
+            // FIFO receipts confirm the disk state even when a newer selection owns the preview.
+            let next =
+                match state.step, state.companionSync with
+                | Companion { activity = SavingCompanion pending }, _ when id = pending ->
+                    { state with
+                        step = Provider state.providers }
+                | _, Some(pending, _) when id = pending -> { state with companionSync = None }
+                | _ -> state
+
+            match result with
+            | Ok preferences -> { next with preferences = preferences }, [], PreferencesSaved preferences
+            | Error reason ->
+                stay
+                    { next with
+                        feedback = Some(Problem("Couldn't save companion preferences. " + reason)) }
+        | (Msg.Back | Msg.Escape), Companion({ activity = ConfirmDownload _ } as form) ->
+            stay
+                { state with
+                    step = Companion { form with activity = Idle }
+                    feedback = None }
+        | (Msg.Escape | Msg.Cancel), Companion({ activity = Downloading job } as form) when not job.cancelling ->
+            effects (
+                { state with
+                    step =
+                        Companion
+                            { form with
+                                activity =
+                                    Downloading
+                                        { job with
+                                            cancelling = true
+                                            pending = [] } } },
+                [ for KeyValue(id, _) in job.active -> Effect.CancelDownload id ]
+            )
+        | (Msg.Escape | Msg.Cancel), Companion { activity = Downloading _ | SavingCompanion _ } -> stay state
+        | (Msg.Escape | Msg.Cancel), Model { save = WritingKey _ | SavingConfig _ } -> stay state
+        | Msg.Cancel, Model form -> state, cancelModelDiscovery form, Cancel
+        | (Msg.Escape | Msg.Cancel), _ -> state, [], Cancel
+        | _ -> stay state
+
+    let update message state =
+        let next, work, outcome = transition message state
+
+        let next =
+            match next.step with
+            | Model form when form.save = Editing ->
+                { next with
+                    step = Model(selectReasoning next form) }
+            | _ -> next
+
+        if
+            next.copyAttempt.IsSome
+            && (next.feedback <> state.feedback || pointerScope next <> pointerScope state)
+        then
+            { next with copyAttempt = None }, work, outcome
+        else
+            next, work, outcome

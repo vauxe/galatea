@@ -28,6 +28,7 @@ type private EditorSnapshot =
       PreferredColumn: int option
       Version: int64
       Typing: bool
+      RecordUndo: bool
       Undo: EditorHistory list }
 
 /// Text revisions are unique across all editors. A replacement editor cannot
@@ -159,10 +160,16 @@ module private EditorText =
             then
                 { state with Cursor = finish }
             else
-                let change =
-                    { Start = start
-                      Removed = state.Text.Substring(start, removedLength)
-                      InsertedLength = value.Length }
+                let history =
+                    if state.RecordUndo then
+                        remember
+                            state
+                            { Start = start
+                              Removed = state.Text.Substring(start, removedLength)
+                              InsertedLength = value.Length }
+                            (isTyping && state.Typing)
+                    else
+                        []
 
                 let text = replace state.Text start removedLength value
                 let boundaries = EditorBoundaries.create text
@@ -179,7 +186,7 @@ module private EditorText =
                     Text = text
                     Boundaries = boundaries
                     Cursor = cursor
-                    Undo = remember state change (isTyping && state.Typing) }
+                    Undo = history }
 
         { next with
             Typing = isTyping
@@ -346,8 +353,19 @@ type TextEditor private (snapshot: EditorSnapshot) =
               PreferredColumn = None
               Version = EditorRevision.next ()
               Typing = false
+              RecordUndo = true
               Undo = [] }
         )
+
+    member internal this.WithoutUndo() =
+        if snapshot.RecordUndo then
+            TextEditor(
+                { snapshot with
+                    RecordUndo = false
+                    Undo = [] }
+            )
+        else
+            this
 
     member _.Text = snapshot.Text
     member _.Length = snapshot.Text.Length

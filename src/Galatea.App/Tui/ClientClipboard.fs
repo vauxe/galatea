@@ -30,6 +30,24 @@ type internal ClipboardHelperAttempt =
 
 /// Read images and route text copies for the current terminal client.
 module ClientClipboard =
+    /// The UI loop submits writes in order, while clipboard I/O runs off the loop.
+    let internal orderedWrites (write: string -> CancellationToken -> Task<Result<ClipboardDelivery, string>>) =
+        let mutable last = Task.CompletedTask
+
+        fun text token ->
+            let next =
+                last
+                    .ContinueWith(
+                        (fun (_: Task) -> write text token),
+                        token,
+                        TaskContinuationOptions.None,
+                        TaskScheduler.Default
+                    )
+                    .Unwrap()
+
+            last <- next
+            next
+
     let private powerShellArguments =
         [ "-NoProfile"
           "-NonInteractive"

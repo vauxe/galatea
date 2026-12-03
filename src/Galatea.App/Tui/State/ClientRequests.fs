@@ -83,12 +83,15 @@ module internal ClientRequests =
     let savingDefaults (state: ClientSnapshot) =
         state.pending |> Map.exists (fun _ pending -> isDefaultSave pending.request)
 
+    let saveInProgress = "A settings save is already in progress."
+
     let private send initiatedByUser target panelScope context request state =
         let pending =
             { target = target
               panelScope = panelScope
               context = context
               request = request
+              unconfirmed = false
               current = true }
 
         let operation = pending.operation
@@ -98,7 +101,9 @@ module internal ClientRequests =
                 feedback = localFeedback operation "Reconnect to send." state },
             []
         elif isDefaultSave request && savingDefaults state then
-            state, []
+            { state with
+                feedback = localFeedback operation saveInProgress state },
+            []
         else
             let id = Request.id request
 

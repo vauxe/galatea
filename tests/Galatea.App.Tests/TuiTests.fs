@@ -807,17 +807,17 @@ let tests =
                             (ClientEvent.Received(Notification.Session session))
                             (ClientState.create "/tmp" "main")
 
-                    let editing =
+                    let picker =
                         bound
-                        |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get))
-
+                        |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.ModelPicker "" |> Option.get))
+                        |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
 
                     for start, action, model, effort in
                         [ bound, ClientAction.SetBinding(None, Some "next", None), Some "next", None
                           bound, ClientAction.SetBinding(None, None, Some "high"), None, Some(Some "high")
-                          editing,
-                          ClientAction.StepSetting(FormField.Session SettingField.ReasoningEffort, 1),
-                          None,
+                          picker,
+                          ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(Some "openai", "gpt-4o")),
+                          Some "gpt-4o",
                           Some None ] do
                         let _, effects = act action start
 
@@ -1032,34 +1032,26 @@ let tests =
                     Expect.equal (Message.model message) (Some "personal-model") "first message carries explicit model"
                     Expect.equal (Message.reasoningEffort message) (Some "max") "first message carries explicit effort"
 
-                    let cleared, effects =
+                    let picker =
                         explicit
-                        |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get))
-                        |> act (ClientAction.StepSetting(FormField.Session SettingField.ReasoningEffort, 1))
+                        |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.ModelPicker "" |> Option.get))
+                        |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
 
-                    let id, _ = sentSettings effects
+                    let cleared, _ =
+                        act (ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(Some "openai", "gpt-4o"))) picker
 
-                    let reset, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Settings(
-                                    id,
-                                    SettingsFixtures.snapshot (projectDefaults "/second" "second-model" "high")
-                                )
-                            ))
-                            cleared
-
-                    Expect.equal
-                        (ClientState.conversation reset).effort
-                        (Some "high")
-                        "clearing restores project default"
+                    Expect.isNone (ClientState.conversation cleared).effort "non-reasoning model clears project effort"
 
                     let _, effects =
-                        ClientDrafts.beginMessage reset.selected "reset" "hello" MessageOrigin.Composer reset
+                        ClientDrafts.beginMessage cleared.selected "reset" "hello" MessageOrigin.Composer cleared
 
-                    Expect.isNone
-                        (Message.reasoningEffort (sentMessage effects))
-                        "cleared selection inherits at admission"
+                    match (sentMessage effects).target with
+                    | MessageTarget.Selector(_, setup) ->
+                        Expect.equal
+                            setup.reasoning_effort
+                            (Some None)
+                            "explicit null suppresses inheritance at admission"
+                    | _ -> failtest "Expected draft selector"
                 testCase "late defaults stay with their originating draft and latest directory query"
                 <| fun _ ->
                     let initial = ClientState.create "/first" "main"

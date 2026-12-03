@@ -201,6 +201,7 @@ let private withPrivateRecovery (state: ClientSnapshot) =
                           require_idle = None
                           idle_overrides = None
                           context_only = false }
+                  unconfirmed = false
                   current = true }
             )
         drafts =
@@ -397,6 +398,58 @@ let private unitTests =
               Expect.isFalse
                   (failed.feedback.conditions.ContainsKey(FeedbackOwner.Local("private", ClientOperation.Copy)))
                   "private Session has no clipboard failure"
+
+          testCase "room transcript shows posting, history retry, and work before streaming"
+          <| fun () ->
+              let snapshot =
+                  { room [ agent "alice" SessionRunState.Running ] with
+                      latest_seq = 1L }
+
+              let opened, effects = enter snapshot (baseState ())
+
+              let screen state =
+                  ClientPanelTestFixture.frame 100 36 ignore state |> fst
+
+              let request = RoomRequest.History("room", Some 0L)
+              let historyId = channelRequest request effects
+              Expect.stringContains (screen opened) "Loading room messages…" "history in flight"
+              let failed = refusal historyId "room page failed" opened
+              Expect.stringContains (screen failed) "Room history unavailable. room page failed" "failed page"
+
+              Expect.contains
+                  (ClientPanelTestFixture.clickActions 100 "room.retry-history" failed)
+                  (ClientAction.RetryRoomHistory "room")
+                  "retry is clickable"
+
+              let retry, effects = act (ClientAction.RetryRoomHistory "room") failed
+              let retryId = channelRequest request effects
+
+              let loaded =
+                  note (history "room" [ post snapshot 1L None "me" "before" ] None retryId) retry
+
+              Expect.isFalse ((screen loaded).Contains "Loading room messages…") "history settled"
+              Expect.stringContains (screen loaded) "Working…" "active member before the first delta"
+
+              let submitted, effects =
+                  loaded |> composer "hello" |> act ClientAction.ComposerEnter
+
+              let id =
+                  channelRequest (RoomRequest.Post("room", "hello", DeliveryIntent.Auto)) effects
+
+              Expect.stringContains (screen submitted) "Sending…" "post in flight"
+
+              let confirmed =
+                  note (Notification.Room(id, receipt (post snapshot 2L None "me" "hello"))) submitted
+
+              for settled in [ confirmed; refusal id "post refused" submitted ] do
+                  Expect.isFalse ((screen settled).Contains "Sending…") "post settled"
+
+              let streaming =
+                  note (Notification.RoomDelta("room", "alice-member", "alice", "hi")) confirmed
+
+              Expect.isNone
+                  (TranscriptPane.transcriptTip (streaming.interaction.reader streaming.readerKey) streaming)
+                  "delta replaces the working tip"
 
           testCase "a refused channel post preserves newer typing and recovers the original"
           <| fun () ->
@@ -802,7 +855,7 @@ let private unitTests =
                                   Expect.isEmpty requests "the stale release sends no answer"
 
                                   terminal.Push(press + release)
-                                  do! terminal.WaitFor("Answer awaiting confirmation", token)
+                                  do! terminal.WaitFor("Submitting answer…", token)
 
                                   match requests.ToArray() with
                                   | [| Request.Answer(_, sid, "shared", "Bravo draft") |] ->
@@ -1366,9 +1419,22 @@ let private unitTests =
                       (Ok(current.title, current.mode, current.archived))
                       "server values seed every field"
 
-                  Expect.isEmpty (snd (channel ChannelAction.Save state)) "unchanged form does not send an update"
+                  let unchanged, work = channel ChannelAction.Save state
+                  Expect.isEmpty work "unchanged form does not send an update"
+
+                  Expect.equal
+                      unchanged.panel.Value.notice
+                      (Some(PanelNotice.Info "No changes to save."))
+                      "save acknowledges the unchanged form"
 
               checkForm found detail
+
+              let offline, _ =
+                  channel (ChannelAction.PickExisting None) { detail with connected = false }
+
+              let screen, _ = ClientPanelTestFixture.frame 100 40 ignore offline
+              Expect.stringContains screen "Reconnect to load sessions." "offline candidate list"
+              Expect.isFalse (screen.Contains "No open root sessions") "unknown candidates are not empty"
 
               let editing, effects =
                   detail
@@ -2283,7 +2349,7 @@ let private interactions =
                                               Some id
                                           | _ -> None)
 
-                                  do! view.WaitFor("Answer awaiting confirmation", token)
+                                  do! view.WaitFor("Submitting answer…", token)
                                   do! pressQuestionButton (("detail:next-member:" + reviewer.session_id))
 
                                   do! view.WaitFor("Choose a direction", token)
@@ -2999,7 +3065,8 @@ let private workspaceAndCockpit =
                     "▲ 8 pending"
                     "Answer (8)"
                     "Mention · @handle or @all"
-                    "No messages yet." ] do
+                    "No messages yet."
+                    "Working…" ] do
                   Expect.stringContains screen label label
 
               Expect.isFalse (screen.Contains "Authorize shell?") "approval body waits for an explicit action"

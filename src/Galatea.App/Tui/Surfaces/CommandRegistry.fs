@@ -124,14 +124,8 @@ module CommandRegistry =
           availability = availability }
 
     let registry =
-        [ command
-              Root
-              "Command"
-              "setup"
-              "Connect a provider and model"
-              (ClientAction.OpenPanel PanelKind.QuickSetup)
-              available
-              (fun _ -> connected)
+        [ command Root "Command" "setup" "Connect a provider and model" (ClientAction.OpenSetup) available (fun _ ->
+              connected)
           command Root "Command" "clear" "Start a new chat" (ClientAction.NewSession "") available (fun _ -> available)
           command
               Root
@@ -349,6 +343,7 @@ module CommandRegistry =
         | None ->
             match action with
             | ClientAction.SelectSession _ -> "Session"
+            | ClientAction.SwitchModel _
             | ClientAction.SetBinding _ -> "Model"
             | ClientAction.Avatar _ -> "Avatar"
             | ClientAction.RestoreRecovered _
@@ -366,6 +361,7 @@ module CommandRegistry =
             | ClientAction.RewindPrompt _
             | ClientAction.PanelMessage(_,
                                         (PanelMsg.Close CloseMsg.Confirm | PanelMsg.Rename RenameMsg.Submit | PanelMsg.Status(StatusMsg.OpenCall _)))
+            | ClientAction.SwitchModel _
             | ClientAction.SetBinding _
             | ClientAction.SetShellMode _
             | ClientAction.SetShellSharing _

@@ -53,6 +53,8 @@ module internal ClientRuntime =
             ?readPathPicker: PathPickerRead -> CancellationToken -> Result<PathPickerReadResult, string>,
             ?runExternalEditor: (string * string) -> CancellationToken -> Task<Result<string, string>>,
             ?readClipboardImage: CancellationToken -> Task<Result<(string * string) option, string>>,
+            ?setupServices: SetupWizard.Services,
+            ?autoSetup: bool,
             ?companionGlyphAtlas: Lazy<GlyphFitter.Template array>
         ) =
         // Workers may finish after the caller disposes the cancellation source.
@@ -115,7 +117,10 @@ module internal ClientRuntime =
         let postAsync event =
             enqueue cancellation (fun () -> post event)
 
-        let mutable state = ClientState.create workdir selector
+        let mutable state =
+            { ClientState.create workdir selector with
+                setupAutoOpen = defaultArg autoSetup false }
+
         let shells = Dictionary<string, UserShell>()
         let shellTasks = ResizeArray<Task>()
         let backgroundTasks = ResizeArray<Task>()
@@ -123,10 +128,11 @@ module internal ClientRuntime =
         let readClipboardImage = defaultArg readClipboardImage ClientClipboard.readImage
 
         let trackBackground (work: Task) =
-            backgroundTasks.RemoveAll(fun task -> task.IsCompletedSuccessfully || task.IsCanceled)
-            |> ignore
+            lock backgroundTasks (fun () ->
+                backgroundTasks.RemoveAll(fun task -> task.IsCompletedSuccessfully || task.IsCanceled)
+                |> ignore
 
-            backgroundTasks.Add work
+                backgroundTasks.Add work)
 
         let deleteAttachment path =
             try
@@ -160,6 +166,25 @@ module internal ClientRuntime =
         let mutable app: UiApp option = None
 
         let invalidate () = app |> Option.iter _.Invalidate()
+
+        let preferenceWriter = ClientPreferences.Writer()
+
+        let enqueueCopy =
+            ClientClipboard.orderedWrites (fun text token -> copyText app.Value text token)
+
+        let setupWorker =
+            setupServices
+            |> Option.map (fun services ->
+                SetupWizardRunner.Worker(
+                    services,
+                    (fun action token -> enqueue token action),
+                    (fun action -> app |> Option.exists (fun ui -> ui.TryPost action)),
+                    enqueueCopy,
+                    (ClientEvent.Setup >> post),
+                    trackBackground,
+                    cancellation,
+                    preferenceWriter
+                ))
 
         let stage =
             StageController.Stage(
@@ -254,36 +279,29 @@ module internal ClientRuntime =
                 )
             | None -> act (ClientAction.Notice "This link is not a web address or a file location.")
 
-        let mutable copySequence = 0L
-
         let mutable preparedReaders: Map<ReaderKey, TranscriptState> = Map.empty
 
         let copyWithConfirmation target selection text settle =
             // The committed snapshot owns single-flight clipboard admission.
             if state.interaction.clipboardPending.IsSome || stopped then
                 post (ClientEvent.ClipboardBusy target)
+
                 settle false
             else
-                copySequence <- copySequence + 1L
-                let id = string<int64> copySequence
+                let id = Guid.NewGuid().ToString("N")
                 post (ClientEvent.ClipboardStarted(id, target, selection))
 
-                let write = copyText app.Value
-
-                let copy =
-                    Task.Run<Result<ClipboardDelivery, string>>(
-                        Func<Task<Result<ClipboardDelivery, string>>>(fun () ->
-                            task {
-                                try
-                                    return! write text cancellation
-                                // boundary: Background clipboard worker converts unexpected exceptions into ClipboardFinished Error.
-                                with failure ->
-                                    return Error failure.Message
-                            })
-                    )
+                let copy = enqueueCopy text cancellation
 
                 task {
-                    let! result = copy
+                    let! result =
+                        task {
+                            try
+                                return! copy
+                            // boundary: Report clipboard worker failures to the originating client action.
+                            with failure ->
+                                return Error failure.Message
+                        }
 
                     do!
                         enqueue cancellation (fun () ->
@@ -294,7 +312,7 @@ module internal ClientRuntime =
 
         let mutable frameCopyAttempt = 0L
 
-        let copyFrameText text =
+        let copyClientFrameText text =
             frameCopyAttempt <- frameCopyAttempt + 1L
             let attempt = frameCopyAttempt
             let target = state.active.target
@@ -455,6 +473,15 @@ module internal ClientRuntime =
 
         let execute effect =
             match effect with
+            | ClientEffect.Setup work ->
+                match setupWorker with
+                | Some worker -> worker.Run work
+                | None ->
+                    post (
+                        ClientEvent.Setup(
+                            SetupWizardRunner.failure work "Setup services are unavailable in this client."
+                        )
+                    )
             | ClientEffect.ReadPathPicker(id, request) -> paths.Read(id, request)
             | ClientEffect.SearchPaths(id, directory, query, delayMs) -> paths.Search(id, directory, query, delayMs)
             | ClientEffect.Send request ->
@@ -469,7 +496,7 @@ module internal ClientRuntime =
                         )
                     )
             | ClientEffect.Copy(target, text) -> copyWithConfirmation target None text ignore
-            | ClientEffect.CopyFrameText text -> copyFrameText text
+            | ClientEffect.CopyFrameText text -> copyClientFrameText text
             | ClientEffect.CopySelection(key, snapshot) ->
                 let target =
                     match key with
@@ -537,7 +564,8 @@ module internal ClientRuntime =
                         task {
                             let! result = runExternalEditor (text, extension) token
                             return fun () -> post (ClientEvent.ExternalEditFinished(target, version, result))
-                        }))
+                        })
+                    |> ignore)
             | ClientEffect.Reconnect -> transport.Reconnect()
             | ClientEffect.FocusNext -> app |> Option.iter _.FocusNext()
             | ClientEffect.NotifyAttention message ->
@@ -550,19 +578,14 @@ module internal ClientRuntime =
                     ))
             | ClientEffect.PanAvatar(width, height, dx, dy) -> stage.Pan(state, width, height, dx, dy)
             | ClientEffect.SavePreferences(id, updated) ->
-                task {
-                    let! result =
-                        Task.Run(fun () ->
-                            try
-                                match preferencesPath with
-                                | Some path -> ClientPreferences.save path updated
-                                | None -> Error "Preferences file path is unavailable."
-                            // boundary: Preference save failures must complete the pending edit on the UI loop.
-                            with error ->
-                                Error error.Message)
+                let baseline = state.preferences
 
-                    do! postAsync (ClientEvent.PreferencesSaved(id, result))
-                }
+                let write () =
+                    match preferencesPath with
+                    | Some path -> ClientPreferences.update path (ClientPreferences.mergeEdit baseline updated)
+                    | None -> Error "Preferences file path is unavailable."
+
+                preferenceWriter.Enqueue(write, fun result -> postAsync (ClientEvent.PreferencesSaved(id, result)))
                 |> trackBackground
             | ClientEffect.ApplyAvatar target -> stage.ApplyAvatar target
             | ClientEffect.RefreshAvatarOptions options -> stage.RefreshAvatarOptions options
@@ -708,29 +731,40 @@ module internal ClientRuntime =
             preparedReaders <- Map.empty
             let struct (columns, lines) = device.Size
 
-            let framePalette, terminalLink, companionDisplays, nextCompanionCharacter, renderAvatar =
-                stage.PrepareFrame(state, drawing)
+            let applyTheme framePalette =
+                app
+                |> Option.iter (fun ui ->
+                    ui.Theme <- TerminalTheme.theme framePalette
+                    ui.SelectionStyle <- TerminalTheme.selectionStyle framePalette)
 
-            app
-            |> Option.iter (fun ui ->
-                ui.Theme <- TerminalTheme.theme framePalette
-                ui.SelectionStyle <- TerminalTheme.selectionStyle framePalette)
+            match state.setup with
+            | Some wizard ->
+                let current, screen =
+                    stage.PrepareSetup(drawing, ClientEvent.Setup >> post, state, wizard)
 
-            let inputs: TerminalClientView.FrameInputs =
-                { columns = columns
-                  lines = lines
-                  palette = framePalette
-                  terminalLink = terminalLink
-                  pulse = pulseTick
-                  dispatch = act
+                applyTheme current
+                screen
+            | None ->
+                let framePalette, terminalLink, companionDisplays, nextCompanionCharacter, renderAvatar =
+                    stage.PrepareFrame(state, drawing)
 
-                  nextCompanionDisplay = fun mode -> companionDisplays[mode]
-                  nextCompanionCharacter = nextCompanionCharacter
-                  renderAvatar = renderAvatar }
+                applyTheme framePalette
 
-            let prepared = render inputs state
-            preparedReaders <- prepared.readers
-            prepared.element
+                let inputs: TerminalClientView.FrameInputs =
+                    { columns = columns
+                      lines = lines
+                      palette = framePalette
+                      terminalLink = terminalLink
+                      pulse = pulseTick
+                      dispatch = act
+
+                      nextCompanionDisplay = fun mode -> companionDisplays[mode]
+                      nextCompanionCharacter = nextCompanionCharacter
+                      renderAvatar = renderAvatar }
+
+                let prepared = render inputs state
+                preparedReaders <- prepared.readers
+                prepared.element
 
         member this.PrepareLayout(render) = this.PrepareView(render, false)
         member this.PrepareFrame(render) = this.PrepareView(render, true)
@@ -749,10 +783,16 @@ module internal ClientRuntime =
                     // These owner-loop messages use the same pure transition without
                     // requesting another frame during preparation.
                     onInteractionChange = (fun value -> state <- ClientTransition.commitTerminal value state),
-                    onCopyFrameText = copyFrameText,
+                    onCopyFrameText =
+                        (fun text ->
+                            if state.setup.IsSome then
+                                post (ClientEvent.Setup(SetupWizard.Msg.CopyFrameText text))
+                            else
+                                copyClientFrameText text),
                     pointerScope =
                         (fun () ->
                             struct (state.active,
+                                    state.setup |> Option.map SetupWizard.pointerScope,
                                     state.panel |> Option.map _.scope,
                                     state.interaction.omniPalette.IsSome,
                                     state.interaction.avatar
@@ -913,7 +953,7 @@ module internal ClientRuntime =
                     [ yield receive
                       yield! Option.toList shutdownTask
                       yield! shellTasks
-                      yield! backgroundTasks ] do
+                      yield! lock backgroundTasks backgroundTasks.ToArray ] do
                     do! join (fun () -> running)
 
                 do! join (fun () -> paths.Completion)

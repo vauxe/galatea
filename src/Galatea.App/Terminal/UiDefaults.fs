@@ -1,18 +1,18 @@
 namespace Galatea.Terminal
 
 module internal UiDefaults =
-    let rec private currentEditor key (element: Element) =
+    let rec private currentEditor key masked (element: Element) =
         match element.Node with
-        | Edit spec when element.Key = key -> Some spec
+        | Edit(spec, currentMask) when element.Key = key && currentMask = masked -> Some spec
         | Stack(_, children)
-        | Flow children -> children |> List.tryPick (currentEditor key)
-        | Layers layers -> layers |> List.tryPick (fun layer -> currentEditor key layer.Content)
+        | Flow children -> children |> List.tryPick (currentEditor key masked)
+        | Layers layers -> layers |> List.tryPick (fun layer -> currentEditor key masked layer.Content)
         | Padded(_, _, _, _, child)
         | Bordered(_, child)
         | Painted(_, child)
         | FrostedScrim(_, _, child)
         | Scroll child
-        | Placed(_, _, child) -> currentEditor key child
+        | Placed(_, _, child) -> currentEditor key masked child
         | Empty
         | Label _
         | Canvas _
@@ -71,7 +71,7 @@ module internal UiDefaults =
             let current () =
                 (interaction ()).View.ListIndex(key, spec)
 
-            target.SelectedListIndex <- current >> Some
+            target.SelectedListIndex <- fun () -> Some(current ()) |> Option.filter spec.IsSelectable
 
             let go index =
                 let next, index = (interaction ()).View.MoveList(key, spec, index)
@@ -129,12 +129,12 @@ module internal UiDefaults =
                             spec.OnActivate index)
 
             target.Wheel <- Some(fun delta _ -> move delta)
-        | Edit spec ->
+        | Edit(spec, masked) ->
             let editorColumns () =
                 (inputView ()).EditorColumns.TryFind key |> Option.defaultValue 80
 
             let rowsOf (spec: EditSpec) =
-                EditorLayout.geometry spec.Editor.Text (editorColumns ()) spec.Wrap
+                EditorLayout.geometryFor spec.Editor.Text (editorColumns ()) spec.Wrap masked
 
             let editorOffset (offsets: UiViewState) (spec: EditSpec) (args: MouseArgs) =
                 let geometry = rowsOf spec
@@ -155,7 +155,7 @@ module internal UiDefaults =
                 EditorLayout.hitAt geometry index column spec.Editor.Text
 
             let verticalMove delta extend =
-                spec.OnChange(EditorLayout.moveVertical (editorColumns ()) spec.Wrap delta extend spec.Editor)
+                spec.OnChange(EditorLayout.moveVertical (editorColumns ()) spec.Wrap masked delta extend spec.Editor)
 
             let scrollEditor rowCount height delta =
                 updateInteraction (fun state ->
@@ -168,7 +168,7 @@ module internal UiDefaults =
             let editor = spec.Editor
 
             let pointerEditor () =
-                currentEditor key (view ())
+                currentEditor key masked (view ())
                 |> Option.filter (fun current -> current.Editor.Text = editor.Text)
 
             let bind (press: KeyPress) (action: unit -> unit) = target.Bind(press, action)
@@ -205,6 +205,12 @@ module internal UiDefaults =
             bind (KeyPress.Of(Key.Backspace, ctrl)) (fun () -> spec.OnChange(editor.DeleteWordBackward()))
             bind (KeyPress.Of(Key.Delete, ctrl)) (fun () -> spec.OnChange(editor.DeleteWordForward()))
 
+            if masked then
+                bind (KeyPress.Of(Key.Character "U", ctrl)) (fun () -> spec.OnChange(editor.DeleteToLineStart()))
+                bind (KeyPress.Of(Key.Character "W", ctrl)) (fun () -> spec.OnChange(editor.DeleteWordBackward()))
+                bind (KeyPress.Of(Key.Character "_", ctrl)) ignore
+                bind (KeyPress.Of(Key.Character "G", ctrl)) ignore
+
             if spec.Multiline then
                 target.Bind(KeyPress.Of Key.Enter, (fun () -> spec.OnChange(editor.Insert "\n")), BindingRole.Newline)
 
@@ -228,7 +234,7 @@ module internal UiDefaults =
                 Some(fun args ->
                     // Drag already moved the cursor on press. A delayed click
                     // must not publish the old editor after intervening input.
-                    match currentEditor key (view ()) with
+                    match currentEditor key masked (view ()) with
                     | Some current when obj.ReferenceEquals(current.Editor, editor) ->
                         let placed = current.Editor.SetCursor(editorOffset (inputView ()) current args)
 
@@ -237,7 +243,7 @@ module internal UiDefaults =
                     | _ -> ())
 
             let copySelection (editor: TextEditor) =
-                if editor.HasSelection then
+                if not masked && editor.HasSelection then
                     target.OnEditorPointerSelection
                     |> Option.iter (fun copy -> copy editor.SelectedText)
 
@@ -269,7 +275,7 @@ module internal UiDefaults =
                         let move (moved: MouseArgs) =
                             last <- struct (moved.Column, moved.Row)
 
-                            match currentEditor key (view ()) with
+                            match currentEditor key masked (view ()) with
                             | Some current when obj.ReferenceEquals(current.Editor, selected) ->
                                 let height = max 1 moved.Bounds.Height
 
@@ -295,7 +301,7 @@ module internal UiDefaults =
                                 if last <> struct (released.Column, released.Row) then
                                     move released
 
-                                match currentEditor key (view ()) with
+                                match currentEditor key masked (view ()) with
                                 | Some current when obj.ReferenceEquals(current.Editor, selected) ->
                                     copySelection selected
                                 | _ -> () }))

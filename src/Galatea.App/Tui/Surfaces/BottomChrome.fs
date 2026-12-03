@@ -31,22 +31,6 @@ type ComposerFooter =
 module BottomChrome =
     let private singleLine = ClientChrome.singleLine
 
-    [<RequireQualifiedAccess>]
-    type private StatusRole =
-        | Primary
-        | Accent
-        | Secondary
-        | Attention
-        | Error
-
-    let private roleColor (palette: TerminalPalette) role =
-        match role with
-        | StatusRole.Primary -> palette.Foreground
-        | StatusRole.Accent -> palette.Accent
-        | StatusRole.Secondary -> palette.Muted
-        | StatusRole.Attention -> palette.Attention
-        | StatusRole.Error -> palette.Error
-
     let internal horizonSegments (palette: TerminalPalette) columns (pulseFrame: int) (state: ClientSnapshot) =
         let columns = max 0 columns
         let sep = " · "
@@ -61,12 +45,16 @@ module BottomChrome =
                     Some(Math.Clamp(float estimated / float value.context.window_tokens, 0.0, 1.0))
                 | _ -> None)
 
-        let gaugeRole =
+        let secondary = TerminalTheme.foreground palette.Muted
+        let accent = TerminalTheme.foreground palette.Accent
+        let attention = TerminalTheme.foreground palette.Attention
+
+        let gaugeStyle =
             match ratioOpt with
-            | Some r when r >= 0.95 -> StatusRole.Error
-            | Some r when r >= 0.85 -> StatusRole.Attention
-            | Some r when r >= 0.70 -> StatusRole.Accent
-            | _ -> StatusRole.Secondary
+            | Some r when r >= 0.95 -> TerminalTheme.foreground palette.Error
+            | Some r when r >= 0.85 -> attention
+            | Some r when r >= 0.70 -> accent
+            | _ -> secondary
 
         let pctText = ratioOpt |> Option.map (fun r -> sprintf "%3.0f%%" (r * 100.0))
 
@@ -104,16 +92,21 @@ module BottomChrome =
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
             |> Option.map (singleLine >> ClientChrome.abbreviate (min 18 (max 8 (columns / 4))))
 
-        let effortText =
+        let effort =
             match session with
             | Some value -> value.binding.reasoning_effort
             | None -> conversation.effort
-            |> Option.map (fun value -> ClientChrome.abbreviate 16 (singleLine value))
+            |> Option.filter (String.IsNullOrWhiteSpace >> not)
 
         let sessionBadge =
             match session with
-            | Some value when value.state = SessionRunState.Closed -> Some(StatusRole.Secondary, "Closed")
-            | None when conversation.session.IsSome -> Some(StatusRole.Attention, "Unavailable")
+            | Some value when value.state = SessionRunState.Closed -> Some(secondary, "Closed")
+            | None when
+                conversation.session.IsSome
+                && ClientState.hasPendingMetadata (Some state.selected) state
+                ->
+                Some(secondary, "Loading…")
+            | None when conversation.session.IsSome -> Some(attention, "Unavailable")
             | _ -> None
 
         let activeChildren = ClientChrome.childSessions state |> List.length
@@ -127,42 +120,23 @@ module BottomChrome =
 
         let badgeParts =
             [ if not state.connected then
-                  StatusRole.Attention, "Offline"
-              if
-                  ClientState.hasQuestions state
-                  || (session |> Option.exists (fun s -> s.state = SessionRunState.Waiting))
-              then
-                  StatusRole.Attention, "Waiting for you"
+                  attention, "Offline"
+              if ClientChrome.waitingForInput state then
+                  attention, "Waiting for you"
               yield! Option.toList sessionBadge ]
 
         let supportingParts =
             [ if activeChildren > 0 then
-                  StatusRole.Accent,
-                  sprintf "◈ %d %s" activeChildren (if activeChildren = 1 then "subagent" else "subagents")
+                  accent, sprintf "◈ %d %s" activeChildren (if activeChildren = 1 then "subagent" else "subagents")
               match ClientChrome.historyProgress state with
-              | Some(failed, label, _) ->
-                  (if failed then
-                       StatusRole.Attention
-                   else
-                       StatusRole.Secondary),
-                  label
+              | Some(failed, label, _) -> (if failed then attention else secondary), label
               | None -> ()
               if contextTokens.IsSome then
                   for text in Option.toList chargedTokens do
-                      StatusRole.Secondary, text ]
+                      secondary, text ]
 
         let model = Some("horizon.model", ClientAction.OpenModelSettings)
         let context = Some("horizon.context", ClientAction.OpenPanel PanelKind.Context)
-
-        let metricParts =
-            [ for text in Option.toList modelText do
-                  0, StatusRole.Accent, text, model
-              for text in Option.toList effortText do
-                  1, StatusRole.Secondary, text, None
-              for text in Option.toList pctText do
-                  2, gaugeRole, text, context
-              for text in Option.toList (contextTokens |> Option.orElse chargedTokens) do
-                  3, gaugeRole, text, context ]
 
         let reader = state.interaction.reader state.readerKey
 
@@ -175,52 +149,65 @@ module BottomChrome =
         let suffixSegments, suffixWidth =
             let candidates =
                 // Keep status and usage visible first when the labels compete for space.
-                [ yield! badgeParts |> List.mapi (fun index (role, text) -> index + 4, role, text, None)
-                  yield!
-                      metricParts
-                      |> List.sortBy (fun (index, _, _, _) ->
-                          match index with
-                          | 0 -> 0
-                          | 2 -> 1
-                          | 1 -> 2
-                          | _ -> 3)
+                [ yield!
+                      badgeParts
+                      |> List.mapi (fun index (style, text) -> index + 4, style, [ text ], None)
+                  for text in Option.toList modelText do
+                      0, accent, [ text ], model
+                  for text in Option.toList pctText do
+                      2, gaugeStyle, [ text ], context
+                  for rawEffort in Option.toList effort do
+                      let labels =
+                          [ ClientChrome.abbreviate 16 (singleLine rawEffort)
+                            match rawEffort.Trim().ToLowerInvariant() with
+                            | "minimal" -> "min"
+                            | "medium" -> "med"
+                            | "xhigh" -> "xh"
+                            | _ -> () ]
+
+                      1, TerminalTheme.reasoningEffortStyle palette rawEffort, labels, None
+                  for text in Option.toList (contextTokens |> Option.orElse chargedTokens) do
+                      3, gaugeStyle, [ text ], context
                   yield!
                       supportingParts
-                      |> List.mapi (fun index (role, text) -> index + 8, role, text, None)
+                      |> List.mapi (fun index (style, text) -> index + 8, style, [ text ], None)
                   if columns >= 60 then
                       yield!
                           title
-                          |> Option.map (fun text -> 11, StatusRole.Primary, text, None)
+                          |> Option.map (fun text -> 11, TerminalTheme.foreground palette.Foreground, [ text ], None)
                           |> Option.toList ]
+
+            let available =
+                columns
+                - (landmark
+                   |> Option.map (fun label -> min (TextWidth.measure label + 2) (max 0 (columns - 12)))
+                   |> Option.defaultValue 0)
 
             let fitted, width =
                 (([], 0), candidates)
-                ||> List.fold (fun (parts, used) (index, role, text, action) ->
-                    let added = TextWidth.measure text + (if used = 0 then 2 else TextWidth.measure sep)
+                ||> List.fold (fun (parts, used) (index, style, labels, action) ->
+                    let overhead = if used = 0 then 2 else TextWidth.measure sep
 
-                    if
-                        used + added
-                        <= columns
-                           - (landmark
-                              |> Option.map (fun label -> min (TextWidth.measure label + 2) (max 0 (columns - 12)))
-                              |> Option.defaultValue 0)
-                    then
-                        (index, (role, text, action)) :: parts, used + added
-                    else
-                        parts, used)
+                    let fit label =
+                        let width = used + overhead + TextWidth.measure label
+                        if width <= available then Some(label, width) else None
+
+                    match List.tryPick fit labels with
+                    | Some(label, width) -> (index, (style, label, action)) :: parts, width
+                    | None -> parts, used)
 
             if fitted.IsEmpty then
                 [], 0
             else
                 let ordered = fitted |> List.sortBy fst |> List.map snd
 
-                [ yield StatusRole.Secondary, " ", None
+                [ yield secondary, " ", None
                   for index, part in List.indexed ordered do
                       if index > 0 then
-                          yield StatusRole.Secondary, sep, None
+                          yield secondary, sep, None
 
                       yield part
-                  yield StatusRole.Secondary, " ", None ],
+                  yield secondary, " ", None ],
                 width
 
         let prefixSpans, prefixWidth =
@@ -276,17 +263,15 @@ module BottomChrome =
         let suffixSpans =
             let rec controls =
                 function
-                | (role, pct, action) :: (sepRole, separator, None) :: (tokRole, tokens, next) :: rest when
+                | (style, pct, action) :: (separatorStyle, separator, None) :: (tokenStyle, tokens, next) :: rest when
                     action = context && action = next
                     ->
-                    ([ Ui.span pct (TerminalTheme.foreground (roleColor palette role))
-                       Ui.span separator (TerminalTheme.foreground (roleColor palette sepRole))
-                       Ui.span tokens (TerminalTheme.foreground (roleColor palette tokRole)) ],
+                    ([ Ui.span pct style
+                       Ui.span separator separatorStyle
+                       Ui.span tokens tokenStyle ],
                      action)
                     :: controls rest
-                | (role, text, action) :: rest ->
-                    ([ Ui.span text (TerminalTheme.foreground (roleColor palette role)) ], action)
-                    :: controls rest
+                | (style, text, action) :: rest -> ([ Ui.span text style ], action) :: controls rest
                 | [] -> []
 
             controls suffixSegments
@@ -354,6 +339,7 @@ module BottomChrome =
 
         let context, tone, action, workspace =
             match notice with
+            | _ when state.reconnecting -> "Reconnecting…", FooterTone.Progress, None, false
             | Some notice ->
                 singleLine notice,
                 (if state.interaction.exiting then
@@ -408,6 +394,8 @@ module BottomChrome =
         let hints =
             if state.interaction.exiting then
                 []
+            elif state.reconnecting then
+                []
             elif not state.connected && not shell then
                 [ "Ctrl+P reconnect" ]
             elif state.interaction.backtrackPrimed then
@@ -432,6 +420,8 @@ module BottomChrome =
                 [ "Esc Back" ]
             elif not (ClientState.composerFocused state) then
                 [ "Enter Activate"; "Esc Back" ]
+            elif state.activeChannel.IsNone && ClientState.hasPendingCancel state.selected state then
+                [ "Stopping…" ]
             elif shell then
                 if ClientState.executionActive state then
                     [ "Esc interrupt" ]
@@ -933,11 +923,11 @@ module BottomChrome =
                             let pending = QuestionActions.questions snapshot |> List.length
 
                             let footerControls =
-                                [ match supporting.action with
+                                [ if not snapshot.connected && not snapshot.reconnecting then
+                                      yield "footer.reconnect", "Reconnect", ClientAction.Reconnect
+                                  match supporting.action with
                                   | Some FooterAction.Details ->
                                       yield "footer.details", "Details", ClientAction.OpenPanel PanelKind.Notice
-                                  | Some FooterAction.Reconnect ->
-                                      yield "footer.reconnect", "Reconnect", ClientAction.Reconnect
                                   | Some FooterAction.Status ->
                                       yield "footer.status", "Status", ClientAction.OpenPanel PanelKind.Status
                                   | Some FooterAction.Question when pending = 0 ->

@@ -941,7 +941,7 @@ let private existingTests =
                                     (presentation.ScreenContains "No matching sessions.")
                                     "loading is not an empty result"
 
-                                updateStatus None (Some "Backend unavailable")
+                                updateStatus None (Some(PanelNotice.Attention "Backend unavailable"))
                                 do! (presentation.WaitFor("Session search failed", cancellation))
 
                                 Expect.stringContains

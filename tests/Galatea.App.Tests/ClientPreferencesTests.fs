@@ -591,6 +591,40 @@ let private integration =
                                   })
                   }) ]
 
+let private updateCorruptPreferences =
+    testCase "updates replace corrupt preferences and refuse links"
+    <| fun () ->
+        temporary (fun root ->
+            let path = Path.Combine(root, "tui.json")
+
+            let edit (prefs: ClientPreferences) =
+                { prefs with
+                    notifications = NotificationMode.Bell }
+
+            let expected = edit ClientPreferences.defaults
+
+            for bytes in
+                [ Text.Encoding.UTF8.GetBytes "{broken"
+                  Text.Encoding.UTF8.GetBytes """{"notifications":"invalid"}"""
+                  [| 0xffuy |]
+                  Array.zeroCreate 65_537 ] do
+                File.WriteAllBytes(path, bytes)
+                Expect.isError (ClientPreferences.load path) "startup reports the corrupt file"
+                Expect.equal (ClientPreferences.update path edit) (Ok expected) "edit starts from defaults"
+                Expect.equal (ClientPreferences.load path) (Ok expected) "saved edit loads cleanly"
+
+            let target = Path.Combine(root, "target.json")
+            File.Move(path, target)
+            File.CreateSymbolicLink(path, target) |> ignore
+
+            Expect.equal
+                (ClientPreferences.update path (fun _ -> failtest "edit received a link"))
+                (Error "Preferences file cannot be a link.")
+                "refuse the link before applying the edit"
+
+            Expect.isTrue ((File.GetAttributes path).HasFlag FileAttributes.ReparsePoint) "link remains in place"
+            Expect.equal (ClientPreferences.load target) (Ok expected) "link target is intact")
+
 let private clipboardRoutes =
     testCaseTask "text clipboard selects one delivery route from the client environment"
     <| fun () ->
@@ -690,4 +724,7 @@ let private nativeLimits =
         }
 
 let tests =
-    testList "client preferences" [ testList "unit" [ clipboardRoutes; nativeLimits ]; integration ]
+    testList
+        "client preferences"
+        [ testList "unit" [ clipboardRoutes; nativeLimits; updateCorruptPreferences ]
+          integration ]

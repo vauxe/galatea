@@ -63,7 +63,8 @@ type PathPickerLocation =
       highlighted: string option }
 
 type PathPickerState =
-    { options: PathPickerOptions
+    { start: PathPickerRead
+      options: PathPickerOptions
       filter: TextEditor
       selectedPath: string option
       notice: string option
@@ -131,8 +132,9 @@ module internal PathPicker =
                 (fun (valid: string) -> valid.Equals(extension, StringComparison.OrdinalIgnoreCase))
                 extensions
 
-    let init options =
-        { options = options
+    let init (options: PathPickerOptions) current workdir =
+        { start = PathPickerRead.Start(options.kind, current, workdir)
+          options = options
           filter = EmptyEditor.value
           selectedPath = None
           notice = None

@@ -43,16 +43,6 @@ module internal SettingFields =
         | Some name -> providerModels settings name
         | None -> modelChoices settings
 
-    let reasoningChoices settings =
-        match
-            settings
-            |> Option.map _.reasoning_choices
-            |> Option.defaultValue []
-            |> List.filter ((<>) "")
-        with
-        | [] -> [ "low"; "medium"; "high" ]
-        | choices -> choices
-
 module internal SettingChoices =
     let private cellDisplay =
         function
@@ -62,7 +52,6 @@ module internal SettingChoices =
 
     let describe =
         function
-        | SettingChoice.Effort "" -> "default", "Use the configured reasoning effort for this chat."
         | SettingChoice.Effort "none" -> "none", "Request no reasoning where the model supports it."
         | SettingChoice.Effort "minimal" -> "minimal", "Request the smallest supported reasoning effort."
         | SettingChoice.Effort "low" -> "low", "Favor faster replies with a small reasoning budget."
@@ -293,6 +282,7 @@ module internal ConfigForms =
                       |> List.map (fun preset -> preset.kind.key)
                   ))
               text (pf ProviderField.KeyEnvironment) "API key environment variable"
+              text (pf ProviderField.KeyFile) "API key file path"
               text (pf ProviderField.BaseUrl) "Base URL"
               text (pf ProviderField.AuthFile) "Auth file" ]
         | SettingsDetail.Model _ ->
@@ -335,6 +325,7 @@ module internal ConfigForms =
               choice (modelField ModelField.ReasoningSummary) label choices
               text (modelField ModelField.ContextWindow) "Context window"
               text (modelField ModelField.MaxTokens) "Max output tokens" ]
+        | SettingsDetail.SessionEffort -> [ text ConfigFieldId.SessionEffort "Reasoning effort" ]
         | SettingsDetail.TokenBudget -> [ text ConfigFieldId.TokenBudget "Total token limit" ]
         | SettingsDetail.Rules ->
             [ for group in ruleGroups -> multiline (ConfigFieldId.Rules group) (group.key + " rules · one per line") ]
@@ -371,7 +362,8 @@ module internal ConfigForms =
         let kind = providerKind read
 
         function
-        | ConfigFieldId.Provider(ProviderField.KeyEnvironment | ProviderField.BaseUrl) -> kind <> ProviderKind.ChatGpt
+        | ConfigFieldId.Provider(ProviderField.KeyEnvironment | ProviderField.KeyFile | ProviderField.BaseUrl) ->
+            kind <> ProviderKind.ChatGpt
         | ConfigFieldId.Provider ProviderField.AuthFile -> kind = ProviderKind.ChatGpt
         | _ -> true
 
@@ -406,10 +398,11 @@ module internal ConfigForms =
 
     let providerNameField = pf ProviderField.Name
 
-    let private providerValues name kind keyEnv baseUrl authFile =
+    let private providerValues name kind keyEnv keyFile baseUrl authFile =
         [ providerNameField, name
           pf ProviderField.Kind, kind
           pf ProviderField.KeyEnvironment, raw keyEnv
+          pf ProviderField.KeyFile, raw keyFile
           pf ProviderField.BaseUrl, raw baseUrl
           pf ProviderField.AuthFile,
           (if kind = ProviderKind.ChatGpt.key then
@@ -426,6 +419,7 @@ module internal ConfigForms =
                 (raw original)
                 (saved |> Option.map _.kind |> Option.defaultValue ProviderKind.OpenAi.key)
                 (saved |> Option.bind _.key_env)
+                (saved |> Option.bind _.key_file)
                 (saved |> Option.bind _.base_url)
                 (saved |> Option.bind _.auth_file)
         | SettingsDetail.AddProvider preset, Some config ->
@@ -443,7 +437,7 @@ module internal ConfigForms =
                 else
                     candidate
 
-            providerValues (unused 1) preset.kind.key preset.keyEnvironment preset.baseUrl None
+            providerValues (unused 1) preset.kind.key preset.keyEnvironment None preset.baseUrl None
         | SettingsDetail.Model classifier, Some config ->
             let value = if classifier then config.classifier_model else config.model
 
@@ -498,15 +492,26 @@ module internal ConfigForms =
     let private providerDto read =
         match providerKind read with
         | ProviderKind.ChatGpt ->
-            { kind = ProviderKind.ChatGpt.key
-              key_env = None
-              base_url = None
-              auth_file = optional (read (pf ProviderField.AuthFile)) }
+            Ok
+                { kind = ProviderKind.ChatGpt.key
+                  key_env = None
+                  key_file = None
+                  base_url = None
+                  auth_file = optional (read (pf ProviderField.AuthFile)) }
         | kind ->
-            { kind = kind.key
-              key_env = Some(read (pf ProviderField.KeyEnvironment))
-              base_url = optional (read (pf ProviderField.BaseUrl))
-              auth_file = None }
+            let keyEnv = optional (read (pf ProviderField.KeyEnvironment))
+            let keyFile = optional (read (pf ProviderField.KeyFile))
+
+            match keyEnv, keyFile with
+            | Some _, None
+            | None, Some _ ->
+                Ok
+                    { kind = kind.key
+                      key_env = keyEnv
+                      key_file = keyFile
+                      base_url = optional (read (pf ProviderField.BaseUrl))
+                      auth_file = None }
+            | _ -> Error "Enter either an API key environment variable or a file path."
 
     let private mountDto read =
         let draft =
@@ -629,10 +634,16 @@ module internal ConfigForms =
             if original <> Some name && (providers config).ContainsKey name then
                 Error "That provider name is already in use."
             else
-                Ok(providerChanges config original (Some(name, providerDto read)))
+                providerDto read
+                |> Result.map (fun dto -> providerChanges config original (Some(name, dto)))
 
         match detail with
         | SettingsDetail.Provider original -> provider original
+        | SettingsDetail.AddProvider _ when
+            providerKind read = ProviderKind.OpenAiCompat
+            && String.IsNullOrWhiteSpace(read (pf ProviderField.BaseUrl))
+            ->
+            Error "Enter the Base URL for this compatible provider."
         | SettingsDetail.AddProvider _ -> provider None
         | SettingsDetail.Model classifier ->
             model config read

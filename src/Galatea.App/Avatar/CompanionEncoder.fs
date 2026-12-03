@@ -177,6 +177,18 @@ module internal CompanionEncoder =
         let low, high = min paper.X ink.X, max paper.X ink.X
         struct (low, high - low, ink.Y * 0.35f, ink.Z * 0.35f)
 
+    let private shadowRamp (struct (r, g, b)) =
+        let target = if int r * 3 + int g * 6 + int b < 1280 then 255.f else 0.f
+
+        let tone amount =
+            let blend channel =
+                byte (float32 channel + (target - float32 channel) * amount)
+
+            unpackLab (rgbWord (struct (blend r, blend g, blend b)))
+
+        let a, b = tone 0.18f, tone 0.26f
+        struct (min a.X b.X, abs (a.X - b.X), (a.Y + b.Y) * 0.5f, (a.Z + b.Z) * 0.5f)
+
     let inline private rampColor struct (low, span, inkY, inkZ) (lightness: float32) =
         let t = Math.Clamp(lightness, 0.f, 1.f)
         gamutLinear (Vector3(low + span * (0.06f + 0.88f * t), inkY, inkZ))
@@ -537,6 +549,7 @@ module internal CompanionEncoder =
         backdrop
         foreground
         mono
+        shadow
         =
         let scratch = TapScratch()
         let subcells = Array.zeroCreate<Shade> 8
@@ -605,7 +618,9 @@ module internal CompanionEncoder =
                             sum / weight
 
                     let fg =
-                        if mono then
+                        match shadow with
+                        | ValueSome ramp -> packLinear (rampColor ramp color.X)
+                        | ValueNone when mono ->
                             let tone = if lightBackdrop then 1.f - color.X else color.X
                             let amount = 0.38f + 0.36f * tone
 
@@ -616,7 +631,7 @@ module internal CompanionEncoder =
                                     themeInk.Z * amount
                                 )
                             )
-                        else
+                        | ValueNone ->
                             let shadow = 1.f - color.X
 
                             if lightBackdrop then
@@ -705,6 +720,7 @@ module internal CompanionEncoder =
         cellHeight
         mode
         color
+        silhouette
         backdrop
         foreground
         (cells: CellFrame)
@@ -718,6 +734,13 @@ module internal CompanionEncoder =
         if region.Width > 0 && region.Height > 0 then
             let source = samplingSource bitmap placement cellWidth cellHeight
             let buffer = cells.Buffer
+
+            let shadow =
+                if silhouette then
+                    ValueSome(shadowRamp backdrop)
+                else
+                    ValueNone
+
             let backdrop, foreground = rgbWord backdrop, rgbWord foreground
 
             let atlas =
@@ -728,13 +751,17 @@ module internal CompanionEncoder =
 
             let mono = color = StageColor.Mono
 
-            let charsRamp, pixelRamp =
-                match mode, mono with
-                | CellDisplay.Chars, true -> ValueSome(monoRamp backdrop foreground), None
-                | CellDisplay.Pixel, true ->
-                    let ramp = monoRamp backdrop foreground
-                    ValueNone, Some(Array.init 16 (fun level -> packLinear (rampColor ramp (float32 level / 15.f))))
-                | _ -> ValueNone, None
+            let ramp =
+                match shadow with
+                | ValueSome _ -> shadow
+                | ValueNone when mono -> ValueSome(monoRamp backdrop foreground)
+                | ValueNone -> ValueNone
+
+            let pixelRamp =
+                match mode, ramp with
+                | CellDisplay.Pixel, ValueSome ramp ->
+                    Some(Array.init 16 (fun level -> packLinear (rampColor ramp (float32 level / 15.f))))
+                | _ -> None
 
             let struct (tapsX, tapsY) = tapsPerCell mode
             let guardX, guardY = if mode = CellDisplay.Pixel then 8, 8 else 0, 0
@@ -767,10 +794,10 @@ module internal CompanionEncoder =
 
                 match mode with
                 | CellDisplay.Chars ->
-                    charsBand pixels source.RowBytes xs ys buffer columns rows bandRegion backdrop charsRamp atlas
+                    charsBand pixels source.RowBytes xs ys buffer columns rows bandRegion backdrop ramp atlas
                 | CellDisplay.Pixel -> pixelBand pixels source xs ys buffer columns rows bandRegion backdrop pixelRamp
                 | CellDisplay.Braille ->
-                    dotBand pixels source xs ys buffer columns rows bandRegion backdrop foreground mono
+                    dotBand pixels source xs ys buffer columns rows bandRegion backdrop foreground mono shadow
 
             if workers = 1 then
                 band 0
@@ -787,6 +814,7 @@ module internal CompanionEncoder =
             cellHeight
             mode
             color
+            false
             backdrop
             foreground
             cells

@@ -18,6 +18,7 @@ type internal EditorBoundary =
 type internal EditorGeometry =
     {
         Rows: ImmutableArray<EditorRow>
+        Masked: bool
         /// Unwrapped rows have their own immutable grapheme/column index.
         Columns: ImmutableArray<ImmutableArray<EditorBoundary>> option
     }
@@ -28,10 +29,10 @@ module EditorLayout =
         let gate = obj ()
         let mutable latest: (int * bool * EditorGeometry) option = None
 
-        member _.Get columns wrap create =
+        member _.Get columns wrap masked create =
             lock gate (fun () ->
                 match latest with
-                | Some(width, wrapped, value) when width = columns && wrapped = wrap -> value
+                | Some(width, wrapped, value) when width = columns && wrapped = wrap && value.Masked = masked -> value
                 | _ ->
                     let value = create ()
                     latest <- Some(columns, wrap, value)
@@ -43,14 +44,17 @@ module EditorLayout =
 
     /// Visual rows for text at a width. Wrapping splits between grapheme
     /// clusters; a full last row gets an empty row for the insertion cursor.
-    let private build (text: string) (columns: int) (wrap: bool) =
+    let private clusterWidth masked text position length =
+        if masked then 1 else TextWidth.cluster text position length
+
+    let private build (text: string) (columns: int) (wrap: bool) masked =
         let columns = max 1 columns
         let result = List<EditorRow>()
         let lineColumns = List<ImmutableArray<EditorBoundary>>()
         let mutable lineStart = 0
 
         while lineStart <= text.Length do
-            let found = text.IndexOf('\n', lineStart)
+            let found = if masked then -1 else text.IndexOf('\n', lineStart)
             let lineEnd = if found < 0 then text.Length else found
 
             if not wrap then
@@ -69,7 +73,7 @@ module EditorLayout =
                     let length =
                         min (lineEnd - position) (Globalization.StringInfo.GetNextTextElementLength(text, position))
 
-                    let width = TextWidth.cluster text position length
+                    let width = clusterWidth masked text position length
                     measured <- measured + width
                     cells <- cells + max 1 width
                     position <- position + length
@@ -89,7 +93,7 @@ module EditorLayout =
                     let length =
                         min (lineEnd - position) (Globalization.StringInfo.GetNextTextElementLength(text, position))
 
-                    let size = max 1 (TextWidth.cluster text position length)
+                    let size = max 1 (clusterWidth masked text position length)
 
                     if cells > 0 && cells + size > columns then
                         result.Add { Start = start; Finish = position }
@@ -108,15 +112,18 @@ module EditorLayout =
             lineStart <- lineEnd + 1
 
         { Rows = ImmutableArray.CreateRange result
+          Masked = masked
           Columns =
             if wrap then
                 None
             else
                 Some(ImmutableArray.CreateRange lineColumns) }
 
-    let internal geometry (text: string) (columns: int) (wrap: bool) =
+    let internal geometryFor (text: string) (columns: int) wrap masked =
         let columns = max 1 columns
-        cache.GetValue(text, fun _ -> CacheEntry()).Get columns wrap (fun () -> build text columns wrap)
+        cache.GetValue(text, fun _ -> CacheEntry()).Get columns wrap masked (fun () -> build text columns wrap masked)
+
+    let internal geometry text columns wrap = geometryFor text columns wrap false
 
     /// Return a caller-owned array; changing it cannot change cached layout.
     let rows (text: string) (columns: int) (wrap: bool) =
@@ -142,7 +149,7 @@ module EditorLayout =
         TextWidth.measure (text.Substring(row.Start, max 0 (min offset row.Finish - row.Start)))
 
     /// The offset at a display column of a row, rounding to the nearer side of a cluster.
-    let hit (text: string) (row: EditorRow) column =
+    let private hitWithMask masked (text: string) (row: EditorRow) column =
         let mutable position = row.Start
         let mutable cells = 0
         let mutable result = -1
@@ -151,7 +158,7 @@ module EditorLayout =
             let length =
                 min (row.Finish - position) (Globalization.StringInfo.GetNextTextElementLength(text, position))
 
-            let size = max 1 (TextWidth.cluster text position length)
+            let size = max 1 (clusterWidth masked text position length)
 
             if column < cells + size then
                 result <-
@@ -164,6 +171,8 @@ module EditorLayout =
                 position <- position + length
 
         if result < 0 then row.Finish else result
+
+    let hit text row column = hitWithMask false text row column
 
     let private findOffset (boundaries: ImmutableArray<EditorBoundary>) offset =
         let mutable low = 0
@@ -196,8 +205,21 @@ module EditorLayout =
             boundary.Measured
             + (if finish = boundary.Offset then
                    0
+               else if geometry.Masked then
+                   1
                else
                    TextWidth.measure (text.Substring(boundary.Offset, finish - boundary.Offset)))
+        | None when geometry.Masked ->
+            let row = geometry.Rows[rowIndex]
+            let finish = min offset row.Finish
+            let mutable position = row.Start
+            let mutable columns = 0
+
+            while position < finish do
+                position <- position + Globalization.StringInfo.GetNextTextElementLength(text, position)
+                columns <- columns + 1
+
+            columns
         | None -> columnOf text geometry.Rows[rowIndex] offset
 
     let internal visibleStart (geometry: EditorGeometry) rowIndex left =
@@ -220,7 +242,7 @@ module EditorLayout =
 
     let internal hitAt (geometry: EditorGeometry) rowIndex column (text: string) =
         match geometry.Columns with
-        | None -> hit text geometry.Rows[rowIndex] column
+        | None -> hitWithMask geometry.Masked text geometry.Rows[rowIndex] column
         | Some lines ->
             let boundaries = lines[rowIndex]
             let mutable low = 0
@@ -248,8 +270,8 @@ module EditorLayout =
                 else
                     previous.Offset
 
-    let internal moveVertical columns wrap delta extend (editor: TextEditor) =
-        let geometry = geometry editor.Text columns wrap
+    let internal moveVertical columns wrap masked delta extend (editor: TextEditor) =
+        let geometry = geometryFor editor.Text columns wrap masked
         let row = rowOf geometry.Rows editor.Cursor
         let target = row + delta
 

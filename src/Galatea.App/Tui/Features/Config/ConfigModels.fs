@@ -51,6 +51,7 @@ type SettingsDetail =
     | Mount of index: int option
     | Hook of group: HookGroup * index: int option
     | Model of classifier: bool
+    | SessionEffort
     | TokenBudget
     | Rules
     | Shell
@@ -90,41 +91,14 @@ type ConfigDetailModel =
           fields = Map.empty
           pendingPathField = None }
 
-type QuickSetupModel =
-    { settings: SettingsSnapshot option
-      preset: ProviderPreset
-      fields: Map<FormField, TextEditor>
-      availableModels: (string option * AvailableModelState) option }
-
-    static member Create(settings, preset) =
-        { settings = settings
-          preset = preset
-          fields = Map.empty
-          availableModels = None }
-
-module internal QuickSetupModel =
-    let discoveryProvider (model: QuickSetupModel) =
-        let auth =
-            model.fields.TryFind(FormField.Default SettingField.AuthFile)
-            |> Option.map _.Text
-            |> Option.defaultValue ""
-
-        if
-            model.preset.kind = ProviderKind.ChatGpt
-            && String.IsNullOrWhiteSpace auth
-            && (model.settings |> Option.bind _.default_chatgpt |> Option.exists _.can_query)
-        then
-            Some None
-        else
-            None
-
 type ModelPickerModel =
     { settings: SettingsSnapshot option
       effort: string option
       customModel: (string option * TextEditor) option
       saveDefault: bool
       selected: string option
-      availableModels: (string option * AvailableModelState) option }
+      filter: TextEditor
+      availableModels: Map<string option, AvailableModelState> }
 
     static member Create settings =
         { settings = settings
@@ -132,7 +106,8 @@ type ModelPickerModel =
           customModel = None
           saveDefault = true
           selected = None
-          availableModels = None }
+          filter = EmptyEditor.value
+          availableModels = Map.empty }
 
 module internal ModelPickerModel =
     let listKey =
@@ -144,20 +119,41 @@ module internal ModelPickerModel =
 
     let customKey provider = defaultArg provider "" + ":custom"
 
-    let discoveryProvider (settings: SettingsSnapshot option) (model: ModelPickerModel) =
-        model.selected
-        |> Option.bind (fun key ->
-            let separator = key.IndexOf ':'
+    let highlighted (settings: SettingsSnapshot option) activeProvider activeModel (model: ModelPickerModel) =
+        match model.customModel, model.selected with
+        | Some(provider, editor), _ -> provider, Some(editor.Text.Trim())
+        | None, Some key ->
+            match key.Split(':', 3) with
+            | [| provider; "model"; slug |] -> (if provider = "" then None else Some provider), Some slug
+            | [| provider; "custom" |] ->
+                let provider = if provider = "" then None else Some provider
+                provider, (if provider = activeProvider then activeModel else None)
+            | _ -> None, None
+        | None, None when activeModel.IsNone ->
+            let first =
+                settings
+                |> Option.bind _.config.providers
+                |> Option.bind (Map.keys >> Seq.tryHead)
 
-            if separator > 0 then
-                Some(key.Substring(0, separator))
-            else
-                None)
+            let provider = first |> Option.orElse activeProvider
+
+            let slug =
+                provider
+                |> Option.bind (fun name ->
+                    settings
+                    |> Option.bind (fun settings -> settings.provider_models.TryFind name)
+                    |> Option.bind List.tryHead)
+
+            provider, slug
+        | None, None -> activeProvider, activeModel
+
+    let discoveryProvider settings activeProvider activeModel model =
+        highlighted settings activeProvider activeModel model
+        |> fst
         |> Option.filter (fun provider ->
             settings
-            |> Option.bind _.config.providers
-            |> Option.bind (Map.tryFind provider)
-            |> Option.exists (fun dto -> dto.kind = ProviderKind.ChatGpt.key))
+            |> Option.bind (fun (snapshot: SettingsSnapshot) -> snapshot.config.providers)
+            |> Option.exists (Map.containsKey provider))
         |> Option.map Some
 
     let accept provider outcome currentProvider currentModel (model: ModelPickerModel) =
@@ -176,12 +172,13 @@ module internal ModelPickerModel =
 
                 match model.selected with
                 | Some key when key = custom || Some key = active || List.contains key keys -> model.selected
+                | None when active.IsSome -> active
                 | _ -> Some(keys |> List.tryHead |> Option.defaultValue custom)
             | _ -> model.selected
 
         { model with
             selected = selected
-            availableModels = Some(provider, outcome) }
+            availableModels = model.availableModels.Add(provider, outcome) }
 
 type ProfilesModel =
     { names: string list
@@ -244,22 +241,15 @@ type SettingsMsg =
     | OpenDetail of SettingsDetail
     | OpenModelPicker
     | OpenTools
-    | OpenQuickSetup
+    | OpenSetup
 
 [<RequireQualifiedAccess>]
 type BackdropDimMsg = | Save
 
 [<RequireQualifiedAccess>]
-type QuickSetupMsg =
-    | StepPreset of int
-    | Save
-    | SelectModel of string
-    | Refresh
-
-[<RequireQualifiedAccess>]
 type ModelPickerMsg =
     | Edit of ModelPickerAction
-    | QuickSetup
+    | Setup
     | Advanced
     | Refresh
 

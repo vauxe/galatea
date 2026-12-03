@@ -344,15 +344,15 @@ let private bridgeTests =
 
               let input, _ = observe 1. { finished with nowMs = 5000L } tracker
               Expect.equal input.LastTurnDurationSeconds 4. "client monotonic time"
-          testCase "omni palette gazes at workspace and quick setup is detected"
+          testCase "omni palette gazes at workspace and setup is detected"
           <| fun () ->
               let browsing = state false |> act ClientAction.OpenOmniPalette
               let input, _ = observe 0. browsing AvatarDirectorFixture.initial
               Expect.isTrue input.IsBrowsingPanel "palette"
               Expect.isFalse input.IsTypingComposer "empty composer"
-              let setup = state false |> act (ClientAction.OpenPanel PanelKind.QuickSetup)
+              let setup = state false |> act ClientAction.OpenSetup
               let input, _ = observe 0. setup AvatarDirectorFixture.initial
-              Expect.isTrue input.HasSetupPrompt "explicit quick setup"
+              Expect.isTrue input.HasSetupPrompt "explicit setup"
           testCase "channel active member supplies the character hint"
           <| fun () ->
               let snapshot = state false

@@ -798,6 +798,61 @@ let private existingTests =
                     (ClientText.tryAppended original (ClientText.append "tail" original))
                     (Some "tail")
                     "complete source can start a stream"
+            testCase "diagnostics shows byte progress only on the exact field being loaded"
+            <| fun () ->
+                let item =
+                    toolItem "entry" ItemKind.Tool 1L ItemState.Complete "preview"
+                    |> ClientItem.arguments (Some "preview")
+
+                let inspection =
+                    { ItemInspectionState.empty with
+                        itemId = item.id }
+
+                let state =
+                    withItem item
+                    |> PanelRouter.openPanel (PanelPage.Item(ItemPanelState.init ItemMode.Diagnostics inspection))
+
+                let screen state =
+                    ClientPanelTestFixture.frame 120 64 ignore state |> fst
+
+                Expect.stringContains (screen state) "Load exact arguments" "available action"
+
+                let loading, effects =
+                    ClientTransition.update
+                        0L
+                        (ClientEvent.Act(ClientAction.LoadRecordText(item.id, RecordField.Arguments)))
+                        state
+
+                Expect.stringContains (screen loading) "Loading…" "read started"
+                Expect.isFalse ((screen loading).Contains "Load exact arguments") "duplicate control removed"
+                Expect.stringContains (screen loading) "Copy exact arguments" "independent action retained"
+
+                let id =
+                    effects
+                    |> List.pick (function
+                        | ClientEffect.Send request -> Some(Request.id request)
+                        | _ -> None)
+
+                let partial, _ =
+                    ClientTransition.update
+                        0L
+                        (ClientEvent.Received(
+                            Notification.History(
+                                id,
+                                HistoryReply.RecordText
+                                    { record = item.record.Value
+                                      field = RecordField.Arguments
+                                      range_start = 0L
+                                      range_end = 4L
+                                      total_bytes = 8L
+                                      complete = false
+                                      text = "part" }
+                            )
+                        ))
+                        loading
+
+                Expect.stringContains (screen partial) "Loading… 4 bytes" "received bytes"
+
             testCase "retained record text accumulates immutable chunks until completion"
             <| fun _ ->
                 let initial = ClientState.create "/project" "main"

@@ -55,6 +55,10 @@ A **dialect** is a provider's wire format. All built-in dialects use HTTP SSE st
 | `openai-compat` | OpenAI-compatible Chat Completions | API key | DeepSeek, local servers, and Chat Completions endpoints |
 | `chatgpt` | OpenAI Responses (SIWC) | ChatGPT registration | Eligible requests on the user's ChatGPT plan |
 
+### Reasoning effort discovery
+
+ChatGPT discovery reads `supported_reasoning_levels` and `default_reasoning_level` from its authenticated `/models` response. Anthropic discovery reads `capabilities.effort` from `GET /v1/models` using the provider’s API key. It requests 100 entries per page and collects up to 200 distinct models across at most five pages. The pages share a 15-second timeout and a 1 MiB response budget. OpenAI and OpenAI-compatible endpoints use a single `GET <base_url>/models` with a 15-second deadline and a 4 MiB response limit. Galatea accepts up to 1,000 distinct valid IDs from `data` or `models`. It hides utility models only at the official OpenAI endpoint. Explicit reasoning tiers take precedence over effort flags. A gateway’s `supported_parameters` list can rule out reasoning. When that list advertises reasoning without tiers, Galatea uses model-family lookup. When discovery supplies tiers without a default, Galatea uses the catalog default if the model still offers it, followed by `medium`, `high`, or the first available tier. An explicit refusal or empty tier list disables the effort control. If capability metadata is absent, `ModelReasoning` checks the embedded OpenAI model catalog, then its OpenAI, Claude, Gemini, DeepSeek, Qwen, Kimi, GLM, and Grok family rules. An unrecognized model has no suggested levels.
+
 ### Dialect comparison
 
 | capability | OpenAI Responses | ChatGPT plan | Anthropic Messages | Chat Completions |

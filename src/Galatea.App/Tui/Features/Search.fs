@@ -47,7 +47,7 @@ module internal Search =
             Ui.spans Wrap [ [ TerminalTheme.secondary context.palette value ] ]
 
         let entries = local.page |> Option.map _.entries |> Option.defaultValue []
-        let cursor = local.page |> Option.bind _.cursor
+        let cursor = SearchState.moreCursor loading local
 
         let results =
             entries
@@ -72,23 +72,22 @@ module internal Search =
           body =
             [ yield
                   Ui.horizontal
-                      [ Ui.text "Find in conversation" |> Ui.fixedWidth labelWidth
-                        entry |> Ui.fillWidth
+                      [ Ui.styled (TerminalTheme.fieldLabel context.palette) "Find in conversation"
+                        |> Ui.fixedWidth labelWidth
+                        entry |> TerminalTheme.inputWell context.palette |> Ui.fillWidth
                         ClientChrome.hintControl context.palette (context.scope.key "submit") "Search" submit ]
                   |> Ui.fixedHeight 1
-              if entries.IsEmpty && cursor.IsSome then
-                  yield Ui.text "Search incomplete. Continue to search older history."
-              match local.page with
-              | None ->
-                  yield
-                      note (
-                          if loading then
-                              "Searching conversation…"
-                          else
-                              "Type a keyword and press Enter to search."
-                      )
-              | Some _ when entries.IsEmpty -> yield note "No matching messages."
-              | Some _ ->
+              if loading then
+                  yield note "Searching conversation…"
+              elif entries.IsEmpty then
+                  if cursor.IsSome then
+                      yield note "Search incomplete. Continue to search older history."
+                  elif local.page.IsSome then
+                      yield note "No matching messages."
+                  else
+                      yield note "Type a keyword and press Enter to search."
+
+              if not entries.IsEmpty then
                   yield
                       PanelWidgets.list
                           context.scope

@@ -25,7 +25,7 @@ dotnet build galatea.slnx --no-restore -v quiet -graphBuild
 dotnet run --project src/Galatea.App --no-build
 ```
 
-起動後 `/config` でモデルと認証を設定。`Ctrl+P` でコマンド、`galatea -p` でスクリプト実行。……完了。
+モデル未設定の初回起動時はセットアップウィザードが自動で開きます（`Esc` でスキップ可能）。`galatea setup` または `/setup` でモデル・認証・2D コンパニオンを設定できます。`Ctrl+P` でコマンド、`galatea -p` でスクリプト実行。……完了。
 
 ## ドキュメント
 

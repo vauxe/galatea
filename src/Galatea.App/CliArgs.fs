@@ -33,6 +33,12 @@ type internal CliInvocation =
     | Print of PrintOptions
 
 module internal CliArgs =
+    let setup =
+        function
+        | [| "setup" |] -> Ok()
+        | _ -> Error "Usage: galatea setup"
+
+
     let isHelp (arguments: string array) =
         arguments
         |> Array.takeWhile ((<>) "--")

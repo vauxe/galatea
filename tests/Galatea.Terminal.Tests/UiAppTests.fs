@@ -912,7 +912,8 @@ let tests =
                                             app.Suspend(fun token ->
                                                 registration <- token.Register(fun () -> callbackRan <- true)
                                                 app.Stop()
-                                                Task.FromResult ignore))
+                                                Task.FromResult ignore)
+                                            |> ignore)
 
                                         do! awaitRun running
                                         Expect.isTrue callbackRan "run completion waits for the cancellation callback"
@@ -2274,7 +2275,8 @@ let tests =
                                                         editor.SetResult()
                                                         do! resume.Task.WaitAsync(token)
                                                         return ignore
-                                                    }))
+                                                    })
+                                                |> ignore)
                                         else
                                             app.Stop()
 
@@ -2580,6 +2582,125 @@ let tests =
                         do! waitUntil "modal gone" (fun () -> not (device.Contains "[Close]"))
                         Expect.isEmpty sample.Activated "the click did not reach the screen below"
                         do! finish app running cancellation
+                    }
+
+                testCaseTask "masked editor discards undo history while blocking pointer copy and external edit"
+                <| fun () ->
+                    task {
+                        let device = TestTerminalDevice(40, 5)
+                        use checkpoint = new InputCheckpoint(device)
+                        let sample = Sample()
+                        let copied = ResizeArray<string>()
+                        let mutable externalEdits = 0
+
+                        let view () =
+                            Ui.vertical
+                                [ Ui.maskedEditor
+                                      { Editor = sample.Editor
+                                        OnChange = fun editor -> sample.Editor <- editor
+                                        Prompt = "> "
+                                        PromptStyle = Style.Default
+                                        ShowPlaceholderWhenFocused = false
+                                        Placeholder = ""
+                                        Wrap = false
+                                        Multiline = false
+                                        MinimumRows = 1
+                                        MaximumRows = 1 }
+                                  |> Ui.key "secret"
+                                  |> Ui.bind (fun bindings -> bindings.OnEditorPointerSelection <- Some copied.Add) ]
+                            |> Ui.bind (fun bindings ->
+                                bindings.Bind("Ctrl+G", fun () -> externalEdits <- externalEdits + 1))
+                            |> checkpoint.Bind
+
+                        let app = UiApp(device, view, onCopyFrameText = copied.Add)
+                        let waitForFrame = observeScreen device app
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                        let running = app.RunAsync cancellation.Token
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        let! _ = waitForFrame "> "
+                                        do! checkpoint.Push "ab\u001b[200~中é word\u001b[201~"
+                                        Expect.equal sample.Editor.Text "ab中é word" "typed and pasted input"
+                                        let! masked = waitForFrame "> •••••••••"
+
+                                        Expect.isFalse
+                                            (masked |> Array.exists (fun line -> line.Contains "word"))
+                                            "screen stays masked"
+
+                                        do! checkpoint.Push "\u0007"
+                                        Expect.equal externalEdits 0 "Ctrl+G stays inside the masked editor"
+
+                                        do! checkpoint.Push "\u0017"
+                                        Expect.equal sample.Editor.Text "ab中é " "Ctrl+W removes the last word"
+                                        do! checkpoint.Push "\u001f"
+
+                                        Expect.equal
+                                            sample.Editor.Text
+                                            "ab中é "
+                                            "Ctrl+_ cannot restore the deleted word"
+
+                                        Expect.equal (sample.Editor.Undo().Text) sample.Editor.Text "history is empty"
+                                        let replaced = sample.Editor.SelectAll().Insert "replacement"
+
+                                        Expect.equal
+                                            (replaced.Undo().Text)
+                                            "replacement"
+                                            "replacement has no undo history"
+
+                                        do! checkpoint.Push "word"
+
+                                        do! checkpoint.Push "\u001b[H\u001b[3~"
+
+                                        Expect.equal
+                                            sample.Editor.Text
+                                            "b中é word"
+                                            "Home and Delete remove the first grapheme"
+
+                                        do! checkpoint.Push "a\u001b[F\u001b[D\u007f"
+
+                                        Expect.equal
+                                            sample.Editor.Text
+                                            "ab中é wod"
+                                            "End, Left and Backspace edit at the cursor"
+
+                                        do! checkpoint.Push "\u0015"
+                                        Expect.equal sample.Editor.Text "d" "Ctrl+U removes text before the cursor"
+
+                                        let! _ = waitForFrame "> • "
+
+                                        do! checkpoint.Push "\u001f"
+                                        Expect.equal sample.Editor.Text "d" "line deletion cannot be undone"
+                                        do! checkpoint.Push "\u001b[Hab中é wo"
+                                        let! rows = waitForFrame "> ••••••••"
+                                        let row = rows |> Array.findIndex (fun line -> line.Contains "> ••••••••")
+                                        let firstGlyph = rows[row].IndexOf('•') + 1
+
+                                        let mouse code ending offset =
+                                            sprintf "\u001b[<%d;%d;%d%c" code (firstGlyph + offset) (row + 1) ending
+
+                                        do! checkpoint.Push(mouse 0 'M' 2 + mouse 32 'M' 4 + mouse 0 'm' 4)
+
+                                        Expect.equal
+                                            sample.Editor.SelectedText
+                                            "中é"
+                                            "pointer uses grapheme-width-one offsets"
+
+                                        Expect.isEmpty copied "drag did not copy underlying text"
+
+                                        let click = mouse 0 'M' 6 + mouse 0 'm' 6
+                                        do! checkpoint.Push(click + click)
+
+                                        Expect.equal
+                                            sample.Editor.SelectedText
+                                            "wod"
+                                            "double click still selects a word"
+
+                                        Expect.isEmpty copied "double click did not copy underlying text"
+                                    })
+                                (fun () -> task { return! finish app running cancellation })
                     }
 
                 testCaseTask "dragging selects editor text and the loop can run again with state kept"
@@ -3961,6 +4082,50 @@ let tests =
                                         app.Stop()
                                         do! running.WaitAsync(TimeSpan.FromSeconds 5.)
                                     })
+                    }
+
+                testCaseTask "hover enter fires once per keyed target and rearms after leaving"
+                <| fun () ->
+                    task {
+                        let device = TestTerminalDevice(30, 8)
+                        let entered = System.Collections.Concurrent.ConcurrentQueue<string>()
+
+                        let control key =
+                            Ui.button key ignore
+                            |> Ui.key key
+                            |> Ui.bind (fun b -> b.HoverEnter <- Some(fun () -> entered.Enqueue key))
+
+                        let view () =
+                            Ui.vertical [ control "first"; control "second"; Ui.text "outside" ]
+
+                        let app = UiApp(device, view)
+                        let waitForFrame = observeScreen device app
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                        let running = app.RunAsync stop.Token
+
+                        let exercise () =
+                            task {
+                                let! _ = waitForFrame "outside"
+                                device.Push "\u001b[<35;1;1M"
+                                do! waitUntil "first entry" (fun () -> entered.Count = 1)
+                                app.Invalidate()
+                                device.Push "\u001b[<35;2;1M\u001b[<35;1;2M"
+                                do! waitUntil "crossing" (fun () -> entered.Count >= 2)
+                                device.Push "\u001b[<35;1;3M\u001b[<35;2;2M"
+                                do! waitUntil "reentry" (fun () -> entered.Count >= 3)
+
+                                Expect.sequenceEqual
+                                    (entered.ToArray())
+                                    [ "first"; "second"; "second" ]
+                                    "callback identity survives redraws"
+                            }
+
+                        do!
+                            withAsyncCleanup exercise (fun () ->
+                                task {
+                                    app.Stop()
+                                    do! running
+                                })
                     }
 
                 testCaseTask "mouse motion enters, crosses, and leaves button and list hover styling"

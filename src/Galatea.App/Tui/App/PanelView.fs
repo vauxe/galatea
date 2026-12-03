@@ -14,20 +14,54 @@ module internal PanelView =
 
         let read slot action = send (PanelMsg.Read(slot, action))
 
+        let activities =
+            [ for id in Option.toList panel.requestId do
+                  yield PanelWidgets.requestActivity state id
+              match panel.state with
+              | PanelPage.Settings _
+              | PanelPage.BackdropDim _ when state.preferencesPending.IsSome || ClientRequests.savingDefaults state ->
+                  yield "Saving…"
+              | _ -> () ]
+            |> List.distinct
+
+        let feedback =
+            PanelWidgets.headingFeedback palette state (panel.name <> PanelKind.Notice) panel.notice
+
+        let activity = activities |> List.map (TerminalTheme.secondary palette)
+
+        let spans =
+            [ for index, span in List.indexed (activity @ feedback) do
+                  if index > 0 then
+                      yield TerminalTheme.secondary palette " · "
+
+                  yield span ]
+
+        let notices =
+            [ for notice in Option.toList panel.notice do
+                  let tone =
+                      match notice with
+                      | PanelNotice.Info _ -> palette.Muted
+                      | PanelNotice.Attention _ -> palette.Attention
+
+                  yield
+                      Ui.spans
+                          Wrap
+                          [ [ Ui.span (PanelWidgets.safeDisplay notice.text) (TerminalTheme.foreground tone) ] ] ]
+
+        let status = PanelChrome.statusStrip panel.keyScope width height spans
+        let occupied = status |> List.sumBy (fun row -> UiMeasure.height row width)
+        let bodyWidth = PanelChrome.bodyWidth width
+        let noticeRows = notices |> List.sumBy (fun row -> UiMeasure.height row bodyWidth)
+        let bodyHeight = max 1 (height - 2 - occupied - noticeRows)
+
         let context wrap =
             { scope = panel.keyScope
               dispatch = wrap >> send
               palette = palette
-              width = PanelChrome.bodyWidth width
-              height = max 1 (height - 2) }
+              width = bodyWidth
+              height = bodyHeight }
 
-        let render loadingOnly showCondition (presentation: PanelPresentation) =
-            let loading =
-                if panel.requestId.IsSome then
-                    [ TerminalTheme.secondary palette " · Loading…" ]
-                else
-                    []
-
+        let render (presentation: PanelPresentation) =
             let header =
                 match presentation.header with
                 | PanelHeader.Title(title, summary) ->
@@ -36,21 +70,8 @@ module internal PanelView =
                         | (parent, _) :: _ when parent.name = PanelKind.Settings -> "Config · "
                         | _ -> ""
 
-                    let suffix =
-                        (if loadingOnly then
-                             loading
-                         else
-                             PanelWidgets.headingFeedback palette state showCondition panel.notice loading)
-                        |> List.map _.Text
-                        |> String.concat ""
-
-                    PanelHeader.Title(prefix + title + suffix, summary)
+                    PanelHeader.Title(prefix + title, summary)
                 | header -> header
-
-            let body =
-                [ for notice in Option.toList panel.notice do
-                      yield Ui.spans Wrap [ [ TerminalTheme.secondary palette (PanelWidgets.safeDisplay notice) ] ]
-                  yield! presentation.body ]
 
             let retry =
                 state.interaction.frameCopyRetry
@@ -69,9 +90,10 @@ module internal PanelView =
                     (ClientAction.Copy >> scoped)
                     (ClientAction.CopySelection >> scoped)
                     retry
+                    status
                     { presentation with
                         header = header
-                        body = body }
+                        body = notices @ presentation.body }
 
             { element = element
               readers = presentation.readers }
@@ -80,29 +102,22 @@ module internal PanelView =
             { state = state
               panel = panel
               terminalLink = terminalLink
-              width = PanelChrome.bodyWidth width
-              height = max 1 (height - 2)
+              width = bodyWidth
+              height = bodyHeight
               dispatch = dispatch
               palette = palette }
 
         match panel.state with
-        | PanelPage.Workspace local -> Workspace.presentation frame width local |> render false true
-        | PanelPage.RoomEditor local -> RoomEditor.presentation frame local |> render false true
-        | PanelPage.Question local -> Question.presentation frame width local |> render false true
-        | PanelPage.Settings local -> SettingsPanel.presentation frame width local.settings |> render false true
-        | PanelPage.SettingsDetail local ->
-            ConfigDetailPanel.presentation frame local.detail local.settings
-            |> render false true
-        | PanelPage.QuickSetup local ->
-            QuickSetupView.presentation frame local.settings local.preset
-            |> render false true
-        | PanelPage.ModelPicker local -> ModelPicker.presentation frame local |> render false true
-        | PanelPage.BackdropDim _ -> BackdropDimPanel.presentation frame |> render false true
-        | PanelPage.ChoicePicker picker ->
-            ChoicePickerView.view (context PanelMsg.ChoicePicker) picker
-            |> render false true
-        | PanelPage.Profiles local -> Profiles.listPresentation frame width local.names |> render false true
-        | PanelPage.ProfileDetail local -> Profiles.detailPresentation frame local.mode |> render false true
+        | PanelPage.Workspace local -> Workspace.presentation frame width local |> render
+        | PanelPage.RoomEditor local -> RoomEditor.presentation frame local |> render
+        | PanelPage.Question local -> Question.presentation frame width local |> render
+        | PanelPage.Settings local -> SettingsPanel.presentation frame width local.settings |> render
+        | PanelPage.SettingsDetail local -> ConfigDetailPanel.presentation frame local.detail local.settings |> render
+        | PanelPage.ModelPicker local -> ModelPicker.presentation frame local |> render
+        | PanelPage.BackdropDim _ -> BackdropDimPanel.presentation frame |> render
+        | PanelPage.ChoicePicker picker -> ChoicePickerView.view (context PanelMsg.ChoicePicker) picker |> render
+        | PanelPage.Profiles local -> Profiles.listPresentation frame width local.names |> render
+        | PanelPage.ProfileDetail local -> Profiles.detailPresentation frame local.mode |> render
         | PanelPage.PathPicker picker ->
             PathPickerView.view
                 (context PanelMsg.PathPicker)
@@ -111,37 +126,33 @@ module internal PanelView =
                 dismiss
                 (ClientAction.Copy >> scoped)
                 picker
-            |> render false true
-        | PanelPage.Tools _ -> ToolsView.presentation frame width |> render false true
-        | PanelPage.Status local -> StatusPanel.view (context PanelMsg.Status) state local |> render false true
+            |> render
+        | PanelPage.Tools _ -> ToolsView.presentation frame width |> render
+        | PanelPage.Status local -> StatusPanel.view (context PanelMsg.Status) state local |> render
         | PanelPage.Rename local ->
             let session =
                 ClientState.selectedSession state
                 |> Option.map SessionDisplay.snapshot
                 |> Option.defaultValue "New session"
 
-            Dialogs.Rename.view (context PanelMsg.Rename) session local |> render false true
+            Dialogs.Rename.view (context PanelMsg.Rename) session local |> render
         | PanelPage.Close ->
             Dialogs.Close.view (context PanelMsg.Close) (ClientChrome.identity 48 state)
-            |> render false true
-        | PanelPage.Leave -> Dialogs.Leave.view (context PanelMsg.Leave) |> render false true
+            |> render
+        | PanelPage.Leave -> Dialogs.Leave.view (context PanelMsg.Leave) |> render
         | PanelPage.Context local ->
             ContextPanel.view (context PanelMsg.Context) state panel.requestId.IsSome local
-            |> render false true
+            |> render
         | PanelPage.Call local ->
-            CallPanel.view palette (PanelChrome.bodyWidth width) (max 1 (height - 2)) state panel dismiss read local
-            |> render false true
-        | PanelPage.Item local ->
-            ItemPanel.view (context PanelMsg.Item) state panel dismiss read local
-            |> render false true
-        | PanelPage.Alerts ->
-            AlertsPanel.view (context PanelMsg.Alerts) state panel dismiss read
-            |> render false false
-        | PanelPage.Rewind local -> Rewind.view (context PanelMsg.Rewind) state local |> render false true
+            CallPanel.view palette bodyWidth bodyHeight state panel dismiss read local
+            |> render
+        | PanelPage.Item local -> ItemPanel.view (context PanelMsg.Item) state panel dismiss read local |> render
+        | PanelPage.Alerts -> AlertsPanel.view (context PanelMsg.Alerts) state panel dismiss read |> render
+        | PanelPage.Rewind local -> Rewind.view (context PanelMsg.Rewind) state local |> render
         | PanelPage.Search local ->
             Search.view (context PanelMsg.Search) panel.requestId.IsSome dismiss (ClientAction.Copy >> scoped) local
-            |> render false true
-        | PanelPage.Btw local -> Dialogs.Btw.view local |> render panel.requestId.IsSome true
+            |> render
+        | PanelPage.Btw local -> Dialogs.Btw.view local |> render
 
     let render dispatch palette terminalLink state panel width height =
         (prepare dispatch palette terminalLink state panel width height).element

@@ -58,11 +58,16 @@ module internal ChatGptCredentials =
         )
 
     let readText path =
-        use input = BoundedIO.openDirectFile path
-
-        ensure
-            (HostFilePath.isOwnedRegularFile input)
+        let regularFileError =
             "ChatGPT credentials must be a regular file owned by the current user."
+
+        use input =
+            try
+                BoundedIO.openDirectFile path
+            with :? NotSupportedException ->
+                fail regularFileError
+
+        ensure (HostFilePath.isOwnedRegularFile input) regularFileError
 
         let otherAccess =
             UnixFileMode.GroupRead
@@ -76,10 +81,14 @@ module internal ChatGptCredentials =
             (File.GetUnixFileMode input.SafeFileHandle &&& otherAccess = enum 0)
             "ChatGPT credential file must be private (chmod 600)."
 
-        let bytes = BoundedIO.readOpenFile limit "ChatGPT credential file" input
-        let bom = Text.Encoding.UTF8.Preamble
-        let offset = if bytes.AsSpan().StartsWith bom then bom.Length else 0
-        Utf8.decodeSpan (ReadOnlySpan(bytes, offset, bytes.Length - offset))
+        try
+            let bytes = BoundedIO.readOpenFile limit "ChatGPT credential file" input
+            let bom = Text.Encoding.UTF8.Preamble
+            let offset = if bytes.AsSpan().StartsWith bom then bom.Length else 0
+            Utf8.decodeSpan (ReadOnlySpan(bytes, offset, bytes.Length - offset))
+        with
+        | :? Text.DecoderFallbackException -> fail "ChatGPT credential file must be valid UTF-8."
+        | :? InvalidDataException -> fail "ChatGPT credential file exceeds size limit."
 
     let private parse raw =
         result {

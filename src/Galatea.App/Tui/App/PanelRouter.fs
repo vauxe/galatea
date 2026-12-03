@@ -8,6 +8,9 @@ module internal PanelRouter =
         { state with
             panel = Option.map transform state.panel }
 
+    let notify notice state =
+        update (fun panel -> { panel with notice = Some notice }) state, []
+
     let private setView view (state: ClientSnapshot) =
         { state with
             interaction =
@@ -30,8 +33,6 @@ module internal PanelRouter =
         | PanelKind.Notice -> Some PanelPage.Alerts
         | PanelKind.Rewind -> Some(PanelPage.Rewind RewindState.init)
         | PanelKind.Search -> Some(PanelPage.Search(SearchState.init ()))
-        | PanelKind.QuickSetup ->
-            Some(PanelPage.QuickSetup(QuickSetupModel.Create(None, Galatea.App.Common.ProviderPresets.anthropic)))
         | PanelKind.Settings -> Some(PanelPage.Settings SettingsModel.Empty)
         | PanelKind.Profiles -> Some(PanelPage.Profiles(ProfilesModel.Create []))
         | PanelKind.ModelPicker -> Some(PanelPage.ModelPicker(ModelPickerModel.Create None))
@@ -140,7 +141,7 @@ module internal PanelRouter =
             { next with
                 coveredPanels = (panel, focus) :: state.coveredPanels }
 
-    let private pages (state: ClientSnapshot) =
+    let pages (state: ClientSnapshot) =
         [ yield! Option.toList state.panel
           for panel, _ in state.coveredPanels -> panel ]
 
@@ -281,7 +282,6 @@ module internal PanelRouter =
         map
             (fun panel ->
                 match panel.state with
-                | PanelPage.QuickSetup _
                 | PanelPage.Settings _
                 | PanelPage.ModelPicker _
                 | PanelPage.SettingsDetail _ -> transform panel
@@ -379,7 +379,6 @@ module internal PanelRouter =
         | PanelPage.Settings _, PanelMsg.Config message -> page, PanelOutcome.Config message
         | PanelPage.SettingsDetail _, PanelMsg.ConfigDetail message -> page, PanelOutcome.ConfigDetail message
         | PanelPage.BackdropDim _, PanelMsg.BackdropDim message -> page, PanelOutcome.BackdropDim message
-        | PanelPage.QuickSetup _, PanelMsg.QuickSetup message -> page, PanelOutcome.QuickSetup message
         | PanelPage.ModelPicker _, PanelMsg.ModelPicker message -> page, PanelOutcome.ModelPicker message
         | (PanelPage.Profiles _ | PanelPage.ProfileDetail _), PanelMsg.Profiles message ->
             page, PanelOutcome.Profiles message

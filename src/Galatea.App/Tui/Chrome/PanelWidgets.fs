@@ -16,6 +16,7 @@ type internal PanelTone =
     | Attention
     | Error
     | Foreground
+    | Styled of Style
 
 type internal PanelValue = { text: string; tone: PanelTone }
 
@@ -62,6 +63,7 @@ module internal PanelWidgets =
 
     let private listTone =
         function
+        | PanelTone.Styled style -> ListValueTone.Styled style
         | PanelTone.SecondaryAccent -> ListValueTone.SecondaryAccent
         | PanelTone.Muted -> ListValueTone.Muted
         | PanelTone.Attention
@@ -198,7 +200,10 @@ module internal PanelWidgets =
             elif width < 40 then max 1 (width / 3)
             else min 28 (max 24 (width / 3))
 
-        Ui.horizontal [ text cleanLabel |> Ui.fixedWidth labelWidth; editorElement |> Ui.fillWidth ]
+        Ui.horizontal
+            [ Ui.spans Clip [ [ TerminalTheme.fieldLabelSpan palette cleanLabel ] ]
+              |> Ui.fixedWidth labelWidth
+              editorElement |> TerminalTheme.inputWell palette |> Ui.fillWidth ]
         |> Ui.fixedHeight 1
 
     let renderPanelEntry compact (frame: PanelRenderFrame) label field value onAccept =
@@ -247,9 +252,9 @@ module internal PanelWidgets =
             { Style = TerminalTheme.foreground frame.palette.Muted
               FocusedStyle = Some(TerminalTheme.foreground frame.palette.Accent)
               Title = safeDisplay label }
-            editorElement
+            (TerminalTheme.inputWell frame.palette editorElement)
 
-    let listWithKey key height selected select (rows: (string * string * (unit -> unit)) list) =
+    let listWithColumns key height selected select columns (rows: (string * string * (unit -> unit)) list) =
         let ids, labels, activate = List.unzip3 rows
 
         let selected =
@@ -259,7 +264,7 @@ module internal PanelWidgets =
 
         Ui.listBox
             { Items = List.map safeDisplay labels
-              ValueColumns = []
+              ValueColumns = columns
               SectionHeaders = Set.empty
               Dividers = Set.empty
               ActivateOnClick = true
@@ -272,6 +277,9 @@ module internal PanelWidgets =
         |> Ui.key key
         |> Ui.bind TerminalKeys.configureControl
         |> Ui.fixedHeight (max 1 (min height rows.Length))
+
+    let listWithKey key height selected select rows =
+        listWithColumns key height selected select [] rows
 
     let list (scope: PanelKeyScope) key height selected select rows =
         listWithKey (scope.key key) height selected select rows
@@ -557,6 +565,7 @@ module internal PanelWidgets =
                       TerminalKeys.configureEditorAccept submit bindings
 
                       bindings.Bind(KeyPress.Of Key.Down, list))
+                  |> TerminalTheme.inputWell frame.palette
                   Ui.spans Clip [ [ Ui.span count Style.Default; Ui.decoration " ──" hairline ] ]
                   |> Ui.fixedWidth (TextWidth.measure suffix) ]
             |> Ui.fixedHeight 1
@@ -577,31 +586,56 @@ module internal PanelWidgets =
                     up |> Option.iter (fun run -> run ())
         )
 
-    let headingFeedback (palette: TerminalPalette) (state: ClientSnapshot) showCondition notice loadingSpans =
-        let activeCondition =
+    let requestActivity (state: ClientSnapshot) (id: string) =
+        match state.pending.TryFind id |> Option.map _.request with
+        | Some(Request.Settings(_, SettingsRequest.Update _))
+        | Some(Request.Profile(_, ProfileRequest.Save _))
+        | Some(Request.Room(_, RoomRequest.Create _))
+        | Some(Request.Room(_, RoomRequest.Edit _))
+        | Some(Request.Control(_, ControlRequest.Bind _))
+        | Some(Request.Control(_, ControlRequest.Budget _))
+        | Some(Request.Rename _) -> "Saving…"
+        | Some(Request.DeleteSession _)
+        | Some(Request.Profile(_, ProfileRequest.Delete _))
+        | Some(Request.Room(_, RoomRequest.Delete _)) -> "Deleting…"
+        | Some(Request.ReadHistory(_, { view = HistoryReadView.Conversation { query = Some _ } }))
+        | Some(Request.Sessions(_, { query = Some _ })) -> "Searching…"
+        | Some(Request.Settings(_, SettingsRequest.Capabilities query)) when query.query <> "" -> "Searching…"
+        | Some(Request.Settings(_, SettingsRequest.Reload)) -> "Reloading…"
+        | _ -> "Loading…"
+
+    let headingFeedback (palette: TerminalPalette) (state: ClientSnapshot) showCondition (notice: PanelNotice option) =
+        let visible text =
+            notice |> Option.forall (fun notice -> notice.text <> text)
+
+        let condition =
             state.feedback.current
             |> Option.bind state.feedback.conditions.TryFind
-            |> Option.filter (fun c -> not c.dismissed && (c.target.IsNone || c.target = Some state.active.target))
-            |> Option.map _.text
+            |> Option.filter (fun c ->
+                showCondition
+                && not c.dismissed
+                && (c.target.IsNone || c.target = Some state.active.target)
+                && visible c.text)
 
-        let activeTransient = ClientFeedback.actionTransient state.feedback
+        [ for item in Option.toList condition do
+              yield
+                  Ui.span
+                      ("! " + safeDisplay item.text)
+                      (TerminalTheme.foreground palette.Attention
+                       |> Style.withAttributes TextAttributes.Bold)
+          for item in Option.toList state.feedback.progress do
+              if
+                  ClientFeedback.actionTransient state.feedback = Some item.text
+                  && visible item.text
+                  && condition |> Option.forall (fun c -> c.text <> item.text)
+              then
+                  let prefix, tone =
+                      match item.severity with
+                      | NoticeSeverity.InProgress -> "", palette.Muted
+                      | NoticeSeverity.Confirmation _ -> "✓ ", palette.Accent
+                      | NoticeSeverity.Attention -> "! ", palette.Attention
 
-        match activeCondition with
-        | Some msg when showCondition && notice <> Some msg ->
-            [ TerminalTheme.secondary palette " · "
-              Ui.span ("! " + safeDisplay msg) (TerminalTheme.foreground palette.Attention) ]
-        | _ ->
-            match activeTransient with
-            | Some msg when notice <> Some msg ->
-                if
-                    msg.EndsWith("...", StringComparison.Ordinal)
-                    || msg.EndsWith("…", StringComparison.Ordinal)
-                then
-                    [ TerminalTheme.secondary palette (" · " + safeDisplay msg) ]
-                else
-                    [ TerminalTheme.secondary palette " · "
-                      Ui.span ("✓ " + safeDisplay msg) (TerminalTheme.foreground palette.Accent) ]
-            | _ -> loadingSpans
+                  yield Ui.span (prefix + safeDisplay item.text) (TerminalTheme.foreground tone) ]
 
     let sectionHeader (palette: TerminalPalette) width (title: string) =
         let width = max 1 width
@@ -618,14 +652,15 @@ module internal PanelWidgets =
                     Ui.decoration (" " + String.replicate gap "─") (TerminalTheme.foreground palette.Hairline) ] ]
         |> Ui.fixedHeight 1
 
-    let private valueColor (palette: TerminalPalette) =
+    let private valueStyle (palette: TerminalPalette) =
         function
-        | PanelTone.Accent -> palette.Accent
-        | PanelTone.SecondaryAccent -> palette.SecondaryAccent
-        | PanelTone.Muted -> palette.Muted
-        | PanelTone.Attention -> palette.Attention
-        | PanelTone.Error -> palette.Error
-        | PanelTone.Foreground -> palette.Foreground
+        | PanelTone.Styled style -> style
+        | PanelTone.Accent -> TerminalTheme.foreground palette.Accent
+        | PanelTone.SecondaryAccent -> TerminalTheme.foreground palette.SecondaryAccent
+        | PanelTone.Muted -> TerminalTheme.foreground palette.Muted
+        | PanelTone.Attention -> TerminalTheme.foreground palette.Attention
+        | PanelTone.Error -> TerminalTheme.foreground palette.Error
+        | PanelTone.Foreground -> TerminalTheme.foreground palette.Foreground
 
     let kvGrid (palette: TerminalPalette) width (pairs: (string * PanelValue) list) =
         let width = max 1 width
@@ -637,15 +672,9 @@ module internal PanelWidgets =
                       Ui.horizontal
                           [ Ui.spans
                                 Clip
-                                [ [ Ui.span
-                                        ("  " + (safeDisplay key).TrimEnd(':'))
-                                        (TerminalTheme.foreground palette.Muted) ] ]
+                                [ [ TerminalTheme.fieldLabelSpan palette ("  " + (safeDisplay key).TrimEnd(':')) ] ]
                             |> Ui.fixedWidth labelWidth
-                            Ui.spans
-                                Wrap
-                                [ [ Ui.span
-                                        (safeDisplay value.text)
-                                        (TerminalTheme.foreground (valueColor palette value.tone)) ] ]
+                            Ui.spans Wrap [ [ Ui.span (safeDisplay value.text) (valueStyle palette value.tone) ] ]
                             |> Ui.fillWidth ] ]
 
     let renderSectionHeader (frame: PanelRenderFrame) = sectionHeader frame.palette frame.width
@@ -710,6 +739,7 @@ module internal PanelWidgets =
             TerminalKeys.configurePointerCopy copy bindings
             TerminalKeys.configureEditorAccept submit bindings
             bindings.Bind(KeyPress.Of Key.Down, down))
+        |> TerminalTheme.inputWell palette
 
     let present surface header hint shortcuts (content: PanelContent) =
         { surface = surface

@@ -143,11 +143,10 @@ module internal UiDraw =
             buffer.DimRect(area.X, area.Y, area.Width, area.Height, tint, amount)
             children inherited
         | Bordered(spec, _) ->
-            let style =
-                match spec.FocusedStyle with
-                | Some focusedStyle when focusWithin.Contains arranged -> focusedStyle
-                | _ -> spec.Style
-                |> resolve inherited
+            let focusedStyle =
+                spec.FocusedStyle |> Option.filter (fun _ -> focusWithin.Contains arranged)
+
+            let style = resolve inherited (defaultArg focusedStyle spec.Style)
 
             let topLeft, topRight, bottomLeft, bottomRight, horizontal, vertical = borderGlyphs
 
@@ -165,12 +164,18 @@ module internal UiDraw =
                     painter.Write(width - 1, y, vertical, style, noSelect = true) |> ignore
 
                 if spec.Title <> "" && width > 4 then
-                    let title = ellipsize [ Ui.span (" " + spec.Title + " ") style ] (width - 4)
+                    let titleStyle =
+                        if focusedStyle.IsNone && spec.Style = theme.Border then
+                            resolve inherited theme.Muted
+                        else
+                            style
+
+                    let title = ellipsize [ Ui.span (" " + spec.Title + " ") titleStyle ] (width - 4)
 
                     let mutable x = 2
 
                     for part in title do
-                        x <- painter.Write(x, 0, part.Text, style)
+                        x <- painter.Write(x, 0, part.Text, part.Style)
 
             children inherited
         | Button spec ->
@@ -179,11 +184,12 @@ module internal UiDraw =
 
                 let style =
                     if isFocused then
-                        { theme.Selected with
-                            Background = Default }
+                        { normal with
+                            Background = Default
+                            Attributes = normal.Attributes ||| TextAttributes.Bold ||| TextAttributes.Underline }
                     elif hovered then
-                        { theme.Hover with
-                            Background = Default }
+                        { normal with
+                            Attributes = normal.Attributes ||| TextAttributes.Underline }
                     else
                         normal
 
@@ -284,17 +290,47 @@ module internal UiDraw =
                     let valueSplit = spec.ValueColumns |> List.tryItem index |> Option.flatten
 
                     match valueSplit with
-                    | Some(valStart, tone) when
-                        valStart > 0 && valStart < itemText.Length && theme.Accent.Foreground <> Default
-                        ->
+                    | Some(valStart, tone) when valStart >= 0 && valStart < itemText.Length ->
                         let leftPart = itemText.Substring(0, valStart)
                         let valPart = itemText.Substring valStart
 
                         let valStyle =
-                            if selected && isFocused then
-                                if style.Background <> Default || style.Attributes.HasFlag TextAttributes.Reverse then
+                            match tone with
+                            | ListValueTone.Styled custom ->
+                                let resolved = resolve inherited custom
+
+                                if selected && isFocused && style.Attributes.HasFlag TextAttributes.Reverse then
                                     style
-                                elif tone = ListValueTone.Attention then
+                                elif selected && isFocused || rowHovered then
+                                    let attributes =
+                                        if selected && isFocused then
+                                            TextAttributes.Bold
+                                        else
+                                            style.Attributes
+
+                                    let highlighted = resolved |> Style.withAttributes attributes
+
+                                    match style.Background, resolved.Foreground with
+                                    | Rgb _ as bg, (Rgb _ as fg) ->
+                                        { highlighted with
+                                            Foreground = ColorPalette.ensureReadable bg style.Foreground fg
+                                            Background = bg }
+                                    | Default, _ -> highlighted
+                                    | background, _ when not (selected && isFocused) ->
+                                        highlighted |> Style.withBackground background
+                                    | _ -> style
+                                else
+                                    resolved
+                            | _ when
+                                selected
+                                && isFocused
+                                && (style.Background <> Default || style.Attributes.HasFlag TextAttributes.Reverse)
+                                ->
+                                style
+                            | _ when rowHovered && not (selected && isFocused) -> style
+                            | _ when theme.Accent.Foreground = Default -> style
+                            | _ when selected && isFocused ->
+                                if tone = ListValueTone.Attention then
                                     { (resolve inherited theme.Attention) with
                                         Attributes = TextAttributes.Bold }
                                 elif theme.SecondaryAccent.Foreground <> Default then
@@ -302,27 +338,23 @@ module internal UiDraw =
                                         Attributes = TextAttributes.Bold }
                                 else
                                     style
-                            elif rowHovered then
-                                style
-                            else
-                                match tone with
-                                | ListValueTone.Attention -> resolve inherited theme.Attention
-                                | ListValueTone.Muted -> resolve inherited theme.Muted
-                                | ListValueTone.SecondaryAccent when theme.SecondaryAccent.Foreground <> Default ->
-                                    resolve inherited theme.SecondaryAccent
-                                | _ -> resolve inherited theme.Accent
+                            | ListValueTone.Attention -> resolve inherited theme.Attention
+                            | ListValueTone.Muted -> resolve inherited theme.Muted
+                            | ListValueTone.SecondaryAccent when theme.SecondaryAccent.Foreground <> Default ->
+                                resolve inherited theme.SecondaryAccent
+                            | _ -> resolve inherited theme.Accent
 
                         let x1 = painter.Write(2, y, leftPart, style)
                         painter.Write(x1, y, valPart, valStyle) |> ignore
                     | _ -> painter.Write(2, y, itemText, style) |> ignore
 
             ValueNone
-        | Edit spec ->
+        | Edit(spec, masked) ->
             let editor = spec.Editor
             let text = editor.Text
             let promptWidth = TextWidth.measure spec.Prompt
             let columns = max 1 (painter.Width - promptWidth)
-            let geometry = EditorLayout.geometry text columns spec.Wrap
+            let geometry = EditorLayout.geometryFor text columns spec.Wrap masked
             let rows = geometry.Rows
             let height = max 1 painter.Height
             let cursorRow = EditorLayout.rowOf rows editor.Cursor
@@ -362,10 +394,10 @@ module internal UiDraw =
                             else
                                 textStyle
 
-                        let cluster = text.Substring(position, length)
+                        let cluster = if masked then "•" else text.Substring(position, length)
 
                         if x >= promptWidth then
-                            let finish = painter.Write(x, y, cluster, style)
+                            let finish = painter.Write(x, y, cluster, style, noSelect = masked)
 
                             if finish <= painter.Width && finish > x then
                                 last <- finish - 1
@@ -377,13 +409,18 @@ module internal UiDraw =
                         position <- position + length
 
                     if
-                        last >= 0
+                        not masked
+                        && last >= 0
                         && index + 1 < rows.Length
                         && rows[index + 1].Start = row.Finish
                         && rows[index + 1].Finish > row.Finish
                     then
                         painter.MarkSoftWrap(last, y, 0, indent = promptWidth)
-                    elif row.Start = row.Finish && (index = 0 || rows[index - 1].Finish < row.Start) then
+                    elif
+                        not masked
+                        && row.Start = row.Finish
+                        && (index = 0 || rows[index - 1].Finish < row.Start)
+                    then
                         painter.MarkBlankLine y
 
             if
@@ -397,6 +434,9 @@ module internal UiDraw =
 
                 painter.Write(promptWidth, 0, hint, resolve inherited theme.Placeholder, noSelect = true)
                 |> ignore
+
+            if masked then
+                painter.MarkNoSelect()
 
             if isFocused && cursorRow >= top && cursorRow < top + height then
                 let x = arranged.Bounds.X + promptWidth + cursorColumn - left

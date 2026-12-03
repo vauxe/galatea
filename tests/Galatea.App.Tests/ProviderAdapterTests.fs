@@ -1533,7 +1533,139 @@ let private withAuthDirectory action =
 let private httpTests =
     testList
         "http"
-        [ testCaseTask "Messages adapter streams through HTTP with its API headers"
+        [ for kind in [ ProviderKind.OpenAi; ProviderKind.OpenAiCompat ] do
+              testCaseTask ("Setup discovery reads a large authenticated gateway catalog for " + kind.key)
+              <| fun () ->
+                  Fixtures.withDirectory "galatea-discovery-" (fun directory ->
+                      task {
+                          let listener, endpoint = listen ()
+                          use listener = listener
+                          use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                          let server =
+                              task {
+                                  let! context = listener.GetContextAsync().WaitAsync timeout.Token
+                                  Expect.equal context.Request.HttpMethod "GET" "method"
+                                  Expect.equal context.Request.RawUrl "/api/v1/models" "preserves gateway prefix"
+
+                                  Expect.equal
+                                      context.Request.Headers["Authorization"]
+                                      "Bearer fixture-key"
+                                      "credential"
+
+                                  let body =
+                                      JsonSerializer.Serialize(
+                                          {| data = [| for i in 1..405 -> {| id = string<int> i |} |] |}
+                                      )
+
+                                  do! respond context 200 "application/json" [] (String(' ', 1_100_000) + body)
+                              }
+
+                          let services = SetupCommand.services directory false
+
+                          let source =
+                              Galatea.Tui.SetupWizard.OpenAiApi(
+                                  kind,
+                                  endpoint + "/api/v1/",
+                                  Galatea.Tui.SetupWizard.ApiDiscoveryCredential.Pasted "fixture-key"
+                              )
+
+                          let! result = services.models source timeout.Token
+                          do! server
+                          Expect.equal (result |> Result.map List.length) (Ok 405) "complete gateway list"
+                      })
+          testCaseTask "Attached discovery resolves named endpoint and credential through the host"
+          <| fun () ->
+              withKey (fun variable ->
+                  Fixtures.withDirectory "models-host-" (fun directory ->
+                      task {
+                          let listener, url = listen ()
+                          use listener = listener
+                          use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+
+                          let keyPath =
+                              ApiKeyStore.write directory "router" "file-fixture"
+                              |> Result.defaultWith failtest
+
+                          let responses =
+                              {| kind = "openai"
+                                 base_url = url + "/responses/v1"
+                                 key_env = variable |}
+
+                          let router =
+                              {| kind = "openai-compat"
+                                 base_url = url + "/router/v1"
+                                 key_file = keyPath |}
+
+                          let config =
+                              JsonSerializer.Serialize(
+                                  {| providers =
+                                      {| responses = responses
+                                         router = router |} |}
+                              )
+
+                          File.WriteAllText(Config.configurationPath directory, config)
+
+                          let ready =
+                              TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                          let host =
+                              Backend.AgentBackend.start
+                                  Fixtures.services
+                                  directory
+                                  None
+                                  ignore
+                                  ready.SetResult
+                                  deadline.Token
+
+                          let exercise () =
+                              task {
+                                  do! ready.Task.WaitAsync deadline.Token
+
+                                  let discover name =
+                                      (SetupCommand.services directory true).models
+                                          (Galatea.Tui.SetupWizard.HostRegistration(Some name))
+                                          deadline.Token
+
+                                  for name, secret in [ "responses", "fixture-key"; "router", "file-fixture" ] do
+                                      let pending = discover name
+                                      let! context = listener.GetContextAsync().WaitAsync deadline.Token
+                                      Expect.equal context.Request.RawUrl ("/" + name + "/v1/models") name
+                                      Expect.equal context.Request.Headers["Authorization"] ("Bearer " + secret) name
+
+                                      do!
+                                          respond
+                                              context
+                                              200
+                                              "application/json"
+                                              []
+                                              """{"models":[{"id":"tts-private"}]}"""
+
+                                      let! result = pending
+
+                                      Expect.equal
+                                          (result |> Result.map (List.map _.slug))
+                                          (Ok [ "tts-private" ])
+                                          "custom endpoint survives wire"
+
+                                  let! missing = discover "missing"
+
+                                  Expect.equal
+                                      missing
+                                      (Error "Choose a configured provider.")
+                                      "correlated missing-provider error"
+                              }
+
+                          let stop () =
+                              task {
+                                  deadline.Cancel()
+                                  let! _ = host.WaitAsync(TimeSpan.FromSeconds 5.)
+                                  return ()
+                              }
+
+                          do! Galatea.TestSupport.withAsyncCleanup exercise stop
+                      }))
+          testCaseTask "Messages adapter streams through HTTP with its API headers"
           <| fun () ->
               withKey (fun key ->
                   task {
@@ -1959,6 +2091,89 @@ let private credentialRegressionTests =
                       Expect.isFalse error.started "no generation started"
                   | Ok _ -> failtest "invalid credentials were accepted"
               }
+          testCase "Interactive OAuth opens the exact URL with all Unix opener streams detached"
+          <| fun () ->
+              Fixtures.withDirectorySync "wizard-opener" (fun directory ->
+                  let opener = Path.Combine(directory, "test opener")
+                  let received = Path.Combine(directory, "received")
+
+                  File.WriteAllLines(
+                      opener,
+                      [| "#!/bin/sh"
+                         """for fd in 0 1 2; do test /dev/fd/"$fd" -ef /dev/null || exit 1; done"""
+                         """printf '%s' "$1" > "$0.received" """
+                         """echo "$1" """
+                         """echo "$1" >&2""" |]
+                  )
+
+                  File.SetUnixFileMode(
+                      opener,
+                      UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                  )
+
+                  let url = "http://127.0.0.1:1234/continue/path?x=$HOME&y='a b'"
+
+                  let prompt resolve =
+                      ChatGptLogin.openBrowserInteractiveWith false resolve Diagnostics.Process.Start url
+
+                  let launched = prompt (fun () -> Some opener)
+                  Expect.isTrue launched.browserOpened "opener exited successfully with detached descriptors"
+                  Expect.equal (File.ReadAllText(opener + ".received")) url "URL arrives as a single literal argument"
+
+                  for resolver in [ (fun () -> None); (fun () -> Some received) ] do
+                      let manual = prompt resolver
+
+                      Expect.equal
+                          (manual.browserOpened, manual.sshCommand, manual.url)
+                          (false, None, url)
+                          "manual link for unavailable opener")
+          testCaseTask "Wizard OAuth distinguishes the browser deadline from user cancellation"
+          <| fun () ->
+              Fixtures.withDirectory "wizard-oauth" (fun directory ->
+                  task {
+                      let path = Path.Combine(directory, "auth.json")
+
+                      let prompt: ChatGptLogin.LoginPrompt =
+                          { url = "http://127.0.0.1:1234/continue/test"
+                            sshCommand = None
+                            browserOpened = false }
+
+                      for cancel in [ false; true ] do
+                          use user = new CancellationTokenSource()
+                          let mutable displayed = None
+
+                          let signIn show selected consent (token: CancellationToken) =
+                              Expect.equal selected path "selected account"
+                              Expect.isTrue consent "consent forwarded"
+                              show prompt
+
+                              if cancel then
+                                  user.Cancel()
+
+                              let deadline = if cancel then token else CancellationToken(true)
+                              Task.FromCanceled<ChatGptOAuth.Registration>(deadline)
+
+                          let! result =
+                              SetupCommand.loginWith
+                                  signIn
+                                  (fun value -> displayed <- Some value)
+                                  directory
+                                  path
+                                  true
+                                  []
+                                  user.Token
+
+                          Expect.equal displayed (Some prompt) "callback receives the handoff"
+
+                          Expect.equal
+                              result
+                              (if cancel then
+                                   Galatea.Tui.SetupWizard.LoginOutcome.Cancelled
+                               else
+                                   Galatea.Tui.SetupWizard.LoginOutcome.Failed
+                                       "ChatGPT sign-in timed out. Please try again.")
+                              "retry feedback follows the cancellation source"
+                  })
           testCaseTask "invalid authorization headers return authentication errors before sending"
           <| fun () ->
               task {
@@ -2874,7 +3089,86 @@ let private scopeTests =
 let private persistentScopeTests =
     testList
         "persistent API-key scope"
-        [ testCaseTask "fresh adapters replay all dialects with the same directory and key only"
+        [ testCaseTask "key file appears and rotates without recreating the adapter"
+          <| fun () ->
+              Fixtures.withDirectory "provider-key-file" (fun directory ->
+                  task {
+                      let path =
+                          AgentDirectory.apiKeyPath directory "main" |> Fixtures.requireOk "key path"
+
+                      let baseConfig = configuration ProviderKind.OpenAi "https://provider.invalid"
+
+                      let config =
+                          { baseConfig with
+                              definition =
+                                  { baseConfig.definition with
+                                      auth = ProviderAuth.ApiKeyFile path } }
+
+                      let sent = ResizeArray<_>()
+
+                      let transport _ _ headers (body: JsonObject) onEvent _ =
+                          sent.Add(headers, body.ToJsonString())
+
+                          match onEvent (element responsesTurn) with
+                          | Next.Fail failure -> Task.FromResult(Error failure)
+                          | _ -> Task.FromResult(Ok())
+
+                      let adapter =
+                          ProviderScope.createWithTransport
+                              transport
+                              config
+                              noFiles
+                              (RegistrationSources ChatGptAuth.createSource)
+                              (settings "fixture-model")
+
+                      let send request =
+                          adapter.stream request (fun _ _ -> ()) CancellationToken.None
+
+                      let initialRequest = request "fixture-model" [ user "calculate" ]
+                      let! missing = send initialRequest
+
+                      match missing with
+                      | Error error ->
+                          Expect.equal error.kind ProviderErrorKind.Authentication "missing local credential"
+                          Expect.isFalse error.started "transport was skipped"
+                      | Ok _ -> failtest "missing key was accepted"
+
+                      let write key =
+                          ApiKeyStore.write directory "main" key
+                          |> Fixtures.requireOk "write key"
+                          |> fun replacement -> File.Move(replacement, path, true)
+
+                      write "file-fixture-first"
+                      let! first = send initialRequest
+                      let first = ok first
+                      let replay = continuation "fixture-model" first
+                      let! matching = send replay
+                      ok matching |> ignore
+                      write "file-fixture-second"
+                      let! rotated = send replay
+                      let rotated = ok rotated
+
+                      let authorizations =
+                          sent
+                          |> Seq.map (fst >> List.find (fst >> (=) "Authorization") >> snd)
+                          |> Seq.toList
+
+                      Expect.equal
+                          authorizations
+                          [ "Bearer file-fixture-first"
+                            "Bearer file-fixture-first"
+                            "Bearer file-fixture-second" ]
+                          "the same adapter reads the current file before each request"
+
+                      Expect.stringContains (snd sent[1]) "cipher" "unchanged key permits native replay"
+                      Expect.isFalse ((snd sent[2]).Contains "cipher") "rotating the key blocks old native replay"
+
+                      Expect.isFalse
+                          (rotated.native.Value.Contains "file-fixture-second")
+                          "native scope omits the secret"
+                  })
+
+          testCaseTask "fresh adapters replay all dialects with the same directory and key only"
           <| fun () ->
               withKey (fun key ->
                   Fixtures.withDirectory "provider-scope" (fun directory ->
@@ -3929,13 +4223,418 @@ let private boundaryRegressionTests =
 
               Expect.isNull (at "reasoning" (render classifier)) "implicit classifier summary suppressed" ]
 
+let private modelReasoningTests =
+    testList
+        "model discovery"
+        [ testCase "catalogs resolve vendor models and live capabilities take precedence"
+          <| fun () ->
+              let standard = [ "low"; "medium"; "high" ]
+              let optional = "none" :: standard
+
+              let test kind slug levels preferred =
+                  Expect.equal
+                      (ModelReasoning.resolve None None kind None slug)
+                      (ReasoningSupport.Supported(levels, preferred))
+                      slug
+
+              let extended = standard @ [ "xhigh" ]
+              let maximum = extended @ [ "max" ]
+              let ultra = maximum @ [ "ultra" ]
+              let lowHighMax = [ "low"; "high"; "max" ]
+
+              for slug in
+                  [ "gpt-6.2-astra"
+                    "gpt-6.2-sol"
+                    "gpt-6-astra"
+                    "gpt-6.1-sol"
+                    "gpt-6.1-terra"
+                    "gpt-5.6-sol"
+                    "gpt-daybreak-blue-latest" ] do
+                  test ProviderKind.ChatGpt slug ultra "low"
+
+              for slug in [ "gpt-6-sol"; "gpt-5.6-terra"; "gpt-daybreak-red-latest" ] do
+                  test ProviderKind.ChatGpt slug ultra "medium"
+
+              for slug in [ "gpt-6-luna"; "gpt-5.6-luna"; "codex-auto-review" ] do
+                  test ProviderKind.ChatGpt slug maximum "medium"
+
+              for model, levels, preferred in
+                  [ "gpt-5.5", extended, "medium"
+                    "openai/gpt-6-astra", ultra, "low"
+                    "gpt-5-pro", [ "high" ], "high"
+                    "gpt-5-pro-2025-10-06", [ "high" ], "high"
+                    "gpt-5.3-codex", extended, "medium"
+                    "gpt-5.2-pro", [ "medium"; "high"; "xhigh" ], "medium"
+                    "gpt-5.2-pro-2025-12-11", [ "medium"; "high"; "xhigh" ], "medium"
+                    "gpt-5.4-pro", [ "medium"; "high"; "xhigh" ], "medium"
+                    "gpt-5.4-pro-2026-03-05", [ "medium"; "high"; "xhigh" ], "medium"
+                    "gpt-5.4", "none" :: extended, "medium"
+                    "gpt-5.2-2025-12-11", "none" :: extended, "medium"
+                    "gpt-5.1", optional, "medium"
+                    "gpt-5-mini", "minimal" :: standard, "medium"
+                    "o3-mini", standard, "medium" ] do
+                  test ProviderKind.OpenAi model levels preferred
+
+              for model, levels, preferred in
+                  [ "claude-opus-5-5", maximum, "medium"
+                    "claude-haiku-5-5", maximum, "medium"
+                    "claude-sonnet-5-5", maximum, "high"
+                    "claude-opus-4-7", maximum, "high"
+                    " Anthropic/Claude-Opus-4-6 ", standard @ [ "max" ], "high"
+                    "claude-sonnet-4-6", standard, "high"
+                    "claude-opus-4-5", standard, "high"
+                    "google/gemini-2.5-flash", "none" :: "minimal" :: standard, "medium"
+                    "gemini-3-flash", "minimal" :: standard, "medium"
+                    "gemini-3.1-pro", standard, "medium"
+                    "gemini-2.5-pro", standard, "medium"
+                    "gemini-4-hydrogen", "minimal" :: extended, "medium"
+                    "gemini-4-neon", "minimal" :: extended, "medium"
+                    "deepseek/deepseek-r1", lowHighMax, "high"
+                    "deepseek-reasoner", lowHighMax, "high"
+                    "deepseek-flash", "none" :: lowHighMax, "high"
+                    "deepseek-v4", "none" :: lowHighMax, "high"
+                    "qwen/qwen3", optional, "medium"
+                    "qwen3.8-max", extended, "xhigh"
+                    "qwen4", extended, "xhigh"
+                    "moonshotai/kimi-k2.5", lowHighMax, "high"
+                    "kimi-k3.1-pro", lowHighMax, "max"
+                    "z-ai/glm-5.4", lowHighMax, "max"
+                    "glm-5.3", lowHighMax, "max"
+                    "glm-4.7", "none" :: lowHighMax, "high"
+                    "x-ai/grok-3-mini", [ "low"; "high" ], "low"
+                    "grok-4.3", [ "none"; "low"; "medium" ], "low"
+                    "grok-4.6", extended, "high"
+                    "grok-4.7", extended, "high"
+                    "grok-4.5", standard, "high"
+                    "grok-4-0709", standard, "high"
+                    "grok-4", standard, "high" ] do
+                  test ProviderKind.OpenAiCompat model levels preferred
+
+              for model in
+                  [ "gpt-4o"
+                    "claude-3-5-haiku"
+                    "claude-sonnet-4-5"
+                    "claude-haiku-4-5"
+                    "deepseek-chat"
+                    "gemini-2.0-flash" ] do
+                  Expect.equal
+                      (ModelReasoning.resolve None None ProviderKind.OpenAiCompat None model)
+                      ReasoningSupport.Unsupported
+                      model
+
+              for model in
+                  [ "gpt-6-private"
+                    "gpt-5.2-private"
+                    "gpt-5-pro-preview"
+                    "gpt-5.3"
+                    "o4-private"
+                    "claude-opus-5-private"
+                    "gemini-4-pro"
+                    "grok-4-preview"
+                    "glm-5" ] do
+                  Expect.equal
+                      (ModelReasoning.resolve None None ProviderKind.OpenAiCompat None model)
+                      ReasoningSupport.Unknown
+                      model
+
+              for slug, preferred in
+                  [ "claude-opus-5-5", "medium"
+                    "claude-haiku-5-5", "medium"
+                    "claude-sonnet-5-5", "high" ] do
+                  Expect.equal
+                      (ModelReasoning.resolve (Some maximum) None ProviderKind.Anthropic None slug)
+                      (ReasoningSupport.Supported(maximum, preferred))
+                      slug
+
+              let resolve levels preferred =
+                  ModelReasoning.resolve levels preferred ProviderKind.OpenAiCompat None "private"
+
+              Expect.equal (resolve None None) ReasoningSupport.Unknown "no guesses"
+              Expect.equal (resolve (Some []) None) ReasoningSupport.Unsupported "explicit empty"
+
+              Expect.equal
+                  (resolve (Some [ "tiny"; "high"; "tiny"; ""; "a\nb"; String('界', 22) ]) (Some "missing"))
+                  (ReasoningSupport.Supported([ "tiny"; "high" ], "high"))
+                  "bounded clean list and valid default"
+
+              Expect.equal (ModelReasoning.sanitizeLevels [ for i in 1..22 -> string<int> i ]).Length 16 "tier count"
+
+          testCase "ChatGPT accepts tier objects and strings and distinguishes empty from absent"
+          <| fun () ->
+              use json =
+                  JsonDocument.Parse(
+                      """{"models":[{"slug":"one","display_name":"One","visibility":"list","supported_reasoning_levels":[{"effort":"minimal"},"max","max",{"effort":"bad\nvalue"}],"default_reasoning_level":"max"},{"slug":"two","display_name":"Two","visibility":"list","supported_reasoning_levels":[]},{"slug":"three","display_name":"Three","visibility":"list"}]}"""
+                  )
+
+              let models =
+                  ChatGptLogin.visibleModels json.RootElement |> Result.defaultWith failtest
+
+              Expect.equal
+                  (models |> List.map (fun m -> m.reasoning_levels, m.default_reasoning_level))
+                  [ Some [ "minimal"; "max" ], Some "max"; Some [], None; None, None ]
+                  "visible capability metadata"
+
+          testCase "Gateway catalogs preserve valid IDs and advertised reasoning precedence"
+          <| fun () ->
+              let parse official (body: string) =
+                  use document = JsonDocument.Parse body
+                  OpenAiModels.parseModels official document.RootElement
+
+              for wrapper in [ "data"; "models" ] do
+                  let body =
+                      """{"WRAPPER":[null,{},{"id":" ","slug":"alias","name":"Alias","supported_reasoning_levels":["auto","small",{"effort":"big"},"small"],"default_reasoning_level":"big","supported_parameters":[]},{"id":"tiers","capabilities":{"effort":{"supported":true,"low":{"supported":true},"high":{"supported":false},"ultra":{"supported":true}}},"supported_parameters":[]},{"id":"refused","capabilities":{"effort":{"supported":false}},"supported_parameters":["reasoning"]},{"id":"plain","supported_parameters":["tools"]},{"id":"openai/o3","supported_parameters":["INCLUDE_REASONING"]},{"id":"anthropic/claude-sonnet-4-6","supported_parameters":["ReAsOnInG"]},{"id":"unknown","default_reasoning_level":"auto"},{"id":"alias"}]}"""
+
+                  let models =
+                      parse false (body.Replace("WRAPPER", wrapper)) |> Result.defaultWith failtest
+
+                  Expect.equal
+                      (models
+                       |> List.map (fun m -> m.display_name, m.reasoning_levels, m.default_reasoning_level))
+                      [ "Alias", Some [ "small"; "big" ], Some "big"
+                        "tiers", Some [ "low"; "ultra" ], None
+                        "refused", Some [], None
+                        "plain", Some [], None
+                        "openai/o3", None, None
+                        "anthropic/claude-sonnet-4-6", None, None
+                        "unknown", None, None ]
+                      wrapper
+
+                  let resolve kind i =
+                      let m = models[i]
+                      AvailableModel.reasoning (Some m) kind (Some "https://gateway.test/api/v1") m.slug
+
+                  Expect.equal
+                      (resolve ProviderKind.OpenAi 4)
+                      (ReasoningSupport.Supported([ "low"; "medium"; "high" ], "medium"))
+                      "OpenAI Responses gateway"
+
+                  Expect.equal (resolve ProviderKind.OpenAi 5) ReasoningSupport.Unknown "Responses uses OpenAI families"
+
+                  Expect.equal
+                      (resolve ProviderKind.OpenAiCompat 5)
+                      (ReasoningSupport.Supported([ "low"; "medium"; "high" ], "high"))
+                      "Chat Completions gateway"
+
+              for invalid in [ "{}"; """{"data":null,"models":[]}"""; "[]" ] do
+                  Expect.isError (parse false invalid) invalid
+
+              let body =
+                  """{"data":[{"id":"tts-private"},{"id":"o3"},{"id":"text-embedding-3-small"},{"id":"gpt-5"},{"id":"gpt-image-1"},{"id":"gpt-4o-mini-transcribe"},{"id":"gpt-transcribe"},{"id":"gpt-live-1.1"}],"models":[]}"""
+
+              Expect.equal
+                  (parse true body |> Result.map (List.map _.slug))
+                  (Ok [ "gpt-5"; "o3" ])
+                  "official chat catalog"
+
+              Expect.equal (parse false body |> Result.map List.length) (Ok 8) "third parties own their IDs"
+
+              let large =
+                  JsonSerializer.Serialize({| data = [| for i in 1..1050 -> {| id = string<int> i |} |] |})
+
+              Expect.equal (parse false large |> Result.map List.length) (Ok 1000) "gateway catalog bound"
+
+          testCaseTask "OpenAI discovery bounds responses, reports failures and propagates caller cancellation"
+          <| fun () ->
+              task {
+                  let query handler token =
+                      task {
+                          use client =
+                              new HttpClient(
+                                  { new HttpMessageHandler() with
+                                      override _.SendAsync(request, ct) =
+                                          Expect.equal request.Headers.Authorization null "blank key omits header"
+                                          handler ct }
+                              )
+
+                          return! OpenAiModels.queryModelsWith client "https://gateway.test/v1" " " token
+                      }
+
+                  let response code body =
+                      let reply = new HttpResponseMessage(code)
+                      reply.Content <- new StringContent(body: string)
+                      Task.FromResult reply
+
+                  for code, body, expected in
+                      [ HttpStatusCode.Forbidden, "private body", "Model discovery returned HTTP 403."
+                        HttpStatusCode.OK, "{", "Model discovery returned invalid JSON."
+                        HttpStatusCode.OK,
+                        String(' ', 4 * 1024 * 1024 + 1),
+                        "HTTP response exceeds the configured limit of 4194304 bytes" ] do
+                      let! result = query (fun _ -> response code body) CancellationToken.None
+                      Expect.equal result (Error expected) "bounded refusal"
+
+                  let! timeout =
+                      query
+                          (fun _ -> Task.FromException<HttpResponseMessage>(TaskCanceledException()))
+                          CancellationToken.None
+
+                  Expect.equal timeout (Error "Model discovery timed out.") "timeout"
+
+                  let! offline =
+                      query
+                          (fun _ -> Task.FromException<HttpResponseMessage>(HttpRequestException()))
+                          CancellationToken.None
+
+                  Expect.isError offline "network failure"
+                  use caller = new CancellationTokenSource()
+
+                  let cancelled =
+                      query
+                          (fun ct ->
+                              caller.Cancel()
+                              Task.FromCanceled<HttpResponseMessage>(ct))
+                          caller.Token
+
+                  try
+                      let! _ = cancelled
+                      failtest "Caller cancellation must propagate"
+                  with :? OperationCanceledException ->
+                      ()
+              }
+
+          testCase "Anthropic reads the supported flag and orders individual tiers"
+          <| fun () ->
+              use json =
+                  JsonDocument.Parse(
+                      """{"data":[{"id":"a","capabilities":{"effort":{"supported":true,"max":{"supported":true},"medium":{"supported":false},"high":{"supported":true},"low":{"supported":true}}}},{"id":"b","capabilities":{"effort":{"supported":false,"high":{"supported":true}}}},{"id":"c","display_name":"Custom"},{"id":"a"},{"id":"bad\nslug"}]}"""
+                  )
+
+              let models =
+                  AnthropicModels.parseModels json.RootElement |> Result.defaultWith failtest
+
+              Expect.equal
+                  (models
+                   |> List.map (fun m -> m.display_name, m.reasoning_levels, m.default_reasoning_level))
+                  [ "a", Some [ "low"; "high"; "max" ], None
+                    "b", Some [], None
+                    "Custom", None, None ]
+                  "capabilities, display fallback and bounds"
+
+          for name, pageSize, cursor, hasMore, expectedPages, expectedCount in
+              [ "last page", 30, string<int>, (fun i -> i < 2), 2, 59
+                "200 distinct models", 100, string<int>, (fun _ -> true), 3, 200
+                "repeated cursor", 21, (fun _ -> "repeat"), (fun _ -> true), 2, 41
+                "five page limit", 21, string<int>, (fun _ -> true), 5, 101 ] do
+              testCaseTask ("Anthropic pagination stops at " + name)
+              <| fun () ->
+                  task {
+                      let mutable calls = 0
+
+                      use client =
+                          new HttpClient(
+                              { new HttpMessageHandler() with
+                                  override _.SendAsync(request, _) =
+                                      let expected =
+                                          if calls = 0 then
+                                              "?limit=100"
+                                          else
+                                              "?limit=100&after_id=page%2F" + cursor calls
+
+                                      Expect.equal (nonNull request.RequestUri).Query expected "escaped cursor"
+                                      let start = calls * (pageSize - 1)
+                                      calls <- calls + 1
+
+                                      let body =
+                                          JsonSerializer.Serialize(
+                                              {| data =
+                                                  [| for i in start .. start + pageSize - 1 -> {| id = string<int> i |} |]
+                                                 has_more = hasMore calls
+                                                 last_id = "page/" + cursor calls |}
+                                          )
+
+                                      let response = new HttpResponseMessage(HttpStatusCode.OK)
+                                      response.Content <- new StringContent(body)
+                                      Task.FromResult response }
+                          )
+
+                      let! result =
+                          AnthropicModels.queryModelsWith
+                              client
+                              "https://fixture.test/v1"
+                              "fixture"
+                              CancellationToken.None
+
+                      Expect.equal calls expectedPages "bounded requests"
+
+                      Expect.equal
+                          (result |> Result.map (List.map _.slug))
+                          (Ok [ for i in 0 .. expectedCount - 1 -> string<int> i ])
+                          "distinct IDs in page order"
+                  }
+
+          testCaseTask "Anthropic pagination shares one byte budget across successful responses"
+          <| fun () ->
+              task {
+                  let mutable calls = 0
+
+                  let page =
+                      String(' ', 600_000)
+                      + """{"data":[{"id":"one"}],"has_more":true,"last_id":"one"}"""
+
+                  use client =
+                      new HttpClient(
+                          { new HttpMessageHandler() with
+                              override _.SendAsync(_, _) =
+                                  calls <- calls + 1
+                                  let response = new HttpResponseMessage(HttpStatusCode.OK)
+                                  response.Content <- new StringContent(page)
+                                  Task.FromResult response }
+                      )
+
+                  let! result =
+                      AnthropicModels.queryModelsWith client "https://fixture.test/v1" "fixture" CancellationToken.None
+
+                  Expect.equal calls 2 "each body fits individually"
+                  Expect.isError result "the combined response exceeds 1 MiB"
+              }
+
+          testCaseTask "Anthropic discovery authenticates the configured GET and omits refusal bodies"
+          <| fun () ->
+              task {
+                  use client =
+                      new HttpClient(
+                          { new HttpMessageHandler() with
+                              override _.SendAsync(request, _) =
+                                  Expect.equal request.Method HttpMethod.Get "method"
+
+                                  Expect.equal
+                                      (nonNull request.RequestUri).AbsoluteUri
+                                      "https://fixture.test/v1/models?limit=100"
+                                      "path"
+
+                                  Expect.sequenceEqual
+                                      (request.Headers.GetValues "x-api-key")
+                                      [ "fixture-secret" ]
+                                      "key"
+
+                                  Expect.sequenceEqual
+                                      (request.Headers.GetValues "anthropic-version")
+                                      [ "2023-06-01" ]
+                                      "version"
+
+                                  let response = new HttpResponseMessage(HttpStatusCode.Forbidden)
+                                  response.Content <- new StringContent("fixture-secret")
+                                  Task.FromResult response }
+                      )
+
+                  let! result =
+                      AnthropicModels.queryModelsWith
+                          client
+                          "https://fixture.test/v1/"
+                          "fixture-secret"
+                          CancellationToken.None
+
+                  Expect.equal result (Error "Anthropic model discovery returned HTTP 403.") "redacted refusal"
+              } ]
+
 let tests =
     testList
         "provider adapters"
         [ credentialRegressionTests
           testList
               "unit"
-              [ renderingTests
+              [ modelReasoningTests
+                renderingTests
                 decodingTests
                 failureTests
                 propertyTests

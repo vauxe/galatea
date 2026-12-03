@@ -57,7 +57,204 @@ let private withScroll key position (state: ClientSnapshot) =
 let tests =
     testList
         "panel architecture/unit"
-        [ testCase "Ctrl+G recovers a form edit in the conversation that opened the editor"
+        [ testCase "Config keeps activity and feedback visible with the filter focused"
+          <| fun () ->
+              let loading =
+                  initial ()
+                  |> openPanel PanelKind.Settings
+                  |> apply (ClientAction.FocusPanelFilter FormField.SettingsFilter)
+
+              let screen state = frame 120 64 ignore state |> fst
+
+              let before =
+                  screen
+                      { loading with
+                          feedback = ClientFeedback.confirm "Copied." loading.feedback }
+
+              for word in [ "Loading…"; "✓ Copied." ] do
+                  Expect.stringContains before word "filter header exposes both states"
+
+              for row in
+                  [ "Providers"
+                    "Classifier model"
+                    "Permission rules"
+                    "Shell pass_env"
+                    "MCP mounts"
+                    "Lifecycle hooks" ] do
+                  let line =
+                      before.Split('\n')
+                      |> Array.find (fun line -> line.Contains(row + "  ", System.StringComparison.Ordinal))
+
+                  Expect.stringContains line "Loading…" row
+
+              let pending =
+                  loading |> apply (ClientAction.StepSetting(FormField.Notifications, 1))
+
+              Expect.isSome pending.preferencesPending "preference write started"
+
+              let blocked =
+                  pending
+                  |> apply (ClientAction.BrowseSetting(FormField.Avatar AvatarSettingField.Model))
+
+              let during = screen blocked
+
+              for word in [ "Saving…"; "Saving preferences…" ] do
+                  Expect.stringContains during word "pending local save remains visible"
+
+          testCase "History search reports searching while a copy confirmation is visible"
+          <| fun () ->
+              let search = initial () |> openPanel PanelKind.Search
+
+              let edited =
+                  search
+                  |> apply (panelMessage (PanelMsg.Search(SearchMsg.Edit(TextEditor "needle"))) search)
+
+              let pending = edited |> apply (ClientAction.SearchHistory None)
+
+              let screen, _ =
+                  frame
+                      100
+                      32
+                      ignore
+                      { pending with
+                          feedback = ClientFeedback.confirm "Copied." pending.feedback }
+
+              Expect.stringContains screen "Searching…" "verb identifies a history search"
+              Expect.stringContains screen "✓ Copied." "copy feedback survives alongside the search"
+
+          testCase "Profiles show loading, offline refusals and attention styling"
+          <| fun () ->
+              let source = initial ()
+              let offline = { source with connected = false } |> openPanel PanelKind.Profiles
+              let screen, tree = frame 100 32 ignore offline
+              Expect.stringContains screen "Reconnect to load profiles." "offline notice"
+              Expect.isFalse (screen.Contains "No profiles saved yet.") "unknown list is not empty"
+              let palette = TerminalTheme.createForBackground None
+
+              Expect.isTrue
+                  (nodes tree
+                   |> Seq.exists (fun node ->
+                       match node.Element.Node with
+                       | Label(lines, Wrap) ->
+                           lines
+                           |> List.concat
+                           |> List.exists (fun span ->
+                               span.Text.Contains("Reconnect to load profiles.")
+                               && span.Style.Foreground = palette.Attention)
+                       | _ -> false))
+                  "wrapped attention style"
+
+              let opening =
+                  profiles () |> apply (ClientAction.Detail(DetailAction.OpenProfile "reviewer"))
+
+              Expect.stringContains
+                  (frame 100 32 ignore opening |> fst)
+                  "Loading profile…"
+                  "detail has an explicit loading state"
+
+          testCase "Path picker resumes a covered initial read and wraps the new read's error"
+          <| fun () ->
+              let picker =
+                  ClientState.create "/project" "draft"
+                  |> apply (ClientAction.BrowseSetting(FormField.Session SettingField.Workdir))
+
+              let screen state = frame 48 40 ignore state |> fst
+              Expect.stringContains (screen picker) "Reading local filesystem…" "initial request is active"
+              Expect.isFalse ((screen picker).Contains "No matching items.") "no false empty list"
+              let covered = picker |> openPanel PanelKind.Notice
+              let resumed, effects = act ClientAction.Escape covered
+
+              let id =
+                  effects
+                  |> List.pick (function
+                      | ClientEffect.ReadPathPicker(id, _) -> Some id
+                      | _ -> None)
+
+              let reason =
+                  "The remote filesystem could not complete the request because the mount is unavailable."
+
+              let failed, _ =
+                  ClientTransition.update 0L (ClientEvent.PathPickerRead(id, Error reason)) resumed
+
+              let view = screen failed
+              Expect.stringContains view "The remote filesystem" "beginning of filesystem error"
+              Expect.stringContains view "unavailable." "wrapped ending of filesystem error"
+
+          testCase "Workspace deletion shows activity beside feedback and removes confirmation buttons"
+          <| fun () ->
+              let pending =
+                  sessions ()
+                  |> apply (ClientAction.Detail(DetailAction.ConfirmSessionDelete "root"))
+                  |> apply (ClientAction.Detail DetailAction.DeleteSession)
+
+              let during =
+                  { pending with
+                      feedback = ClientFeedback.confirm "Copied." pending.feedback }
+
+              let screen, _ = frame 110 40 ignore during
+
+              for word in [ "Deleting…"; "Deleting session…"; "✓ Copied." ] do
+                  Expect.stringContains screen word "in-flight delete"
+
+              for word in [ "[Force delete]"; "[Cancel]"; "Enter confirm focused" ] do
+                  Expect.isFalse (screen.Contains word) "no inactive controls"
+
+              let offline =
+                  { ClientState.create "/project" "draft" with
+                      connected = false }
+                  |> openPanel PanelKind.Workspace
+
+              Expect.stringContains
+                  (frame 110 40 ignore offline |> fst)
+                  "Reconnect to load sessions."
+                  "offline workspace"
+
+          testCase "Offline Tools explains read-only rows and refresh refusal"
+          <| fun () ->
+              let catalog = tools ()
+              let offline = { catalog with connected = false }
+              let refreshed = offline |> apply ClientAction.SearchCapabilities
+              let screen, _ = frame 110 40 ignore refreshed
+
+              for word in [ "Read only · offline"; "Reconnect to refresh tools." ] do
+                  Expect.stringContains screen word "offline tools"
+
+              Expect.isFalse (screen.Contains "Space/Enter toggle") "footer does not advertise edits"
+
+          testCase "A failed tool catalog keeps its full error visible in the attention color"
+          <| fun () ->
+              let message =
+                  "The catalog could not load selection data because the configured service refused the request."
+
+              let catalog =
+                  tools ()
+                  |> ClientConversations.change "root" (fun view ->
+                      { view with
+                          capabilities =
+                              view.capabilities
+                              |> Option.map (fun page ->
+                                  { page with
+                                      status = CapabilityStatus.Failed
+                                      notice = Some message }) })
+
+              let screen, tree = frame 60 40 ignore catalog
+              Expect.stringContains screen "refused the request." "wrapped ending of the error"
+              Expect.isFalse (screen.Contains "Space/Enter toggle") "failed catalog is read-only"
+              let palette = TerminalTheme.createForBackground None
+
+              Expect.isTrue
+                  (nodes tree
+                   |> Seq.exists (fun node ->
+                       match node.Element.Node with
+                       | Label(lines, Wrap) ->
+                           lines
+                           |> List.concat
+                           |> List.exists (fun span ->
+                               span.Text = message && span.Style.Foreground = palette.Attention)
+                       | _ -> false))
+                  "tool failure style"
+
+          testCase "Ctrl+G recovers a form edit in the conversation that opened the editor"
           <| fun () ->
               let profiles =
                   initial ()
@@ -112,7 +309,7 @@ let tests =
                     kind = PathPickerKind.Folder
                     clearable = true }
 
-              let picker = PathPicker.init options
+              let picker = PathPicker.init options "" "/work"
               let _, clear = PathPicker.update PathPickerAction.Clear picker
               Expect.equal clear (PathPickerCommand.Complete PathPickerOutcome.Cleared) "the picker reports clear"
               let _, cancel = PathPicker.update PathPickerAction.Cancel picker
@@ -146,7 +343,7 @@ let tests =
                     label = "Wide"
                     description = "Use wider columns" }
 
-              let picker = ChoicePicker.init "Width" [ value ] None (Some false)
+              let picker = ChoicePicker.init "Width" [ value ] None (Some false) false
               let updated, _ = ChoicePicker.update ChoicePickerAction.ToggleDefault picker
               let _, selected = ChoicePicker.update (ChoicePickerAction.Confirm value.key) updated
               Expect.equal selected (Some(ChoiceOutcome.Confirmed(value, Some true))) "returns a value and save flag"
@@ -175,7 +372,10 @@ let tests =
               Expect.isEmpty effects "a busy writer emits no additional save"
 
               let settled, _ =
-                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok())) rejected
+                  ClientTransition.update
+                      0L
+                      (ClientEvent.PreferencesSaved(operation, Ok rejected.preferencesPending.Value.preferences))
+                      rejected
 
               let accepted, effects = settled |> act confirm
               Expect.equal accepted.panel.Value.scope config.panel.Value.scope "retry returns to the same Config"
@@ -230,7 +430,7 @@ let tests =
 
               Expect.isEmpty effects "no mutation or load is sent"
 
-          testCase "Quick Setup replaces only the ModelPicker over Config"
+          testCase "Setup covers Config directly when opened from its model picker"
           <| fun () ->
               let config =
                   initial ()
@@ -240,16 +440,10 @@ let tests =
               let model = config |> apply ClientAction.OpenModelSettings
 
               let setup =
-                  model
-                  |> apply (panelMessage (PanelMsg.ModelPicker ModelPickerMsg.QuickSetup) model)
+                  model |> apply (panelMessage (PanelMsg.ModelPicker ModelPickerMsg.Setup) model)
 
-              Expect.equal setup.panel.Value.name PanelKind.QuickSetup "Quick Setup opens"
-              Expect.isTrue setup.panel.Value.state.meta.quickSetup "the setup metadata follows the active page"
-
-              Expect.equal
-                  (setup.coveredPanels |> List.map (fst >> _.scope))
-                  [ config.panel.Value.scope ]
-                  "only Config stays covered"
+              Expect.isSome setup.setup "Setup opens"
+              Expect.equal setup.panel.Value.scope config.panel.Value.scope "Config remains underneath the wizard"
 
               let returned = setup |> apply ClientAction.Escape
               Expect.equal returned.panel.Value.scope config.panel.Value.scope "Escape restores the original Config"
@@ -280,6 +474,9 @@ let tests =
                       | ClientEffect.Send(Request.Profile(id, ProfileRequest.Save profile)) -> Some(id, profile)
                       | _ -> None)
 
+              let writing, _ = frame 100 32 ignore pending
+              Expect.stringContains writing "Saving…" "write is in progress"
+              Expect.isFalse (writing.Contains "[Save]") "no duplicate submission"
               let cover = pending |> openPanel PanelKind.Notice
               let saved = cover |> receive (Notification.Profile(id, ProfileReply.Saved profile))
               Expect.equal saved.panel.Value.scope cover.panel.Value.scope "the foreground panel stays open"
@@ -289,6 +486,11 @@ let tests =
               match editor.state with
               | PanelPage.ProfileDetail { mode = ProfileDetail.Edit("second", _) } ->
                   Expect.isNone editor.request "the saved editor settles while covered"
+
+                  Expect.equal
+                      editor.notice
+                      (Some(PanelNotice.Info "Profile saved."))
+                      "confirmation belongs to the originating profile"
               | _ -> failtest "Expected the saved editor"
 
               let list, _ = saved.coveredPanels[1]

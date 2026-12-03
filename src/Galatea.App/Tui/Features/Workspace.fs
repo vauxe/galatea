@@ -262,6 +262,7 @@ module internal Workspace =
                   yield
                       None,
                       (if panel.request.IsSome then "Loading sessions…"
+                       elif not state.connected then "Reconnect to load sessions."
                        elif panel.notice.IsSome then "Session search failed."
                        else "No matching sessions.")
               for token in Option.toList cursor do
@@ -422,12 +423,15 @@ module internal Workspace =
 
                   yield mutedNote frame (name + " · " + warning)
 
-                  yield
-                      buttons
-                          [ renderButton frame "detail:confirm-delete" label (fun () ->
-                                dispatch (ClientAction.Detail DetailAction.DeleteSession))
-                            renderButton frame "detail:cancel-delete" "Cancel" (fun () ->
-                                dispatch (ClientAction.Detail DetailAction.CancelSessionDelete)) ] ]
+                  if panel.request.IsSome then
+                      yield mutedNote frame "Deleting session…"
+                  else
+                      yield
+                          buttons
+                              [ renderButton frame "detail:confirm-delete" label (fun () ->
+                                    dispatch (ClientAction.Detail DetailAction.DeleteSession))
+                                renderButton frame "detail:cancel-delete" "Cancel" (fun () ->
+                                    dispatch (ClientAction.Detail DetailAction.CancelSessionDelete)) ] ]
 
         let listHeight =
             max
@@ -545,7 +549,9 @@ module internal Workspace =
             yield
                 renderMenuHint
                     frame
-                    (if browser.deletion.IsSome then
+                    (if browser.deletion.IsSome && panel.request.IsSome then
+                         ""
+                     elif browser.deletion.IsSome then
                          "Tab switch · Enter confirm focused · Esc cancel"
                      else
                          "↑↓ select · Enter open · ←→ children · n new · d delete · / search")
@@ -561,7 +567,10 @@ module internal Workspace =
             renderFilterHeading
                 { frame with width = width }
                 "Workspace"
-                (Some(sprintf "%d items" count))
+                (if frame.panel.request.IsSome then
+                     None
+                 else
+                     Some(sprintf "%d items" count))
                 None
                 FormField.WorkspaceQuery
                 "/ search"

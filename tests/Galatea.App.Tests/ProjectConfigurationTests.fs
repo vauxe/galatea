@@ -189,12 +189,20 @@ let tests =
                                  text = "saved context"
                                  context_only = true |}
 
+                      let cleared =
+                          let request = JsonNode.Parse(explicit) |> nonNull
+                          request["id"] <- JsonValue.Create "cleared"
+                          request["session"] <- JsonValue.Create "d"
+                          request["reasoning_effort"] <- null
+                          request.ToJsonString()
+
                       let! initialEvents =
                           run
                               home
                               [ first
                                 message "second" "b" b (Some fallback.model)
                                 explicit
+                                cleared
                                 """{"kind":"sessions","id":"initial"}""" ]
 
                       let initial = sessions initialEvents
@@ -211,6 +219,10 @@ let tests =
                           (initial["c"].GetProperty("reasoning_effort").GetString())
                           "medium"
                           "explicit effort wins"
+
+                      Expect.isFalse
+                          (initial["d"].TryGetProperty("reasoning_effort") |> fst)
+                          "explicit clear overrides the configured effort at admission"
 
                       writeProject a "{" |> ignore
 

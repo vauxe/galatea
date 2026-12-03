@@ -1229,7 +1229,12 @@ let private discoveryTests =
                       Expect.isError refused "plan scope required"
                       ChatGptCredentials.write path saved
                       let! granted = query ()
-                      Expect.equal granted (Ok [ "z", "Zed"; "a", "A" ]) "consent usable in same host"
+
+                      Expect.equal
+                          (granted |> Result.map (List.map (fun model -> model.slug, model.display_name)))
+                          (Ok [ "z", "Zed"; "a", "A" ])
+                          "consent usable in same host"
+
                       ChatGptCredentials.write path { saved with subject = "other" }
 
                       match! query () with

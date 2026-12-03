@@ -4,6 +4,8 @@ open System
 open System.Buffers.Binary
 open System.IO
 open System.IO.Compression
+open System.Net
+open System.Net.Http
 open System.Numerics
 open System.Security.Cryptography
 open System.Text
@@ -229,6 +231,25 @@ let private packTests =
                         let replaced = CompanionPackInstaller.installZipBytes root spec bytes |> ok
                         Expect.isTrue (File.Exists replaced.LicensePath) "replacement remains valid"
                         Expect.equal (Directory.GetDirectories root |> Array.length) 1 "staging and backup removed" ]
+          testCase "cancelling a validated replacement before publish removes only staging"
+          <| fun () ->
+              use fixture = new PackFixture()
+              let destination = Path.Combine(fixture.Root, "installed")
+              let staging = Path.Combine(fixture.Root, ".stage-fixture")
+              Directory.CreateDirectory destination |> ignore
+              Directory.CreateDirectory staging |> ignore
+              File.WriteAllText(Path.Combine(destination, "original"), "installed")
+              use stop = new CancellationTokenSource()
+              stop.Cancel()
+
+              Expect.throwsT<OperationCanceledException>
+                  (fun () ->
+                      CompanionPackInstaller.publishValidated stop.Token staging staging destination CompanionPack.load
+                      |> ignore)
+                  "cancel at publish boundary"
+
+              Expect.isTrue (File.Exists(Path.Combine(destination, "original"))) "previous installation survives"
+              Expect.isFalse (Directory.Exists staging) "staging removed"
           testCase "pinned digest is validated before attempting ZIP parsing"
           <| fun () ->
               let bytes = [| 1uy; 2uy |]
@@ -363,7 +384,12 @@ let private packTests =
                                     File.WriteAllBytes(Path.Combine(destination, "pose.png"), [| 1uy |])
                                     CompanionPack.load destination
 
-                            CompanionPackInstaller.publishValidated staging source installed.RootDirectory validate
+                            CompanionPackInstaller.publishValidated
+                                CancellationToken.None
+                                staging
+                                source
+                                installed.RootDirectory
+                                validate
                             |> refused
 
                             let restored = CompanionPack.load installed.RootDirectory |> ok
@@ -481,10 +507,268 @@ let private packTests =
           } ]
 
 
+let private downloadTests =
+    let makeClient send =
+        new HttpClient(
+            { new HttpMessageHandler() with
+                override _.SendAsync(request, cancellation) =
+                    send (request.RequestUri |> nonNull) cancellation }
+        )
+
+    let redirect location =
+        let response = new HttpResponseMessage(HttpStatusCode.Found)
+        response.Headers.Location <- Uri(location, UriKind.RelativeOrAbsolute)
+        response
+
+    let response length read =
+        let stream =
+            { new MemoryStream() with
+                override _.CanSeek = false
+                override _.ReadAsync(buffer: Memory<byte>, cancellation: CancellationToken) = read buffer cancellation }
+
+        let content = new StreamContent(stream)
+        content.Headers.ContentLength <- Option.toNullable length
+        new HttpResponseMessage(HttpStatusCode.OK, Content = content)
+
+    let uri =
+        Uri "https://github.com/vauxe/galatea/releases/download/companions-v1/deepseek-v1.zip"
+
+    testList
+        "release downloads"
+        [ testCase "pinned releases preserve metadata and recommend by model before provider"
+          <| fun () ->
+              let catalog = CompanionReleaseCatalog.all
+
+              let expected =
+                  [ "claude",
+                    "Claude",
+                    2812439L,
+                    "2c9a28696d5660c3f6beb86d3bffb4dfaf70b317ee65c2f7314dcfe9fbce4efc",
+                    [ "claude"; "anthropic" ]
+                    "deepseek",
+                    "DeepSeek Whale-girl",
+                    2748214L,
+                    "241eacad4ebe70b898bd8681c73ad31d734d1ba276f16db4865d2fa279fa1044",
+                    [ "deepseek" ]
+                    "gemini",
+                    "Gemini Cat-girl",
+                    3212069L,
+                    "d5732ccd187ad2dfe2b43daaa936db86fa23c06a0a145596080d054d9409fb48",
+                    [ "gemini"; "google" ]
+                    "glm",
+                    "GLM Wolf-girl",
+                    2732228L,
+                    "d66dda779a5a9a4d261d0328bc20e57078076a431b359d9d581c759532c30d4c",
+                    [ "glm"; "zhipu"; "chatglm"; "bigmodel" ]
+                    "gpt",
+                    "GPT Dragon-girl",
+                    2837214L,
+                    "799f41319e67f9f314f3ce651b32d90eadc007f6c46a095111d2cb7ad3e6bf62",
+                    [ "gpt"; "openai"; "chatgpt"; "o1-"; "o3-"; "o4-" ]
+                    "grok",
+                    "Grok",
+                    3002909L,
+                    "07646f130266e0bd584c73534a934e405caf12d58e106696d39edb04b4a09421",
+                    [ "grok"; "xai"; "x-ai" ]
+                    "kimi",
+                    "Kimi",
+                    3242916L,
+                    "e7373c12221ca180f95f46b6a7762558de515be8e1fb0a299f8431671aa89718",
+                    [ "kimi"; "moonshot" ]
+                    "qwen",
+                    "Qwen",
+                    3128681L,
+                    "b6d5b36f0e3d468b7902ae993f9480cf7e36fce590dcb399ae465afa51730ff4",
+                    [ "qwen"; "tongyi"; "dashscope" ] ]
+
+              Expect.equal
+                  (catalog
+                   |> List.map (fun spec -> spec.Id, spec.DisplayName, spec.Bytes, spec.Sha256, spec.ModelMatch))
+                  expected
+                  "eight pinned archives"
+
+              for spec in catalog do
+                  Expect.equal spec.Version "v1" "version"
+
+                  Expect.equal
+                      spec.ArchiveUri.AbsoluteUri
+                      ("https://github.com/vauxe/galatea/releases/download/companions-v1/"
+                       + spec.Id
+                       + "-v1.zip")
+                      "release download URL"
+
+                  let author, license =
+                      if spec.Id = "deepseek" then
+                          "ZipZipPipe (original prototype: 上善无形)", "CC-BY-NC-SA-4.0"
+                      else
+                          "ZipZipPipe", "ZipZipPipe author sharing statement (BV1bARXBYEZz)"
+
+                  Expect.equal (spec.Author, spec.License) (author, license) "release credit"
+
+              for model, provider, expectedId in
+                  [ Some "vendor/O3-mini", Some "anthropic", "gpt"
+                    Some "GEMINI-3", Some "openai", "gemini"
+                    Some "custom", Some "DashScope", "qwen"
+                    None, Some "Moonshot", "kimi"
+                    Some "unknown", None, "deepseek" ] do
+                  Expect.equal
+                      (CompanionReleaseCatalog.resolveRecommended model provider).Id
+                      expectedId
+                      "recommendation"
+
+          testCaseTask "HTTPS redirects stream progress and verify the digest before installing"
+          <| fun () ->
+              task {
+                  use fixture = new PackFixture()
+                  let bytes = packZip fixture ""
+                  let progress = ResizeArray<CompanionDownloadProgress>()
+                  let requests = ResizeArray<Uri>()
+                  let spec = { release bytes with ArchiveUri = uri }
+                  let root = Path.Combine(fixture.Root, "installed")
+
+                  use client =
+                      makeClient (fun requested _ ->
+                          requests.Add requested
+
+                          if requested = uri then
+                              Task.FromResult(redirect "https://release-assets.githubusercontent.com/entry")
+                          elif requested.AbsolutePath = "/entry" then
+                              Task.FromResult(redirect "/archive")
+                          else
+                              let mutable offset = 0
+
+                              response (Some spec.Bytes) (fun buffer _ ->
+                                  let count = min 127 (min buffer.Length (bytes.Length - offset))
+                                  bytes.AsMemory(offset, count).CopyTo buffer
+                                  offset <- offset + count
+                                  ValueTask<int>(count))
+                              |> Task.FromResult)
+
+                  let fetch url =
+                      CompanionPackInstaller.downloadArchiveUsing client url progress.Add
+
+                  let! installed = CompanionPackInstaller.installFromRelease fetch root spec CancellationToken.None
+                  Expect.equal (ok installed).Id spec.Id "validated ZIP installed"
+
+                  Expect.equal
+                      (requests |> Seq.map _.Host |> Seq.toList)
+                      [ "github.com"
+                        "release-assets.githubusercontent.com"
+                        "release-assets.githubusercontent.com" ]
+                      "absolute and relative redirects"
+
+                  let expectedBytes =
+                      [ for loaded in 127..127 .. bytes.Length - 1 do
+                            yield int64 loaded
+                        yield spec.Bytes ]
+
+                  Expect.equal
+                      (List.ofSeq progress)
+                      (expectedBytes
+                       |> List.map (fun count ->
+                           { DownloadedBytes = count
+                             TotalBytes = Some spec.Bytes }))
+                      "one cumulative callback for each chunk"
+
+                  let wrong =
+                      { spec with
+                          Sha256 = String.replicate 64 "0" }
+
+                  let! rejected = CompanionPackInstaller.installFromRelease fetch root wrong CancellationToken.None
+                  Expect.equal rejected (Error "Companion archive SHA-256 mismatch.") "mismatched bytes refused"
+              }
+
+          testCaseTask "redirects reject HTTP and stop after five HTTPS hops"
+          <| fun () ->
+              task {
+                  for target, expectedCalls in [ "http://release-assets.githubusercontent.com/pack.zip", 1; "/loop", 6 ] do
+                      let mutable calls = 0
+
+                      use client =
+                          makeClient (fun _ _ ->
+                              calls <- calls + 1
+                              Task.FromResult(redirect target))
+
+                      let! rejected =
+                          CompanionPackInstaller.downloadArchiveUsing client uri ignore CancellationToken.None
+
+                      refused rejected
+                      Expect.equal calls expectedCalls "blocked before sending an unsafe or extra request"
+              }
+
+          testCaseTask "oversized responses are rejected from headers or at the first excess byte"
+          <| fun () ->
+              task {
+                  let limit = 16L * 1024L * 1024L
+
+                  for declared in [ Some(limit + 1L); None ] do
+                      let mutable bytesRead = 0L
+
+                      let mutable progress =
+                          { DownloadedBytes = 0L
+                            TotalBytes = None }
+
+                      use client =
+                          makeClient (fun _ _ ->
+                              response declared (fun buffer _ ->
+                                  bytesRead <- bytesRead + int64 buffer.Length
+                                  ValueTask<int>(buffer.Length))
+                              |> Task.FromResult)
+
+                      let onProgress value = progress <- value
+
+                      let! rejected =
+                          CompanionPackInstaller.downloadArchiveUsing client uri onProgress CancellationToken.None
+
+                      Expect.equal rejected (Error "Companion archive exceeds 16 MiB.") "size limit"
+                      let expectedRead = if declared.IsSome then 0L else limit + 1L
+                      Expect.equal bytesRead expectedRead "abort at the limit without draining the body"
+                      Expect.equal progress.TotalBytes None "unknown length remains unknown"
+
+                      Expect.equal
+                          progress.DownloadedBytes
+                          (if declared.IsSome then 0L else limit)
+                          "reported accepted bytes"
+              }
+
+          testCaseTask "cancellation interrupts a pending streamed read"
+          <| fun () ->
+              task {
+                  use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                  let entered =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  use client =
+                      makeClient (fun _ _ ->
+                          response None (fun _ token ->
+                              ValueTask<int>(
+                                  task {
+                                      entered.SetResult()
+                                      do! Task.Delay(Timeout.Infinite, token)
+                                      return 0
+                                  }
+                              ))
+                          |> Task.FromResult)
+
+                  let pending =
+                      CompanionPackInstaller.downloadArchiveUsing client uri ignore cancellation.Token
+
+                  do! entered.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+                  cancellation.Cancel()
+
+                  try
+                      let! _ = pending.WaitAsync(TimeSpan.FromSeconds 3.)
+                      failtest "cancelled download returned a result"
+                  with :? OperationCanceledException ->
+                      Expect.isTrue pending.IsCanceled "the streaming task accepted cancellation"
+              } ]
+
 let tests =
     testList
         "companion packs/unit"
         [ packTests
+          downloadTests
           testList
               "installation recovery"
               [ testCase "bad update preserves installed pack and removes staging"

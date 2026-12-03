@@ -101,7 +101,19 @@ let private completion () =
 let private integrationTests =
     testList
         "integration"
-        [ testCaseTask "clipboard output pipe IOException cannot replace the helper result"
+        [ testCaseTask "setup without services reports the failure and remains dismissible"
+          <| fun () ->
+              task {
+                  use client = new ClientOwner(fun _ -> Ok())
+                  use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                  client.Push "/setup\r"
+                  do! client.Terminal.WaitFor("Setup services are unavailable", stop.Token)
+                  let! snapshot = client.Snapshot()
+                  Expect.isNone snapshot.setup.Value.loading "the missing service answered the pending read"
+                  client.Push "\u001b"
+                  do! client.Terminal.WaitForAbsent("Setup services are unavailable", stop.Token)
+              }
+          testCaseTask "clipboard output pipe IOException cannot replace the helper result"
           <| fun () ->
               task {
                   use stream =
@@ -869,7 +881,18 @@ let private copyTests =
                   let copyKey = opened.panel.Value.keyScope.key "copy-selection"
                   do! terminal.WaitForFocusedMetric(key, deadline.Token)
                   terminal.Push "alpha beta"
-                  let! entry = terminal.WaitForDisplayedEditor(key, "alpha beta", deadline.Token)
+
+                  let! entry =
+                      terminal.WaitForFrame(
+                          "focused editor showing alpha beta",
+                          (fun frame ->
+                              frame.ClippedBounds key
+                              |> Option.filter (fun bounds ->
+                                  frame.FocusedEditor = Some("alpha beta", 10)
+                                  && frame.FindText("alpha beta", within = bounds).IsSome)),
+                          deadline.Token
+                      )
+
                   let x, y = entry.X + 3, entry.Y
 
                   terminal.Push(input 'M' 0 x y + input 'm' 0 (x + 5) y)

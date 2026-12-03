@@ -1,5 +1,6 @@
 namespace Galatea.App.Common
 
+open System
 
 type ProviderPreset =
     { name: string
@@ -26,14 +27,6 @@ module ProviderPresets =
           baseUrl = None
           model = Some "gpt-6.2-astra" }
 
-    let deepSeek =
-        { name = "deepseek"
-          label = "DeepSeek"
-          kind = ProviderKind.OpenAiCompat
-          keyEnvironment = Some "DEEPSEEK_API_KEY"
-          baseUrl = Some "https://api.deepseek.com/v1"
-          model = Some "deepseek-flash" }
-
     let compatible =
         { name = "openai-compat"
           label = "OpenAI-Compatible"
@@ -50,9 +43,91 @@ module ProviderPresets =
           baseUrl = None
           model = Some "gpt-6.2-astra" }
 
-    let all = [ anthropic; openAi; deepSeek; compatible; chatGpt ]
+    let private compatiblePreset name label endpoint environment model =
+        { name = name
+          label = label
+          kind = ProviderKind.OpenAiCompat
+          baseUrl = Some endpoint
+          keyEnvironment = Some environment
+          model = Some model }
+
+    let deepSeek =
+        compatiblePreset "deepseek" "DeepSeek" "https://api.deepseek.com/v1" "DEEPSEEK_API_KEY" "deepseek-flash"
+
+    let gemini =
+        compatiblePreset
+            "gemini"
+            "Gemini"
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+            "GEMINI_API_KEY"
+            "gemini-2.5-pro"
+
+    let qwen =
+        compatiblePreset
+            "qwen"
+            "Qwen"
+            "https://dashscope.aliyuncs.com/compatible-mode/v1"
+            "DASHSCOPE_API_KEY"
+            "qwen-plus"
+
+    let kimi =
+        compatiblePreset "kimi" "Kimi" "https://api.moonshot.cn/v1" "MOONSHOT_API_KEY" "kimi-k3.1-pro"
+
+    let glm =
+        compatiblePreset "glm" "GLM" "https://open.bigmodel.cn/api/paas/v4" "ZHIPU_API_KEY" "glm-5.4"
+
+    let grok =
+        compatiblePreset "grok" "Grok" "https://api.x.ai/v1" "XAI_API_KEY" "grok-4"
+
+    let all =
+        [ anthropic
+          chatGpt
+          deepSeek
+          gemini
+          glm
+          grok
+          kimi
+          openAi
+          qwen
+          compatible ]
+
+    let private officialCompatible =
+        all
+        |> List.filter (fun preset -> preset.kind = ProviderKind.OpenAiCompat && preset.baseUrl.IsSome)
+
+    let forCharacter id =
+        officialCompatible |> List.tryFind (fun preset -> preset.name = id)
+
+    let internationalEndpoint preset =
+        if preset = qwen then
+            Some "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+        elif preset = kimi then
+            Some "https://api.moonshot.ai/v1"
+        elif preset = glm then
+            Some "https://api.z.ai/api/paas/v4"
+        else
+            None
+
+    let savedCompatible name (endpoint: string option) =
+        endpoint
+        |> Option.bind (fun url ->
+            let matches = ProviderKind.matchesOfficialEndpoint url
+
+            officialCompatible
+            |> List.tryFind (fun preset ->
+                Option.exists matches preset.baseUrl
+                || Option.exists matches (internationalEndpoint preset)))
+        |> Option.orElseWith (fun () ->
+            officialCompatible
+            |> List.tryFind (fun preset -> String.Equals(name, preset.name, StringComparison.OrdinalIgnoreCase)))
+
+    let characterForKindAndEndpoint kind name endpoint =
+        match kind with
+        | ProviderKind.Anthropic -> Some "claude"
+        | ProviderKind.OpenAi
+        | ProviderKind.ChatGpt -> Some "gpt"
+        | ProviderKind.OpenAiCompat -> savedCompatible name endpoint |> Option.map _.name
 
     let keyEnvironments = all |> List.choose _.keyEnvironment |> List.distinct
-
 
     let chatGptAuthPreset = "CHATGPT_AUTH_FILE"

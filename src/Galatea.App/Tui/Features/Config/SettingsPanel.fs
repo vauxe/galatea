@@ -52,7 +52,7 @@ module internal SettingsPanel =
 
     [<RequireQualifiedAccess>]
     type private RowMode =
-        | Choice
+        | Choice of PanelTone
         | Subpage of openView: (unit -> unit)
         | Unavailable of openView: (unit -> unit)
         | ReadOnly
@@ -98,7 +98,17 @@ module internal SettingsPanel =
         let permissions = config |> Option.bind _.permissions
 
         let detail id label value target =
-            row (sf id) label value (openDetail target)
+            match settings with
+            | Some _ -> row (sf id) label value (openDetail target)
+            | None ->
+                row
+                    (sf id)
+                    label
+                    (if frame.panel.request.IsSome then
+                         "Loading…"
+                     else
+                         "Unavailable")
+                    RowMode.ReadOnly
 
         let providers =
             config |> Option.map ConfigForms.providers |> Option.defaultValue Map.empty
@@ -106,8 +116,10 @@ module internal SettingsPanel =
         let readiness =
             settings |> Option.map _.provider_readiness |> Option.defaultValue Map.empty
 
+        let defaultChoice = RowMode.Choice PanelTone.SecondaryAccent
+
         let choice field label mode =
-            row field label (mode |> SettingChoices.label) RowMode.Choice
+            row field label (mode |> SettingChoices.label) defaultChoice
 
         let choiceRow field label =
             match SettingsActions.settingChoices field state with
@@ -138,7 +150,7 @@ module internal SettingsPanel =
                     (sf SettingsRowId.Setup)
                     "Configure provider & model"
                     ""
-                    (RowMode.Subpage(fun () -> choose SettingsMsg.OpenQuickSetup)) ]
+                    (RowMode.Subpage(fun () -> choose SettingsMsg.OpenSetup)) ]
           "Session",
           [ row
                 (session SettingField.Model)
@@ -147,7 +159,23 @@ module internal SettingsPanel =
                  | Some provider, Some model -> provider + " / " + model
                  | _, model -> defaultArg model "Not set")
                 picker
-            choiceRow (session SettingField.ReasoningEffort) "Reasoning effort"
+            let field = session SettingField.ReasoningEffort
+
+            match SettingsActions.conversationReasoning state with
+            | ReasoningSupport.Supported(levels, _), Some effort when not (List.contains effort levels) ->
+                row field "Reasoning effort" (effort + " (unsupported)") (RowMode.Choice PanelTone.Attention)
+            | ReasoningSupport.Supported(_, preferred), effort ->
+                let value = defaultArg effort preferred
+
+                row
+                    field
+                    "Reasoning effort"
+                    value
+                    (RowMode.Choice(PanelTone.Styled(TerminalTheme.reasoningEffortStyle frame.palette value)))
+            | ReasoningSupport.Unsupported, _ -> row field "Reasoning effort" "Not supported" RowMode.ReadOnly
+            | ReasoningSupport.Unknown, effort ->
+                row field "Reasoning effort" (defaultArg effort "Manual") (openDetail SettingsDetail.SessionEffort)
+
             let permission =
                 choiceRow (sf SettingsRowId.SessionPermissionMode) "Permission mode"
 
@@ -226,9 +254,9 @@ module internal SettingsPanel =
                     providers
                     |> Map.forall (fun name _ -> readiness.TryFind name |> Option.exists _.credential_present)
                 then
-                    " · ✓ env"
+                    " · ✓ ready"
                 else
-                    " · ! env"
+                    " · ! auth"
 
             collection
                 SettingsRowId.Providers
@@ -281,7 +309,7 @@ module internal SettingsPanel =
 
             collection SettingsRowId.Hooks SettingsCollection.Hooks (string<int> hooks) ]
           "Client",
-          [ row FormField.BackdropDim "Backdrop dim" (sprintf "%d%%" (ClientState.backdropDim state)) RowMode.Choice
+          [ row FormField.BackdropDim "Backdrop dim" (sprintf "%d%%" (ClientState.backdropDim state)) defaultChoice
             let model = FormField.Avatar AvatarSettingField.Model
 
             row
@@ -300,7 +328,7 @@ module internal SettingsPanel =
                     display
                     "Avatar display"
                     (AvatarSettingFields.displayValue AvatarSettingField.Display state.preferences.avatar)
-                    RowMode.Choice
+                    defaultChoice
 
                 let color = FormField.Avatar AvatarSettingField.Color
 
@@ -308,7 +336,7 @@ module internal SettingsPanel =
                     color
                     "Avatar color"
                     (AvatarSettingFields.displayValue AvatarSettingField.Color state.preferences.avatar)
-                    RowMode.Choice
+                    defaultChoice
 
                 row character "Companion" "inactive (3D set)" RowMode.ReadOnly
             else
@@ -321,20 +349,24 @@ module internal SettingsPanel =
                              "auto (no packs installed)"
                          else
                              "auto (" + defaultArg state.companionCharacter "no matching pack" + ")"
-                     | Galatea.Avatar.CompanionMode.Character id -> id
+                     | Galatea.Avatar.CompanionMode.Character id ->
+                         if List.contains id state.companionPacks then
+                             id
+                         else
+                             id + " (not installed)"
                      | Galatea.Avatar.CompanionMode.Off -> "off")
-                    RowMode.Choice
+                    defaultChoice
 
                 if companion.Mode <> Galatea.Avatar.CompanionMode.Off then
                     let display = FormField.Companion CompanionSettingField.Display
 
-                    row display "Companion display" companion.Display.Key RowMode.Choice
+                    row display "Companion display" companion.Display.Key defaultChoice
 
                     let color = FormField.Companion CompanionSettingField.Color
-                    row color "Companion color" companion.Color.Key RowMode.Choice
+                    row color "Companion color" companion.Color.Key defaultChoice
 
                     let emotes = FormField.Companion CompanionSettingField.Emotes
-                    row emotes "Companion emotes" (if companion.Emotes then "on" else "off") RowMode.Choice
+                    row emotes "Companion emotes" (if companion.Emotes then "on" else "off") defaultChoice
 
             choiceRow FormField.Notifications "Notifications" ] ]
 
@@ -372,7 +404,6 @@ module internal SettingsPanel =
                     sprintf "◇ Config · ⌕ %s (%d/%d)" editor.Text matched all
 
             let hint = "/ filter"
-            let label = label + (if frame.panel.request.IsSome then " · Loading…" else "")
 
             (if
                  editor.Text <> ""
@@ -437,6 +468,7 @@ module internal SettingsPanel =
                           TerminalKeys.configureEditorAccept
                               (fun () -> renderDispatch frame (ClientAction.FocusPanelList slot))
                               bindings)
+                      |> TerminalTheme.inputWell frame.palette
                       |> Ui.fixedWidth inputWidth
                   if suffix <> "" then
                       yield text suffix |> Ui.fixedWidth (TextWidth.measure suffix)
@@ -466,7 +498,7 @@ module internal SettingsPanel =
                     ))
 
             match row.mode with
-            | RowMode.Choice ->
+            | RowMode.Choice _ ->
                 select ()
                 send frame (PanelMsg.Config(SettingsMsg.Choose row.field))
             | RowMode.Subpage openView
@@ -478,37 +510,21 @@ module internal SettingsPanel =
         let describe row =
             let value =
                 match row.mode with
-                | RowMode.Choice ->
+                | RowMode.Choice tone ->
                     let display =
                         ClientChrome.abbreviate (max 0 (menuValueWidth frame.width - 4)) (safeDisplay row.display)
 
-                    panelValue PanelTone.SecondaryAccent ("‹ " + display + " ›")
+                    panelValue tone ("‹ " + display + " ›")
                 | RowMode.Subpage _ -> plain (row.display + " ›")
                 | RowMode.Unavailable _ -> subdued (row.display + " ›")
                 | RowMode.ReadOnly -> subdued row.display
 
             row.field.key, (row.label, value), fun () -> activate row
 
-        let condition =
-            frame.state.feedback.current
-            |> Option.bind frame.state.feedback.conditions.TryFind
-            |> Option.filter (fun condition ->
-                not condition.dismissed
-                && (condition.target.IsNone || condition.target = Some frame.state.active.target)
-                && frame.panel.notice <> Some condition.text)
-
-        let listFrame =
-            { frame with
-                height = frame.height - (if condition.IsSome then 1 else 0) }
-
         PanelContent.build {
-
-            for condition in Option.toList condition do
-                yield renderBlastRadiusBanner frame condition.text ""
-
             yield
                 rows
-                |> renderGroupedMenuList listFrame slot listFrame.height describe
+                |> renderGroupedMenuList frame slot frame.height describe
                 |> (fun element ->
                     if rows.IsEmpty then
                         element |> Ui.focusable |> Ui.key (frame.panel.listViewKey slot)
@@ -522,7 +538,7 @@ module internal SettingsPanel =
                             bindings.ListClick <-
                                 Some(fun index args ->
                                     match rows[index], spec.ValueColumns[index] with
-                                    | PanelListRow.Item({ mode = RowMode.Choice } as row), Some(start, _) ->
+                                    | PanelListRow.Item({ mode = RowMode.Choice _ } as row), Some(start, _) ->
                                         let item = spec.Items[index]
                                         let left = 2 + TextWidth.measure (item.Substring(0, start))
                                         let right = 1 + TextWidth.measure item
@@ -549,7 +565,7 @@ module internal SettingsPanel =
                         selected ()
                         |> Option.iter (fun row ->
                             match row.mode with
-                            | RowMode.Choice -> send frame (PanelMsg.Config(SettingsMsg.Step(row.field, delta)))
+                            | RowMode.Choice _ -> send frame (PanelMsg.Config(SettingsMsg.Step(row.field, delta)))
                             | _ -> ())
 
                     bindings.Bind(KeyPress.Of Key.Left, step -1)
@@ -601,7 +617,7 @@ module internal SettingsPanel =
                         $"Use braille/mono %s{link} to save bandwidth, or ssh -C for SSH."
                     else
                         $"Use braille/mono %s{link} to save bandwidth."
-                | Some { mode = RowMode.Choice }, _, _ -> "←→ step · Enter choose · / filter · Esc close"
+                | Some { mode = RowMode.Choice _ }, _, _ -> "←→ step · Enter choose · / filter · Esc close"
                 | Some { mode = RowMode.ReadOnly }, _, _ -> "Read only · / filter · Esc close"
                 | _ -> "↑↓ move · Enter open · / filter · Esc close"
 

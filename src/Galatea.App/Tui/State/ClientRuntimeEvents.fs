@@ -136,15 +136,15 @@ module internal ClientRuntimeEvents =
                     | _ -> false)
                 |> Map.map (fun _ pending ->
                     match pending.request with
-                    | Request.Room(_, RoomRequest.Post _) ->
-                        { pending with
-                            context = RequestContext.UnconfirmedChannelPost }
+                    | Request.AnswerPayload _
+                    | Request.Room(_, RoomRequest.Post _) -> { pending with unconfirmed = true }
                     | _ -> pending)
 
             let next =
                 { state with
                     connected = false
                     pendingCopy = None
+                    compactingSessions = Set.empty
                     recordProgress = Map.empty
                     pending = retained
                     metadataRefresh = []
@@ -174,7 +174,7 @@ module internal ClientRuntimeEvents =
                                  && not (
                                      retained
                                      |> Map.exists (fun _ pending ->
-                                         pending.context = RequestContext.UnconfirmedChannelPost)
+                                         pending.unconfirmed && pending.operation = ClientOperation.ChannelPost)
                                  )
                              then
                                  "Connection dropped. " + reason
@@ -252,10 +252,27 @@ module internal ClientRuntimeEvents =
 
             PanelRouter.map
                 (fun panel ->
+                    let panel =
+                        match panel.state with
+                        | PanelPage.ModelPicker picker ->
+                            let retained =
+                                picker.availableModels
+                                |> Map.toSeq
+                                |> Seq.choose (fun (provider, entry) ->
+                                    match entry with
+                                    | AvailableModelState.Loading(_, previous) ->
+                                        previous
+                                        |> Option.map (fun models -> provider, AvailableModelState.Ready models)
+                                    | _ -> Some(provider, entry))
+                                |> Map.ofSeq
+
+                            ClientPanel.setAvailableModels retained panel
+                        | _ -> panel
+
                     { panel with
                         notice =
                             if panel.name = PanelKind.Btw && panel.request.IsSome then
-                                Some "Connection dropped before the answer arrived."
+                                Some(PanelNotice.Attention "Connection dropped before the answer arrived.")
                             else
                                 panel.notice }
                     |> ClientPanel.withRequest (panel.requestId |> Option.filter retained.ContainsKey))
@@ -265,6 +282,7 @@ module internal ClientRuntimeEvents =
     let onReconnected (state: ClientSnapshot) =
         let next =
             { state with
+                reconnecting = false
                 connected = true
                 liveSessions = Set.empty
                 sessionInstance = None
@@ -282,16 +300,13 @@ module internal ClientRuntimeEvents =
 
         let refreshed, effects =
             match next.panel with
-            | Some({ state = PanelPage.QuickSetup _ | PanelPage.Settings _ | PanelPage.ModelPicker _ } as panel)
+            | Some({ state = PanelPage.Settings _ | PanelPage.ModelPicker _ } as panel)
             | Some({ state = PanelPage.SettingsDetail { detail = SettingsDetail.Collection _ } } as panel) ->
                 querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
             | Some { state = PanelPage.Context _ } -> requestContext next
             | Some { state = PanelPage.Tools _ } -> Tools.initialize true next
             | Some { state = PanelPage.Profiles _ | PanelPage.SettingsDetail { detail = SettingsDetail.SessionProfile _ } } ->
                 listProfiles next
-            | Some { state = PanelPage.ProfileDetail { mode = ProfileDetail.Loading name } } ->
-                let id, next = requestId next
-                sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.Get name)) next
             | Some panel -> initializePanel panel next
             | None -> next, []
 

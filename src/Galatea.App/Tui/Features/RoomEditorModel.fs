@@ -23,6 +23,7 @@ type RoomEditorModel =
       existing: string list
       members: Map<string, RoomMemberEdit>
       profiles: string list option
+      candidatesLoaded: bool
       candidates: SessionListEntry list
       nextSession: string option
       pendingWorkdirDraft: (PanelId * int) option }
@@ -36,6 +37,7 @@ type RoomEditorModel =
           existing = []
           members = Map.empty
           profiles = None
+          candidatesLoaded = false
           candidates = []
           nextSession = None
           pendingWorkdirDraft = None }

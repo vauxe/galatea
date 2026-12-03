@@ -56,10 +56,7 @@ module internal RequestModel =
     let kind (model: RequestModel) = model.configuration.kind
 
     let endpoint (configuration: ProviderConfiguration) path =
-        if configuration.kind = ProviderKind.Anthropic && configuration.isDefaultEndpoint then
-            configuration.baseUrl + "/v1" + path
-        else
-            configuration.baseUrl + path
+        ProviderKinds.apiBase configuration.kind configuration.baseUrl + path
 
 /// Streamed text for the core's delta callback.
 type internal Delta = { reasoning: bool; text: string }

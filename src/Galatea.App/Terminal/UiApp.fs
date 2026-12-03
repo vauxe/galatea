@@ -650,12 +650,12 @@ type UiApp
     member _.FocusedRegion =
         lock gate (fun () -> arranged |> Option.bind (UiFocus.region (interaction ()).FocusedKey))
 
-    /// The editor that has focus, if any.
+    /// The unmasked editor that has focus, if any.
     member _.FocusedEditor =
         match chain () |> List.tryLast with
         | Some node ->
             match node.Element.Node with
-            | Edit spec when node.Element.Key = (interaction ()).FocusedKey -> Some(spec.Editor, spec.OnChange)
+            | Edit(spec, false) when node.Element.Key = (interaction ()).FocusedKey -> Some(spec.Editor, spec.OnChange)
             | _ -> None
         | None -> None
 
@@ -665,7 +665,7 @@ type UiApp
         | Some node when node.Element.Key = (interaction ()).FocusedKey ->
             match node.Element.Node with
             | ListBox spec when not spec.Items.IsEmpty ->
-                Some spec.Items[(interaction ()).View.ListIndex((interaction ()).FocusedKey, spec)]
+                List.tryItem ((interaction ()).View.ListIndex((interaction ()).FocusedKey, spec)) spec.Items
             | _ -> None
         | _ -> None
 
@@ -715,6 +715,7 @@ type UiApp
                 run.Suspension <- Some work
                 run.Inbox.CloseClipboard()
                 run.Phase <- UiRunPhase.Suspended
-            | _ -> ())
+                true
+            | _ -> false)
 
     member _.RunAsync(cancellation: CancellationToken) : Task = loop.RunAsync cancellation

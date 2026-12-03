@@ -78,9 +78,11 @@ let private historyPage id boundary cursor positions state =
 let private existingTests =
     [ testList
           "unit"
-          [ testCase "Settings and QuickSetup opened from a Channel return to the Session composer"
+          [ testCase "Settings and Setup opened from a Channel return to the Session composer"
             <| fun () ->
-                for kind in [ PanelKind.Settings; PanelKind.QuickSetup ] do
+                for openAction, closeAction in
+                    [ ClientAction.OpenPanel PanelKind.Settings, ClientAction.ClosePanel
+                      ClientAction.OpenSetup, ClientAction.Escape ] do
                     let initial = ClientState.create (absolutePath "/project") "main"
 
                     let channel =
@@ -93,14 +95,14 @@ let private existingTests =
                                             FocusedKey = "channel:room:message"
                                             FocusedRegion = FocusRegion.Composer.key } } }
 
-                    let opened, _ = apply (ClientAction.OpenPanel kind) channel
+                    let opened, _ = apply openAction channel
 
                     Expect.equal
                         opened.active
                         (ActiveSurface.Session initial.lastSession)
                         "settings switches to the private Session"
 
-                    let closed, _ = apply ClientAction.ClosePanel opened
+                    let closed, _ = apply closeAction opened
 
                     Expect.equal
                         closed.interaction.terminal.FocusedRegion
@@ -272,7 +274,12 @@ let private existingTests =
                           text = "private refusal" }
 
                 let failed, _ = receive problem opened
-                Expect.equal failed.panel.Value.notice (Some "private refusal") "error is in the panel"
+
+                Expect.equal
+                    failed.panel.Value.notice
+                    (Some(PanelNotice.Attention "private refusal"))
+                    "error is in the panel"
+
                 let closed, effects = apply ClientAction.Escape opened
                 Expect.isEmpty effects "Esc sends no cancel"
                 let late, _ = receive problem closed

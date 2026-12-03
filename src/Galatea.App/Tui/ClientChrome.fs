@@ -129,6 +129,23 @@ module ClientChrome =
     let private selected (state: ClientSnapshot) =
         (ClientState.conversation state).session |> Option.bind state.sessions.TryFind
 
+    let internal waitingForInput (state: ClientSnapshot) =
+        let sessionWaiting sid =
+            (state.sessions.TryFind sid
+             |> Option.exists (fun session -> session.state = SessionRunState.Waiting))
+            || (ClientState.activeCalls sid state
+                |> List.exists (fun call -> call.state = CallRunState.Blocked))
+
+        ClientState.hasQuestions state
+        || (match state.activeChannel with
+            | Some room ->
+                room.snapshot.members
+                |> List.exists (fun member_ ->
+                    member_.turn_active = Some true
+                    && (member_.state = Some SessionRunState.Waiting
+                        || sessionWaiting member_.session_id))
+            | None -> (ClientState.conversation state).session |> Option.exists sessionWaiting)
+
     let internal historyProgress (state: ClientSnapshot) =
         let view = ClientState.conversation state
 
@@ -147,14 +164,20 @@ module ClientChrome =
         let snapshot = selected state
 
         let agent =
-            snapshot
-            |> Option.map _.state.key
-            |> Option.defaultValue (
-                if (ClientState.conversation state).session.IsSome then
-                    "Unavailable"
-                else
-                    "Idle"
-            )
+            if ClientState.hasPendingCancel state.selected state then
+                "Stopping"
+            else
+                snapshot
+                |> Option.map _.state.key
+                |> Option.defaultValue (
+                    if (ClientState.conversation state).session.IsSome then
+                        if ClientState.hasPendingMetadata (Some state.selected) state then
+                            "Loading…"
+                        else
+                            "Unavailable"
+                    else
+                        "Idle"
+                )
             |> singleLine
 
         let view = ClientState.conversation state
@@ -177,6 +200,7 @@ module ClientChrome =
 
     [<RequireQualifiedAccess>]
     type ActivityState =
+        | Stopping
         | Working
         | WaitingForModel
         | Shell of stopping: bool
@@ -191,6 +215,7 @@ module ClientChrome =
         member this.description =
             let description =
                 match this.state with
+                | ActivityState.Stopping -> "Stopping"
                 | ActivityState.Working -> "Working"
                 | ActivityState.WaitingForModel -> "Waiting for model"
                 | ActivityState.Shell true -> "Stopping shell"
@@ -209,6 +234,11 @@ module ClientChrome =
         let view = ClientState.conversation state
 
         match view.shellRunning with
+        | _ when ClientState.hasPendingCancel state.selected state ->
+            Some
+                { id = "stop:" + state.selected
+                  state = ActivityState.Stopping
+                  additional = 0 }
         | Some id ->
             Some
                 { id = "shell:" + id

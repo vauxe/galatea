@@ -11,6 +11,7 @@ open System.Threading
 open System.Threading.Tasks
 open Expecto
 open Galatea.App
+open Galatea.App.Common
 open Galatea.App.TerminalInteractionTests
 open Galatea.Protocol
 open Galatea.Terminal
@@ -395,7 +396,8 @@ let private run setupOnly () =
 
         try
             use backend = new PtyBackend(agent)
-            let childPid, masterFd = startClient repository agent Map.empty
+            let launch = if setupOnly then startClientWith [] else startClient
+            let childPid, masterFd = launch repository agent Map.empty
             pid <- childPid
             master <- masterFd
             let requests = backend.Requests
@@ -463,7 +465,12 @@ let private run setupOnly () =
 
                 while not (condition ()) do
                     if DateTime.UtcNow > deadline then
-                        failtestf "timeout: %s. Screen:\n%s" description (String.Join("\n", screen.Rows))
+                        failtestf
+                            "timeout: %s (%d PTY bytes, %d pending requests). Screen:\n%s"
+                            description
+                            output.Length
+                            requests.Count
+                            (String.Join("\n", screen.Rows))
 
                     pump false
 
@@ -571,7 +578,12 @@ let private run setupOnly () =
                 let settings =
                     ClientSettings.State(agent, Config.load agent |> Result.defaultWith failtest)
 
-                let initial = settings.Get None |> Result.defaultWith failtest
+                let initial =
+                    let snapshot = settings.Get None |> Result.defaultWith failtest
+
+                    { snapshot with
+                        preset_env_present = [ "OPENAI_API_KEY" ] }
+
                 let first = nextRequest ()
                 Expect.equal (requireText first "kind") "settings" "first launch reads host metadata"
 
@@ -580,21 +592,77 @@ let private run setupOnly () =
                     |> Protocol.encode
                     |> emit
 
-                until (fun () -> screen.Contains "No model configured. …standing by.") "confirmed unconfigured landing"
+                until (fun () -> screen.Contains "Download 8 companions") "first launch opens setup"
+                write "\u001b"
+
+                until
+                    (fun () -> screen.Contains "No model configured. …standing by.")
+                    "Escape returns to the unconfigured landing"
+
                 write "/setup\r"
-                let load = nextRequest ()
-                Expect.equal (requireText load "kind") "settings" "/setup opens Quick Setup"
-                do! Notification.Settings(requireText load "id", initial) |> Protocol.encode |> emit
+                until (fun () -> screen.Contains "Download 8 companions") "slash command reopens setup"
+
+                write "\t\r"
+                until (fun () -> screen.Contains "STARTER PRESETS") "provider list"
+                write "\u001b[F"
 
                 until
                     (fun () ->
-                        screen.Contains "◇ Quick setup"
-                        && not (screen.Contains "Checking host readiness…"))
-                    "loaded single-screen setup"
+                        screen.Contains "❯ OpenAI-Compatible"
+                        && screen.Contains "https://example.com/v1"
+                        && screen.Contains "Continue")
+                    "last starter row and custom endpoint fit the 24-row wizard"
 
-                write "\u001b[C"
-                until (fun () -> screen.Contains "gpt-6.2-astra") "public starter model"
+                write "\u001b[H"
+                until (fun () -> screen.Contains "❯ Anthropic") "return to first starter row"
+                write "\u001b[1;3D"
+                until (fun () -> screen.Contains "Download 8 companions") "Alt+Left returns from the provider list"
+                write "\t\r"
+                until (fun () -> screen.Contains "STARTER PRESETS") "provider step after returning to the roster"
+                write "\u0003"
+
+                until
+                    (fun () -> screen.Contains "No model configured. …standing by.")
+                    "Ctrl+C exits directly from provider"
+
+                write "/setup\r"
+                until (fun () -> screen.Contains "Download 8 companions") "reopen setup after direct exit"
+                write "\t\r"
+                until (fun () -> screen.Contains "❯ Anthropic") "first starter row"
+                write (String.replicate 7 "\u001b[B")
+                until (fun () -> screen.Contains "❯ OpenAI  ") "select OpenAI"
                 write "\r"
+                until (fun () -> screen.Contains "Hidden input") "new credential opens masked paste"
+                let key = "pty-fixture-key"
+                let paste = "\u001b[200~" + key + "\u001b[201~"
+                write paste
+                until (fun () -> screen.Contains(String.replicate key.Length "•")) "pasted key is masked"
+                Expect.isFalse (screen.Contains key) "key stays off screen"
+                write "\r"
+
+                until
+                    (fun () -> screen.Contains "recommended" && screen.Contains "gpt-6.2-astra")
+                    "public starter model"
+
+                write "\u001b"
+
+                until (fun () -> screen.Contains "Paste API key") "Escape from the model editor restores credentials"
+
+                write "\u001b"
+                until (fun () -> screen.Contains "❯ OpenAI  ") "Escape restores the selected provider"
+                write "\r"
+                until (fun () -> screen.Contains "Paste API key") "re-enter credentials"
+                write (paste + "\r")
+                until (fun () -> screen.Contains "Reasoning ‹ low ›") "real default effort on re-entry"
+                write "\t\u001b[C"
+                until (fun () -> screen.Contains "Reasoning ‹ medium ›") "Right steps the focused effort"
+                write " "
+                until (fun () -> screen.Contains "Reasoning ‹ high ›") "Space cycles effort"
+                write "\u001b[D"
+                until (fun () -> screen.Contains "Reasoning ‹ medium ›") "Left returns to medium"
+                write "\r"
+                until (fun () -> screen.Contains "Reasoning ‹ high ›") "Enter cycles the focused effort"
+                write "\u0013"
                 let save = nextRequest ()
 
                 let saved =
@@ -608,10 +676,20 @@ let private run setupOnly () =
                         settings.Update(version, sections) |> Result.defaultWith failtest
                     | other -> failtestf "Expected versioned setup save: %A" other
 
+                let provider = saved.config.providers.Value["openai"]
+                Expect.equal saved.config.model.Value.reasoning_effort (Some "high") "wizard saves the selected effort"
+                Expect.isNone provider.key_env "setup selects the local key"
+                let path = provider.key_file.Value
+                Expect.equal (Path.GetDirectoryName path) (Path.Combine(agent, "keys")) "private key directory"
+                Expect.equal (ApiKeyStore.read path) (Ok key) "saved file holds the pasted key"
+                Expect.isFalse (save.GetRawText().Contains key) "wire request only carries the path"
+
                 do! Notification.Settings(requireText save "id", saved) |> Protocol.encode |> emit
 
                 until
-                    (fun () -> not (screen.Contains "◇ Quick setup") && screen.Contains "gpt-6.2-astra")
+                    (fun () ->
+                        screen.Contains "What can you tell me about this workspace?"
+                        && screen.Contains "gpt-6.2-astra")
                     "ready-to-chat canvas"
 
                 write "/context\r"
@@ -1216,6 +1294,31 @@ let private runKeyboardWorkflow remoteClipboard () =
 
                 expectRequest
 
+            let discoverModels () =
+                task {
+                    let! request =
+                        expectRequest "OpenAI discovery" (fun request ->
+                            text "kind" request = "settings"
+                            && text "operation" request = "available_models"
+                            && text "provider" request = "openai")
+
+                    let models =
+                        [ for slug in [ "fake"; "custom-model" ] ->
+                              { slug = slug
+                                display_name = "Gateway " + slug
+                                reasoning_levels = None
+                                default_reasoning_level = None } ]
+
+                    do!
+                        send (
+                            Notification.AvailableModels(
+                                text "id" request,
+                                { provider = Some "openai"
+                                  models = models }
+                            )
+                        )
+                }
+
             until (fun () -> screen.Contains "/ commands" && screen.Contains "? keys") "initial render"
             let startupRows = screen.Rows
 
@@ -1243,8 +1346,9 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             until (fun () -> screen.Contains "Select model") "model picker loading"
             do! respond "settings" (text "id" modelQuery) settings
-            until (fun () -> screen.Contains "1. fake · ✓") "active model marked"
-            until (fun () -> screen.Contains "2. custom-model") "model choices loaded"
+            do! discoverModels ()
+            until (fun () -> screen.Contains "Gateway fake · fake · ✓") "active discovered model marked"
+            until (fun () -> screen.Contains "Gateway custom-model · custom-model") "gateway catalog loaded"
             write "\u001b[B\r"
             until (fun () -> not (screen.Contains "Select model")) "Enter applies the selected Session model"
 
@@ -1676,18 +1780,11 @@ let private runKeyboardWorkflow remoteClipboard () =
             write "\u001b[B\r"
 
             until
-                (fun () ->
-                    let rows =
-                        screen.Rows |> Array.map (fun row -> row.Trim().TrimStart('❯', '•').TrimStart())
+                (fun () -> screen.Contains "+ Add provider" && screen.Contains "Anthropic")
+                "provider collection and first preset"
 
-                    [ "+ Add provider"
-                      "Anthropic"
-                      "OpenAI"
-                      "DeepSeek"
-                      "OpenAI-Compatible"
-                      "ChatGPT" ]
-                    |> List.forall (fun label -> Array.contains label rows))
-                "provider collection and shared presets"
+            write "\u001b[F"
+            until (fun () -> screen.Contains "❯ OpenAI-Compatible") "scroll to the final custom preset"
 
             write "\u001b"
             until (fun () -> screen.Rows[configTop ()].Contains "⌕ Providers") "collection returns to Config"
@@ -1728,6 +1825,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                     text "kind" request = "settings" && text "operation" request = "get")
 
             do! respond "settings" (text "id" pickerQuery) settings
+            do! discoverModels ()
             write "\u001b"
 
             until
@@ -2698,7 +2796,71 @@ let tests =
         "terminal PTY"
         [ testList
               "integration"
-              [ testCaseTask "workspace spatial shortcuts route real PTY escape bytes"
+              [ testCaseTask "standalone setup reads and saves settings on the running host"
+                <| fun () ->
+                    Fixtures.withDirectory "setup-host" (fun directory ->
+                        task {
+                            use backend = new PtyBackend(directory)
+                            use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                            let setup = SetupCommand.standaloneServices directory |> Result.defaultWith failtest
+
+                            let snapshot =
+                                { SettingsFixtures.unconfigured with
+                                    preset_env_present = [ "ANTHROPIC_API_KEY" ] }
+
+                            let reply (operation: Task<_>) settings =
+                                task {
+                                    do!
+                                        Fixtures.eventually 4. "setup settings request" (fun () ->
+                                            operation.IsCompleted || not backend.Requests.IsEmpty)
+
+                                    if backend.Requests.IsEmpty then
+                                        let! unexpected = operation
+                                        failtestf "Setup finished without contacting the host: %A" unexpected
+
+                                    let ok, request = backend.Requests.TryDequeue()
+                                    Expect.isTrue ok "host received the request"
+
+                                    do!
+                                        Notification.Settings(requireText request "id", settings)
+                                        |> Protocol.encode
+                                        |> backend.Emit
+
+                                    return Protocol.decode ClientLimits.maxObjectUtf8Bytes (request.GetRawText())
+                                }
+
+                            let reading = setup.settings stop.Token
+
+                            match! reply reading snapshot with
+                            | Ok(Request.Settings(_, SettingsRequest.Get None)) -> ()
+                            | other -> failtestf "Expected settings read: %A" other
+
+                            let! read = reading
+                            Expect.equal read (Ok snapshot) "host owns initial preset readiness"
+
+                            let saved =
+                                { snapshot with
+                                    provider_readiness =
+                                        Map.ofList
+                                            [ "test",
+                                              { credential_present = false
+                                                status = "host credential missing" } ] }
+
+                            let edits = [ ConfigurationSection.Model None ]
+                            let saving = setup.save snapshot.version edits stop.Token
+
+                            match! reply saving saved with
+                            | Ok(Request.Settings(_, SettingsRequest.Update(version, sections))) ->
+                                Expect.equal
+                                    (version, sections)
+                                    (snapshot.version, edits)
+                                    "versioned update on same host"
+                            | other -> failtestf "Expected host settings update: %A" other
+
+                            let! result = saving
+                            Expect.equal result (Ok saved) "updated host readiness is preserved"
+                        })
+                testCaseTask "workspace spatial shortcuts route real PTY escape bytes"
                 <| fun () ->
                     task {
                         if not (OperatingSystem.IsLinux()) then
@@ -2722,7 +2884,7 @@ let tests =
 
                         do! runPty (run false)
                     }
-                testCaseTask "first launch, Quick Setup, and read-only sheets work through a real PTY"
+                testCaseTask "first launch, Setup, and read-only sheets work through a real PTY"
                 <| fun () ->
                     task {
                         if not (OperatingSystem.IsLinux()) then

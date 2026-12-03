@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System.Globalization
+open Galatea.App.Common
 open Galatea.Protocol
 open Galatea.Terminal
 
@@ -44,7 +45,7 @@ module internal StatusPanel =
         else
             ClientChrome.formatTokens tokens
 
-    let sections (state: ClientSnapshot) =
+    let sections palette (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
         let session = ClientState.selectedSession state
         let defaults = state.conversationDefaults |> Option.bind _.saved
@@ -121,6 +122,9 @@ module internal StatusPanel =
 
                 conversation.model, conversation.effort, context
 
+        let effortValue tier label =
+            panelValue (PanelTone.Styled(TerminalTheme.reasoningEffortStyle palette tier)) label
+
         let modelRows =
             [ let modelLabel =
                   if state.connected || session.IsNone then
@@ -129,7 +133,17 @@ module internal StatusPanel =
                       "Last known model"
 
               modelLabel, emphasized (defaultArg model "Default")
-              "Reasoning effort", plain (defaultArg effort "Default")
+
+              "Reasoning effort",
+              (match ClientState.reasoningSupport state.conversationDefaults provider model state, effort with
+               | ReasoningSupport.Unsupported, Some value when not (System.String.IsNullOrWhiteSpace value) ->
+                   attention (value + " (unsupported)")
+               | ReasoningSupport.Unsupported, _ -> plain "Not supported"
+               | ReasoningSupport.Supported(levels, _), Some value when not (List.contains value levels) ->
+                   attention (value + " (unsupported)")
+               | _, Some value -> effortValue value value
+               | ReasoningSupport.Supported(_, preferred), None -> effortValue preferred (preferred + " (default)")
+               | ReasoningSupport.Unknown, None -> plain "Unset")
 
               for name in Option.toList provider do
                   "Provider", plain name
@@ -139,6 +153,9 @@ module internal StatusPanel =
 
                   for key in Option.toList settings.key_env do
                       "API key env", plain key
+
+                  for path in Option.toList settings.key_file do
+                      "API key file", plain path
 
                   for path in Option.toList settings.auth_file do
                       "Auth file", plain path
@@ -342,13 +359,23 @@ module internal StatusPanel =
               if not actions.IsEmpty then
                   yield Ui.flow actions
 
-              for heading, rows in sections state do
+              for heading, rows in sections context.palette state do
                   yield sectionHeader context.palette context.width heading
                   yield kvGrid context.palette context.width rows
 
               if state.connected then
-                  for status in Option.toList local.snapshot do
-                      yield! host context local status
+                  match local.snapshot with
+                  | Some status -> yield! host context local status
+                  | None ->
+                      yield sectionHeader context.palette context.width "Host"
+
+                      yield
+                          Ui.text (
+                              if local.request.IsSome then
+                                  "Loading host status…"
+                              else
+                                  "Host status unavailable."
+                          )
 
               if not blocked.IsEmpty then
                   yield sectionHeader context.palette context.width "Blocked calls"

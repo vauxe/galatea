@@ -88,7 +88,7 @@ type TestFrame internal (timing: UiFrameTiming, layout: PresentedLayout, screen:
         focusedNode ()
         |> Option.bind (fun node ->
             match node.Element.Node with
-            | Edit spec -> Some spec.Editor
+            | Edit(spec, false) -> Some spec.Editor
             | _ -> None)
 
     member _.CompositionSequence = layout.CompositionSequence
@@ -170,7 +170,7 @@ type TestFrame internal (timing: UiFrameTiming, layout: PresentedLayout, screen:
         |> Option.bind (fun node ->
             match node.Element.Node with
             | ListBox spec when not spec.Items.IsEmpty ->
-                Some spec.Items[layout.View.ListIndex(layout.FocusedKey, spec)]
+                List.tryItem (layout.View.ListIndex(layout.FocusedKey, spec)) spec.Items
             | _ -> None)
 
     member private _.Element(key: string) =
@@ -319,7 +319,7 @@ type TestPresentation(device: TestTerminalDevice) =
             key,
             (fun node _ ->
                 match node.Element.Node with
-                | Edit spec when spec.Editor.Text = text && node.Clip.Width > 0 && node.Clip.Height > 0 ->
+                | Edit(spec, false) when spec.Editor.Text = text && node.Clip.Width > 0 && node.Clip.Height > 0 ->
                     Some node.Clip
                 | _ -> None),
             cancellation
@@ -571,6 +571,39 @@ let private expectRequest
         }
 
     loop ()
+
+let private replyToModelDiscovery reader (writer: ClientConnectionFixture) presentation cancellation models =
+    task {
+        let! request =
+            expectRequest reader writer presentation cancellation "OpenAI model discovery" (function
+                | Request.Settings(_, SettingsRequest.AvailableModels(Some "openai")) -> true
+                | _ -> false)
+
+        let reply =
+            match models with
+            | Some slugs ->
+                let models: AvailableModel list =
+                    slugs
+                    |> List.map (fun slug ->
+                        { slug = slug
+                          display_name = slug
+                          reasoning_levels = None
+                          default_reasoning_level = None })
+
+                Notification.AvailableModels(
+                    Request.id request,
+                    { provider = Some "openai"
+                      models = models }
+                )
+            | None ->
+                Notification.Problem
+                    { id = Some(Request.id request)
+                      session = None
+                      code = ProblemCode.Refused
+                      text = "Fixture discovery offline." }
+
+        do! writer.Notify(reply, cancellation)
+    }
 
 let private completionTests =
     testList
@@ -1510,7 +1543,8 @@ let private editorDispatchTest =
                                         editing.SetResult()
                                         do! resume.Task.WaitAsync cancellation
                                         return fun () -> finished.SetResult called
-                                    }))
+                                    })
+                                |> ignore)
 
                             do! editing.Task.WaitAsync token
                             Expect.isFalse app.Running "loop is suspended"
@@ -2666,7 +2700,7 @@ let tests =
                                             return! running.WaitAsync(TimeSpan.FromSeconds 5.)
                                         }))
                     }
-                testCaseTask "editing a draft model in Settings keeps project reasoning inherited"
+                testCaseTask "editing a draft model in Settings clears effort when switching to an unknown model"
                 <| fun () ->
                     task {
                         let directory =
@@ -2764,6 +2798,8 @@ let tests =
                                     projectSettings
                                     cancellation.Token
 
+                            do! replyToModelDiscovery reader writer presentation cancellation.Token None
+                            do! presentation.WaitFor("Fixture discovery offline.", cancellation.Token)
                             do! presentation.WaitFor("[x] Also save as default for new chats", cancellation.Token)
                             do! presentation.WaitForFocusedMetric("model-picker:list", cancellation.Token)
                             presentation.Push(" \r")
@@ -2777,13 +2813,13 @@ let tests =
                                     (fun () ->
                                         presentation.Screen.Split('\n')
                                         |> Array.exists (fun (r: string) ->
-                                            r.Contains "Reasoning effort" && r.Contains "high")),
+                                            r.Contains "Reasoning effort" && r.Contains "Manual")),
                                     TimeSpan.FromSeconds 3.
                                 )
                                 |> fun t ->
                                     task {
                                         let! ok = t
-                                        Expect.isTrue ok "Reasoning effort retains high after model edit"
+                                        Expect.isTrue ok "Unknown model opens manual effort settings"
                                     }
 
                             presentation.Push("\u001b")
@@ -2803,9 +2839,13 @@ let tests =
                                     (Some "selected-model")
                                     "the edited draft model is sent"
 
-                                Expect.isNone
-                                    (Message.reasoningEffort value)
-                                    "the inherited project effort is not sent as an explicit draft choice"
+                                match value.target with
+                                | MessageTarget.Selector(_, setup) ->
+                                    Expect.equal
+                                        setup.reasoning_effort
+                                        (Some None)
+                                        "draft explicitly clears the previous model's effort"
+                                | _ -> failtest "Expected draft selector"
                             | _ -> failtest "Expected the first message."
 
                             cancellation.Cancel()
@@ -3374,7 +3414,16 @@ let tests =
                                         }
 
                                 do! presentation.WaitFor("Select model · openai / echo", cancellation.Token)
-                                do! presentation.WaitFor("1. echo · ✓", cancellation.Token)
+
+                                do!
+                                    replyToModelDiscovery
+                                        reader
+                                        writer
+                                        presentation
+                                        cancellation.Token
+                                        (Some [ "echo"; "review-model" ])
+
+                                do! presentation.WaitFor("❯ echo · ✓", cancellation.Token)
 
                                 let focusByKeyboard target key =
                                     task {
@@ -3571,6 +3620,14 @@ let tests =
                                         testSettings
                                         cancellation.Token
 
+
+                                do!
+                                    replyToModelDiscovery
+                                        reader
+                                        writer
+                                        presentation
+                                        cancellation.Token
+                                        (Some [ "echo"; "review-model" ])
 
                                 do! presentation.WaitFor("Select model · openai / review-model", cancellation.Token)
 

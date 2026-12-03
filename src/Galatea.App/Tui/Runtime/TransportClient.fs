@@ -228,7 +228,7 @@ type internal TransportClient
         }
 
     let notice detail =
-        enqueue (fun () -> post (ClientEvent.Act(ClientAction.Notice("Reconnect failed: " + detail))))
+        enqueue (fun () -> post (ClientEvent.ReconnectFailed detail))
 
     let install next source =
         task {

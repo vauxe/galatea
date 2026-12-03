@@ -79,9 +79,9 @@ module internal ContextPanel =
 
     let view (context: PanelRenderContext<ContextMsg>) (state: ClientSnapshot) loading breakdown =
         let actions =
-            [ "C", "compact", "Compact", ContextMsg.Compact, ClientAction.CompactContext None
-              "T", "browse-tools", "Tools", ContextMsg.BrowseTools, ClientAction.BrowseTools ]
-            |> List.filter (fun (_, _, _, _, action) -> (CommandRegistry.reason state action).IsNone)
+            [ "C", "c compact now", "compact", "Compact", ContextMsg.Compact, ClientAction.CompactContext None
+              "T", "t manage tools", "browse-tools", "Tools", ContextMsg.BrowseTools, ClientAction.BrowseTools ]
+            |> List.filter (fun (_, _, _, _, _, action) -> (CommandRegistry.reason state action).IsNone)
 
         let note value =
             Ui.spans Wrap [ [ TerminalTheme.secondary context.palette (safeDisplay value) ] ]
@@ -180,11 +180,11 @@ module internal ContextPanel =
             [ if not actions.IsEmpty then
                   yield
                       Ui.flow
-                          [ for _, key, label, message, _ in actions ->
+                          [ for _, _, key, label, message, _ in actions ->
                                 PanelWidgets.button context.scope key label (fun () -> context.dispatch message) ] ]
           readers = Map.empty
-          hint = "c compact now · t manage tools"
+          hint = actions |> List.map (fun (_, hint, _, _, _, _) -> hint) |> String.concat " · "
           bindShortcuts =
             fun bindings ->
-                for shortcut, _, _, message, _ in actions do
+                for shortcut, _, _, _, message, _ in actions do
                     bindings.Bind(shortcut, fun () -> context.dispatch message) }

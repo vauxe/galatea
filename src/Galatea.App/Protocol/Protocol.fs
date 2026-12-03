@@ -13,7 +13,7 @@ type SessionSetup =
     { workdir: string option
       provider: string option
       model: string option
-      reasoning_effort: string option
+      reasoning_effort: WirePatch<string>
       instructions: string option
       profile: string option
       raw_prompt: bool option
@@ -43,7 +43,7 @@ module SessionSetup =
 
     let validate setup =
         result {
-            do! RequestChecks.modelOptions setup.provider setup.model setup.reasoning_effort
+            do! RequestChecks.modelOptions setup.provider setup.model (Option.flatten setup.reasoning_effort)
             do! validateDetails setup.instructions setup.profile setup.tools
             do! check (setup.max_budget |> Option.forall (fun limit -> limit > 0L)) "$.max_budget must be positive."
         }
@@ -86,7 +86,7 @@ module Message =
     let workdir = setting _.workdir
     let provider = setting _.provider
     let model = setting _.model
-    let reasoningEffort = setting _.reasoning_effort
+    let reasoningEffort = setting (_.reasoning_effort >> Option.flatten)
 
 [<WireContract("")>]
 type RenameRequest = { session_id: string; title: string }

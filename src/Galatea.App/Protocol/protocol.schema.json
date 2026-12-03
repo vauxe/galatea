@@ -33,7 +33,12 @@
         "model": {
           "type": "string"
         },
-        "reasoning_effort": true,
+        "reasoning_effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "workdir": {
           "type": "string"
         },
@@ -750,7 +755,10 @@
           "type": "string"
         },
         "reasoning_effort": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "instructions": {
           "type": "string"
@@ -1487,6 +1495,9 @@
           "type": "string"
         },
         "key_env": {
+          "type": "string"
+        },
+        "key_file": {
           "type": "string"
         },
         "auth_file": {
@@ -3613,6 +3624,9 @@
         "key_env": {
           "type": "string"
         },
+        "key_file": {
+          "type": "string"
+        },
         "auth_file": {
           "type": "string"
         },
@@ -3759,6 +3773,15 @@
           "type": "string"
         },
         "display_name": {
+          "type": "string"
+        },
+        "reasoning_levels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "default_reasoning_level": {
           "type": "string"
         }
       },

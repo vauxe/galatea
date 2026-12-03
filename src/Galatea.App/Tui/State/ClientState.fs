@@ -37,7 +37,7 @@ module internal ClientState =
                 match state.drafts.TryFind id with
                 | Some(PromptDraft.Submitted _) -> false
                 | _ -> true
-            | Request.Room(_, RoomRequest.Post _) -> pending.context = RequestContext.UnconfirmedChannelPost
+            | Request.Room(_, RoomRequest.Post _) -> pending.unconfirmed
             | _ -> false)
 
     let unconfirmedText (state: ClientSnapshot) id (pending: PendingRequest) =
@@ -135,16 +135,23 @@ module internal ClientState =
           messageOrder = []
           drafts = Map.empty
           metadataRefresh = []
+          compactingSessions = Set.empty
           recordProgress = Map.empty
           pendingCopy = None
+          modelCapabilities = Map.empty
           conversationDefaults = None
           companionCharacter = None
           companionPacks = []
           preferences = ClientPreferences.defaults
           preferencesPending = None
+          setup = None
+          setupAutoOpen = false
+          setupCompletedAt = None
+          starterDismissed = false
           panel = None
           coveredPanels = []
           interaction = TerminalInteractionState.empty
+          reconnecting = false
           connected = true
           feedback = ClientFeedback.empty
           attention = Set.empty }
@@ -180,6 +187,11 @@ module internal ClientState =
                 && settings.saved.IsNone
                 && (settings.project
                     |> Option.forall (fun project -> project.workdir <> view.workdir))))
+
+    let savingPreferences (state: ClientSnapshot) =
+        { state with
+            feedback = ClientFeedback.progress "Saving preferences…" state.feedback },
+        []
 
     let backdropDim (state: ClientSnapshot) =
         state.preferencesPending
@@ -303,13 +315,13 @@ module internal ClientState =
     let modelPickerSettings (panel: ClientPanel) (state: ClientSnapshot) =
         panel.settings |> Option.orElse state.conversationDefaults
 
-    let modelPickerProvider panel state =
+    let bindingProvider (settings: SettingsSnapshot option) state =
         (conversation state).provider
-        |> Option.orElseWith (fun () -> modelPickerSettings panel state |> Option.bind _.saved |> Option.map _.provider)
+        |> Option.orElseWith (fun () -> settings |> Option.bind _.saved |> Option.map _.provider)
 
-    let modelPickerBinding (panel: ClientPanel) (state: ClientSnapshot) =
+    let modelBinding (settings: SettingsSnapshot option) state =
         let view = conversation state
-        let saved = modelPickerSettings panel state |> Option.bind _.saved
+        let saved = settings |> Option.bind _.saved
         let model = view.model |> Option.orElseWith (fun () -> saved |> Option.map _.model)
 
         let effort =
@@ -319,6 +331,105 @@ module internal ClientState =
                 saved |> Option.bind _.reasoning_effort
 
         model, effort
+
+    let modelPickerProvider panel state =
+        bindingProvider (modelPickerSettings panel state) state
+
+    let modelPickerBinding panel state =
+        let model, effort = modelBinding (modelPickerSettings panel state) state
+        model, Option.filter ModelReasoning.isEffort effort
+
+    let private providerDefinition settings name =
+        settings
+        |> Option.bind (fun (snapshot: SettingsSnapshot) -> snapshot.config.providers)
+        |> Option.bind (Map.tryFind name)
+
+    let cacheModels settings name models (state: ClientSnapshot) =
+        let entry =
+            providerDefinition settings name
+            |> Option.map (fun dto -> dto, models |> Seq.map (fun model -> model.slug, model) |> Map.ofSeq)
+
+        { state with
+            modelCapabilities = state.modelCapabilities |> Map.change name (fun _ -> entry) }
+
+    let invalidateModelCapabilities settings (state: ClientSnapshot) =
+        let definition = providerDefinition (Some settings)
+
+        let invalidatePicker (panel: ClientPanel) =
+            match panel.state with
+            | PanelPage.ModelPicker picker ->
+                let previousSettings = modelPickerSettings panel state
+                let previous = providerDefinition previousSettings
+
+                let sameRevision =
+                    previousSettings
+                    |> Option.exists (fun previous -> previous.version = settings.version)
+
+                let retained =
+                    picker.availableModels
+                    |> Map.filter (fun key entry ->
+                        (key |> Option.forall (fun name -> previous name = definition name))
+                        && (match entry with
+                            | AvailableModelState.Loading _ -> sameRevision
+                            | _ -> true))
+
+                panel
+                |> ClientPanel.setAvailableModels retained
+                |> ClientPanel.acceptSettings settings
+            | _ -> panel
+
+        { state with
+            modelCapabilities =
+                state.modelCapabilities
+                |> Map.filter (fun name (dto, _) -> definition name = Some dto) }
+        |> PanelRouter.map invalidatePicker
+
+    let reasoningSupport settings provider model (state: ClientSnapshot) =
+        match provider, model with
+        | Some name, Some slug ->
+            match providerDefinition settings name with
+            | Some dto ->
+                match ProviderKind.tryParse dto.kind with
+                | Ok kind ->
+                    let live =
+                        state.modelCapabilities.TryFind name
+                        |> Option.bind (fun (owner, models) -> if owner = dto then models.TryFind slug else None)
+
+                    AvailableModel.reasoning live kind dto.base_url slug
+                | Error _ -> ReasoningSupport.Unknown
+            | None -> ReasoningSupport.Unknown
+        | _ -> ReasoningSupport.Unknown
+
+    let reconcileEffort support sameModel current =
+        match support with
+        | ReasoningSupport.Supported(levels, preferred) ->
+            current
+            |> Option.filter (fun value -> List.contains value levels)
+            |> Option.defaultValue preferred
+            |> Some
+        | ReasoningSupport.Unknown when sameModel -> current
+        | _ -> None
+
+    let pickerEffort panel (local: ModelPickerModel) provider model state =
+        let activeModel, activeEffort = modelPickerBinding panel state
+        let sameModel = provider = modelPickerProvider panel state && model = activeModel
+
+        let support =
+            reasoningSupport (modelPickerSettings panel state) provider model state
+
+        let effort =
+            match support with
+            | ReasoningSupport.Supported _ -> local.effort |> Option.orElse activeEffort
+            | _ -> activeEffort
+
+        support, reconcileEffort support sameModel effort
+
+    let pickerHighlight panel local state =
+        ModelPickerModel.highlighted
+            (modelPickerSettings panel state)
+            (modelPickerProvider panel state)
+            (modelPickerBinding panel state |> fst)
+            local
 
     let activeCalls session (state: ClientSnapshot) =
         match state.records.TryFind session with
@@ -631,8 +742,7 @@ module internal ClientState =
     let sendRequest context request (state: ClientSnapshot) =
         let view =
             match request, context with
-            | Request.Settings(_, SettingsRequest.Update _),
-              (RequestContext.DetailSettingsSave _ | RequestContext.QuickSetupSave _) ->
+            | Request.Settings(_, SettingsRequest.Update _), RequestContext.DetailSettingsSave _ ->
                 state.panel |> Option.map _.scope
             | Request.Settings(_, SettingsRequest.Update _), _
             | _, RequestContext.Configuration -> None
@@ -651,8 +761,25 @@ module internal ClientState =
 
             next, effects
 
+    let requestRoomCandidates cursor state =
+        let id, next = requestId state
+
+        let query =
+            { SessionsQuery.empty with
+                cursor = cursor }
+
+        sendRequest (RequestContext.RoomCandidates cursor.IsSome) (Request.Sessions(id, query)) next
+
     let initializePanel (panel: ClientPanel) (state: ClientSnapshot) =
         match panel.state with
+        | PanelPage.ProfileDetail { mode = ProfileDetail.Loading name } when panel.request.IsNone && state.connected ->
+            let id, next = requestId state
+            sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.Get name)) next
+        | PanelPage.RoomEditor(ChannelDetail.Edit { selection = Some RoomEditorSelection.ExistingSessions
+                                                    candidatesLoaded = false }) when
+            panel.request.IsNone && state.connected
+            ->
+            requestRoomCandidates None state
         | PanelPage.Status _ when state.connected ->
             let id, next = requestId state
             sendRequest RequestContext.Default (Request.HostStatus id) next
@@ -663,7 +790,7 @@ module internal ClientState =
             let id, next = requestId state
             sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.List)) next
         else
-            state, []
+            PanelRouter.notify (PanelNotice.Attention "Reconnect to load profiles.") state
 
     let requestContext (state: ClientSnapshot) =
         match state.panel, (conversation state).session with
@@ -1025,52 +1152,146 @@ module internal ClientState =
 
         sendRequest context (Request.Settings(id, request)) next
 
-    let private availableModelsTarget (panel: ClientPanel) state =
+    let availableModelsTarget (panel: ClientPanel) state =
         match panel.state with
-        | PanelPage.QuickSetup model -> QuickSetupModel.discoveryProvider model
-        | PanelPage.ModelPicker model -> ModelPickerModel.discoveryProvider (modelPickerSettings panel state) model
+        | PanelPage.ModelPicker model ->
+            ModelPickerModel.discoveryProvider
+                (modelPickerSettings panel state)
+                (modelPickerProvider panel state)
+                (modelPickerBinding panel state |> fst)
+                model
         | _ -> None
 
-    let syncAvailableModels (prior: ClientSnapshot) (state: ClientSnapshot) =
-        let remote snapshot =
-            snapshot.panel
-            |> Option.bind (fun panel ->
-                AvailableModels.pending panel.availableModels
-                |> Option.map (fun id -> panel.scope, id))
+    let pickerModels settings activeProvider activeModel (picker: ModelPickerModel) =
+        let query = picker.filter.Text.Trim()
 
-        let next =
-            match remote prior with
-            | Some(_, id) as old when remote state <> old ->
-                { state with
-                    pending = state.pending.Remove id }
+        [ for name in SettingFields.providerChoices settings do
+              let provider = Some name
+
+              let rows =
+                  match picker.availableModels.TryFind provider |> Option.bind _.models with
+                  | Some listed ->
+                      [ for item in listed do
+                            if AvailableModel.matches query item.slug item.display_name then
+                                item.slug,
+                                (if item.display_name = item.slug then
+                                     item.slug
+                                 else
+                                     item.display_name + " · " + item.slug)
+                        for slug in Option.toList activeModel do
+                            if
+                                provider = activeProvider
+                                && AvailableModel.matches query slug slug
+                                && not (listed |> List.exists (fun item -> item.slug = slug))
+                            then
+                                slug, slug + " · bound, outside account list" ]
+                  | _ ->
+                      SettingFields.modelChoicesFor provider settings
+                      |> List.mapi (fun index slug -> slug, sprintf "%d. %s" (index + 1) slug)
+                      |> List.filter (fun (slug, _) -> AvailableModel.matches query slug slug)
+
+              if query = "" || not rows.IsEmpty then
+                  yield provider, rows ]
+
+    let private loadAvailableModels (panel: ClientPanel) provider state =
+        let id, next = requestId state
+        let previous = panel.availableModels.TryFind provider |> Option.bind _.models
+
+        let cache =
+            panel.availableModels.Add(provider, AvailableModelState.Loading(id, previous))
+
+        let next = PanelRouter.update (ClientPanel.setAvailableModels cache) next
+
+        sendBackground
+            next.selected
+            None
+            RequestContext.Default
+            (Request.Settings(id, SettingsRequest.AvailableModels provider))
+            next
+
+    let refreshAvailableModels (state: ClientSnapshot) =
+        match state.panel with
+        | Some panel when state.connected ->
+            match availableModelsTarget panel state with
+            | Some provider ->
+                match panel.availableModels.TryFind provider with
+                | Some(AvailableModelState.Loading _) -> state, []
+                | _ -> loadAvailableModels panel provider state
+            | None -> state, []
+        | _ -> state, []
+
+    let syncAvailableModels (prior: ClientSnapshot) (state: ClientSnapshot) =
+        let state =
+            match state.panel with
+            | Some({ state = PanelPage.ModelPicker local } as panel) when local.filter.Text.Trim() <> "" ->
+                let keys =
+                    pickerModels
+                        (modelPickerSettings panel state)
+                        (modelPickerProvider panel state)
+                        (fst (modelPickerBinding panel state))
+                        local
+                    |> List.collect (fun (provider, rows) ->
+                        rows |> List.map (fst >> ModelPickerModel.modelKey provider))
+
+                match keys with
+                | first :: _ when not (local.selected |> Option.exists (fun key -> List.contains key keys)) ->
+                    PanelRouter.update
+                        (fun panel ->
+                            { panel with
+                                state = PanelPage.ModelPicker { local with selected = Some first } })
+                        state
+                | _ -> state
             | _ -> state
 
-        match next.panel with
-        | Some panel ->
-            let target =
-                if next.connected then
-                    availableModelsTarget panel next
-                else
-                    None
+        let state =
+            match state.panel with
+            | Some({ state = PanelPage.ModelPicker local } as panel) when local.effort.IsSome ->
+                let provider, model = pickerHighlight panel local state
 
-            if not (AvailableModels.needsLoad next.pending.ContainsKey target panel.availableModels) then
-                next, []
+                match pickerEffort panel local provider model state with
+                | ReasoningSupport.Supported _, selected when selected <> local.effort ->
+                    PanelRouter.update
+                        (fun panel ->
+                            { panel with
+                                state = PanelPage.ModelPicker { local with effort = selected } })
+                        state
+                | _ -> state
+            | _ -> state
+
+        let target =
+            if state.connected then
+                state.panel |> Option.bind (fun panel -> availableModelsTarget panel state)
             else
-                let next =
-                    match remote next with
-                    | Some(_, id) ->
-                        { next with
-                            pending = next.pending.Remove id }
-                    | None -> next
+                None
 
-                match target with
-                | None -> PanelRouter.update (ClientPanel.setAvailableModels None) next, []
-                | Some provider ->
-                    let id, next = requestId next
+        let loadingIds snapshot =
+            PanelRouter.pages snapshot
+            |> Seq.collect (fun panel ->
+                panel.availableModels
+                |> Map.values
+                |> Seq.choose (function
+                    | AvailableModelState.Loading(id, _) -> Some id
+                    | _ -> None))
+            |> Set.ofSeq
 
-                    let loading, request = AvailableModels.beginLoad id provider
-                    let next = PanelRouter.update (ClientPanel.setAvailableModels loading) next
-                    sendBackground next.selected None RequestContext.Default request next
+        let next =
+            if
+                obj.ReferenceEquals(prior.panel, state.panel)
+                && obj.ReferenceEquals(prior.coveredPanels, state.coveredPanels)
+            then
+                state
+            else
+                let retired = Set.difference (loadingIds prior) (loadingIds state)
+
+                if retired.IsEmpty then
+                    state
+                else
+                    { state with
+                        pending = Set.fold (fun (pending: Map<_, _>) id -> pending.Remove id) state.pending retired }
+
+        match next.panel, target with
+        | Some panel, Some provider when not (panel.availableModels.ContainsKey provider) ->
+            loadAvailableModels panel provider next
         | _ -> next, []
 
     let receiveAvailableModels id provider outcome (state: ClientSnapshot) =
@@ -1080,35 +1301,47 @@ module internal ClientState =
                 { state with
                     pending = state.pending.Remove id }
 
-            let next =
-                match state.panel with
-                | Some panel when
-                    state.connected
-                    && AvailableModels.accepts id provider panel.availableModels
-                    && availableModelsTarget panel state = Some provider
-                    ->
-                    match panel.state with
-                    | PanelPage.ModelPicker model ->
-                        let selectedModel, _ = modelPickerBinding panel state
-                        let selectedProvider = modelPickerProvider panel state
+            let matches (panel: ClientPanel) =
+                match panel.availableModels.TryFind provider with
+                | Some(AvailableModelState.Loading(pending, _)) -> id = pending
+                | _ -> false
 
-                        PanelRouter.update
-                            (fun panel ->
-                                { panel with
-                                    state =
-                                        PanelPage.ModelPicker(
-                                            ModelPickerModel.accept
-                                                provider
-                                                outcome
-                                                selectedProvider
-                                                selectedModel
-                                                model
-                                        ) })
-                            next
-                    | _ -> PanelRouter.update (ClientPanel.setAvailableModels (Some(provider, outcome))) next
-                | _ -> next
+            let owner = PanelRouter.pages state |> List.tryFind matches
 
-            next, []
+            match owner with
+            | Some({ state = PanelPage.ModelPicker model } as panel) when state.connected ->
+                let result, next =
+                    match outcome with
+                    | Ok models ->
+                        AvailableModelState.Ready models,
+                        (provider
+                         |> Option.fold
+                             (fun state name -> cacheModels (modelPickerSettings panel state) name models state)
+                             next)
+                    | Error reason -> AvailableModelState.Failed(reason, model.availableModels[provider].models), next
+
+                let accepted =
+                    if availableModelsTarget panel state = Some provider then
+                        ModelPickerModel.accept
+                            provider
+                            result
+                            (modelPickerProvider panel state)
+                            (fst (modelPickerBinding panel state))
+                            model
+                    else
+                        { model with
+                            availableModels = model.availableModels.Add(provider, result) }
+
+                PanelRouter.map
+                    (fun current ->
+                        if current.scope = panel.scope then
+                            { current with
+                                state = PanelPage.ModelPicker accepted }
+                        else
+                            current)
+                    next,
+                []
+            | _ -> next, []
         | _ -> state, []
 
     let draftToolSelection (view: ConversationState) =
@@ -1197,8 +1430,11 @@ module internal ClientState =
     let requestCapabilities query cursor state =
         requestCapabilityPage false query cursor state
 
-    let refreshCapabilities query state =
-        requestCapabilityPage true query None state
+    let refreshCapabilities query (state: ClientSnapshot) =
+        match state.panel with
+        | Some { state = PanelPage.Tools _ } when not state.connected ->
+            PanelRouter.notify (PanelNotice.Attention "Reconnect to refresh tools.") state
+        | _ -> requestCapabilityPage true query None state
 
     let capabilityRequestView (pending: PendingRequest) id (query: CapabilityQuery) (state: ClientSnapshot) =
         if
@@ -1345,6 +1581,23 @@ module internal ClientState =
         |> PanelRouter.showConversation
         |> queryConfiguration
 
+    let compactingNotice = "Compacting context…"
+
+    let settleCompaction session (state: ClientSnapshot) =
+        if not (state.compactingSessions.Contains session) then
+            state
+        else
+            { state with
+                compactingSessions = state.compactingSessions.Remove session
+                feedback =
+                    if
+                        (conversation state).session = Some session
+                        && state.feedback.transient = Some compactingNotice
+                    then
+                        { state.feedback with progress = None }
+                    else
+                        state.feedback }
+
     let sendControlRequest control (state: ClientSnapshot) =
         let operation =
             match control with
@@ -1379,7 +1632,16 @@ module internal ClientState =
             let request = Request.Control(id, control)
 
             match control with
-            | ControlRequest.Compact _ -> sendAs state.selected None RequestContext.Default request next
+            | ControlRequest.Compact(session, _) ->
+                let sent, effects = sendAs state.selected None RequestContext.Default request next
+
+                if effects.IsEmpty then
+                    sent, effects
+                else
+                    { sent with
+                        compactingSessions = sent.compactingSessions.Add session
+                        feedback = ClientFeedback.progress compactingNotice sent.feedback },
+                    effects
             | _ -> sendRequest RequestContext.Default request next
 
     let sendControl create state =

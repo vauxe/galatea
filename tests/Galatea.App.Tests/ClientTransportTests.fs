@@ -120,6 +120,42 @@ let tests =
                               code = ProblemCode.InvalidRequest
                               text = "$.extra is not a known field" })
                         "unknown fields are rejected"
+                testCaseTask "escaped 1000-model discovery fits one transport frame and decodes intact"
+                <| fun () ->
+                    task {
+                        let levels = [ for i in 0..15 -> string<int> i + String('<', 62) ]
+
+                        let models =
+                            [ for i in 1..1000 ->
+                                  { slug = string<int> i + String('>', 250)
+                                    display_name = String('&', 512)
+                                    reasoning_levels = Some levels
+                                    default_reasoning_level = Some levels.Head } ]
+
+                        let bounded = AvailableModel.bounded models
+                        Expect.isNonEmpty bounded "first entry fits"
+                        Expect.isLessThan bounded.Length models.Length "byte bound takes effect before count"
+
+                        let note =
+                            Notification.AvailableModels(
+                                "request",
+                                { provider = Some "openai"
+                                  models = bounded }
+                            )
+
+                        let line = NotificationLine.encode note
+                        let bytes = Encoding.UTF8.GetBytes(line + "\n")
+                        Expect.isLessThan bytes.Length 1_048_576 "framed byte count"
+                        use stream = new MemoryStream(bytes)
+                        let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
+                        let! received = reader.Read CancellationToken.None
+
+                        let decoded =
+                            received.Value
+                            |> Result.bind (ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes)
+
+                        Expect.equal decoded (Ok note) "transport preserves the bounded reply"
+                    }
                 testCaseTask "buffered invalid frames leave the next line intact"
                 <| fun () ->
                     task {

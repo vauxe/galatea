@@ -7,6 +7,7 @@ type ChoiceValue =
 
 type ChoicePickerState =
     { title: string
+      colorEffortLevels: bool
       options: ChoiceValue list
       selected: string option
       saveDefault: bool option }
@@ -24,8 +25,9 @@ type ChoiceOutcome =
     | Cancelled
 
 module internal ChoicePicker =
-    let init title options selected saveDefault =
+    let init title options selected saveDefault colorEffortLevels =
         { title = title
+          colorEffortLevels = colorEffortLevels
           options = options
           selected = selected
           saveDefault = saveDefault }

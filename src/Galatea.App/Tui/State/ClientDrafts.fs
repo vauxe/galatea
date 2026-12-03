@@ -46,25 +46,23 @@ module internal ClientDrafts =
             Some "Images can be attached in private Session chat mode."
         elif state.interaction.exiting then
             Some "Exit is in progress."
-        elif state.interaction.attachmentRead.IsSome then
-            Some "An image is already being loaded."
         elif (conversation state).attachments.Length >= attachmentLimit then
             Some "A message can have up to eight images."
         else
             None
 
-    let private attachmentNotice target text (state: ClientSnapshot) =
-        if state.active = ActiveSurface.Session target then
-            { state with
-                feedback = ClientFeedback.progress text state.feedback }
-        else
-            state
+    let private readingClipboard = "Reading clipboard image…"
+
+    let private attachmentError target text (state: ClientSnapshot) =
+        { state with
+            feedback = localFeedbackFor target ClientOperation.ClipboardImage text state }
 
     let startAttachment (state: ClientSnapshot) =
-        match attachmentReason state with
-        | Some reason -> attachmentNotice state.selected reason state, []
-        | None ->
-            let id, next = requestId state
+        match state.interaction.attachmentRead, attachmentReason state with
+        | Some _, _ -> state, []
+        | None, Some reason -> attachmentError state.active.target reason state, []
+        | None, None ->
+            let id, next = requestId (resolveLocal ClientOperation.ClipboardImage state)
 
             let read =
                 { id = id
@@ -72,6 +70,7 @@ module internal ClientDrafts =
                   discard = false }
 
             { next with
+                feedback = ClientFeedback.progress readingClipboard next.feedback
                 interaction =
                     { next.interaction with
                         attachmentRead = Some read } },
@@ -88,6 +87,11 @@ module internal ClientDrafts =
         | Some read when read.id = id ->
             let next =
                 { state with
+                    feedback =
+                        if state.feedback.transient = Some readingClipboard then
+                            { state.feedback with progress = None }
+                        else
+                            state.feedback
                     interaction =
                         { state.interaction with
                             attachmentRead = None } }
@@ -103,8 +107,12 @@ module internal ClientDrafts =
                 []
             | Ok(Some image), _ -> next, releaseAttachments [ image ]
             | _, _ when read.discard -> next, []
-            | Ok None, _ -> attachmentNotice read.target "No image in clipboard." next, []
-            | Error reason, _ -> attachmentNotice read.target reason next, []
+            | Ok None, _ when next.active = ActiveSurface.Session read.target ->
+                { next with
+                    feedback = ClientFeedback.attention "No image in clipboard." next.feedback },
+                []
+            | Ok None, _ -> next, []
+            | Error reason, _ -> attachmentError read.target reason next, []
         | _ ->
             state,
             (match result with
@@ -264,7 +272,7 @@ module internal ClientDrafts =
                             { workdir = Some view.workdir
                               provider = view.providerChoice.explicitValue
                               model = view.modelChoice.explicitValue
-                              reasoning_effort = view.effortChoice.explicitValue
+                              reasoning_effort = view.effortChoice.patch
                               profile = view.setup.profile
                               raw_prompt = view.setup.rawPrompt
                               tools = view.setup.tools
@@ -418,10 +426,12 @@ module internal ClientDrafts =
         match state.pending.TryFind id with
         | Some pending when state.connected ->
             match pending.request with
+            | Request.AnswerPayload _ when not pending.unconfirmed -> state, []
             | Request.Message _
             | Request.Room(_, RoomRequest.Post _)
             | Request.AnswerPayload _ ->
                 { state with
+                    pending = state.pending.Add(id, { pending with unconfirmed = false })
                     feedback =
                         if pending.target = state.active.target then
                             { state.feedback with

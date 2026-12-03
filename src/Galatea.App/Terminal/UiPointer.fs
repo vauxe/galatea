@@ -108,8 +108,8 @@ type internal UiPointer
                 match owner.Element.Node, current.Element.Node with
                 | Button _, Button _
                 | ListBox _, ListBox _
-                | Edit _, Edit _
                 | Canvas _, Canvas _ -> true
+                | Edit(_, before), Edit(_, after) -> before = after
                 | _ -> false)
 
     let position (event: MouseEvent) = struct (event.Column, event.Row)
@@ -180,8 +180,9 @@ type internal UiPointer
             | Button before, Button after -> before.Label = after.Label && before.Framed = after.Framed
             | ListBox before, ListBox after -> before.StateKey original.Key = after.StateKey current.Key
             | Label(before, _), Label(after, _) -> before = after
-            | Edit _, Edit _
             | Canvas _, Canvas _ -> original.Key <> "" || obj.ReferenceEquals(original, current)
+            | Edit(_, before), Edit(_, after) ->
+                before = after && (original.Key <> "" || obj.ReferenceEquals(original, current))
             | _ -> obj.ReferenceEquals(original, current))
 
     let activeClickOwner root event target =
@@ -479,12 +480,30 @@ type internal UiPointer
                         |> Option.iter (fun target -> target.Handler(mouseArgs event target.Owner 1))
             | _ -> ()
 
+    let mutable hovered: (PointerScope * string) option = None
+
     let movePointer (mouse: MouseEvent) =
         let layout = presentation.Displayed
         let previous = (interaction ()).Hover
         let hover = ValueSome(struct (mouse.Column, mouse.Row))
 
         updateInteraction (fun state -> { state with Hover = hover })
+
+        let target =
+            layout
+            |> Option.filter (fun displayed -> displayed.Scope.Surface = pointerScope ())
+            |> Option.bind (fun displayed ->
+                hitPath mouse displayed
+                |> List.tryPick (fun node ->
+                    (bindingsFor node).HoverEnter
+                    |> Option.map (fun enter -> (displayed.Scope, node.Element.Key), enter)))
+
+        let key = Option.map fst target
+        let entered = key <> hovered
+        hovered <- key
+
+        if entered then
+            target |> Option.iter (fun (_, enter) -> enter ())
 
         let hitsHoverTarget position =
             layout
@@ -493,12 +512,14 @@ type internal UiPointer
                 |> ValueOption.exists (fun struct (column, row) ->
                     UiLayout.hitsHoverTarget column row displayed.PointerRoot))
 
-        previous <> hover && (hitsHoverTarget previous || hitsHoverTarget hover)
+        entered
+        || previous <> hover && (hitsHoverTarget previous || hitsHoverTarget hover)
 
     member _.ScopeOf root = scopeOf root
     member _.ClearSelection() = clearFrameSelection ()
 
     member _.Reset() =
+        hovered <- None
         pointer <- None
         clearFrameSelection ()
 

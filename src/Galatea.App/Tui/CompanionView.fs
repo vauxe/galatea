@@ -6,6 +6,7 @@ open System.IO
 open System.Threading
 open System.Threading.Tasks
 open System.Threading.Channels
+open Galatea.App.Common
 open Galatea.Avatar
 open Galatea.Terminal
 
@@ -44,6 +45,7 @@ type internal CompanionView
     let mutable reportedDiscoveryProblems = Some []
     let mutable output: DirectorOutput option = None
     let mutable selected: CompanionPack option = None
+    let mutable previewing = false
     let mutable options = CompanionOptions.defaults
     let mutable columns, rows = 0, 0
     let mutable cellWidth, cellHeight = 8, 16
@@ -63,19 +65,21 @@ type internal CompanionView
 
     let packAvailable pack =
         healthy pack
-        && (packs
-            |> List.exists (fun candidate -> packInstance candidate = packInstance pack))
+        && (previewing
+            || (packs
+                |> List.exists (fun candidate -> packInstance candidate = packInstance pack)))
 
     let supportsDisplay mode =
         mode <> CellDisplay.Chars || not charsUnavailable
 
+    let renderable width height mode =
+        not disposed
+        && supportsDisplay mode
+        && CompanionRenderer.shouldRender width height
+
     let canRender width height (avatar: AvatarInteraction) =
         match avatar.display with
-        | StageDisplay.Companion mode ->
-            not disposed
-            && (selected |> Option.exists packAvailable)
-            && supportsDisplay mode
-            && CompanionRenderer.shouldRender width height
+        | StageDisplay.Companion mode -> (selected |> Option.exists packAvailable) && renderable width height mode
         | StageDisplay.Pmx _ -> false
 
     let backdropAvailable width height avatar =
@@ -120,9 +124,7 @@ type internal CompanionView
     let renderGate = obj ()
 
     let work =
-        Channel.CreateBounded<CompanionRenderRequest>(
-            BoundedChannelOptions(1, FullMode = BoundedChannelFullMode.DropOldest)
-        )
+        Channel.CreateBounded<unit>(BoundedChannelOptions(1, FullMode = BoundedChannelFullMode.DropOldest))
 
     let cancellation = new CancellationTokenSource()
     let token = cancellation.Token
@@ -140,6 +142,25 @@ type internal CompanionView
     let mutable cacheHits, cacheMisses, readyHits = 0L, 0L, 0L
     do idle.SetResult()
 
+    // One wakeup represents the latest stage request and the current wall, including its alternate poses.
+    let mutable pendingStage: CompanionRenderRequest option = None
+    let mutable wanted: CompanionRenderRequest list = []
+
+    let mutable gallery: (CompanionRenderRequest * Result<TerminalFrame.Image, CompanionRenderFailure>) list =
+        []
+
+    let wake () = work.Writer.TryWrite() |> ignore
+
+    let nextWork () =
+        match pendingStage with
+        | Some request ->
+            pendingStage <- None
+            Some(true, request)
+        | None ->
+            wanted
+            |> List.tryFind (fun request -> gallery |> List.exists (fst >> (=) request) |> not)
+            |> Option.map (fun request -> false, request)
+
     let worker =
         Task.Run(
             Func<Task>(fun () ->
@@ -147,29 +168,39 @@ type internal CompanionView
                     try
                         try
                             while not token.IsCancellationRequested do
-                                let! request = work.Reader.ReadAsync token
+                                do! work.Reader.ReadAsync token
                                 token.ThrowIfCancellationRequested()
 
-                                let rendered =
-                                    try
-                                        Ok((defaultArg renderFrame renderer.Render) request)
-                                    with
-                                    | CompanionAtlasUnavailable message -> Error(GlyphAtlasUnavailable message)
-                                    | (:? InvalidDataException | :? IOException | :? UnauthorizedAccessException) as error ->
-                                        Error(PackAssetReadFailed error.Message)
+                                match lock renderGate nextWork with
+                                | None -> ()
+                                | Some(stage, request) ->
+                                    let rendered =
+                                        try
+                                            Ok((defaultArg renderFrame renderer.Render) request)
+                                        with
+                                        | CompanionAtlasUnavailable message -> Error(GlyphAtlasUnavailable message)
+                                        | (:? InvalidDataException | :? IOException | :? UnauthorizedAccessException) as error ->
+                                            Error(PackAssetReadFailed error.Message)
 
-                                lock renderGate (fun () ->
-                                    cacheHits <- renderer.CacheHits
-                                    cacheMisses <- renderer.CacheMisses
+                                    lock renderGate (fun () ->
+                                        cacheHits <- renderer.CacheHits
+                                        cacheMisses <- renderer.CacheMisses
 
-                                    if
-                                        not token.IsCancellationRequested
-                                        && (requested
-                                            |> Option.exists (fun current -> obj.ReferenceEquals(current, request)))
-                                    then
-                                        completed <- Some(request, rendered)
-                                        idle.TrySetResult() |> ignore
-                                        invalidate ())
+                                        if not token.IsCancellationRequested then
+                                            if
+                                                stage
+                                                && (requested
+                                                    |> Option.exists (fun current ->
+                                                        obj.ReferenceEquals(current, request)))
+                                            then
+                                                completed <- Some(request, rendered)
+                                                idle.TrySetResult() |> ignore
+                                                invalidate ()
+                                            elif not stage && List.contains request wanted then
+                                                gallery <- (request, rendered) :: gallery
+                                                invalidate ()
+
+                                            wake ())
                         with
                         | :? OperationCanceledException when token.IsCancellationRequested -> ()
                         // boundary: The render worker propagates unexpected failures to waiters and shutdown.
@@ -183,6 +214,7 @@ type internal CompanionView
 
     let clearRequest () =
         requested <- None
+        pendingStage <- None
         completed <- None
         speakingFace <- None
         idle.TrySetResult() |> ignore
@@ -190,6 +222,15 @@ type internal CompanionView
     let resetRender () =
         lock renderGate clearRequest
         image <- None
+
+    let reportFailure request problem =
+        match problem with
+        | GlyphAtlasUnavailable message ->
+            charsUnavailable <- true
+            renderNotice <- Some message
+        | PackAssetReadFailed message ->
+            faulted <- faulted.Add(packKey request.Pack)
+            renderNotice <- Some($"Companion disabled (%s{request.Pack.Id}): %s{message}")
 
     let takeCompleted () =
         if worker.IsFaulted then
@@ -212,15 +253,8 @@ type internal CompanionView
             | Error problem ->
                 resetRender ()
 
-                match problem with
-                | GlyphAtlasUnavailable message ->
-                    charsUnavailable <- true
-                    renderNotice <- Some message
-                | PackAssetReadFailed message ->
-                    faulted <- faulted.Add(packKey request.Pack)
-                    selected <- None
-                    renderNotice <- Some($"Companion disabled (%s{request.Pack.Id}): %s{message}")
-
+                reportFailure request problem
+                selected <- None
                 cancelWakeup ()
         | _ -> ()
 
@@ -348,6 +382,14 @@ type internal CompanionView
 
     member _.BeforeFrame() =
         takeCompleted ()
+
+        lock renderGate (fun () ->
+            for request, result in gallery do
+                match result with
+                | Error problem when healthy request.Pack && supportsDisplay request.Mode ->
+                    reportFailure request problem
+                | _ -> ())
+
         let pending = renderNotice
         renderNotice <- None
         pending
@@ -379,6 +421,10 @@ type internal CompanionView
         cancelWakeup ()
         resetRender ()
 
+    member _.IncludeInstalled(pack) =
+        if packs |> List.exists (fun old -> packInstance old = packInstance pack) |> not then
+            packs <- pack :: (packs |> List.filter (fun old -> old.Id <> pack.Id))
+
     member _.SetPacks(catalog) =
         setPacks catalog
         invalidate ()
@@ -388,8 +434,21 @@ type internal CompanionView
     member _.Resolve(snapshot: ClientSnapshot) =
         let model, provider = DirectorInput.activeCharacterHint snapshot
 
-        CompanionCatalog.resolve snapshot.preferences.companion.Mode model provider (Some "deepseek") packs
-        |> Option.filter healthy
+        let mode = snapshot.preferences.companion.Mode
+
+        let hint =
+            match mode, provider with
+            | CompanionMode.Auto, Some name ->
+                snapshot.conversationDefaults
+                |> Option.bind _.config.providers
+                |> Option.bind (Map.tryFind name)
+                |> Option.bind (fun dto ->
+                    ProviderKind.tryParse dto.kind
+                    |> Result.toOption
+                    |> Option.bind (fun kind -> ProviderPresets.characterForKindAndEndpoint kind name dto.base_url))
+            | _ -> None
+
+        CompanionCatalog.resolve mode model provider hint packs |> Option.filter healthy
 
     member this.NextCharacter(snapshot: ClientSnapshot) =
         let current =
@@ -422,6 +481,43 @@ type internal CompanionView
             | Some _ -> None
             | None -> Some first
 
+    member _.GalleryRequest(width, height, appearance: CompanionOptions, pack, silhouette, palette) =
+        let struct (backdrop, foreground) = TerminalTheme.stageColors palette
+
+        { Pack = pack
+          Columns = width
+          Rows = height
+          CellPixelWidth = cellWidth
+          CellPixelHeight = cellHeight
+          Pose = if silhouette then PoseSlot.Natural else PoseSlot.Proud
+          FaceKey = if silhouette then "calm_open" else "cheerful_open"
+          PreviousFaceKey = None
+          DissolveProgress = 1.f
+          Emote =
+            if silhouette then
+                EmoteOverlay.NoEmote
+            else
+                EmoteOverlay.Sparkle
+          EmotesEnabled = appearance.Emotes
+          FitCanvas = true
+          Silhouette = silhouette
+          Mode = appearance.Display
+          Color = appearance.Color
+          BackdropColor = backdrop
+          ForegroundColor = foreground }
+
+    member _.GalleryFrame(request) =
+        lock renderGate (fun () ->
+            gallery
+            |> List.tryPick (fun (key, result) -> if key = request then Result.toOption result else None))
+
+    member _.RequestGallery(requests) =
+        lock renderGate (fun () ->
+            if wanted <> requests then
+                wanted <- requests
+                gallery <- gallery |> List.filter (fun (key, _) -> List.contains key wanted)
+                wake ())
+
     member _.ConfigureTerminal(capabilities: TerminalCapabilities) =
         let width, height = capabilities.CellPixels |> Option.defaultValue (8, 16)
         cellWidth <- Math.Clamp(width, 1, 128)
@@ -429,22 +525,49 @@ type internal CompanionView
 
     member _.NotifyUserActivity() = runner.NotifyUserActivity()
 
-    member this.Publish(width, height, avatar: AvatarInteraction, snapshot: ClientSnapshot) =
-        if columns <> width || rows <> height then
-            image <- None
+    member private this.PublishFrame
+        (width, height, avatar: AvatarInteraction, appearance, pack, workspacePalette: TerminalPalette option, input)
+        =
+        let preview = workspacePalette.IsNone
+        let sameSize = columns = width && rows = height
+
+        if
+            not sameSize
+            || previewing <> preview
+            || selected <> pack
+            || (not preview && image.IsNone)
+        then
+            image <-
+                match workspacePalette, pack with
+                | Some palette, Some target ->
+                    let warm =
+                        { this.GalleryRequest(width, height, appearance, target, false, palette) with
+                            FitCanvas = false }
+
+                    this.GalleryFrame warm
+                    |> Option.map (fun frame -> warm, frame)
+                    |> Option.orElseWith (fun () ->
+                        image
+                        |> Option.filter (fun (key, _) ->
+                            sameSize
+                            && (not previewing
+                                || (packInstance key.Pack = packInstance target
+                                    && key.Mode = warm.Mode
+                                    && key.Color = warm.Color
+                                    && key.CellPixelWidth = warm.CellPixelWidth
+                                    && key.CellPixelHeight = warm.CellPixelHeight
+                                    && key.EmotesEnabled = warm.EmotesEnabled
+                                    && key.BackdropColor = warm.BackdropColor
+                                    && key.ForegroundColor = warm.ForegroundColor))))
+                | _ -> None
 
         columns <- width
         rows <- height
-        options <- snapshot.preferences.companion
+        options <- appearance
+        selected <- pack
+        previewing <- preview
 
-        selected <-
-            if snapshot.preferences.avatar.IsSome then
-                None
-            else
-                this.Resolve snapshot
-
-        let struct (input, value, changed) =
-            runner.Publish(getTimestamp (), DirectorInput.project snapshot, ignore)
+        let struct (input, value, changed) = runner.Publish(getTimestamp (), input, ignore)
 
         if not value.Speaking || changed then
             speakingFace <- None
@@ -469,9 +592,42 @@ type internal CompanionView
             cancelWakeup ()
             resetRender ()
 
+    member this.Publish(width, height, avatar: AvatarInteraction, snapshot: ClientSnapshot, palette) =
+        let pack =
+            if snapshot.preferences.avatar.IsSome then
+                None
+            else
+                this.Resolve snapshot
+
+        this.PublishFrame(
+            width,
+            height,
+            avatar,
+            snapshot.preferences.companion,
+            pack,
+            Some palette,
+            DirectorInput.project snapshot
+        )
+
+        this.RequestGallery([])
+
+    member this.PublishPreview(width, height, appearance, pack, snapshot) =
+        let avatar = AvatarInteraction.createCompanion appearance
+        this.PublishFrame(width, height, avatar, appearance, Some pack, None, DirectorInput.project snapshot)
+        avatar
+
     member _.Poke(column, row) = poke image column row
 
     member _.NextDisplay(mode: CellDisplay) = nextDisplay mode
+
+    member _.CanRenderTile(width, height, appearance: CompanionOptions, pack) =
+        not disposed
+        && supportsDisplay appearance.Display
+        && healthy pack
+        && WorkerProtocol.validDimensions width height
+
+    member _.CanPreview(width, height, appearance: CompanionOptions, pack) =
+        healthy pack && renderable width height appearance.Display
 
     member _.CanRenderBackdrop(width, height, avatar) = canRender width height avatar
 
@@ -495,6 +651,8 @@ type internal CompanionView
                   PreviousFaceKey = previousFace
                   DissolveProgress = progress
                   Emote = value.Emote
+                  FitCanvas = false
+                  Silhouette = false
                   EmotesEnabled = options.Emotes
                   Columns = width
                   Rows = height
@@ -544,7 +702,8 @@ type internal CompanionView
                         if idle.Task.IsCompleted then
                             idle <- TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                        work.Writer.TryWrite request |> ignore
+                        pendingStage <- Some request
+                        wake ()
                     elif image |> Option.exists (fun (rendered, _) -> rendered = request) then
                         readyHits <- readyHits + 1L)
 

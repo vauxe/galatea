@@ -12,6 +12,14 @@ module internal ChoicePickerView =
             |> Option.bind (fun key -> picker.options |> List.tryFind (fun value -> value.key = key))
             |> Option.orElseWith (fun () -> List.tryHead picker.options)
 
+        let columns =
+            if picker.colorEffortLevels then
+                picker.options
+                |> List.map (fun option ->
+                    Some(0, ListValueTone.Styled(TerminalTheme.reasoningEffortStyle context.palette option.key)))
+            else
+                []
+
         { surface = PanelSurface.Dock None
           header = PanelHeader.Title(picker.title, "")
           body =
@@ -28,11 +36,12 @@ module internal ChoicePickerView =
               yield
                   [ for value in picker.options ->
                         value.key, value.label, fun () -> act (ChoicePickerAction.Confirm value.key) ]
-                  |> PanelWidgets.listWithKey
+                  |> PanelWidgets.listWithColumns
                       (context.scope.key (PanelKeys.list PanelKind.ChoicePicker ""))
                       (max 1 (min 8 (context.height - 3)))
                       picker.selected
                       (ChoicePickerAction.Select >> act)
+                      columns
                   |> Ui.bind (fun bindings ->
                       if picker.saveDefault.IsSome then
                           bindings.Bind(KeyPress.Of Key.Space, toggle))

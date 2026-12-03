@@ -25,7 +25,7 @@ dotnet build galatea.slnx --no-restore -v quiet -graphBuild
 dotnet run --project src/Galatea.App --no-build
 ```
 
-启动后输入 `/config` 选择模型并配置凭据。`Ctrl+P` 打开命令，`galatea -p` 用于脚本调用。……完毕。
+首次未配置模型时启动会自动打开引导向导（按 `Esc` 可跳过），也可随时运行 `galatea setup` 或 `/setup` 配置模型、凭据与可选 2D 角色。`Ctrl+P` 打开命令，`galatea -p` 用于脚本调用。……完毕。
 
 ## 文档
 

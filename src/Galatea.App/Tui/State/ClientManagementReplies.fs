@@ -20,9 +20,10 @@ module internal ClientManagementReplies =
         finish id (fun pending next ->
             let complete update =
                 PanelRouter.reply pending id (fun panel ->
-                    { update panel with
-                        request = None
-                        notice = None })
+                    update
+                        { panel with
+                            request = None
+                            notice = None })
 
             let updateList update =
                 PanelRouter.map (fun panel ->
@@ -104,6 +105,7 @@ module internal ClientManagementReplies =
                     complete
                         (fun panel ->
                             { panel with
+                                notice = Some(PanelNotice.Info "Profile saved.")
                                 state =
                                     PanelPage.ProfileDetail(
                                         ProfileForm.Create(ProfileDetail.Edit(profile.name, profile.permission_mode))

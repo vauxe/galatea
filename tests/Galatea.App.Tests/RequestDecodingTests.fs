@@ -78,8 +78,16 @@ let private requests: (string * Request) list =
                   workdir = Some directory
                   provider = Some "provider"
                   model = Some "model"
-                  reasoning_effort = Some "high"
+                  reasoning_effort = Some(Some "high")
                   instructions = Some "附加指令" }
+          ))
+          id
+      "message selector cleared effort",
+      message
+          (MessageTarget.Selector(
+              "main",
+              { SessionSetup.empty with
+                  reasoning_effort = Some None }
           ))
           id
       "message selector bare", message (MessageTarget.Selector("main", SessionSetup.empty)) id
@@ -148,6 +156,7 @@ let private requests: (string * Request) list =
                               { kind = "openai"
                                 base_url = Some "https://example.test"
                                 key_env = Some "KEY"
+                                key_file = None
                                 auth_file = None } ]
                     )
                 )
@@ -325,7 +334,11 @@ let tests =
               for name, request in requests do
                   Expect.isFalse
                       ((ClientProtocol.encode request).Contains "null"
-                       && not (name.StartsWith "control bind" || name = "settings set"))
+                       && not (
+                           name.StartsWith "control bind"
+                           || name = "settings set"
+                           || name = "message selector cleared effort"
+                       ))
                       (name + " writes no null")
 
           testCase "a bind keeps absent, null, and text reasoning efforts apart"

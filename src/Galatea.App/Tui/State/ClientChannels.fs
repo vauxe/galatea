@@ -165,7 +165,10 @@ module internal ClientChannels =
         |> List.filter (fun room -> matches room.title || matches room.room_id || List.exists matches room.handles)
         |> List.sortBy (fun room -> -room.updated_at, room.room_id)
 
-    let private catchUp cid (state: ClientSnapshot) =
+    let historyFailure cid (state: ClientSnapshot) =
+        state.feedback.conditions.TryFind(operationOwner cid ClientOperation.ChannelHistory)
+
+    let catchUp cid (state: ClientSnapshot) =
         match state.channels.TryFind cid with
         | Some view when
             state.connected
@@ -174,7 +177,14 @@ module internal ClientChannels =
             && view.syncedThrough < view.snapshot.latest_seq
             ->
             let id, next = requestId state
-            let next = change cid (fun view -> { view with historyRequest = Some id }) next
+
+            let next =
+                change
+                    cid
+                    (fun view -> { view with historyRequest = Some id })
+                    { next with
+                        feedback =
+                            ClientFeedback.resolve (operationOwner cid ClientOperation.ChannelHistory) next.feedback }
 
             sendBackground
                 cid
@@ -445,6 +455,10 @@ module internal ClientChannels =
             send room None (RoomRequest.Continue room) state
         | _ -> state, []
 
+    let sendingPost cid (state: ClientSnapshot) =
+        state.pending
+        |> Map.exists (fun _ p -> p.target = cid && p.operation = ClientOperation.ChannelPost && not p.unconfirmed)
+
     let postReason (state: ClientSnapshot) (view: ChannelView) =
         if view.snapshot.archived then
             Some "This room is archived."
@@ -624,7 +638,7 @@ module internal ClientChannels =
                     PanelRouter.update
                         (fun panel ->
                             { panel with
-                                notice = Some problem.text })
+                                notice = Some(PanelNotice.Attention problem.text) })
                         next
                 | _ -> next
 

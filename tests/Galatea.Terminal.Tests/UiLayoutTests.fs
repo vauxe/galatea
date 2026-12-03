@@ -4,7 +4,7 @@ open System.Collections.Generic
 open Expecto
 open Galatea.Terminal
 
-let private render theme width height focused element =
+let private draw theme width height focused element =
     let bounds =
         { X = 0
           Y = 0
@@ -18,6 +18,11 @@ let private render theme width height focused element =
 
     UiDraw.draw theme state focused focusWithin ValueNone Style.Default buffer arranged
     |> ignore
+
+    buffer
+
+let private render theme width height focused element =
+    let buffer = draw theme width height focused element
 
     [ for y = 0 to height - 1 do
           buffer.RowText y ]
@@ -84,6 +89,42 @@ let tests =
 
                     let selectedRow = render Theme.Plain 16 1 "list" list |> List.head
                     Expect.stringEnds (selectedRow.TrimEnd()) "› … literal" "only the marker precedes user text"
+
+                testCase "styled list labels retain their attributes and yield to indexed fills or reverse selection"
+                <| fun () ->
+                    let custom =
+                        Style.foreground (Indexed 3uy) |> Style.withAttributes TextAttributes.Underline
+
+                    let list =
+                        Ui.listBox
+                            { Items = [ "first"; "second" ]
+                              ValueColumns =
+                                [ Some(0, ListValueTone.Styled custom); Some(0, ListValueTone.Styled custom) ]
+                              SectionHeaders = Set.empty
+                              Dividers = Set.empty
+                              ActivateOnClick = true
+                              ActiveWhenUnfocused = false
+                              ViewKey = None
+                              Selected = 0
+                              OnFocus = ignore
+                              OnActivate = ignore }
+                        |> Ui.key "list"
+
+                    let solid = Style.foreground (Indexed 7uy) |> Style.withBackground (Indexed 4uy)
+
+                    for selected, expected in
+                        [ solid, solid
+                          Theme.Plain.ListSelected, Theme.Plain.ListSelected
+                          Style.Default, Style.withAttributes TextAttributes.Bold custom ] do
+                        let theme =
+                            { Theme.Plain with
+                                ListSelected = selected }
+
+                        let focused = draw theme 12 2 "list" list
+                        Expect.equal focused[2, 0].Style expected "focused selection"
+                        Expect.equal focused[7, 1].Style custom "entire unselected label"
+                        let unfocused = draw theme 12 2 "" list
+                        Expect.equal unfocused[2, 0].Style custom "unfocused selection keeps its custom style"
 
                 testCase "empty multiline editors reserve their minimum rows and align placeholders"
                 <| fun () ->

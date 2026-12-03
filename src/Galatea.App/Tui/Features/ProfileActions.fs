@@ -5,8 +5,8 @@ open Galatea.Protocol
 module internal ProfileActions =
     open ClientState
 
-    let private notice text state =
-        PanelRouter.update (fun panel -> { panel with notice = Some text }) state, []
+    let private notice text =
+        PanelRouter.notify (PanelNotice.Attention text)
 
     let private send make state =
         if state.connected then

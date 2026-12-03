@@ -5,6 +5,20 @@ open Galatea.Terminal
 module internal PanelChrome =
     let bodyWidth width = min 96 (max 1 (width - 4))
 
+    let statusStrip (scope: PanelKeyScope) width height spans =
+        [ if not (List.isEmpty spans) then
+              let strip = Ui.spans Wrap [ spans ] |> Ui.pad 2 2 0 0
+              let maxRows = max 1 (height / 4)
+
+              if UiMeasure.height strip width <= maxRows then
+                  strip
+              else
+                  strip
+                  |> Ui.scroll
+                  |> Ui.key (scope.key "heading-status")
+                  |> Ui.focusable
+                  |> Ui.fixedHeight maxRows ]
+
     let render
         (scope: PanelKeyScope)
         palette
@@ -16,6 +30,7 @@ module internal PanelChrome =
         copyText
         copyReader
         retry
+        status
         (presentation: PanelPresentation)
         =
         let rule = PanelWidgets.rule palette
@@ -31,6 +46,9 @@ module internal PanelChrome =
             | PanelHeader.FilterBar filter -> Ui.horizontal [ filter |> Ui.fillWidth ]
 
         let heading = heading |> Ui.key (scope.key "heading")
+
+        let heading = Ui.vertical (heading :: status)
+
         let view = terminal.View
         let focused = terminal.FocusedKey
 

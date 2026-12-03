@@ -56,7 +56,30 @@ let private temporary action =
 let private integrationTests =
     testList
         "integration"
-        [ testCase "reload notices fit a valid settings snapshot within the wire budget"
+        [ testCase "host effort suggestions describe the selected model"
+          <| fun () ->
+              temporary (fun root ->
+                  AgentDirectory.initialize root
+
+                  for model, effort, expected in
+                      [ "gpt-5.4", "custom", [ "none"; "low"; "medium"; "high"; "xhigh"; "custom" ]
+                        "gpt-4o", "", []
+                        "private", "tiny", [ "tiny" ] ] do
+                      let raw =
+                          HostJson.serialize
+                              {| providers =
+                                  {| team =
+                                      {| kind = "openai"
+                                         key_env = "FIXTURE_KEY" |} |}
+                                 model =
+                                  {| provider = "team"
+                                     model = model
+                                     reasoning_effort = if effort = "" then None else Some effort |} |}
+
+                      File.WriteAllText(Config.configurationPath root, raw)
+                      let snapshot = ClientSettings.State(root, Config.load root |> ok).Get None |> ok
+                      Expect.equal snapshot.reasoning_choices expected model)
+          testCase "reload notices fit a valid settings snapshot within the wire budget"
           <| fun () ->
               temporary (fun root ->
                   let service = ClientSettings.State(root, Config.parse "{}" |> ok)
@@ -219,6 +242,7 @@ let private integrationTests =
                               { kind = "chatgpt"
                                 base_url = None
                                 key_env = None
+                                key_file = None
                                 auth_file = None }
 
                       let model =
@@ -340,6 +364,7 @@ let private configuration (provider: ProviderKind option) =
                         None
                     else
                         Some "TEST_KEY"
+                  key_file = None
                   auth_file = None }
 
             { defaults with
@@ -570,7 +595,7 @@ let private unitTests =
                       Expect.equal requested.companion expected $"%A{field} requests the new option"
 
                       let saved, effects =
-                          ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok())) pending
+                          ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok requested)) pending
 
                       Expect.equal saved.preferences.companion expected $"%A{field} commits the new option"
                       Expect.equal effects expectedEffects $"%A{field} follow-up effects"
@@ -641,7 +666,7 @@ let private unitTests =
                       Expect.isNone saved.avatar "Clear removes PMX"
                       Expect.equal saved.companion companion "Clear preserves the companion preferences"
 
-                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok())) pending
+                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok saved)) pending
                       |> fst
                   | _ -> failtestf "Expected a preference save, got %A" effects
 
@@ -689,7 +714,10 @@ let private unitTests =
               let restoredFromOff =
                   match effects with
                   | [ ClientEffect.SavePreferences(id, _) ] ->
-                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok())) pending
+                      ClientTransition.update
+                          0L
+                          (ClientEvent.PreferencesSaved(id, Ok pending.preferencesPending.Value.preferences))
+                          pending
                       |> fst
                   | _ -> failtestf "Expected an Off-to-Auto save, got %A" effects
 
@@ -757,7 +785,7 @@ let private unitTests =
               let retrying, retry, _ = start display failed
 
               let stale, effects =
-                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok())) retrying
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok requested)) retrying
 
               Expect.isEmpty effects "stale success has no effects"
               Expect.equal stale.preferencesPending retrying.preferencesPending "stale success cannot settle a retry"
@@ -768,7 +796,7 @@ let private unitTests =
                   |> (act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) >> fst)
 
               let applied, effects =
-                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(retry, Ok())) intervening
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(retry, Ok requested)) intervening
 
               Expect.isEmpty effects "shortcut applies without rediscovering companion packs"
               Expect.equal applied.preferences requested "matching success commits requested preferences"
@@ -849,8 +877,11 @@ let private unitTests =
 
               temporary (fun root ->
                   let path = Path.Combine(root, "tui.json")
-                  let result = ClientPreferences.save path requested
-                  result |> ok
+
+                  let result =
+                      ClientPreferences.save path requested |> Result.map (fun () -> requested)
+
+                  result |> ok |> ignore
                   Expect.equal (ClientPreferences.load path |> ok) requested "new selection round trips"
 
                   let saved, effects =
@@ -994,7 +1025,7 @@ let private unitTests =
                       Expect.equal preferences.backdropDim expected "save the exact dim percent"
                       Expect.equal preferences.avatar state.preferences.avatar "keep the PMX settings"
 
-                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok())) pending
+                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok preferences)) pending
                       |> fst
                   | other -> failtestf "Expected one preference write, got %A" other
 
@@ -1007,7 +1038,7 @@ let private unitTests =
                   Expect.equal first.backdropDim 55 "first step writes 55"
 
                   let pending =
-                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok())) queued
+                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok first)) queued
                       |> fun result -> saved result 50
 
                   Expect.equal pending.preferences.backdropDim 50 "repeat reaches 50"
@@ -1054,7 +1085,7 @@ let private unitTests =
 
                   Expect.equal
                       refused.panel.Value.notice
-                      (Some ClientPreferences.backdropDimError)
+                      (Some(PanelNotice.Attention ClientPreferences.backdropDimError))
                       "range error is inline"
 
               let applied =
@@ -1076,11 +1107,11 @@ let private unitTests =
               let state = configuration None |> filter "Backdrop dim"
               let saving, effects = act (ClientAction.StepSetting(dim, 1)) state
 
-              let operation =
+              let operation, first =
                   match effects with
                   | [ ClientEffect.SavePreferences(operation, first) ] ->
                       Expect.equal first.backdropDim 65 "the step starts the first write"
-                      operation
+                      operation, first
                   | other -> failtestf "Expected one preference write, got %A" other
 
               Expect.stringContains (renderedList saving ignore).Items[1] "65%" "Config shows the pending value"
@@ -1118,7 +1149,7 @@ let private unitTests =
               Expect.isEmpty effects "a newer edit also waits behind the in-flight write"
 
               let flushed, effects =
-                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok())) latest
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok first)) latest
 
               match effects with
               | [ ClientEffect.SavePreferences(_, write) ] ->
@@ -1126,7 +1157,7 @@ let private unitTests =
                   Expect.isNone flushed.preferencesPending.Value.queuedBackdropDim "no superseded edit remains queued"
               | other -> failtestf "Expected just the latest queued write, got %A" other
 
-              for result in [ Ok(); Error "first write failed" ] do
+              for result in [ Ok first; Error "first write failed" ] do
                   let pending, effects =
                       ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, result)) queued
 
@@ -1136,7 +1167,7 @@ let private unitTests =
                       Expect.stringContains (renderedList pending ignore).Items[1] "42%" "the row does not revert"
 
                       let saved, effects =
-                          ClientTransition.update 0L (ClientEvent.PreferencesSaved(exact, Ok())) pending
+                          ClientTransition.update 0L (ClientEvent.PreferencesSaved(exact, Ok preferences)) pending
 
                       Expect.isEmpty effects "the queue is empty"
                       Expect.equal saved.preferences.backdropDim 42 "the exact value is persisted"
@@ -1228,7 +1259,7 @@ let private unitTests =
                   Expect.equal saved.avatar state.preferences.avatar "preserves the Avatar settings"
 
                   let applied, effects =
-                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok())) changed
+                      ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok saved)) changed
 
                   Expect.equal applied.preferences saved "the saved mode applies live"
                   Expect.isEmpty effects "the avatar does not need to reload"
@@ -1515,7 +1546,10 @@ let private unitTests =
                           (Some SettingsFixtures.defaults)
                           "saved panel keeps the response"
                   else
-                      Expect.equal restored.panel.Value.notice (Some "read failed") "saved panel keeps the failure"
+                      Expect.equal
+                          restored.panel.Value.notice
+                          (Some(PanelNotice.Attention "read failed"))
+                          "saved panel keeps the failure"
 
                   let duplicate =
                       ClientTransition.update 0L (ClientEvent.Received event) restored |> fst
@@ -1769,7 +1803,11 @@ let private unitTests =
               Expect.isEmpty failedEffects "failed save emits no ApplyAvatar effect"
               Expect.isNone failed.preferencesPending "failed save releases admission"
               Expect.equal failed.preferences ClientPreferences.defaults "failed save preserves previous preferences"
-              Expect.equal failed.panel.Value.notice (Some "disk full") "failed save reports error"
+
+              Expect.equal
+                  failed.panel.Value.notice
+                  (Some(PanelNotice.Attention "disk full"))
+                  "failed save reports error"
 
               let retrySaving, retryEffects = pick AvatarSettingField.Model modelA failed
 
@@ -1780,7 +1818,7 @@ let private unitTests =
                       | _ -> None)
 
               let enabled, applyEffects =
-                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(retryId, Ok())) retrySaving
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(retryId, Ok retryPrefs)) retrySaving
 
               Expect.equal enabled.preferences retryPrefs "confirmed save commits preferences"
 
@@ -1795,7 +1833,7 @@ let private unitTests =
                   match effects with
                   | [ ClientEffect.SavePreferences(id, prefs) ] ->
                       let next, applied =
-                          ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok())) state
+                          ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Ok prefs)) state
 
                       Expect.equal applied [ ClientEffect.ApplyAvatar prefs.avatar ] "saved preferences apply live"
                       next, prefs
@@ -1836,7 +1874,7 @@ let private unitTests =
               Expect.isNone clearPrefs.avatar "clearing model disables avatar"
 
               let disabled, disableEffects =
-                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(clearId, Ok())) clearingSaving
+                  ClientTransition.update 0L (ClientEvent.PreferencesSaved(clearId, Ok clearPrefs)) clearingSaving
 
               Expect.isNone disabled.interaction.avatar "disabling clears active avatar state"
               Expect.equal disableEffects [ ClientEffect.ApplyAvatar None ] "disabling requests renderer disposal"
@@ -2003,7 +2041,16 @@ module private PanelInteraction =
                   let select field =
                       ClientAction.UpdatePanel(PanelAction.SelectList(key, field))
 
-                  let state = initial () |> openPanel PanelKind.Settings |> apply (select field.key)
+                  let state =
+                      initial ()
+                      |> openPanel PanelKind.Settings
+                      |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
+                      |> ClientConversations.change "root" (fun view ->
+                          view
+                          |> ConversationState.providerChoice (BindingChoice.Explicit "openai")
+                          |> ConversationState.modelChoice (BindingChoice.Explicit "gpt-5.4"))
+                      |> apply (select field.key)
+
                   let terminal = state.interaction.terminal
 
                   let state =

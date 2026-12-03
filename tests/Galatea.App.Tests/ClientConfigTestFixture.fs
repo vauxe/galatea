@@ -102,8 +102,7 @@ let refuse id reason state =
               text = reason })
         state
 
-let frame width height dispatch state =
-    let palette = TerminalTheme.createForBackground None
+let drawFrame palette width height dispatch state =
 
     let element =
         TerminalClientView.render
@@ -143,6 +142,12 @@ let frame width height dispatch state =
         tree
     |> ignore
 
+    buffer, tree
+
+let frame width height dispatch state =
+    let buffer, tree =
+        drawFrame (TerminalTheme.createForBackground None) width height dispatch state
+
     String.concat "\n" [ for row in 0 .. height - 1 -> buffer.RowText row ], tree
 
 let find key tree =
@@ -173,7 +178,14 @@ let configure (node: Arranged) =
         bindings.SelectedListIndex <- fun () -> Some spec.Selected
         bindings.Bind(KeyPress.Of Key.Enter, (fun () -> spec.OnActivate spec.Selected), BindingRole.Activate)
         bindings.Bind(KeyPress.Of Key.Up, ignore)
-    | Button spec -> bindings.Bind(KeyPress.Of Key.Enter, spec.Activate, BindingRole.Activate)
+    | Button _ ->
+        UiDefaults.bind
+            (fun () -> node.Element)
+            (fun () -> UiInteractionState.Empty)
+            (fun () -> UiViewState.Empty)
+            ignore
+            node
+            bindings
     | _ -> ()
 
     node.Element.Configure |> List.iter (fun configure -> configure bindings)
@@ -186,7 +198,6 @@ let rec actionsOnly action =
     | ClientAction.PanelMessage(_, PanelMsg.ConfigDetail message)
     | ClientAction.PanelMessage(_, PanelMsg.Profiles message) -> [ ClientAction.Detail message ]
     | ClientAction.PanelMessage(_, PanelMsg.BackdropDim message) -> [ PanelCommands.backdropDim message ]
-    | ClientAction.PanelMessage(_, PanelMsg.QuickSetup message) -> [ PanelCommands.quickSetup message ]
     | ClientAction.PanelMessage(_, PanelMsg.ModelPicker message) -> [ PanelCommands.modelPicker message ]
     | ClientAction.PanelMessage(_, PanelMsg.Tools message) -> [ PanelCommands.tools message ]
     | action -> [ action ]

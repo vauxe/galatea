@@ -1,4 +1,4 @@
-module internal Galatea.App.ClientQuickSetupTestFixture
+module internal Galatea.App.ClientPanelScreenTestFixture
 
 open System
 open System.Collections.Generic
@@ -22,51 +22,6 @@ let apply action state = act action state |> fst
 let initial () =
     { ClientState.create "/project" "draft" with
         conversationDefaults = Some SettingsFixtures.unconfigured }
-
-let openSetupWith settings state =
-    let state, effects = state |> act (ClientAction.OpenPanel PanelKind.QuickSetup)
-
-    let id =
-        effects
-        |> List.pick (function
-            | ClientEffect.Send(Request.Settings(id, _)) -> Some id
-            | _ -> None)
-
-    update (ClientEvent.Received(Notification.Settings(id, settings))) state |> fst
-
-let openSetup () =
-    openSetupWith SettingsFixtures.unconfigured (initial ())
-
-let savedSetup =
-    { SettingsFixtures.defaults with
-        config =
-            (Config.parse
-                """{"providers":{"anthropic":{"kind":"anthropic","key_env":"CUSTOM_KEY"}},"model":{"provider":"anthropic","model":"claude-opus-5-5"}}"""
-             |> ok)
-                .document
-        saved =
-            Some
-                { SettingsFixtures.defaults.saved.Value with
-                    provider = "anthropic"
-                    kind = ProviderKind.Anthropic
-                    model = "claude-opus-5-5"
-                    key_env = Some "CUSTOM_KEY" }
-        provider_readiness =
-            Map.ofList
-                [ "anthropic",
-                  { credential_present = false
-                    status = "! CUSTOM_KEY not set · authentication not checked" } ] }
-
-let saveSetup state =
-    let pending, effects = act ClientAction.SaveQuickSetup state
-
-    let id =
-        effects
-        |> List.pick (function
-            | ClientEffect.Send(Request.Settings(id, _)) -> Some id
-            | _ -> None)
-
-    update (ClientEvent.Received(Notification.Settings(id, savedSetup))) pending
 
 let palette = TerminalTheme.createForBackground None
 

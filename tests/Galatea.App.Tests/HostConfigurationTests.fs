@@ -1,20 +1,175 @@
 module Galatea.App.HostConfigurationTests
 
 open Expecto
+open System
 open System.IO
+open Galatea.App.Common
+open Galatea.App.Providers
 open Galatea.App.Tools
+open Galatea.Protocol
 
 let private ok =
     function
     | Ok value -> value
     | Error error -> failtestf "%A" error
 
+let private keyFileConfig kind path fields =
+    let encoded = HostJson.serialize path
+    $"""{{"providers":{{"main":{{"kind":"%s{kind}","key_file":%s{encoded}%s{fields}}}}},"model":{{"provider":"main","model":"test"}}}}"""
+
+let private keyFileTests =
+    testList
+        "API key files"
+        [ testCase "configuration accepts one file reference for API key providers"
+          <| fun () ->
+              Fixtures.withDirectorySync "galatea-key-config-" (fun directory ->
+                  let path = AgentDirectory.apiKeyPath directory "main" |> ok
+
+                  for kind in [ "anthropic"; "openai"; "openai-compat" ] do
+                      let configured = Config.parse (keyFileConfig kind path "") |> ok
+                      Expect.equal configured.providers["main"].auth (ProviderAuth.ApiKeyFile path) kind
+
+                      let settings: Galatea.Agent.Settings =
+                          { providerProfile = Config.snapshotModel configured.model
+                            instructions = None
+                            model = "test"
+                            effort = None
+                            directory = directory
+                            tools = Set.empty
+                            mode = Galatea.Agent.PermissionMode.Auto }
+
+                      Expect.equal
+                          ((Config.sessionModel settings |> ok |> Option.get).keyFile)
+                          (Some path)
+                          "saved profile"
+
+                  for kind, file, fields in
+                      [ "openai", path, ""","key_env":"KEY" """
+                        "anthropic", path, ""","auth_file":"/auth.json" """
+                        "chatgpt", path, ""
+                        "openai-compat", "relative.key", ""
+                        "openai", path + "\u0000", "" ] do
+                      Expect.isError (Config.parse (keyFileConfig kind file fields)) "invalid credential reference"
+
+                  Expect.isError
+                      (Config.parse """{"providers":{"main":{"kind":"openai"}}}""")
+                      "missing credential source"
+
+                  let alias = Path.Combine(directory, "alias.key")
+                  File.CreateSymbolicLink(alias, path) |> ignore
+                  Expect.isError (Config.parse (keyFileConfig "openai" alias "")) "dangling symbolic link")
+
+          testCase "API key writes create distinct private files and reject unsafe input"
+          <| fun () ->
+              Fixtures.withDirectorySync "galatea-key-file-" (fun directory ->
+                  let privateMode = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
+                  let write = ApiKeyStore.write directory "main"
+                  let path = write "  test-original  " |> ok
+                  Expect.equal (Path.GetDirectoryName path) (Path.Combine(directory, "keys")) "managed directory"
+                  Expect.equal (File.GetUnixFileMode path) privateMode "mode 0600"
+                  let parent = Path.GetDirectoryName path |> nonNull
+                  Expect.equal (File.GetUnixFileMode parent) (privateMode ||| UnixFileMode.UserExecute) "mode 0700"
+                  let pending = write "test-replacement" |> ok
+                  Expect.notEqual pending path "each attempt owns a fresh file"
+                  Expect.equal (ApiKeyStore.read path |> ok) "test-original" "live reference still reads original"
+                  Expect.equal (ApiKeyStore.read pending |> ok) "test-replacement" "pending reference reads new key"
+
+                  for name in [ ""; "."; "../../outside"; "/outside"; "sub/file"; String.replicate 65 "a" ] do
+                      Expect.isError (AgentDirectory.apiKeyPath directory name) "provider cannot escape keys"
+
+                  for key in [ "  "; "test\u0000secret"; "test\nsecret"; String.replicate 8193 "é" ] do
+                      Expect.isError (write key) "invalid key leaves current file intact"
+
+                  Expect.equal (ApiKeyStore.read path |> ok) "test-original" "invalid writes leave original intact"
+
+                  File.SetUnixFileMode(path, UnixFileMode.UserRead)
+                  Expect.isOk (ApiKeyStore.check path) "owner read-only is accepted"
+                  File.SetUnixFileMode(path, privateMode ||| UnixFileMode.GroupRead)
+                  Expect.isError (ApiKeyStore.check path) "group-readable file is refused"
+                  File.SetUnixFileMode(path, privateMode ||| UnixFileMode.UserExecute)
+                  Expect.isError (ApiKeyStore.check path) "executable file is refused"
+                  File.SetUnixFileMode(path, privateMode)
+                  Expect.isError (ApiKeyStore.check parent) "directory is refused"
+
+                  let alias = Path.Combine(directory, "alias")
+                  Directory.CreateSymbolicLink(alias, parent) |> ignore
+
+                  let linkError =
+                      Error "API key file must not traverse symbolic links or reparse points."
+
+                  let aliased = Path.Combine(alias, Path.GetFileName path |> nonNull)
+                  Expect.equal (ApiKeyStore.read aliased) linkError "read refuses linked parent of an existing key"
+
+                  let linkedHome = Path.Combine(directory, "linked-home")
+                  Directory.CreateSymbolicLink(linkedHome, directory) |> ignore
+                  Expect.isError (ApiKeyStore.write linkedHome "other" "test-key") "write refuses linked ancestor"
+
+                  let linked = Path.Combine(parent, "linked.key")
+                  File.CreateSymbolicLink(linked, path) |> ignore
+                  Expect.equal (ApiKeyStore.read linked) linkError "linked key is refused"
+
+                  for entry in [ linked; aliased ] do
+                      match
+                          BoundedIO.tryFile (fun () ->
+                              use stream = BoundedIO.openDirectNoFollowPath entry in stream.Length)
+                      with
+                      | Error failure -> Expect.isTrue (BoundedIO.isSymlinkLoop failure) "descriptor walk refuses link"
+                      | Ok _ -> failtest "descriptor walk followed a link"
+
+                  Expect.isError (ApiKeyStore.discard linked) "unsafe cleanup reports refusal"
+                  Expect.isError (ApiKeyStore.discard parent) "deletion failure reaches caller"
+
+                  Expect.equal
+                      (ApiKeyStore.discard (Path.Combine(parent, "missing")))
+                      (Ok())
+                      "missing key is already discarded"
+
+                  Expect.isOk (ApiKeyStore.write directory "linked" "test-key") "fresh path avoids the legacy link"
+                  Expect.equal (ApiKeyStore.read path |> ok) "test-original" "target was untouched"
+
+                  for bytes in
+                      [ [| 0xffuy |]
+                        Utf8.encode "   "
+                        Utf8.encode "test\rsecret"
+                        Array.zeroCreate 16385 ] do
+                      File.WriteAllBytes(path, bytes)
+                      Expect.isError (ApiKeyStore.check path) "invalid contents are refused")
+
+          testCase "settings reports live local readiness and serializes only references"
+          <| fun () ->
+              Fixtures.withDirectorySync "galatea-key-settings-" (fun directory ->
+                  let path = AgentDirectory.apiKeyPath directory "main" |> ok
+                  let raw = keyFileConfig "openai" path ""
+                  File.WriteAllText(Config.configurationPath directory, raw)
+                  let settings = ClientSettings.State(directory, Config.parse raw |> ok)
+                  let snapshot () = settings.Get None |> ok
+
+                  let readiness () =
+                      (snapshot ()).provider_readiness["main"]
+
+                  Expect.isFalse (readiness ()).credential_present "file starts missing"
+
+                  let secret = "fixture-internal-secret"
+                  File.Move(ApiKeyStore.write directory "main" secret |> ok, path)
+                  let ready = snapshot ()
+                  Expect.isTrue ready.provider_readiness["main"].credential_present "local read check succeeds"
+                  Expect.equal (ready.saved |> Option.bind _.key_file) (Some path) "only the file reference is sent"
+                  let encoded = HostJson.serialize ready
+
+                  Expect.isFalse
+                      (encoded.Contains(secret, StringComparison.Ordinal))
+                      "serialized settings omit the key"
+
+                  File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.OtherRead)
+                  Expect.isFalse (readiness ()).credential_present "permission changes invalidate readiness") ]
+
 let tests =
     testList
         "host configuration"
         [ testList
               "unit"
-              [ testCase "Session model resolution refuses invalid profiles and retains each binding"
+              [ keyFileTests
+                testCase "Session model resolution refuses invalid profiles and retains each binding"
                 <| fun () ->
                     let settings: Galatea.Agent.Settings =
                         { providerProfile = Some "invalid JSON"

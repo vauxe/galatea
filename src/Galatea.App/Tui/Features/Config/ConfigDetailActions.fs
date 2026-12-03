@@ -5,8 +5,8 @@ open Galatea.Protocol
 module internal ConfigDetailActions =
     open ClientState
 
-    let private notice text state =
-        PanelRouter.update (fun panel -> { panel with notice = Some text }) state, []
+    let private notice text =
+        PanelRouter.notify (PanelNotice.Attention text)
 
     let private setSetup update (state: ClientSnapshot) =
         ClientConversations.change
@@ -39,6 +39,12 @@ module internal ConfigDetailActions =
 
     let private openDetail detail (panel: ClientPanel) (state: ClientSnapshot) =
         match detail with
+        | SettingsDetail.SessionEffort ->
+            let text = (conversation state).effort |> Option.defaultValue ""
+
+            openSettings detail None state
+            |> PanelRouter.update (DetailForms.seedValues [ ConfigFieldId.SessionEffort, text ]),
+            []
         | SettingsDetail.TokenBudget ->
             match selectedSession state with
             | Some session when session.root = session.session && session.state <> SessionRunState.Closed ->
@@ -89,6 +95,15 @@ module internal ConfigDetailActions =
         let read = DetailForms.read panel
 
         match panel.state with
+        | PanelPage.SettingsDetail { detail = SettingsDetail.SessionEffort } ->
+            let next, effects =
+                SettingsActions.setManualEffort (read ConfigFieldId.SessionEffort) state
+
+            if (conversation state).session.IsSome && effects.IsEmpty then
+                next, effects
+            else
+                let closed, cleanup = closePanel next
+                closed, effects @ cleanup
         | PanelPage.SettingsDetail { detail = SettingsDetail.TokenBudget } ->
             let next, effects =
                 SettingsActions.submitBudget (read ConfigFieldId.TokenBudget) state
@@ -170,11 +185,13 @@ module internal ConfigDetailActions =
         match action, panel.state with
         | DetailAction.Open detail, (PanelPage.Settings _ | PanelPage.ModelPicker _) ->
             if ClientRequests.savingDefaults state then
-                state, []
+                notice ClientRequests.saveInProgress state
             else
                 openDetail detail panel state
         | DetailAction.Open detail, PanelPage.SettingsDetail { detail = SettingsDetail.Collection collection } ->
-            if panel.request.IsSome || ClientRequests.savingDefaults state then
+            if ClientRequests.savingDefaults state then
+                notice ClientRequests.saveInProgress state
+            elif panel.request.IsSome then
                 state, []
             else
                 match detail, collection with

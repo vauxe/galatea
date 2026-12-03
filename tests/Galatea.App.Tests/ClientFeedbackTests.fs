@@ -150,7 +150,7 @@ let private existingTests =
                                       (PanelId 0L)
                                       ready.selected
                                       (PanelPage.Status StatusPanelState.init) with
-                                    notice = Some "existing panel note" }
+                                    notice = Some(PanelNotice.Info "existing panel note") }
                         coveredPanels =
                             [ ClientPanel.create
                                   (PanelId 1L)

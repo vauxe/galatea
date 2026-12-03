@@ -21,6 +21,8 @@ module TerminalClient =
         workdir
         selector
         loadInitialSession
+        setupServices
+        autoSetup
         (initialConnection: IClientConnection)
         startup
         (cancellation: CancellationToken)
@@ -39,7 +41,9 @@ module TerminalClient =
                     lifetime,
                     createAvatar,
                     ?runExternalEditor = runExternalEditor,
-                    ?readClipboardImage = readClipboardImage
+                    ?readClipboardImage = readClipboardImage,
+                    ?setupServices = setupServices,
+                    autoSetup = autoSetup
                 )
 
             do! run.RunClient(attach, startup, loadInitialSession)
@@ -69,6 +73,8 @@ module TerminalClient =
             preferencesPath
             workdir
             selector
+            false
+            None
             false
             connection
             Seq.empty
@@ -106,11 +112,22 @@ module TerminalClient =
             workdir
             selector
             false
+            None
+            false
             connection
             Seq.empty
             cancellation
 
-    let internal runWithStartup startup preferencesPath workdir (session: string option) connection cancellation =
+    let internal runWithStartup
+        startup
+        setupServices
+        autoSetup
+        preferencesPath
+        workdir
+        (session: string option)
+        connection
+        cancellation
+        =
         let selector =
             session
             |> Option.defaultWith (fun () -> "session-" + Guid.NewGuid().ToString("N"))
@@ -134,6 +151,8 @@ module TerminalClient =
                         workdir
                         selector
                         session.IsSome
+                        (Some setupServices)
+                        autoSetup
                         connection
                         startup
                         cancellation
@@ -142,5 +161,5 @@ module TerminalClient =
             }
 
 
-    let run preferencesPath workdir session connection cancellation =
-        runWithStartup Seq.empty preferencesPath workdir session connection cancellation
+    let run setupServices preferencesPath workdir session connection cancellation =
+        runWithStartup Seq.empty setupServices false preferencesPath workdir session connection cancellation

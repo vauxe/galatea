@@ -25,7 +25,7 @@ dotnet build galatea.slnx --no-restore -v quiet -graphBuild
 dotnet run --project src/Galatea.App --no-build
 ```
 
-Run `/config` to choose a model and credentials. `Ctrl+P` opens commands. `galatea -p` runs from scripts. …complete.
+On first launch with no model configured, the setup wizard opens automatically (press `Esc` to skip). Run `galatea setup` or `/setup` to configure a model, credentials, and an optional 2D companion. `Ctrl+P` opens commands. `galatea -p` runs from scripts. …complete.
 
 ## Docs
 

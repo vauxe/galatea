@@ -26,7 +26,7 @@ module internal ConfigFormView =
               choose = fun _ next -> renderChangePage frame (PanelAction.SetFieldText(key, next)) }
             field
 
-    let form (frame: PanelRenderFrame) visible (fields: FieldSpec<ConfigFieldId> list) actions =
+    let private renderForm (frame: PanelRenderFrame) visible (fields: FieldSpec<ConfigFieldId> list) actions =
         let fields = fields |> List.filter (fun field -> visible field.id)
 
         let multiline =
@@ -79,3 +79,12 @@ module internal ConfigFormView =
                      else
                          "Enter newline · Ctrl+S save · Ctrl+G $EDITOR · Esc back")
         }
+
+    let form (frame: PanelRenderFrame) visible (fields: FieldSpec<ConfigFieldId> list) actions =
+        match frame.panel.request with
+        | Some id ->
+            PanelContent.build {
+                yield mutedNote frame (PanelWidgets.requestActivity frame.state id)
+                yield renderMenuHint frame ""
+            }
+        | None -> renderForm frame visible fields actions

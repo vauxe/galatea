@@ -21,6 +21,8 @@ type internal DirectorInput =
       hasQuestion: bool
       hasDestructiveConfirm: bool
       hasSetupPrompt: bool
+      setupReaction: SetupWizard.Reaction option
+      setupCompletedAt: int64 option
       typingComposer: bool
       browsing: bool }
 
@@ -149,7 +151,9 @@ module internal DirectorInput =
             || (session |> Option.bind _.question |> Option.exists QuestionSnapshot.isApproval)
             || (ClientState.channelQuestions snapshot
                 |> List.exists (fun (_, _, question) -> QuestionSnapshot.isApproval question))
-          hasSetupPrompt = panel.quickSetup || ClientState.modelUnconfigured snapshot
+          hasSetupPrompt = snapshot.setup.IsSome || ClientState.modelUnconfigured snapshot
+          setupReaction = snapshot.setup |> Option.map SetupWizard.reaction
+          setupCompletedAt = snapshot.setupCompletedAt
           typingComposer =
             (ClientState.composerEditor snapshot).Length > 0
             || (snapshot.activeChannel.IsNone && not conversation.attachments.IsEmpty)

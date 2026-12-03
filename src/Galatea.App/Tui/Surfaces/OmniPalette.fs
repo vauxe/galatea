@@ -200,10 +200,7 @@ module internal OmniPalette =
             |> List.map (suggestion None)
 
         let modelBindActions () =
-            let provider =
-                conversation.provider
-                |> Option.orElseWith (fun () ->
-                    snapshot.conversationDefaults |> Option.bind _.saved |> Option.map _.provider)
+            let provider = ClientState.bindingProvider snapshot.conversationDefaults snapshot
 
             SettingFields.modelChoicesFor provider snapshot.conversationDefaults
             |> List.truncate 12
@@ -212,7 +209,7 @@ module internal OmniPalette =
 
                 "Model: " + modelId,
                 (if active then "Current model" else "Switch to this model"),
-                ClientAction.SetBinding(None, Some modelId, None))
+                ClientAction.SwitchModel modelId)
             |> List.map (fun ((_, _, action) as choice) ->
                 let reason =
                     CommandRegistry.surfaceReason snapshot action

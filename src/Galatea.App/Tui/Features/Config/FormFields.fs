@@ -102,6 +102,7 @@ type ProviderField =
     | Name
     | Kind
     | KeyEnvironment
+    | KeyFile
     | BaseUrl
     | AuthFile
 
@@ -166,6 +167,7 @@ type ConfigFieldId =
     | Rules of RuleGroup
     | ShellPassEnv
     | Instructions
+    | SessionEffort
     | TokenBudget
 
     member this.key =
@@ -173,6 +175,7 @@ type ConfigFieldId =
         | ConfigFieldId.Provider ProviderField.Name -> "provider:name"
         | ConfigFieldId.Provider ProviderField.Kind -> "provider:kind"
         | ConfigFieldId.Provider ProviderField.KeyEnvironment -> "provider:key-env"
+        | ConfigFieldId.Provider ProviderField.KeyFile -> "provider:key-file"
         | ConfigFieldId.Provider ProviderField.BaseUrl -> "provider:base-url"
         | ConfigFieldId.Provider ProviderField.AuthFile -> "provider:auth-file"
         | ConfigFieldId.Model ModelField.Provider -> "model:provider"
@@ -206,6 +209,7 @@ type ConfigFieldId =
         | ConfigFieldId.ProfileTools ToolSelectionField.Names -> "profile:tools"
         | ConfigFieldId.Rules group -> "rules:" + group.key
         | ConfigFieldId.ShellPassEnv -> "shell-pass-env"
+        | ConfigFieldId.SessionEffort -> "session-effort"
         | ConfigFieldId.TokenBudget -> "token-budget"
         | ConfigFieldId.Instructions -> "instructions"
 
@@ -256,6 +260,7 @@ type FormField =
     | ProfileDirectory of name: string
     | TokenBudget
 
+    | ModelFilter
     | SettingsFilter
     | WorkspaceQuery
     | PathFilter
@@ -276,6 +281,7 @@ type FormField =
         | FormField.SettingsRow row -> "settings-row:" + row.key
         | FormField.ProfileDirectory name -> "profile-directory:" + name
         | FormField.TokenBudget -> "budget"
+        | FormField.ModelFilter -> "model-filter"
         | FormField.SettingsFilter -> "settings-filter"
         | FormField.WorkspaceQuery -> "workspace-query"
         | FormField.PathFilter -> "path-filter"
@@ -284,6 +290,7 @@ type FormField =
     member this.searchLike =
         match this with
         | FormField.CapabilityQuery
+        | FormField.ModelFilter
         | FormField.SettingsFilter
         | FormField.WorkspaceQuery
         | FormField.ProfileFilter

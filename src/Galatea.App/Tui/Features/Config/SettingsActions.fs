@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open Galatea.App.Common
 open Galatea.Avatar
 open Galatea.Protocol
 
@@ -29,11 +30,12 @@ module internal SettingsActions =
                 current.choose selection
 
             let summary =
-                match workdir, model, effort with
-                | _, Some m, Some e -> Some(sprintf "Model: %s · effort: %s." m (defaultArg e "default"))
+                match workdir, model, Option.flatten effort with
+                | _, Some m, Some e -> Some(sprintf "Model: %s · effort: %s." m e)
                 | _, Some m, None -> Some(sprintf "Session model: %s." m)
-                | _, None, Some e -> Some(sprintf "Reasoning effort: %s." (defaultArg e "default"))
+                | _, None, Some e -> Some(sprintf "Reasoning effort: %s." e)
                 | Some w, None, None -> Some(sprintf "Working directory: %s." w)
+                | None, None, None when effort.IsSome -> Some "Reasoning effort cleared."
                 | None, None, None -> None
 
             let next =
@@ -45,10 +47,9 @@ module internal SettingsActions =
                          |> ConversationState.providerChoice (choose v.providerChoice None)
                          |> ConversationState.modelChoice (choose v.modelChoice model)
                          |> ConversationState.effortChoice (
-                             match effort with
-                             | Some None -> BindingChoice.Inherited((draft state v.workdir).effort)
-                             | Some(Some value) -> BindingChoice.Explicit value
-                             | None -> choose v.effortChoice None
+                             effort
+                             |> Option.map BindingChoice.effort
+                             |> Option.defaultWith (fun () -> choose v.effortChoice None)
                          )))
                     state
 
@@ -59,7 +60,7 @@ module internal SettingsActions =
                         feedback = ClientFeedback.confirm msg next.feedback }
                 | None -> next
 
-            if directoryChanged || (effort = Some None && next.connected) then
+            if directoryChanged then
                 queryConfiguration next
             else
                 next, []
@@ -80,7 +81,22 @@ module internal SettingsActions =
         else
             setBinding workdir model (Option.map Some effort) state
 
-    let private actClearEffort (state: ClientSnapshot) = setBinding None None (Some None) state
+    let setManualEffort (text: string) state =
+        let effort =
+            if String.IsNullOrWhiteSpace text then
+                None
+            else
+                Some(text.Trim())
+
+        setBinding None None (Some effort) state
+
+    let switchModel model (state: ClientSnapshot) =
+        let settings = state.conversationDefaults
+        let provider = bindingProvider settings state
+        let activeModel, current = modelBinding settings state
+        let support = reasoningSupport settings provider (Some model) state
+        let effort = reconcileEffort support (activeModel = Some model) current
+        setBinding None (Some model) (Some effort) state
 
     let private savePreferences origin updated (state: ClientSnapshot) =
         let id, next = state |> resolveLocal ClientOperation.Preferences |> requestId
@@ -155,7 +171,7 @@ module internal SettingsActions =
 
     let private applyAvatarField field value (state: ClientSnapshot) =
         if state.preferencesPending.IsSome then
-            state, []
+            ClientState.savingPreferences state
         else
             match AvatarSettingFields.apply field value state.preferences with
             | Error reason -> reportValidation ClientOperation.Preferences reason state
@@ -181,6 +197,11 @@ module internal SettingsActions =
 
             { state with
                 preferences = preferences
+                setup =
+                    state.setup
+                    |> Option.map (fun wizard ->
+                        { wizard with
+                            preferences = preferences })
                 interaction =
                     { state.interaction with
                         avatar = avatar } },
@@ -188,7 +209,7 @@ module internal SettingsActions =
         | Error problem ->
             reportValidation ClientOperation.Preferences ("Interface preferences were not loaded: " + problem) state
 
-    let onPreferencesSaved operation (result: Result<unit, string>) (state: ClientSnapshot) =
+    let onPreferencesSaved operation (result: Result<ClientPreferences, string>) (state: ClientSnapshot) =
         match state.preferencesPending with
         | Some pending when pending.operation = operation ->
             let next = { state with preferencesPending = None }
@@ -213,14 +234,18 @@ module internal SettingsActions =
             match result with
             | Error reason ->
                 let next, queued = drainBackdropDim next
-                let next = updateOrigin (fun panel -> { panel with notice = Some reason }) next
+
+                let next =
+                    updateOrigin
+                        (fun panel ->
+                            { panel with
+                                notice = Some(PanelNotice.Attention reason) })
+                        next
 
                 { next with
                     feedback = localFeedbackFor pending.target ClientOperation.Preferences reason next },
                 queued
-            | Ok() ->
-                let saved = pending.preferences
-
+            | Ok saved ->
                 let notificationEdit = saved.notifications <> state.preferences.notifications
                 let companionEdit = saved.companion <> state.preferences.companion
                 let avatarEdit = saved.avatar <> state.preferences.avatar
@@ -261,6 +286,7 @@ module internal SettingsActions =
                 let next =
                     { next with
                         preferences = saved
+                        setup = next.setup |> Option.map (fun wizard -> { wizard with preferences = saved })
                         interaction =
                             { next.interaction with
                                 avatar = display } }
@@ -399,6 +425,12 @@ module internal SettingsActions =
 
     let setSessionPermission mode state = sessionPermission mode None state
 
+    let conversationReasoning state =
+        let settings = settingsFor state
+        let provider = bindingProvider settings state
+        let model, effort = modelBinding settings state
+        reasoningSupport settings provider model state, effort
+
     let settingChoices field (state: ClientSnapshot) =
         let companion = state.preferences.companion
         let setup = (conversation state).setup
@@ -409,16 +441,11 @@ module internal SettingsActions =
 
         match field with
         | FormField.Session SettingField.ReasoningEffort ->
-            let current = defaultArg (conversation state).effort ""
-            let choices = "" :: SettingFields.reasoningChoices settings
-
-            let choices =
-                if List.contains current choices then
-                    choices
-                else
-                    choices @ [ current ]
-
-            options current SettingChoice.Effort choices
+            match conversationReasoning state with
+            | ReasoningSupport.Supported(levels, preferred), effort ->
+                let current = defaultArg effort preferred
+                options current SettingChoice.Effort levels
+            | _ -> None
         | FormField.SettingsRow SettingsRowId.SessionRawPrompt when (conversation state).session.IsNone ->
             if setup.profile.IsSome then
                 options setup.rawPrompt SettingChoice.RawPrompt [ None; Some true; Some false ]
@@ -475,7 +502,9 @@ module internal SettingsActions =
 
     let private applyChoice field value saveDefault (state: ClientSnapshot) =
         let save updated =
-            if state.preferencesPending.IsSome || updated = state.preferences then
+            if state.preferencesPending.IsSome then
+                ClientState.savingPreferences state
+            elif updated = state.preferences then
                 state, []
             else
                 saveConfigPreferences updated state
@@ -487,10 +516,7 @@ module internal SettingsActions =
 
         match field, value with
         | FormField.Session SettingField.ReasoningEffort, SettingChoice.Effort value ->
-            if value = "" then
-                actClearEffort state
-            else
-                actSetBinding None None (Some value) state
+            actSetBinding None None (Some value) state
         | FormField.SettingsRow SettingsRowId.SessionRawPrompt, SettingChoice.RawPrompt value ->
             change state.selected (fun view -> ConversationState.setup { view.setup with rawPrompt = value } view) state,
             []
@@ -579,7 +605,7 @@ module internal SettingsActions =
                 PanelRouter.update
                     (fun panel ->
                         { panel with
-                            notice = Some ClientPreferences.backdropDimError })
+                            notice = Some(PanelNotice.Attention ClientPreferences.backdropDimError) })
                     state,
                 []
         | _ -> state, []
@@ -639,7 +665,20 @@ module internal SettingsActions =
                           label = label
                           description = description })
 
-                let picker = ChoicePicker.init title options (Some current.key) saveDefault
+                let selected =
+                    if List.contains current choices then
+                        Some current.key
+                    else
+                        choices |> List.tryHead |> Option.map _.key
+
+                let picker =
+                    ChoicePicker.init
+                        title
+                        options
+                        selected
+                        saveDefault
+                        (field = FormField.Session SettingField.ReasoningEffort)
+
                 let scope = PanelId(state.panelSequence + 1L)
 
                 state
@@ -672,7 +711,7 @@ module internal SettingsActions =
             effects
 
         let rejected message =
-            PanelRouter.update (fun panel -> { panel with notice = Some message }) state, []
+            PanelRouter.notify (PanelNotice.Attention message) state
 
         match outcome with
         | ChoiceOutcome.Cancelled -> close state
@@ -708,7 +747,19 @@ module internal SettingsActions =
                     else
                         let next, effects = applyChoice field value saveDefault state
 
-                        if effects.IsEmpty && obj.ReferenceEquals(next, state) then
+                        if
+                            effects.IsEmpty
+                            && state.preferencesPending.IsSome
+                            && (match field with
+                                | FormField.Notifications
+                                | FormField.Companion _
+                                | FormField.Avatar _ -> true
+                                | _ -> false)
+                        then
+                            PanelRouter.notify
+                                (PanelNotice.Attention "Choice not applied. Retry after the current save.")
+                                next
+                        elif effects.IsEmpty && obj.ReferenceEquals(next, state) then
                             rejected "This setting cannot be updated right now."
                         elif effects.IsEmpty && next.feedback.conditions <> state.feedback.conditions then
                             let notice =
@@ -716,7 +767,12 @@ module internal SettingsActions =
                                 |> Option.bind next.feedback.conditions.TryFind
                                 |> Option.map _.text
 
-                            PanelRouter.update (fun panel -> { panel with notice = notice }) next, []
+                            PanelRouter.update
+                                (fun panel ->
+                                    { panel with
+                                        notice = Option.map PanelNotice.Attention notice })
+                                next,
+                            []
                         else
                             let closed, cleanup = close next
                             closed, effects @ cleanup

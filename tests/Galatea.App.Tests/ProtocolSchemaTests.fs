@@ -75,7 +75,7 @@ let private generate () =
             let schema = valueSchema "integer"
             schema["minimum"] <- JsonValue.Create 1
             Some schema
-        | "BindingRequest", "reasoning_effort" ->
+        | ("BindingRequest" | "RequestWire.Submit" | "ControlWire.Bind"), "reasoning_effort" ->
             let schema = JsonObject()
             schema["type"] <- strings [ "string"; "null" ]
             Some schema

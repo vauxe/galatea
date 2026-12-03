@@ -18,15 +18,23 @@ type SearchMsg =
     | Unavailable
 
 type SearchState =
-    { query: TextEditor
+    { submittedQuery: string
+      query: TextEditor
       page: HistoryPage option
       selected: string option }
 
 module internal SearchState =
     let init () =
-        { query = EmptyEditor.value
+        { submittedQuery = ""
+          query = EmptyEditor.value
           page = None
           selected = None }
+
+    let moreCursor loading state =
+        if loading || state.query.Text.Trim() <> state.submittedQuery then
+            None
+        else
+            state.page |> Option.bind _.cursor
 
     let focusCandidates = [ "query"; "results"; "scroll" ]
 

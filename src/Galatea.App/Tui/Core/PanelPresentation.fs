@@ -68,7 +68,6 @@ type PanelOutcome =
     | Config of SettingsMsg
     | ConfigDetail of DetailAction
     | BackdropDim of BackdropDimMsg
-    | QuickSetup of QuickSetupMsg
     | ModelPicker of ModelPickerMsg
     | Profiles of DetailAction
     | Tools of ToolsMsg

@@ -108,15 +108,6 @@ module internal ToolsView =
              | None -> ClientState.draftToolSelection conversation)
             |> Option.map Set.ofList
 
-        let canToggle =
-            state.connected
-            && allowed.IsSome
-            && (session
-                |> Option.forall (fun session -> session.state <> SessionRunState.Closed))
-            && (capabilities
-                |> Option.exists (fun view ->
-                    view.status = CapabilityStatus.Ready || view.status = CapabilityStatus.Loading))
-
         let startEmpty =
             state.connected
             && conversation.session.IsNone
@@ -124,9 +115,41 @@ module internal ToolsView =
             && (capabilities
                 |> Option.exists (fun view -> view.baseline = DraftToolBaseline.TooLarge))
 
+        let readOnly =
+            if not state.connected then
+                Some "offline"
+            elif session |> Option.exists (fun session -> session.state = SessionRunState.Closed) then
+                Some "session closed"
+            elif conversation.session.IsSome && session.IsNone then
+                Some "session details unavailable"
+            elif
+                capabilities
+                |> Option.exists (fun view ->
+                    view.status = CapabilityStatus.Failed
+                    || view.status = CapabilityStatus.Unavailable)
+            then
+                Some "tools unavailable"
+            elif startEmpty then
+                Some "inherited selection too large"
+            elif allowed.IsNone then
+                Some "waiting for tool selection"
+            elif capabilities.IsNone then
+                Some "loading tools"
+            else
+                None
+
+        let status text =
+            if
+                capabilities
+                |> Option.exists (fun view -> view.status = CapabilityStatus.Failed)
+            then
+                Ui.spans Wrap [ [ Ui.span (safeDisplay text) (TerminalTheme.foreground frame.palette.Attention) ] ]
+            else
+                mutedNote frame text
+
         let more =
             capabilities
-            |> Option.filter (fun view -> view.query = query && view.status = CapabilityStatus.Ready)
+            |> Option.filter (fun view -> state.connected && view.query = query && view.status = CapabilityStatus.Ready)
             |> Option.bind _.cursor
 
         let refresh () = dispatch ToolsMsg.Search
@@ -141,6 +164,9 @@ module internal ToolsView =
                 bindings.Bind("M", loadMore cursor)
 
         PanelContent.build {
+            for reason in Option.toList readOnly do
+                yield mutedNote frame ("Read only · " + reason)
+
             yield! missingMetadata frame
 
             if entries.IsEmpty then
@@ -152,7 +178,7 @@ module internal ToolsView =
                     | _ -> "Loading tools…"
 
                 yield
-                    renderInlineHint frame notice
+                    status notice
                     |> Ui.focusable
                     |> Ui.key (frame.panel.keyScope.key key.terminalKey)
                     |> Ui.bind (fun bindings ->
@@ -161,6 +187,10 @@ module internal ToolsView =
 
                 yield renderButton frame "refresh-capabilities" "Refresh" refresh
             else
+                for view in Option.toList capabilities do
+                    for notice in Option.toList view.notice do
+                        yield status notice
+
                 let detailHeight = if frame.height <= 5 then 2 else 3
 
                 let listFrame =
@@ -178,7 +208,7 @@ module internal ToolsView =
                         item.name,
                         rowLabel frame.width checkedTool item,
                         fun () ->
-                            if canToggle then
+                            if readOnly.IsNone then
                                 dispatch (ToolsMsg.Toggle item.name))
                     |> renderList listFrame "capabilities" (listFrame.height - 2) (Some "No matching items.")
                     |> Ui.bind (fun bindings ->
@@ -191,10 +221,6 @@ module internal ToolsView =
                     yield
                         { PanelContent.empty with
                             footer = [ details detailHeight frame item ] }
-
-                for view in Option.toList capabilities do
-                    for notice in Option.toList view.notice do
-                        yield renderInlineHint frame notice
 
             if startEmpty then
                 yield
@@ -209,7 +235,13 @@ module internal ToolsView =
             for cursor in Option.toList more do
                 yield renderButton frame "more-results" "More tools" (loadMore cursor)
 
-            yield renderMenuHint frame "↑↓ choose · Space/Enter toggle · / filter · r refresh · Esc close"
+            yield
+                renderMenuHint
+                    frame
+                    ((readOnly
+                      |> Option.map (fun reason -> "Read only · " + reason)
+                      |> Option.defaultValue "↑↓ choose · Space/Enter toggle")
+                     + " · / filter · r refresh · Esc close")
         }
 
     let presentation (frame: PanelRenderFrame) width =

@@ -15,14 +15,16 @@ module internal CliRequest =
     type ExchangeError =
         | NotSent of string
         | Disconnected of string
-        | Refused of string
+        | HostProblem of ProtocolProblem
+        | InvalidReply of string
         | Interrupted
 
         member this.text =
             match this with
             | ExchangeError.NotSent text
             | ExchangeError.Disconnected text
-            | ExchangeError.Refused text -> text
+            | ExchangeError.InvalidReply text -> text
+            | ExchangeError.HostProblem problem -> problem.text
             | ExchangeError.Interrupted -> "The request was cancelled."
 
     let id () = Guid.NewGuid().ToString("N")
@@ -49,7 +51,7 @@ module internal CliRequest =
                             | Error reason -> reply <- Some(Error(ExchangeError.Disconnected reason))
                             | Ok(Notification.Problem problem) when problem.id = Some(Request.id request) ->
                                 observe (Notification.Problem problem)
-                                reply <- Some(Error(ExchangeError.Refused problem.text))
+                                reply <- Some(Error(ExchangeError.HostProblem problem))
                             | Ok notification when Response.matches request notification ->
                                 reply <- Some(Ok notification)
                             | Ok notification -> observe notification
@@ -359,7 +361,7 @@ module internal PrintClient =
                 | _ when buffer.Overflow ->
                     return
                         Error(
-                            CliRequest.ExchangeError.Refused
+                            CliRequest.ExchangeError.InvalidReply
                                 "Too much output arrived while reading the committed reply."
                         )
                 | Ok(Notification.History(_, HistoryReply.RecordText slice)) when
@@ -374,7 +376,10 @@ module internal PrintClient =
                     else
                         return! read slice.range_end (Some slice.total_bytes)
                 | Ok _ ->
-                    return Error(CliRequest.ExchangeError.Refused "The host returned an invalid committed reply range.")
+                    return
+                        Error(
+                            CliRequest.ExchangeError.InvalidReply "The host returned an invalid committed reply range."
+                        )
                 | Error failure -> return Error failure
             }
 
@@ -640,7 +645,7 @@ module internal PrintClient =
                                     workdir = Some options.workdir
                                     provider = options.binding.provider
                                     model = options.binding.model
-                                    reasoning_effort = Option.flatten options.binding.reasoning_effort
+                                    reasoning_effort = options.binding.reasoning_effort
                                     permission_mode = options.binding.permission_mode
                                     max_budget = options.budget }
                             ),

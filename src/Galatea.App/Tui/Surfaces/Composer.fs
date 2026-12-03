@@ -18,6 +18,16 @@ module Composer =
             |> Option.map _.Text
             |> Option.defaultValue ""
 
+        let state =
+            if
+                key = composerKey state
+                && previousText <> editor.Text
+                && state.feedback.conditions.ContainsKey(localOwner state.active.target ClientOperation.ExternalEditor)
+            then
+                resolveLocal ClientOperation.ExternalEditor state
+            else
+                state
+
         updateEditor key (fun _ -> editor) state
         |> ComposerTray.afterEditorChange key previousText editor
 
@@ -262,6 +272,16 @@ module Composer =
             attachmentRows = attachmentRows
             minimumRows = layout.minimumRows + attachmentRows }
 
+    let starterPrompt = "What can you tell me about this workspace?"
+
+    let showsStarter (state: ClientSnapshot) =
+        not state.starterDismissed
+        && state.setup.IsNone
+        && state.panel.IsNone
+        && not (ClientState.omniPaletteVisible state)
+        && (ClientState.composerEditor state).Length = 0
+        && (ClientState.conversation state).model.IsSome
+
     let setupEnterEligible state =
         let conversation = ClientState.conversation state
 
@@ -298,7 +318,7 @@ module Composer =
         match event with
         | ClientEvent.Act ClientAction.ComposerEnter when not (canSubmitInput state) -> Some(state, [])
         | ClientEvent.Act ClientAction.ComposerEnter when setupEnterEligible state ->
-            Some(act (ClientAction.OpenPanel PanelKind.QuickSetup) state)
+            Some(act (ClientAction.OpenSetup) state)
         | ClientEvent.Act ClientAction.ComposerEnter ->
             Some(
                 match CommandRegistry.slash state with
@@ -438,7 +458,7 @@ module Composer =
                     if (inputNavigation (-delta) atTopRow atBottomRow state).IsSome then
                         finish (actBrowseInput (-delta) atTopRow atBottomRow)
                     else
-                        setComposer (EditorLayout.moveVertical textColumns true delta false editor)
+                        setComposer (EditorLayout.moveVertical textColumns true false delta false editor)
             )
         | ClientEvent.Act(ClientAction.TypeComposerText part) ->
             Some(

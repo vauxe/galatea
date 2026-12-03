@@ -60,7 +60,9 @@ type UiViewState =
 
         let index = max 0 (min (spec.Items.Length - 1) current)
 
-        if spec.IsSelectable index then
+        if current = -1 then
+            -1
+        elif spec.IsSelectable index then
             index
         else
             [ 0 .. spec.Items.Length - 1 ]
@@ -359,7 +361,7 @@ module internal UiLayout =
                 2
                 + (spec.Items
                    |> List.fold (fun widest item -> max widest (TextWidth.measure item)) 0)
-            | Edit spec -> TextWidth.measure spec.Prompt + 1
+            | Edit(spec, _) -> TextWidth.measure spec.Prompt + 1
 
     /// Sizes along an axis: fixed and content sizes first, then shares of the
     /// rest for fill sizes. When space runs out, later elements shrink first.
@@ -454,9 +456,12 @@ module internal UiLayout =
             | Canvas spec -> spec.Measure width
             | Button _ -> 1
             | ListBox spec -> max 1 spec.Items.Length
-            | Edit spec ->
+            | Edit(spec, masked) ->
                 let columns = width - TextWidth.measure spec.Prompt
-                let count = (EditorLayout.geometry spec.Editor.Text columns spec.Wrap).Rows.Length
+
+                let count =
+                    (EditorLayout.geometryFor spec.Editor.Text columns spec.Wrap masked).Rows.Length
+
                 max 1 (min spec.MaximumRows (max spec.MinimumRows count))
 
     let rec translate dy (arranged: Arranged) =
@@ -757,7 +762,7 @@ module internal UiLayout =
                     [ (top + 1, min spec.Items.Length (top + rows), spec.Items.Length) ], []
                 else
                     [], []
-            | Edit spec when spec.Editor.HasSelection -> [], [ arranged.Element.Key, spec.Editor.SelectedText ]
+            | Edit(spec, false) when spec.Editor.HasSelection -> [], [ arranged.Element.Key, spec.Editor.SelectedText ]
             | _ -> [], []
 
         ((ranges, selections), arranged.Children)
@@ -782,12 +787,12 @@ module internal UiPrepare =
                     Lists = state.Lists.Add(key, struct (spec.Selected, current))
                     Scrolls = state.Scrolls.Add(key, top) }
 
-            | Edit spec ->
+            | Edit(spec, masked) ->
                 let editor = spec.Editor
                 let text = editor.Text
                 let promptWidth = TextWidth.measure spec.Prompt
                 let columns = max 1 (arranged.Bounds.Width - promptWidth)
-                let geometry = EditorLayout.geometry text columns spec.Wrap
+                let geometry = EditorLayout.geometryFor text columns spec.Wrap masked
                 let rows = geometry.Rows
                 let height = max 1 arranged.Bounds.Height
                 let cursorRow = EditorLayout.rowOf rows editor.Cursor

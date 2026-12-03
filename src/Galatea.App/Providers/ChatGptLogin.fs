@@ -11,6 +11,7 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
+open System.Text.Json
 open ChatGptOAuth
 
 module internal ChatGptLogin =
@@ -303,6 +304,100 @@ module internal ChatGptLogin =
             consent
             cancellation
 
+    type internal LoginPrompt =
+        { url: string
+          sshCommand: string option
+          browserOpened: bool }
+
+    let private resolveOpener () =
+        if OperatingSystem.IsLinux() then
+            Environment.GetEnvironmentVariable "PATH"
+            |> Option.ofObj
+            |> Option.bind (fun path ->
+                path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+                |> Array.map (fun directory -> Path.GetFullPath(Path.Combine(directory, "xdg-open")))
+                |> Array.tryFind HostFilePath.linuxExecutable)
+        elif OperatingSystem.IsMacOS() && File.Exists "/usr/bin/open" then
+            Some "/usr/bin/open"
+        else
+            None
+
+    let openBrowserInteractiveWith remote resolve (start: ProcessStartInfo -> Process | null) (url: string) =
+        if remote then
+            let port = Uri(url).Port
+
+            { url = url
+              sshCommand =
+                Some $"ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:%d{port}:127.0.0.1:%d{port} user@server"
+              browserOpened = false }
+        else
+            let opened =
+                try
+                    if OperatingSystem.IsWindows() then
+                        use browser = start (ProcessStartInfo(url, UseShellExecute = true))
+                        not (isNull browser)
+                    else
+                        match resolve () with
+                        | None -> false
+                        | Some opener ->
+                            let info =
+                                ProcessStartInfo(
+                                    "/bin/sh",
+                                    UseShellExecute = false,
+                                    RedirectStandardInput = true,
+                                    RedirectStandardOutput = true,
+                                    RedirectStandardError = true
+                                )
+
+                            for arg in [ "-c"; """exec "$1" "$2" </dev/null >/dev/null 2>&1"""; "_"; opener; url ] do
+                                info.ArgumentList.Add arg
+
+                            match start info with
+                            | null -> false
+                            | browser ->
+                                use owned = browser
+                                browser.StandardInput.Close()
+                                use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 2.)
+
+                                let drain (reader: StreamReader) =
+                                    reader.BaseStream.CopyToAsync(Stream.Null, deadline.Token)
+
+                                Task
+                                    .WhenAll(drain browser.StandardOutput, drain browser.StandardError)
+                                    .GetAwaiter()
+                                    .GetResult()
+                                // Some openers stay alive with the browser after detaching their streams.
+                                not (browser.WaitForExit 300) || browser.ExitCode = 0
+                with
+                | :? ComponentModel.Win32Exception
+                | :? IOException
+                | :? UnauthorizedAccessException
+                | :? OperationCanceledException -> false
+
+            { url = url
+              sshCommand = None
+              browserOpened = opened }
+
+    let loginInteractive (onPrompt: LoginPrompt -> unit) path consent cancellation =
+        let hasEnv name =
+            not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable name))
+
+        let remote =
+            List.exists hasEnv [ "SSH_CONNECTION"; "SSH_CLIENT"; "SSH_TTY" ]
+            || (OperatingSystem.IsLinux() && not (hasEnv "DISPLAY" || hasEnv "WAYLAND_DISPLAY"))
+
+        let openBrowser url =
+            openBrowserInteractiveWith remote resolveOpener Process.Start url |> onPrompt
+
+        loginWith
+            { hostId = ChatGptCredentials.hostId
+              openBrowser = openBrowser
+              grant = grant
+              signingKeys = signingKeys }
+            path
+            consent
+            cancellation
+
     let private revocationEndpoint discovery =
         result {
             let! actual = required "issuer" discovery
@@ -396,7 +491,7 @@ module internal ChatGptLogin =
 
     let logout path cancellation = logoutWith revoke path cancellation
 
-    let private visibleModels root =
+    let visibleModels root =
         result {
             let! models = arrayField "models" root
 
@@ -409,21 +504,18 @@ module internal ChatGptLogin =
                         if visibility = Some "list" then
                             let! slug = required "slug" model
                             let! name = required "display_name" model
-                            return Some(slug, name)
+
+                            return
+                                Some
+                                    { slug = slug
+                                      display_name = name
+                                      reasoning_levels = ProviderJson.advertisedLevels model
+                                      default_reasoning_level = ProviderJson.defaultLevel model }
                         else
                             return None
                     })
 
-            let models =
-                List.choose id visible
-                |> List.filter (fun (slug, name) ->
-                    Utf8.byteCount slug <= 256
-                    && Utf8.byteCount name <= 512
-                    && not (Seq.exists Char.IsControl slug || Seq.exists Char.IsControl name))
-                |> List.distinctBy fst
-                |> List.truncate 200
-
-            return models
+            return List.choose id visible |> AvailableModel.bounded
         }
 
     let queryModelsWith getJson (source: ChatGptAuth.Source) cancellation =

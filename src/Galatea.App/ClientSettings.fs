@@ -20,6 +20,7 @@ module internal ClientSettings =
           model = model.model
           base_url = model.baseUrl
           key_env = model.keyEnvironment
+          key_file = model.keyFile
           auth_file = model.authFile
           context_window = model.contextWindow
           max_tokens = model.maxOutputTokens
@@ -50,10 +51,14 @@ module internal ClientSettings =
                  else
                      "! " + name + " not set")
                 + " · authentication not checked"
+            | ProviderAuth.ApiKeyFile path ->
+                match ApiKeyStore.check path with
+                | Ok() -> true, "✓ API key file readable · authentication not checked"
+                | Error reason -> false, "! " + reason
             | ProviderAuth.ChatGptAuthFile path ->
                 let local = chatGptReadiness path
 
-                File.Exists path,
+                local.can_query,
                 (match local.next_command with
                  | Some command -> local.status + " Run " + command + "."
                  | None -> local.status)
@@ -110,8 +115,14 @@ module internal ClientSettings =
                   yield ProviderPresets.chatGptAuthPreset ]
           model_choices = providerModels |> Map.values |> Seq.concat |> Seq.distinct |> Seq.toList
           reasoning_choices =
-            [ "low"; "medium"; "high"; yield! List.choose _.reasoningEffort configured ]
-            |> List.distinct
+            match project |> Option.map snd |> Option.orElse saved.model with
+            | Some model ->
+                [ match ModelReasoning.resolve None None model.kind (Some model.baseUrl) model.model with
+                  | ReasoningSupport.Supported(levels, _) -> yield! levels
+                  | _ -> ()
+                  yield! model.reasoningEffort |> Option.filter ModelReasoning.isEffort |> Option.toList ]
+                |> List.distinct
+            | None -> []
           restart_required = saved.mcp <> loadedMcp
           notices = None }
 
@@ -176,6 +187,19 @@ module internal ClientSettings =
         | ConfigurationSection.Mcp mounts -> { config with mcp = mounts }
         | ConfigurationSection.Hooks hooks -> { config with hooks = hooks }
 
+    let conflict = "Configuration changed; refresh settings before applying."
+
+    let initial directory =
+        use source = AgentDirectory.openDefaultConfig ()
+        use output = new MemoryStream()
+        source.CopyTo output
+        let bytes = output.ToArray()
+
+        Config.parse (Utf8.decode bytes)
+        |> Result.bind (fun configuration ->
+            snapshot directory configuration.mcp configuration (Config.version bytes) None
+            |> checkReply)
+
     type State(directory: string, startup: HostConfiguration) =
         let gate = obj ()
         let path = Config.configurationPath directory
@@ -218,10 +242,7 @@ module internal ClientSettings =
                     let latest =
                         BoundedIO.readDirectFile ClientLimits.maxObjectUtf8Bytes "configuration" path
 
-                    do!
-                        check
-                            (Config.version latest = previous)
-                            "Configuration changed; refresh settings before applying."
+                    do! check (Config.version latest = previous) conflict
 
                     File.Move(temporary, path, true)
                     Volatile.Write(&current, next)
@@ -274,7 +295,7 @@ module internal ClientSettings =
         member _.Update(expectedVersion, sections) =
             write (fun (saved, previous) ->
                 result {
-                    do! check (expectedVersion = previous) "Configuration changed; refresh settings before applying."
+                    do! check (expectedVersion = previous) conflict
                     let keys = List.map ConfigurationSection.key sections
                     do! check (not keys.IsEmpty) "No settings sections were supplied."
                     do! check ((Set.ofList keys).Count = keys.Length) "Duplicate settings section."

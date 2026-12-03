@@ -6,7 +6,7 @@ open Galatea.Terminal
 open Galatea.Tui
 
 let private statusText state =
-    StatusPanel.sections state
+    StatusPanel.sections (TerminalTheme.createForBackground None) state
     |> List.collect snd
     |> List.map (fun (name, value) -> name + ": " + value.text)
     |> String.concat "\n"
@@ -217,7 +217,12 @@ let private existingTests =
                     list |> List.find (fun (span: Span) -> span.Text.Trim() = text.Trim())
 
                 Expect.equal (field horizon "fixture").Style.Foreground palette.Accent "model uses accent"
-                Expect.equal (field horizon "high").Style.Foreground palette.Muted "reasoning is secondary"
+
+                Expect.equal
+                    (field horizon "high").Style
+                    (TerminalTheme.reasoningEffortStyle palette "high")
+                    "active reasoning effort"
+
                 Expect.equal (field horizon "62%").Style.Foreground palette.Muted "ordinary context is secondary"
                 Expect.equal (field horizon " · ").Style.Foreground palette.Muted "separator is secondary"
 
@@ -1089,7 +1094,7 @@ module private ContextBar =
     open Galatea.Terminal
     open Galatea.Tui
 
-    open Galatea.App.ClientQuickSetupTestFixture
+    open Galatea.App.ClientPanelScreenTestFixture
 
     let tests =
         testList

@@ -91,7 +91,7 @@ module internal ClientActions =
 
         let state =
             match name, state.active with
-            | (PanelKind.Settings | PanelKind.QuickSetup), ActiveSurface.Channel _ ->
+            | PanelKind.Settings, ActiveSurface.Channel _ ->
                 { state with
                     active = ActiveSurface.Session state.lastSession
                     channelReturn = None
@@ -143,7 +143,6 @@ module internal ClientActions =
                 let next, sessions = WorkspaceActions.search None next
                 let next, rooms = ClientChannels.list next
                 next, sessions @ rooms
-            | PanelKind.QuickSetup
             | PanelKind.Settings
             | PanelKind.ModelPicker when next.connected ->
                 let request = SettingsRequest.Get None
@@ -166,14 +165,7 @@ module internal ClientActions =
                     PanelRouter.openPanel page state
                 | _ -> state
 
-            let openPage =
-                match name, state.panel, state.coveredPanels with
-                | PanelKind.QuickSetup,
-                  Some { state = PanelPage.ModelPicker _ },
-                  ({ state = PanelPage.Settings _ }, _) :: _ -> PanelRouter.replaceTop
-                | _ -> PanelRouter.openPanel
-
-            openPanel openPage page state
+            openPanel PanelRouter.openPanel page state
 
     let actOpenWorkspace start (state: ClientSnapshot) =
         let focused =
@@ -284,14 +276,34 @@ module internal ClientActions =
             []
         | _ -> history true state.selected cursor around state
 
-    let actSearchHistory cursor (state: ClientSnapshot) =
+    let actSearchHistory (cursor: string option) (state: ClientSnapshot) =
         match state.panel with
-        | Some { state = PanelPage.Search local } ->
-            readHistory
-                { ConversationQuery.empty with
-                    query = Some local.query.Text
-                    cursor = cursor }
-                state
+        | Some({ state = PanelPage.Search local } as panel) when
+            cursor.IsNone || cursor = SearchState.moreCursor panel.request.IsSome local
+            ->
+            let query = local.query.Text.Trim()
+
+            let next, effects =
+                readHistory
+                    { ConversationQuery.empty with
+                        query = Some query
+                        cursor = cursor }
+                    state
+
+            if effects.IsEmpty || query = local.submittedQuery then
+                next, effects
+            else
+                PanelRouter.update
+                    (fun panel ->
+                        { panel with
+                            state =
+                                PanelPage.Search
+                                    { local with
+                                        submittedQuery = query
+                                        page = None
+                                        selected = None } })
+                    next,
+                effects
         | _ -> state, []
 
     let actRevealSearchResult id (state: ClientSnapshot) =
@@ -605,8 +617,10 @@ module internal ClientActions =
             | None -> validationFailed ClientOperation.Copy "No completed reply is available to copy." state
 
     let actOpenExternalEditor (state: ClientSnapshot) =
+        let state = resolveLocal ClientOperation.ExternalEditor state
+
         match externalEditorReason state with
-        | Some reason -> actNotice reason state
+        | Some reason -> validationFailed ClientOperation.ExternalEditor reason state
         | None ->
             let key = composerKey state
             let editor = composerEditor state
@@ -644,10 +658,6 @@ module internal ClientActions =
         | _ -> state, []
 
     let externalEditFinished target version (result: Result<string, string>) (state: ClientSnapshot) =
-        let notice text state =
-            { state with
-                feedback = ClientFeedback.progress text state.feedback }
-
         let panelNotice (origin: ActiveSurface) text state =
             { state with
                 feedback = localFeedbackFor origin.target ClientOperation.Notice text state }
@@ -695,9 +705,12 @@ module internal ClientActions =
                     []
         | ExternalEditTarget.Composer key ->
             match result, state.interaction.editors.TryFind key with
-            | Error reason, _ -> notice reason state, []
+            | Error reason, _ -> validationFailed ClientOperation.ExternalEditor reason state
             | Ok text, _ when int64 (System.Text.Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes ->
-                notice "External editor draft exceeds the message byte limit. Draft unchanged." state, []
+                validationFailed
+                    ClientOperation.ExternalEditor
+                    "External editor draft exceeds the message byte limit. Draft unchanged."
+                    state
             | Ok text, Some editor when editor.Version = version ->
                 let text = text.Replace("\r\n", "\n").Replace('\r', '\n')
 
@@ -705,8 +718,17 @@ module internal ClientActions =
                     state, []
                 else
                     let next, effects = Composer.setEditor key (editor.Replace text) state
-                    notice "Draft updated from external editor." next, effects
-            | Ok _, _ -> notice "The draft changed while the editor was open. Kept the current draft." state, []
+
+                    { next with
+                        feedback = ClientFeedback.confirm "Draft updated from external editor." next.feedback },
+                    effects
+            | Ok _, _ ->
+                { state with
+                    feedback =
+                        ClientFeedback.attention
+                            "The draft changed while the editor was open. Kept the current draft."
+                            state.feedback },
+                []
 
     let actAppendToComposer target text (state: ClientSnapshot) =
         let key =
@@ -804,6 +826,7 @@ module internal ClientActions =
     let private panelDismissFilter (state: ClientSnapshot) (panel: ClientPanel) =
         let filter, clearOnFocus =
             match panel.name with
+            | PanelKind.ModelPicker -> Some FormField.ModelFilter, true
             | PanelKind.Settings -> Some FormField.SettingsFilter, true
             | PanelKind.Tools -> Some FormField.CapabilityQuery, true
             | PanelKind.Workspace -> Some FormField.WorkspaceQuery, true
@@ -918,7 +941,7 @@ module internal ClientActions =
 
         let pendingChannelPost =
             state.pending
-            |> Map.exists (fun _ pending -> pending.context = RequestContext.UnconfirmedChannelPost)
+            |> Map.exists (fun _ pending -> pending.unconfirmed && pending.operation = ClientOperation.ChannelPost)
 
         let pendingHistoryChange =
             state.pending
@@ -1046,6 +1069,16 @@ module internal ClientActions =
 
         let next, panelEffects =
             match next.panel with
+            | Some { state = PanelPage.PathPicker({ root = None; reading = None } as picker)
+                     scope = scope } when
+                before.coveredPanels |> List.exists (fun (covered, _) -> covered.scope = scope)
+                ->
+                PanelPickers.resume picker next
+            | Some({ state = PanelPage.ProfileDetail _ | PanelPage.RoomEditor _ } as panel) when
+                before.coveredPanels
+                |> List.exists (fun (covered, _) -> covered.scope = panel.scope)
+                ->
+                initializePanel panel next
             | Some({ state = PanelPage.Status { snapshot = None; request = None } } as panel) when
                 before.panel |> Option.forall (fun previous -> previous.scope <> panel.scope)
                 ->
@@ -1060,9 +1093,10 @@ module internal ClientActions =
         { state with pendingCopy = None }, [ ClientEffect.Copy(state.active.target, text) ]
 
     let actReconnect (state: ClientSnapshot) =
-        state,
-        [ if not state.connected then
-              ClientEffect.Reconnect ]
+        if state.connected || state.reconnecting then
+            state, []
+        else
+            { state with reconnecting = true }, [ ClientEffect.Reconnect ]
 
     let actPanelMessage route scope message state =
         let next, outcome = PanelRouter.updateMessage scope message state
@@ -1074,7 +1108,6 @@ module internal ClientActions =
         | PanelOutcome.ConfigDetail message
         | PanelOutcome.Profiles message -> route [ ClientAction.Detail message ] next
         | PanelOutcome.BackdropDim message -> route [ PanelCommands.backdropDim message ] next
-        | PanelOutcome.QuickSetup message -> route [ PanelCommands.quickSetup message ] next
         | PanelOutcome.ModelPicker message -> route [ PanelCommands.modelPicker message ] next
         | PanelOutcome.Tools message -> route [ PanelCommands.tools message ] next
         | PanelOutcome.PathPicker command -> PanelPickers.execute command next

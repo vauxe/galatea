@@ -31,6 +31,8 @@ module internal Rewind =
         let description =
             if pending.IsSome then
                 "Enter confirms the pending request"
+            elif busy then
+                "Preparing rewind…"
             elif candidates.IsEmpty then
                 "Load earlier prompts to rewind"
             else
@@ -96,7 +98,9 @@ module internal Rewind =
                                 yield button "older" "Older" (RewindMsg.Older value) ] ]
           readers = Map.empty
           hint =
-            if busy then
+            if busy && pending.IsNone then
+                "Preparing…"
+            elif busy then
                 "Enter rewind"
             else
                 "↑↓ prompt · Enter rewind · f fork"

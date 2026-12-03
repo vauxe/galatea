@@ -16,6 +16,158 @@ module ClientTransition =
     open SettingsActions
     open ClientState
 
+    let private openSetup (state: ClientSnapshot) =
+        if state.setup.IsSome then
+            state, []
+        else
+            let baseline =
+                state.panel
+                |> Option.bind _.settings
+                |> Option.orElse state.conversationDefaults
+
+            let wizard, work = SetupWizard.start true state.preferences baseline
+
+            let next =
+                match state.active, state.panel, state.coveredPanels with
+                | ActiveSurface.Channel _, _, _ -> PanelRouter.showConversation state
+                | _, Some { state = PanelPage.ModelPicker _ }, ({ state = PanelPage.Settings _ }, _) :: _ ->
+                    PanelRouter.pop state
+                | _ -> state
+
+            let next = OmniPalette.clear next
+
+            { next with
+                active = ActiveSurface.Session next.selected
+                channelReturn = None
+                setup = Some wizard
+                setupAutoOpen = false },
+            List.map ClientEffect.Setup work
+
+    let private closeSetup completed (state: ClientSnapshot) =
+        let state =
+            if completed then
+                PanelRouter.showConversation state
+            else
+                state
+
+        let focus =
+            match state.panel with
+            | Some panel -> FocusIntent.PanelOpened panel.name
+            | None -> FocusIntent.Composer
+
+        { state with
+            setup = None
+            setupCompletedAt =
+                if completed then
+                    Some state.nowMs
+                else
+                    state.setupCompletedAt
+            starterDismissed = if completed then false else state.starterDismissed
+            interaction =
+                { state.interaction with
+                    focusIntent = focus } }
+
+    let private applyModel provider model effort (state: ClientSnapshot) =
+        let view = conversation state
+
+        match view.session with
+        | None ->
+            change
+                state.selected
+                (fun view ->
+                    view
+                    |> ConversationState.providerChoice (BindingChoice.Explicit provider)
+                    |> ConversationState.modelChoice (BindingChoice.Explicit model)
+                    |> ConversationState.effortChoice (BindingChoice.effort effort))
+                state,
+            []
+        | Some session ->
+            let binding =
+                { BindingRequest.empty with
+                    provider = Some provider
+                    model = Some model
+                    reasoning_effort = Some effort }
+
+            let id, next = ClientRequests.requestId state
+
+            sendAs
+                state.selected
+                None
+                RequestContext.SetupBind
+                (Request.Control(id, ControlRequest.Bind(session, binding)))
+                next
+
+    let private updateSetup message (state: ClientSnapshot) =
+        let reload =
+            match message with
+            | SetupWizard.Msg.DownloadFinished(_, Ok _) -> [ ClientEffect.ReloadCompanionPacks ]
+            | _ -> []
+
+        match message, state.setup with
+        | SetupWizard.Msg.CompanionSaved(_, result), None ->
+            match result with
+            | Ok saved -> onPreferencesLoaded (Ok saved) state
+            | Error reason ->
+                validationFailed ClientOperation.Preferences ("Couldn't save companion preferences. " + reason) state
+        | _, None -> state, reload
+        | _, Some prior ->
+            let wizard, work, outcome = SetupWizard.update message prior
+            let next = { state with setup = Some wizard }
+
+            let next =
+                match wizard.baseline with
+                | Some settings when not (obj.ReferenceEquals(prior.baseline, wizard.baseline)) ->
+                    invalidateModelCapabilities settings next
+                | _ -> next
+
+            let effects = reload @ List.map ClientEffect.Setup work
+
+            match outcome with
+            | SetupWizard.Continue -> next, effects
+            | SetupWizard.Outcome.Cancel -> closeSetup false next, effects
+            | SetupWizard.PreferencesSaved preferences ->
+                let applied, refresh = onPreferencesLoaded (Ok preferences) next
+                applied, effects @ refresh
+            | SetupWizard.ModelSaved(settings, provider, model, effort, restart) ->
+                let notice =
+                    if restart then
+                        "Model saved · if the host used the previous ChatGPT account, restart it to use the new account."
+                    else
+                        "Model saved"
+
+                let feedback =
+                    if restart then
+                        ClientFeedback.attention notice next.feedback
+                    else
+                        ClientFeedback.confirm notice next.feedback
+
+                let settings =
+                    { settings with
+                        project = next.conversationDefaults |> Option.bind _.project }
+
+                let next =
+                    match wizard.step with
+                    | SetupWizard.Model { available = Some models } -> cacheModels (Some settings) provider models next
+                    | _ -> next
+
+                let next =
+                    { next with
+                        conversationDefaults = Some settings
+                        feedback = feedback }
+
+                let next, bind = applyModel provider model effort next
+
+                let next =
+                    match wizard.preferences.avatar, SetupWizard.preview wizard, next.interaction.avatar with
+                    | None, Some(options, _), None ->
+                        { next with
+                            interaction =
+                                { next.interaction with
+                                    avatar = Some(AvatarInteraction.createCompanion options) } }
+                    | _ -> next
+
+                closeSetup true next, effects @ bind
+
     let private finalize event (state: ClientSnapshot) changed effects =
         let gitTarget snapshot =
             let view = ClientState.conversation snapshot
@@ -23,6 +175,18 @@ module ClientTransition =
 
         let changed, effects = ClientActions.finish state changed effects
 
+        let changed, setupEffects =
+            if changed.setupAutoOpen && changed.conversationDefaults.IsSome then
+                let checkedSetup = { changed with setupAutoOpen = false }
+
+                if modelUnconfigured changed then
+                    openSetup checkedSetup
+                else
+                    checkedSetup, []
+            else
+                changed, []
+
+        let effects = effects @ setupEffects
         let changed = ComposerTray.reconcile state changed
 
         let changed =
@@ -41,7 +205,44 @@ module ClientTransition =
             else
                 changed
 
+        let changed =
+            if
+                changed.panel.IsSome
+                || changed.interaction.omniPalette.IsSome
+                || (changed.interaction.editor (composerKey changed)).Text <> ""
+            then
+                { changed with starterDismissed = true }
+            elif
+                changed.selected <> state.selected
+                && not (state.conversations.ContainsKey changed.selected)
+            then
+                { changed with
+                    starterDismissed = false }
+            else
+                changed
+
         let navigated = ClientNavigation.afterPrepared state event changed
+
+        let setupMessage =
+            match event with
+            | ClientEvent.Setup message -> Some message
+            | _ -> None
+
+        let navigated =
+            let terminal = navigated.interaction.terminal
+
+            match navigated.setup |> Option.bind (SetupWizard.focusAfter setupMessage state.setup) with
+            | Some key when key <> terminal.FocusedKey || terminal.FocusedRegion <> "setup" ->
+                { navigated with
+                    interaction =
+                        { navigated.interaction with
+                            terminal =
+                                { terminal with
+                                    FocusedKey = key
+                                    FocusedRegion = "setup"
+                                    View = terminal.View.ClearManualScrolls()
+                                    FocusedBounds = { Rect.Empty with X = -1; Y = -1 } } } }
+            | _ -> navigated
 
         let next, effects =
             if gitTarget state = gitTarget navigated then
@@ -102,6 +303,11 @@ module ClientTransition =
             | _ -> None
 
         match event with
+        | ClientEvent.Act ClientAction.OpenSetup -> finish openSetup
+        | ClientEvent.Setup message -> finish (updateSetup message)
+        | ClientEvent.Act ClientAction.Escape when state.setup.IsSome -> finish (updateSetup SetupWizard.Msg.Escape)
+        | ClientEvent.Act ClientAction.DismissOrInterrupt when state.setup.IsSome ->
+            finish (updateSetup SetupWizard.Msg.Cancel)
         | ClientEvent.Act(ClientAction.PanelMessage(scope, _)) when
             ComposerTray.visiblePanel state
             |> Option.forall (fun panel -> panel.scope <> scope)
@@ -336,6 +542,7 @@ module ClientTransition =
             ->
             finish (ClientChannels.post DeliveryIntent.NoteOnly)
         | ClientEvent.Act ClientAction.PostRoomNote -> state, []
+        | ClientEvent.Act(ClientAction.RetryRoomHistory cid) -> finish (ClientChannels.catchUp cid)
         | ClientEvent.Act ClientAction.ChannelContinue -> finish ClientChannels.continueRoom
         | ClientEvent.Act(ClientAction.OpenRoomQuestion sid) -> finish (QuestionActions.openQuestion sid)
         | ClientEvent.Act(ClientAction.SelectRoomAnswer(sid, question, value)) ->
@@ -343,11 +550,7 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.SetQuestionDraft(key, editor)) ->
             finish (fun state -> ClientEditors.set key editor state, [])
         | ClientEvent.Act(ClientAction.ChannelQuestion delta) -> finish (QuestionActions.stepQuestion delta)
-        | ClientEvent.Act(ClientAction.StepSetupDialect delta) -> finish (QuickSetup.step delta)
-        | ClientEvent.Act ClientAction.SaveQuickSetup -> finish QuickSetup.save
-        | ClientEvent.Act ClientAction.RefreshAvailableModels ->
-            finish (fun state -> PanelRouter.update (ClientPanel.setAvailableModels None) state, [])
-        | ClientEvent.Act(ClientAction.SelectSetupModel slug) -> finish (QuickSetup.selectModel slug)
+        | ClientEvent.Act ClientAction.RefreshAvailableModels -> finish refreshAvailableModels
         | ClientEvent.Act(ClientAction.FocusPanelFilter field) ->
             finish (fun state -> PanelRouter.requestFocus (fun panel -> PanelKeys.entry panel.name field) state, [])
         | ClientEvent.Act(ClientAction.FocusPanelList slot) ->
@@ -368,6 +571,7 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.LoadRecordText(displayId, field)) ->
             finish (ClientReads.loadText displayId field)
         | ClientEvent.Act(ClientAction.ToggleDetails id) -> finish (actToggleDetails id)
+        | ClientEvent.Act(ClientAction.SwitchModel model) -> finish (switchModel model)
         | ClientEvent.Act(ClientAction.SetBinding(workdir, model, effort)) ->
             finish (actSetBinding workdir model effort)
         | ClientEvent.Act(ClientAction.SetShellSharing enabled) ->
@@ -447,6 +651,18 @@ module ClientTransition =
             finish (onGitBranchRead target id directory branch)
         | ClientEvent.ChannelSubscriptionFailed(cid, problem) -> finish (ClientChannels.subscriptionFailed cid problem)
         | ClientEvent.Disconnected reason -> finish (onDisconnected reason)
+        | ClientEvent.ReconnectFailed reason ->
+            finish (fun state ->
+                { state with
+                    reconnecting = false
+                    feedback =
+                        ClientFeedback.report
+                            FeedbackOwner.Connection
+                            (string<int64> (state.feedback.sequence + 1L))
+                            None
+                            ("Reconnect failed: " + reason)
+                            state.feedback },
+                [])
         | ClientEvent.Reconnected -> finish onReconnected
         | ClientEvent.ShellOutput(target, id, text) ->
             finish (fun state ->

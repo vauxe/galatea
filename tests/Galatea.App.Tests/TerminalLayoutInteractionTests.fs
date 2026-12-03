@@ -312,20 +312,30 @@ let tests =
 
                                         let y = bounds.Y + 1
 
-                                        let readColor () =
-                                            presentation.Cell(bounds.X, bounds.Y) |> Option.map _.Foreground
+                                        let ordinary = frame.Cell(bounds.X, bounds.Y) |> Option.get
 
-                                        let ordinary = frame.Cell(bounds.X, bounds.Y) |> Option.map _.Foreground
+                                        Expect.isFalse
+                                            (ordinary.Attributes.HasFlag TextAttributes.Underline)
+                                            "ordinary context button"
+
+                                        let hovered =
+                                            { ordinary with
+                                                Attributes = ordinary.Attributes ||| TextAttributes.Underline }
+
 
                                         presentation.ClickAt(1, bounds.Y)
                                         presentation.Push(sprintf "\u001b[<35;%d;%dM" (bounds.X + 1) y)
 
                                         do!
-                                            waitUntil
-                                                presentation
-                                                "context hover"
-                                                (fun () -> readColor () <> ordinary)
+                                            presentation.WaitForFrame(
+                                                "context hover",
+                                                (fun frame ->
+                                                    frame.ClippedBounds "horizon.context"
+                                                    |> Option.bind (fun rect -> frame.Cell(rect.X, rect.Y))
+                                                    |> Option.filter ((=) hovered)
+                                                    |> Option.map ignore),
                                                 token
+                                            )
 
                                         Expect.isEmpty actions "clicking the gauge does not open context"
 

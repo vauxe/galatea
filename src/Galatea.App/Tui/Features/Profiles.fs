@@ -20,6 +20,10 @@ module internal Profiles =
         let empty =
             if frame.panel.request.IsSome then
                 "Loading profiles…"
+            elif frame.panel.notice.IsSome then
+                ""
+            elif not frame.state.connected then
+                "Reconnect to load profiles."
             elif ClientEditors.pageText frame.panel FormField.ProfileFilter "" = "" then
                 "No profiles saved yet."
             else
@@ -62,7 +66,13 @@ module internal Profiles =
 
     let profile frame detail =
         match detail with
-        | ProfileDetail.Loading _ -> PanelContent.empty
+        | ProfileDetail.Loading _ ->
+            PanelContent.build {
+                if frame.panel.notice.IsNone then
+                    yield mutedNote frame "Loading profile…"
+            }
+        | ProfileDetail.ConfirmDelete _ when frame.panel.request.IsSome ->
+            PanelContent.build { yield mutedNote frame "Deleting…" }
         | ProfileDetail.ConfirmDelete name ->
             PanelContent.build {
                 mutedNote frame ("Delete profile " + name + "?")
@@ -96,7 +106,10 @@ module internal Profiles =
             renderFilterHeading
                 { frame with width = width }
                 "Profiles"
-                (Some(sprintf "%d items" names.Length))
+                (if frame.panel.request.IsSome || not frame.state.connected then
+                     None
+                 else
+                     Some(sprintf "%d items" names.Length))
                 (Some(shown, names.Length))
                 FormField.ProfileFilter
                 "/ filter"
@@ -121,4 +134,4 @@ module internal Profiles =
             | _ -> ()
 
         profile frame detail
-        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.Title(title, "")) "↑↓ select · Enter open" shortcuts
+        |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.Title(title, "")) "" shortcuts

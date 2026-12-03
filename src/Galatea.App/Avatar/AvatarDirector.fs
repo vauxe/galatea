@@ -113,6 +113,12 @@ type TransitionCurve =
     | FaceDissolve of durationSeconds: float
     | SnappyCut
 
+[<RequireQualifiedAccess>]
+type SetupCue =
+    | Waiting
+    | Error
+    | Completed of secondsRemaining: float
+
 type DirectorInput =
     { NowSeconds: float
       Connected: bool
@@ -120,6 +126,7 @@ type DirectorInput =
       HasDestructiveConfirm: bool
       HasQuestion: bool
       HasSetupPrompt: bool
+      SetupCue: SetupCue option
       IsThinking: bool
       IsRunningTool: bool
       IsExploringWebOrMcp: bool
@@ -200,6 +207,7 @@ module AvatarDirector =
         || input.HasDestructiveConfirm
         || input.HasQuestion
         || input.HasSetupPrompt
+        || input.SetupCue.IsSome
         || input.IsThinking
         || input.IsRunningTool
         || input.IsExploringWebOrMcp
@@ -367,8 +375,22 @@ module AvatarDirector =
             else DirectorGaze.Viewer
 
         let desired, urgent =
-            if not input.Connected || input.HasError || input.HasDestructiveConfirm then
+            if
+                input.SetupCue = Some SetupCue.Error
+                || not input.Connected
+                || input.HasError
+                || input.HasDestructiveConfirm
+            then
                 make PoseSlot.Fluster DirectorEmotion.Flustered DirectorGaze.Viewer EmoteOverlay.Sweatdrop None, true
+            elif input.SetupCue = Some SetupCue.Waiting then
+                make PoseSlot.Ponder DirectorEmotion.Thoughtful DirectorGaze.Distant EmoteOverlay.NoEmote None, true
+            elif
+                (match input.SetupCue with
+                 | Some(SetupCue.Completed _) -> true
+                 | _ -> false)
+            then
+                make PoseSlot.Proud DirectorEmotion.Cheerful DirectorGaze.Viewer EmoteOverlay.Sparkle (Some Action.Nod),
+                true
             elif beat |> Option.exists (fun (kind, _) -> kind = ProudBeat.Click) then
                 make PoseSlot.Proud DirectorEmotion.Cheerful DirectorGaze.Viewer EmoteOverlay.Sparkle (Some Action.Wave),
                 clicked
@@ -580,7 +602,10 @@ module AvatarDirector =
         now - state.ChunkAt >= lipSilenceSeconds
 
     let nextWakeup (input: DirectorInput) (state: DirectorState) =
-        [ for _, _, since in Option.toList state.Pending do
+        [ match input.SetupCue with
+          | Some(SetupCue.Completed remaining) -> yield input.NowSeconds + remaining
+          | _ -> ()
+          for _, _, since in Option.toList state.Pending do
               yield since + 0.6
           for _, ends in Option.toList state.Beat do
               yield ends

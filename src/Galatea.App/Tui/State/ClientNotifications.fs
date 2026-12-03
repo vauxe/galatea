@@ -139,12 +139,23 @@ module internal ClientNotifications =
         let stateChangeFeedback =
             match previousOpt with
             | Some previous when state.active = ActiveSurface.Session key ->
-                if previous.binding.model <> snapshot.binding.model then
+                if previous.binding.provider <> snapshot.binding.provider then
+                    Some(
+                        ClientFeedback.confirm (
+                            sprintf
+                                "Session model: %s / %s."
+                                (defaultArg snapshot.binding.provider "Current provider")
+                                snapshot.binding.model
+                        )
+                    )
+                elif previous.binding.model <> snapshot.binding.model then
                     Some(ClientFeedback.confirm (sprintf "Session model: %s." snapshot.binding.model))
                 elif previous.binding.reasoning_effort <> snapshot.binding.reasoning_effort then
                     Some(
                         ClientFeedback.confirm (
-                            sprintf "Reasoning effort: %s." (defaultArg snapshot.binding.reasoning_effort "default")
+                            snapshot.binding.reasoning_effort
+                            |> Option.map (sprintf "Reasoning effort: %s.")
+                            |> Option.defaultValue "Reasoning effort cleared."
                         )
                     )
                 elif previous.binding.workdir <> snapshot.binding.workdir then
@@ -532,13 +543,25 @@ module internal ClientNotifications =
                 ->
                 selectSession false session next
             | Request.Control(_, ControlRequest.Rewind _) -> acceptedRewind active session pending next
-            | Request.Control(_, ControlRequest.Bind _) ->
+            | Request.Control(_, ControlRequest.Bind(_, binding)) ->
                 match pending.context with
                 | RequestContext.SaveDefaultAfterBind(version, section) ->
                     saveChatDefault pending.target true version section next
+                | RequestContext.Default when
+                    pending.current
+                    && next.active = ActiveSurface.Session pending.target
+                    && next.feedback.actionOwner = Some(requestOwner pending)
+                    ->
+                    match binding, next.feedback.progress with
+                    | { model = Some model }, Some { severity = NoticeSeverity.InProgress } ->
+                        { next with
+                            feedback = ClientFeedback.confirm ("Session model: " + model + ".") next.feedback },
+                        []
+                    | _ -> next, []
                 | _ -> next, []
             | Request.Control(_, ControlRequest.Budget _) -> next, []
             | Request.AnswerPayload(_, question, _) -> acceptedAnswer session question pending next
+            | Request.Control(_, ControlRequest.Compact _)
             | Request.Control(_, ControlRequest.Cancel _) -> next, []
             | _ ->
                 { next with
@@ -563,7 +586,7 @@ module internal ClientNotifications =
                     let updated, outcome = WorkspaceActions.refuse problem pending panel
 
                     { ClientPanel.withRequest None updated with
-                        notice = Some problem.text },
+                        notice = Some(PanelNotice.Attention problem.text) },
                     outcome
 
                 PanelRouter.replyWithFocus pending id accept state
@@ -587,6 +610,17 @@ module internal ClientNotifications =
         match pending, problem.id with
         | Some request, Some _ when ClientReads.silentFailure request initialState -> next, []
         | Some { request = Request.Btw _ }, Some _ -> next, []
+        | Some { context = RequestContext.SetupBind }, Some _ ->
+            let notice = "Model saved · couldn't bind this Session. " + problem.text
+
+            { next with
+                feedback = ClientFeedback.attention notice next.feedback
+                setup =
+                    next.setup
+                    |> Option.map (fun wizard ->
+                        { wizard with
+                            feedback = Some(SetupWizard.Problem notice) }) },
+            []
         | Some { context = RequestContext.ChatDefaultSave section
                  target = target },
           Some _ -> chatDefaultFailure section target problem.text next, []
@@ -738,6 +772,8 @@ module internal ClientNotifications =
                 if not (currentDefaults pending state) || not projectMatches then
                     next, []
                 else
+                    let next = invalidateModelCapabilities settings next
+
                     let configured =
                         { next with
                             conversationDefaults = Some settings }
@@ -778,13 +814,10 @@ module internal ClientNotifications =
                 let reload = pending.request = Request.Settings(id, SettingsRequest.Reload)
 
                 let notice =
-                    match pending.context with
-                    | RequestContext.QuickSetupSave(provider, _) -> settings.provider_readiness[provider].status
-                    | _ ->
-                        match settings.notices with
-                        | Some notices when not notices.IsEmpty -> String.concat " " notices
-                        | _ when reload -> "Reloaded MCP servers and Skills."
-                        | _ -> ClientFeedback.defaultsSavedNotice
+                    match settings.notices with
+                    | Some notices when not notices.IsEmpty -> PanelNotice.Attention(String.concat " " notices)
+                    | _ when reload -> PanelNotice.Info "Reloaded MCP servers and Skills."
+                    | _ -> PanelNotice.Info ClientFeedback.defaultsSavedNotice
 
                 let retired, remaining =
                     next.pending
@@ -807,6 +840,8 @@ module internal ClientNotifications =
                         ||> List.fold (fun feedback section ->
                             ClientFeedback.resolve (FeedbackOwner.ChatDefaultSave section) feedback)
                     | _ -> feedback
+
+                let next = invalidateModelCapabilities settings next
 
                 let next =
                     PanelRouter.mapConfiguration
@@ -841,49 +876,18 @@ module internal ClientNotifications =
                         conversations = conversations
                         pending = remaining
                         feedback =
-                            if reload || settings.notices.IsSome then
-                                ClientFeedback.progress notice feedback
-                            else
-                                feedback }
+                            match notice with
+                            | PanelNotice.Attention warning -> ClientFeedback.attention warning feedback
+                            | PanelNotice.Info message when reload -> ClientFeedback.progress message feedback
+                            | PanelNotice.Info _ when
+                                configured.panel
+                                |> Option.exists (fun panel ->
+                                    panel.name = PanelKind.Settings || panel.name = PanelKind.SettingsDetail)
+                                ->
+                                feedback
+                            | PanelNotice.Info message -> ClientFeedback.confirm message feedback }
 
                 match pending.context with
-                | RequestContext.QuickSetupSave(provider, model) ->
-                    let saved =
-                        { saved with
-                            feedback = ClientFeedback.confirm notice saved.feedback }
-
-                    let saved =
-                        if state.panel |> Option.exists (PanelRouter.matchesRequest pending id) then
-                            PanelRouter.showConversation saved
-                        else
-                            saved
-
-                    match saved.conversations[pending.target].session with
-                    | None ->
-                        change
-                            pending.target
-                            (fun view ->
-                                (view
-                                 |> ConversationState.providerChoice (BindingChoice.Explicit provider)
-                                 |> ConversationState.modelChoice (BindingChoice.Explicit model)
-                                 |> ConversationState.effortChoice (BindingChoice.Inherited None)))
-                            saved,
-                        []
-                    | Some session ->
-                        let binding =
-                            { BindingRequest.empty with
-                                provider = Some provider
-                                model = Some model
-                                reasoning_effort = Some None }
-
-                        let requestId, next = ClientRequests.requestId saved
-
-                        sendAs
-                            pending.target
-                            None
-                            RequestContext.Default
-                            (Request.Control(requestId, ControlRequest.Bind(session, binding)))
-                            next
                 | RequestContext.DetailSettingsSave selection ->
                     let matches = PanelRouter.matchesRequest pending id
 
@@ -910,6 +914,8 @@ module internal ClientNotifications =
             elif not (PanelRouter.exists (PanelRouter.matchesRequest pending id) state) then
                 next, []
             else
+                let next = invalidateModelCapabilities settings next
+
                 PanelRouter.reply
                     pending
                     id
@@ -1230,6 +1236,7 @@ module internal ClientNotifications =
                                     PanelPage.RoomEditor(
                                         ChannelDetail.Edit
                                             { editor with
+                                                candidatesLoaded = true
                                                 candidates = candidates
                                                 nextSession = data.cursor }
                                     )
@@ -1421,9 +1428,23 @@ module internal ClientNotifications =
 
         let next =
             match message.body with
-            | MessageContent.Assistant _
-            | MessageContent.Summary _ -> settleStep message.session None next
-            | MessageContent.Notice preview -> settleStep message.session (Some preview.text) next
+            | MessageContent.Assistant _ -> settleStep message.session None next
+            | MessageContent.Summary _ ->
+                let settled =
+                    settleStep message.session None next |> settleCompaction message.session
+
+                if settled.active = ActiveSurface.Session(keyFor message.session settled) then
+                    { settled with
+                        feedback = ClientFeedback.confirm "Context compacted." settled.feedback }
+                else
+                    settled
+            | MessageContent.Notice preview ->
+                let settled = settleStep message.session (Some preview.text) next
+
+                if preview.text.StartsWith("Compaction ", System.StringComparison.OrdinalIgnoreCase) then
+                    settleCompaction message.session settled
+                else
+                    settled
             | MessageContent.Input _
             | MessageContent.Result _ -> next
 
@@ -1499,6 +1520,13 @@ module internal ClientNotifications =
         | Notification.Session snapshot ->
             let next, effects = receivedSession true snapshot state
 
+            let next =
+                match snapshot.state with
+                | SessionRunState.Idle
+                | SessionRunState.Closed when next.sessionInstance = Some snapshot.instance ->
+                    settleCompaction snapshot.session next
+                | _ -> next
+
             // An idle or closed Session can retire live work even when a settling notification was missed.
             let next =
                 match snapshot.state, next.records.TryFind snapshot.session with
@@ -1534,8 +1562,16 @@ module internal ClientNotifications =
         | Notification.Problem problem ->
             match problem.id |> Option.bind state.pending.TryFind with
             | Some { request = Request.Settings(id, SettingsRequest.AvailableModels provider) } ->
-                receiveAvailableModels id provider (AvailableModelState.Failed problem.text) state
-            | _ -> receivedProblem problem state
+                receiveAvailableModels id provider (Error problem.text) state
+            | Some { request = Request.Control(_, ControlRequest.Compact(session, _)) } ->
+                receivedProblem problem (settleCompaction session state)
+            | _ ->
+                let next =
+                    match problem.session with
+                    | Some session when problem.id.IsNone -> settleCompaction session state
+                    | _ -> state
+
+                receivedProblem problem next
         | Notification.StartupNotice(_, _, text) when text = SettingsSnapshot.noModelNotice -> state, []
         | Notification.StartupNotice(instance, index, text) ->
             { state with
@@ -1543,8 +1579,7 @@ module internal ClientNotifications =
                     ClientFeedback.report (FeedbackOwner.StartupNotice(instance, index)) text None text state.feedback },
             []
         | Notification.Settings(id, settings) -> receivedSettings id settings state
-        | Notification.AvailableModels(id, reply) ->
-            receiveAvailableModels id reply.provider (AvailableModelState.Ready reply.models) state
+        | Notification.AvailableModels(id, reply) -> receiveAvailableModels id reply.provider (Ok reply.models) state
         | Notification.History(id, reply) -> receivedHistory id reply state
         | Notification.Sessions(id, data) -> receivedSessions id data state |> Tools.afterSessionChanged state
         | Notification.Capabilities(id, data) -> receivedCapabilities id data state

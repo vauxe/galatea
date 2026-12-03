@@ -36,30 +36,25 @@ module internal ProviderKinds =
         | ProviderKind.Anthropic -> ProviderDialect.Messages
         | ProviderKind.OpenAiCompat -> ProviderDialect.Chat
 
-    let defaultBaseUrl =
-        function
-        | ProviderKind.Anthropic -> "https://api.anthropic.com"
-        | ProviderKind.OpenAi
-        | ProviderKind.OpenAiCompat
-        | ProviderKind.ChatGpt -> "https://api.openai.com/v1"
+    let defaultBaseUrl (kind: ProviderKind) = kind.defaultBaseUrl
 
-    let normalizeEndpoint (endpoint: string) =
-        match Uri.TryCreate(endpoint.Trim(), UriKind.Absolute) with
-        | true, NonNull uri when
-            (uri.Scheme = "http" || uri.Scheme = "https")
-            && uri.UserInfo = ""
-            && uri.Query = ""
-            && uri.Fragment = ""
-            ->
-            let origin = uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped)
-            Some(origin + uri.AbsolutePath.TrimEnd('/'))
-        | _ -> None
+    let normalizeEndpoint = ProviderKind.normalizeEndpoint
 
     let isDefaultEndpoint kind endpoint = endpoint = defaultBaseUrl kind
+
+    let apiBase kind endpoint =
+        if
+            kind = ProviderKind.Anthropic
+            && ProviderKind.matchesOfficialEndpoint endpoint kind.defaultBaseUrl
+        then
+            kind.defaultBaseUrl + "/v1"
+        else
+            endpoint
 
 [<RequireQualifiedAccess>]
 type ProviderAuth =
     | ApiKeyEnv of string
+    | ApiKeyFile of string
     | ChatGptAuthFile of string
 
 type ProviderDefinition =
@@ -86,12 +81,17 @@ type ProviderConfiguration =
     member this.keyEnvironment =
         match this.auth with
         | ProviderAuth.ApiKeyEnv name -> Some name
-        | ProviderAuth.ChatGptAuthFile _ -> None
+        | _ -> None
+
+    member this.keyFile =
+        match this.auth with
+        | ProviderAuth.ApiKeyFile path -> Some path
+        | _ -> None
 
     member this.authFile =
         match this.auth with
         | ProviderAuth.ChatGptAuthFile path -> Some path
-        | ProviderAuth.ApiKeyEnv _ -> None
+        | _ -> None
 
 module internal ProviderJson =
     let field (name: string) (value: JsonElement) =
@@ -104,6 +104,36 @@ module internal ProviderJson =
 
     let peekText name value =
         field name value |> Option.bind StrictJson.text
+
+    let private supported value =
+        field "supported" value |> Option.map _.ValueKind
+
+    let effortLevels tiers item =
+        let effort = field "capabilities" item |> Option.bind (field "effort")
+
+        match effort |> Option.bind supported with
+        | Some JsonValueKind.False -> Some []
+        | Some JsonValueKind.True ->
+            tiers
+            |> List.filter (fun tier ->
+                let flag = effort |> Option.bind (field tier) |> Option.bind supported
+                flag = Some JsonValueKind.True)
+            |> Some
+        | _ -> None
+
+    let advertisedLevels model =
+        field "supported_reasoning_levels" model
+        |> Option.filter (fun value -> value.ValueKind = JsonValueKind.Array)
+        |> Option.map (fun value ->
+            value.EnumerateArray()
+            |> Seq.choose (fun tier -> StrictJson.text tier |> Option.orElseWith (fun () -> peekText "effort" tier))
+            |> ModelReasoning.sanitizeLevels)
+
+    let defaultLevel model =
+        peekText "default_reasoning_level" model
+        |> Option.toList
+        |> ModelReasoning.sanitizeLevels
+        |> List.tryHead
 
     let node (fields: (string * (JsonNode | null)) list) =
         let value = JsonObject()

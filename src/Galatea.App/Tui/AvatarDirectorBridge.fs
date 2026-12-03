@@ -376,6 +376,16 @@ module internal AvatarDirectorBridge =
           HasDestructiveConfirm = snapshot.hasDestructiveConfirm
           HasQuestion = snapshot.hasQuestion
           HasSetupPrompt = snapshot.hasSetupPrompt
+          SetupCue =
+            match snapshot.setupReaction with
+            | Some SetupWizard.Reaction.Waiting -> Some SetupCue.Waiting
+            | Some SetupWizard.Reaction.Error -> Some SetupCue.Error
+            | Some SetupWizard.Reaction.Idle -> None
+            | None ->
+                snapshot.setupCompletedAt
+                |> Option.map (fun completed -> 2.5 - float (max 0L (nowMs - completed)) / 1000.)
+                |> Option.filter (fun remaining -> remaining > 0.)
+                |> Option.map SetupCue.Completed
           IsThinking =
             ((connected snapshot && (session |> Option.exists _.stepping))
              || snapshot.signals.compaction.IsSome)

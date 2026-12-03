@@ -5,8 +5,8 @@ open Galatea.Protocol
 module internal RoomEditorActions =
     open ClientRequests
 
-    let private notice text state =
-        PanelRouter.update (fun panel -> { panel with notice = Some text }) state, []
+    let private notice text =
+        PanelRouter.notify (PanelNotice.Attention text)
 
     let private edit editor (panel: ClientPanel) =
         { panel with
@@ -80,7 +80,7 @@ module internal RoomEditorActions =
                 && additions.IsEmpty
                 && editor.members.IsEmpty
                 ->
-                state, []
+                PanelRouter.notify (PanelNotice.Info "No changes to save.") state
             | RoomEditorMode.Manage room ->
                 let changed previous value =
                     if previous = value then None else Some value
@@ -93,15 +93,6 @@ module internal RoomEditorActions =
                       members = editor.members |> Map.values |> Seq.toList }
 
                 submit (RoomRequest.Edit(room.room_id, changes)) state
-
-    let private candidates cursor state =
-        let id, next = requestId state
-
-        let query =
-            { SessionsQuery.empty with
-                cursor = cursor }
-
-        ClientState.sendRequest (RequestContext.RoomCandidates cursor.IsSome) (Request.Sessions(id, query)) next
 
     let private inlineSelected index (editor: RoomEditorModel) =
         editor.selection = Some(RoomEditorSelection.Inline index)
@@ -185,7 +176,11 @@ module internal RoomEditorActions =
                 { editor with
                     selection = Some RoomEditorSelection.ExistingSessions }
                 state
-            |> candidates cursor
+            |> fun next ->
+                if next.connected then
+                    ClientState.requestRoomCandidates cursor next
+                else
+                    next, []
         | ChannelAction.ToggleExisting sid, _ ->
             let memberExists =
                 currentMembers editor |> List.exists (fun member_ -> member_.session_id = sid)

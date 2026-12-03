@@ -83,11 +83,14 @@ module internal PanelPickers =
         let id, next = ClientRequests.requestId state
         update (PathPicker.beginRead id intent picker) next, [ ClientEffect.ReadPathPicker(id, read) ]
 
+    let resume (picker: PathPickerState) state =
+        request (PathTravel.Open None) picker.start picker state
+
     let openSetting field (state: ClientSnapshot) =
         let workdir = (ClientState.conversation state).workdir
 
         let openPicker options current state =
-            let picker = PathPicker.init options
+            let picker = PathPicker.init options current workdir
             let scope = PanelId(state.panelSequence + 1L)
 
             let next =
@@ -114,8 +117,7 @@ module internal PanelPickers =
                         coveredPanels = (editor, focus) :: rest }
                 | _ -> next
 
-            let read = PathPickerRead.Start(options.kind, current, workdir)
-            request (PathTravel.Open None) read picker next
+            resume picker next
 
         match state.panel, PathPickerLaunch.tryCreate field, field with
         | Some { state = PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _) } },
@@ -131,11 +133,15 @@ module internal PanelPickers =
           (FormField.Detail _ | FormField.Room _) when supportsDetail origin field ->
             openPicker target (ClientEditors.pageText origin field "") state
         | None, Some target, FormField.Session SettingField.Workdir -> openPicker target workdir state
+        | Some { state = PanelPage.Settings _ }, Some _, FormField.Avatar AvatarSettingField.Model when
+            state.preferencesPending.IsSome
+            ->
+            ClientState.savingPreferences state
         | Some({ state = PanelPage.Settings _ } as origin), Some target, _ ->
             let setting =
                 match field with
                 | FormField.Session SettingField.Workdir -> Some workdir
-                | FormField.Avatar AvatarSettingField.Model when state.preferencesPending.IsNone ->
+                | FormField.Avatar AvatarSettingField.Model ->
                     Some(AvatarSettingFields.rawValue AvatarSettingField.Model state.preferences.avatar)
                 | _ -> None
 

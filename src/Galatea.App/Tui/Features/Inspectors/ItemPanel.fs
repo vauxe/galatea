@@ -296,7 +296,14 @@ module internal ItemPanel =
 
                         let content = item.fullText.TryFind field |> Option.defaultValue preview
                         yield (display (ReaderSlot.Part index) (sprintf "Part %d" (index + 1)) content)
-                    | HistoryPart.Image(reference, _, _) -> yield (text ("Saved file · " + reference))
+                    | HistoryPart.Image(reference, _, _) ->
+                        yield
+                            Ui.spans
+                                Clip
+                                [ [ TerminalTheme.fieldLabelSpan context.palette "Saved file · "
+                                    Ui.span
+                                        (safeDisplay reference)
+                                        (TerminalTheme.foreground context.palette.Foreground) ] ]
                 | _ -> ()
         }
 
@@ -344,7 +351,20 @@ module internal ItemPanel =
         let contextSelected = inspection.fromSelection
 
         let button key label message =
-            PanelWidgets.button context.scope key label (fun () -> dispatch message)
+            let loading =
+                match message with
+                | ItemMsg.LoadText(entry, field) -> ClientReads.loadingOffset state.selected entry field state
+                | _ -> None
+
+            match loading with
+            | Some bytes ->
+                text (
+                    if bytes > 0L then
+                        sprintf "Loading… %d bytes" bytes
+                    else
+                        "Loading…"
+                )
+            | None -> PanelWidgets.button context.scope key label (fun () -> dispatch message)
 
         let diagnostics = local.mode = ItemMode.Diagnostics
 

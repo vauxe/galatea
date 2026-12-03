@@ -162,15 +162,29 @@ module internal Stage =
         let pad chip =
             chip |> Ui.pad 1 0 0 0 |> Ui.fixedWidth (UiMeasure.width chip + 1)
 
-        let preferenceError =
-            snapshot.feedback.conditions.TryFind(
-                FeedbackOwner.Local(snapshot.active.target, ClientOperation.Preferences)
-            )
-            |> Option.filter (fun condition -> not condition.dismissed)
-            |> Option.map (fun condition -> safe condition.text, palette.Error)
+        let critical =
+            if not snapshot.connected then
+                Some("Offline", palette.Attention)
+            elif ClientChrome.waitingForInput snapshot then
+                Some("Waiting for your input", palette.Attention)
+            else
+                snapshot.feedback.current
+                |> Option.bind snapshot.feedback.conditions.TryFind
+                |> Option.filter (fun condition -> not condition.dismissed)
+                |> Option.map (fun condition -> safe condition.text, palette.Error)
+
+        let statusNotice =
+            critical
+            |> Option.orElseWith (fun () ->
+                snapshot.preferencesPending |> Option.map (fun _ -> "Saving…", palette.Muted))
+            |> Option.orElseWith (fun () ->
+                match snapshot.feedback.progress with
+                | Some { severity = NoticeSeverity.Confirmation _
+                         text = text } -> Some(safe text, palette.Accent)
+                | _ -> None)
 
         let notice =
-            preferenceError
+            statusNotice
             |> Option.orElseWith (fun () ->
                 if backdropAvailable then
                     avatarSubtitle snapshot (snapshot.interaction.reader snapshot.readerKey)
@@ -181,9 +195,20 @@ module internal Stage =
                         palette.Attention
                     ))
 
+        let retryChip =
+            ClientChrome.frameCopyRetry palette snapshot dispatch |> Option.map pad
+
+        let nextChip =
+            nextCharacter
+            |> Option.map (fun action -> control "next" ClientKeys.companionNextHint action |> pad)
+
+        let recoveryControls =
+            [ yield! Option.toList retryChip
+              if not backdropAvailable then
+                  yield! Option.toList nextChip ]
+
         let controls =
-            [ yield! ClientChrome.frameCopyRetry palette snapshot dispatch |> Option.toList
-              control "display" ClientKeys.avatarDisplayHint (stageDisplayAction nextDisplay stage)
+            [ control "display" ClientKeys.avatarDisplayHint (stageDisplayAction nextDisplay stage)
               control
                   "color"
                   ClientKeys.stageColorHint
@@ -195,12 +220,14 @@ module internal Stage =
               | StageDisplay.Companion _ -> () ]
             |> List.map pad
 
-        let available = columns - UiMeasure.width restore
+        let available =
+            columns - UiMeasure.width restore - List.sumBy UiMeasure.width recoveryControls
 
         let noticeWidth =
             let minimum = min 18 (max 0 available)
 
-            match preferenceError, nextCharacter with
+            match statusNotice, nextCharacter with
+            | Some(message, _), _ when critical.IsSome -> min available (TextWidth.measure (" · " + message))
             | Some(message, _), Some _ ->
                 let remaining = available - List.sumBy UiMeasure.width controls
                 max minimum (min remaining (TextWidth.measure (" · " + message)))
@@ -210,11 +237,12 @@ module internal Stage =
 
         let controls =
             [ yield! controls
-              for action in Option.toList nextCharacter do
-                  control "next" ClientKeys.companionNextHint action |> pad ]
+              if backdropAvailable then
+                  yield! Option.toList nextChip ]
 
         Ui.horizontal
             [ yield restore
+              yield! recoveryControls
               yield! ClientChrome.fitRow (available - noticeWidth) controls
               for message, color in Option.toList notice do
                   yield

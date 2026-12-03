@@ -27,6 +27,8 @@ type ClientOperation =
     | Search
     | RecordText
     | Copy
+    | ClipboardImage
+    | ExternalEditor
     | Budget
     | Binding
     | Shell

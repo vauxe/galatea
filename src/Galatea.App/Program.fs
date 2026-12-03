@@ -44,12 +44,20 @@ let private withHost start cancellation work =
         | Ok connection -> return! withConnection connection work
     }
 
-let private launchAttached selector =
+let private launchAttached autoSetup selector =
     let preferences = Path.Combine(AgentDirectory.defaultPath (), "tui.json")
     let workdir = Directory.GetCurrentDirectory()
 
     withHost true CancellationToken.None (fun connection ->
-        TerminalClient.run preferences workdir selector connection CancellationToken.None)
+        TerminalClient.runWithStartup
+            Seq.empty
+            (SetupCommand.services (AgentDirectory.defaultPath ()) true)
+            autoSetup
+            preferences
+            workdir
+            selector
+            connection
+            CancellationToken.None)
 
 let private listSessions () =
     withHost true CancellationToken.None (fun connection ->
@@ -178,6 +186,8 @@ let private attachSelected selection =
                      return!
                          TerminalClient.runWithStartup
                              startup
+                             (SetupCommand.services (AgentDirectory.defaultPath ()) true)
+                             false
                              preferences
                              workdir
                              (session |> Option.map _.session)
@@ -366,7 +376,7 @@ let private host background =
 
 let private usage (output: TextWriter) =
     output.WriteLine
-        "Usage: galatea [attach [session] | list | status [--watch] [--json] | delete <session> [--force] | stop [session] | host | backup <destination> | restore <source> | auth <action> [absolute-auth-file]]"
+        "Usage: galatea [setup | attach [session] | list | status [--watch] [--json] | delete <session> [--force] | stop [session] | host | backup <destination> | restore <source> | auth <action> [absolute-auth-file]]"
 
     output.WriteLine ""
     output.WriteLine "  galatea                 Start a new conversation in the background host, starting it if needed."
@@ -376,6 +386,9 @@ let private usage (output: TextWriter) =
 
     output.WriteLine
         "  galatea attach [session]  Open the terminal client on an existing Session (a selector from list)."
+
+    output.WriteLine
+        "  galatea setup           Configure a provider, model, and optional companion before opening a workspace."
 
     output.WriteLine "  galatea -c, --continue   Attach to the most recent open root Session in the working directory."
     output.WriteLine "  galatea -r, --resume <selector>  Attach to a specific Session."
@@ -438,8 +451,8 @@ let private run arguments =
         else
             launch ()
 
-    let attach selector =
-        interactive (fun () -> (launchAttached selector).GetAwaiter().GetResult() |> complete)
+    let attach autoSetup selector =
+        interactive (fun () -> (launchAttached autoSetup selector).GetAwaiter().GetResult() |> complete)
 
     match arguments with
     | [| "--help" |]
@@ -451,6 +464,10 @@ let private run arguments =
     | args when CliArgs.isHelp args ->
         usage Console.Out
         0
+    | args when Array.tryHead args = Some "setup" ->
+        match CliArgs.setup args with
+        | Error reason -> complete (Error reason)
+        | Ok() -> SetupCommand.run CancellationToken.None |> finish
     | [| "auth"; action |] -> AuthCommands.run action None |> complete
     | [| "auth"; action; path |] -> AuthCommands.run action (Some path) |> complete
     | [| "backup"; destination |] when not (destination.StartsWith("-", StringComparison.Ordinal)) ->
@@ -477,9 +494,10 @@ let private run arguments =
             printfn "Configure providers and tools in %s before resuming work." (Path.Combine(directory, "config.json"))
             printfn "Restore workspace files, credentials, packages, and user AGENTS.md separately as needed."
             0
-    | [||]
-    | [| "attach" |] -> attach None
-    | [| "attach"; selector |] when not (selector.StartsWith("-", StringComparison.Ordinal)) -> attach (Some selector)
+    | [||] -> attach true None
+    | [| "attach" |] -> attach false None
+    | [| "attach"; selector |] when not (selector.StartsWith("-", StringComparison.Ordinal)) ->
+        attach false (Some selector)
     | args when args[0] = "attach" -> complete (Error "Usage: galatea attach [session]")
     | args when args[0] = "backup" -> complete (Error "Usage: galatea backup <destination>")
     | args when args[0] = "restore" -> complete (Error "Usage: galatea restore <source>")
