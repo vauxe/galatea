@@ -92,6 +92,264 @@ let tests =
                   Expect.equal result.CatchAlls 1 "handler is visited once"
                   Expect.equal result.RethrowingCatchAlls 1 "terminal rethrow survives computation expressions"
                   Expect.isEmpty result.Failures "rethrowing cleanup passes")
+          testCase "string prefix and suffix calls require explicit comparison semantics"
+          <| fun () ->
+              let path = appFixture "Common"
+
+              for methodName in [ "StartsWith"; "EndsWith" ] do
+                  for template in
+                      [ "s.METHOD(\"a\")"
+                        "s.METHOD \"a\""
+                        "s.METHOD(prefix)"
+                        "s.METHOD prefix"
+                        "s.METHOD(a + b)"
+                        "s.METHOD $\"{a}\""
+                        "s.METHOD($\"{a}\")"
+                        "s.METHOD(getPrefix ())"
+                        "s.METHOD(if flag then a else b)"
+                        "s.METHOD(((prefix)))"
+                        "(s.METHOD) ((prefix))"
+                        "(s.METHOD : string -> bool) \"a\""
+                        "((s.Trim().METHOD : string -> bool)) prefix"
+                        "s.METHOD(prefix : string)"
+                        "s.METHOD(prefix : Other.Char)"
+                        "((s)).METHOD \"a\""
+                        "s.Trim().METHOD \"a\""
+                        "s.Trim().METHOD(\"a\")"
+                        "items[0].METHOD prefix"
+                        "(getText ()).METHOD prefix"
+                        "s.AsSpan().ToString().METHOD prefix"
+                        "(s.AsSpan().ToString() : string).METHOD \"x\""
+                        "(s.AsSpan().ToString() : (string)).METHOD \"x\""
+                        "(s : Other.Span<byte>).METHOD prefix"
+                        "s.METHOD(c : (Other.Char))"
+                        "s.METHOD(prefix.AsSpan().ToString())"
+                        "s.METHOD(ReadOnlySpan<char>(chars).ToString())"
+                        "s.METHOD(prefix.AsSpan<byte>().ToString())"
+                        "Span(bytes).ToString().METHOD prefix"
+                        "s.METHOD((new ReadOnlySpan(prefix)).ToString())"
+                        "_.METHOD(\"a\")"
+                        "_.METHOD \"a\""
+                        "_.METHOD(prefix)"
+                        "_.METHOD prefix"
+                        "_.METHOD(((prefix)))"
+                        "(_.METHOD) ((prefix))"
+                        "_.Trim().METHOD(\"a\")"
+                        "_.Text.METHOD prefix"
+                        "values |> List.filter (_.METHOD(\"a\"))"
+                        "values |> List.filter (fun s -> s.METHOD prefix)"
+                        "async { return s.METHOD prefix }"
+                        "<@ s.METHOD prefix @>" ] do
+                      let expression = template.Replace("METHOD", methodName)
+                      let result = checkFixture path "App.Common" $"let value = {expression}"
+
+                      Expect.equal
+                          result.Failures
+                          [| $"{path}:2: {methodName} with one string argument must specify StringComparison or explicit ignoreCase and culture arguments." |]
+                          expression
+          testCase "explicit comparisons char arguments and spans pass"
+          <| fun () ->
+              for methodName in [ "StartsWith"; "EndsWith" ] do
+                  for template in
+                      [ "s.METHOD(prefix, StringComparison.Ordinal)"
+                        "s.METHOD(prefix, comparison)"
+                        "s.METHOD(prefix, true, culture)"
+                        "s.METHOD((prefix, false, CultureInfo.InvariantCulture))"
+                        "s.Trim().METHOD(prefix, StringComparison.OrdinalIgnoreCase)"
+                        "_.METHOD(prefix, StringComparison.Ordinal)"
+                        "_.METHOD (prefix, false, culture)"
+                        "s.METHOD '/'"
+                        "s.METHOD('\\n')"
+                        "s.METHOD((('/')))"
+                        "s.METHOD('/' : char)"
+                        "s.METHOD(c : char)"
+                        "s.METHOD(c : (char))"
+                        "s.METHOD(c : ((System.Char)))"
+                        "s.METHOD(c : (global.System.Char))"
+                        "s.METHOD(c : System.Char)"
+                        "s.METHOD(c : global.System.Char)"
+                        "s.METHOD((('/' : char) : System.Char))"
+                        "s.Trim().METHOD '/'"
+                        "_.METHOD('/')"
+                        "_.METHOD '/'"
+                        "bytes.AsSpan().METHOD prefix"
+                        "(s.AsSpan() : Span<byte>).METHOD p"
+                        "(s : ReadOnlySpan<byte>).METHOD p"
+                        "(s : (Span<byte>)).METHOD p"
+                        "(s : ((System.ReadOnlySpan<byte>))).METHOD p"
+                        "(s : (global.System.Span<byte>)).METHOD p"
+                        "span.METHOD(p : (ReadOnlySpan<byte>))"
+                        "bytes.AsSpan(1, count).METHOD(prefix)"
+                        "bytes.AsSpan<byte>().METHOD prefix"
+                        "(getBytes ()).AsSpan<byte>().METHOD prefix"
+                        "span.METHOD(prefix.AsSpan<byte>())"
+                        "span.METHOD(prefix.AsSpan())"
+                        "span.METHOD (prefix.AsSpan(1))"
+                        "(bytes.AsSpan()).METHOD(prefix.AsSpan())"
+                        "ReadOnlySpan<byte>(bytes).METHOD(prefix)"
+                        "(ReadOnlySpan<byte> bytes).METHOD prefix"
+                        "Span<byte>(bytes).METHOD prefix"
+                        "(Span<byte> bytes).METHOD(prefix)"
+                        "span.METHOD(ReadOnlySpan<byte>(prefix))"
+                        "span.METHOD(ReadOnlySpan<byte> prefix)"
+                        "span.METHOD(Span<byte>(prefix))"
+                        "span.METHOD(Span<byte> prefix)"
+                        "((System.ReadOnlySpan<byte>(bytes))).METHOD ((prefix))"
+                        "span.METHOD((global.System.Span<byte> prefix))"
+                        "(new System.Span<byte>(bytes)).METHOD prefix"
+                        "span.METHOD(new ReadOnlySpan<byte>(prefix))"
+                        "Span(bytes).METHOD prefix"
+                        "ReadOnlySpan(bytes).METHOD prefix"
+                        "span.METHOD(Span(prefix))"
+                        "span.METHOD(ReadOnlySpan(prefix))"
+                        "(new Span(bytes)).METHOD prefix"
+                        "(new ReadOnlySpan(bytes)).METHOD prefix"
+                        "span.METHOD(new Span(prefix))"
+                        "span.METHOD(new ReadOnlySpan(prefix))"
+                        "System.Span(bytes).METHOD prefix"
+                        "global.System.ReadOnlySpan(bytes).METHOD prefix"
+                        "(new global.System.Span(bytes)).METHOD prefix"
+                        "System.MemoryExtensions.METHOD(span, prefix)"
+                        "MemoryExtensions.METHOD<byte>(span, prefix)"
+                        "METHOD prefix"
+                        "s.METHODElse prefix"
+                        "s.METHOD" ] do
+                      let expression = template.Replace("METHOD", methodName)
+
+                      let result =
+                          checkFixture (appFixture "Common") "App.Common" $"let value = {expression}"
+
+                      Expect.isEmpty result.Failures expression
+          testCase "piped comparison calls use the same argument exemptions"
+          <| fun () ->
+              let path = appFixture "Common"
+
+              for methodName in [ "StartsWith"; "EndsWith" ] do
+                  for target in [ $"s.{methodName}"; $"(s.Trim().{methodName})" ] do
+                      for argument, allowed in
+                          [ "\"a\"", false
+                            "prefix", false
+                            "(prefix : string)", false
+                            "(c : Other.Char)", false
+                            "prefix.AsSpan<byte>().ToString()", false
+                            "'a'", true
+                            "('a' : char)", true
+                            "(c : char)", true
+                            "(c : System.Char)", true
+                            "(c : global.System.Char)", true
+                            "prefix.AsSpan()", true
+                            "prefix.AsSpan<byte>()", true
+                            "Span(prefix)", true
+                            "ReadOnlySpan(prefix)", true
+                            "(new Span(prefix))", true
+                            "(new ReadOnlySpan(prefix))", true
+                            "(prefix, StringComparison.Ordinal)", true ] do
+                          for expression in [ $"{argument} |> {target}"; $"{target} <| {argument}" ] do
+                              let expected =
+                                  if allowed then
+                                      [||]
+                                  else
+                                      [| $"{path}:2: {methodName} with one string argument must specify StringComparison or explicit ignoreCase and culture arguments." |]
+
+                              Expect.equal
+                                  (checkFixture path "App.Common" $"let value = {expression}").Failures
+                                  expected
+                                  expression
+
+                  for expression in
+                      [ $"\"a\" |> (s.{methodName} : string -> bool)"
+                        $"(s.{methodName} : string -> bool) <| \"a\"" ] do
+                      Expect.equal
+                          (checkFixture path "App.Common" $"let value = {expression}").Failures
+                          [| $"{path}:2: {methodName} with one string argument must specify StringComparison or explicit ignoreCase and culture arguments." |]
+                          expression
+
+                  for expression in
+                      [ $"prefix |> bytes.AsSpan<byte>().{methodName}"
+                        $"ReadOnlySpan(bytes).{methodName} <| prefix" ] do
+                      Expect.isEmpty (checkFixture path "App.Common" $"let value = {expression}").Failures expression
+          testCase "string comparison checks ignore comments and string contents"
+          <| fun () ->
+              let body =
+                  """// s.StartsWith("a")
+(* _.EndsWith prefix *)
+let text = "s.StartsWith(prefix)"
+let other = @"s.EndsWith suffix"
+let interpolated = $"s.StartsWith({prefix})"
+"""
+
+              Expect.isEmpty
+                  (checkFixture (appFixture "Common") "App.Common" body).Failures
+                  "only executable calls count"
+          testCase "nested string calls report each member at its own source line"
+          <| fun () ->
+              let path = appFixture "Common"
+
+              let body =
+                  """let value =
+    text.Trim()
+        .StartsWith(
+            (if other.EndsWith suffix then prefix else "a"),
+            StringComparison.Ordinal)
+let other =
+    _.EndsWith("b")
+"""
+
+              Expect.equal
+                  (checkFixture path "App.Common" body).Failures
+                  [| $"{path}:5: EndsWith with one string argument must specify StringComparison or explicit ignoreCase and culture arguments."
+                     $"{path}:8: EndsWith with one string argument must specify StringComparison or explicit ignoreCase and culture arguments." |]
+                  "an allowed outer overload still checks nested arguments and shorthand lambdas"
+          testCase "build sources enforce exception and string rules without application layer rules" (fun () ->
+              let path = "tools/Build/Fixture.fs"
+
+              for body, message in
+                  [ "let run () = try () with _ -> ()", "catch-all"
+                    "let run () = try () with :? System.InvalidOperationException -> ()", "InvalidOperationException"
+                    "let run (s: string) = s.StartsWith(\"a\")", "StartsWith"
+                    "let run (s: string) = s.EndsWith(\"a\")", "EndsWith" ] do
+                  let result = checkSource path $"module Fixture\n{body}"
+                  Expect.equal result.Failures.Length 1 "build sources follow the same structural rules"
+                  Expect.stringContains result.Failures[0] message "the expected rule rejects the source"
+
+              let allowed =
+                  """module Fixture
+open Galatea.Agent
+open Galatea.App.Common
+let run (s: string) =
+    try s.StartsWith("a", System.StringComparison.Ordinal) || s.EndsWith("b", System.StringComparison.Ordinal)
+    with _ ->
+        // boundary: Report a failed build operation to the command caller.
+        false
+"""
+
+              Expect.isEmpty (checkSource path allowed).Failures "build tools have no application layer restriction")
+          testCase "repository checks include build sources and exclude generated files" (fun () ->
+              let root =
+                  Path.Combine(Path.GetTempPath(), "galatea-source-check-" + Guid.NewGuid().ToString("N"))
+
+              try
+                  Directory.CreateDirectory(Path.Combine(root, "src")) |> ignore
+                  let build = Path.Combine(root, "tools", "Build")
+                  Directory.CreateDirectory build |> ignore
+                  let invalid = "module Fixture\nlet run () = try () with _ -> ()"
+
+                  for directory in [ "obj"; "bin" ] do
+                      let generated = Path.Combine(build, directory)
+                      Directory.CreateDirectory generated |> ignore
+                      File.WriteAllText(Path.Combine(generated, "Generated.fs"), invalid)
+
+                  checkRepository root
+                  let fixture = Path.Combine(build, "Fixture.fs")
+
+                  for body in
+                      [ invalid
+                        "module Fixture\nlet run (s: string) = s.StartsWith(\"a\")"
+                        "module Fixture\nlet run (s: string) = s.EndsWith(\"a\")" ] do
+                      File.WriteAllText(fixture, body)
+                      Expect.throws (fun () -> checkRepository root) "build source violations cannot escape the scan"
+              finally
+                  Directory.Delete(root, true))
           testCase "production sources follow the AST conventions" (fun () -> checkRepository repo)
           testCase "guarded process termination accepts direct calls and matching exit checks"
           <| fun () ->

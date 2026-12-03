@@ -53,13 +53,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="G-Research.FSharp.Analyzers" GeneratePathProperty="true">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>analyzers</IncludeAssets>
-    </PackageReference>
-  </ItemGroup>
-
-  <ItemGroup>
     <InternalsVisibleTo Include="Galatea.Agent.Tests" />
     <InternalsVisibleTo Include="Galatea.App.Tests" />
   </ItemGroup>

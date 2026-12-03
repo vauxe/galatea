@@ -193,6 +193,92 @@ let tests =
                             (runTests [| "--filter-test-list"; "unit" |] tree)
                             2
                             "filtering cannot hide focused tests")
+                testCase "project concurrency scales with processor count and stays bounded" (fun () ->
+                    for processorCount, expected in [ 1, 1; 2, 1; 3, 1; 4, 2; 6, 3; 8, 4; 16, 4 ] do
+                        Expect.equal
+                            (TestSuites.maxParallelism processorCount)
+                            expected
+                            $"parallelism for {processorCount} processors")
+                testCase "bounded project concurrency preserves artifacts and ordered failures across kinds" (fun () ->
+                    temporary (fun root ->
+                        let kinds = [ "unit"; "integration"; "e2e" ]
+                        let projects = [ for index in 0..7 -> $"Fixture{index}.fsproj", Set.ofList kinds ]
+                        let bound = TestSuites.maxParallelism Environment.ProcessorCount
+                        let stateLock = obj ()
+                        let active = Array.zeroCreate<int> kinds.Length
+                        let peaks = Array.zeroCreate<int> kinds.Length
+                        let finished = Array.zeroCreate<int> kinds.Length
+
+                        let invoke _ project arguments _ log =
+                            let kind, report =
+                                match arguments with
+                                | [ "--filter-test-list"; kind; "--junit-summary"; report ] -> kind, report
+                                | _ -> failtest "unexpected suite arguments"
+
+                            let kindIndex = List.findIndex ((=) kind) kinds
+                            let projectIndex = projects |> List.findIndex (fst >> (=) project)
+
+                            lock stateLock (fun () ->
+                                for previous in 0 .. kindIndex - 1 do
+                                    Expect.equal finished[previous] projects.Length "previous kinds have finished"
+
+                                active[kindIndex] <- active[kindIndex] + 1
+                                peaks[kindIndex] <- max peaks[kindIndex] active[kindIndex])
+
+                            try
+                                // Vary completion timing without waiting for another worker to start.
+                                Thread.SpinWait((projects.Length - projectIndex) * 10000)
+
+                                let failure = if projectIndex % 3 = 2 then "<failure/>" else ""
+                                File.WriteAllText(report, $"<testsuite><testcase>{failure}</testcase></testsuite>")
+                                File.WriteAllText(log, $"{project}:{kind}:stdout\n{project}:{kind}:stderr\n")
+                                if projectIndex % 3 = 1 then 7 else 0
+                            finally
+                                lock stateLock (fun () ->
+                                    active[kindIndex] <- active[kindIndex] - 1
+                                    finished[kindIndex] <- finished[kindIndex] + 1)
+
+                        let summary =
+                            try
+                                TestSuites.runWith invoke root (List.rev projects) kinds
+                                failtest "expected failed suites"
+                            with error ->
+                                error.Message
+
+                        let expected =
+                            [ "Failed test suites:"
+                              for kind in kinds do
+                                  for index in 0..7 do
+                                      match index % 3 with
+                                      | 1 -> $"Fixture{index}-{kind}: exit 7"
+                                      | 2 -> $"Fixture{index}-{kind}: empty or failing test report"
+                                      | _ -> () ]
+                            |> String.concat Environment.NewLine
+
+                        Expect.equal summary expected "failures follow kind and project order, not completion order"
+
+                        for peak in peaks do
+                            Expect.isTrue (1 <= peak && peak <= bound) "each kind obeys the concurrency bound"
+
+                        Expect.equal finished (Array.create kinds.Length projects.Length) "all suites finish"
+
+                        for kind in kinds do
+                            for index in 0..7 do
+                                let prefix =
+                                    Path.Combine(root, "artifacts", "test-results", $"Fixture{index}-{kind}")
+
+                                let cases = XDocument.Load(prefix + ".xml").Descendants(XName.Get "testcase")
+                                let result = Seq.exactlyOne cases
+
+                                Expect.equal
+                                    (result.Element(XName.Get "failure") |> isNull |> not)
+                                    (index % 3 = 2)
+                                    "every project keeps its own report"
+
+                                Expect.equal
+                                    (File.ReadAllText(prefix + ".log"))
+                                    $"Fixture{index}.fsproj:{kind}:stdout\nFixture{index}.fsproj:{kind}:stderr\n"
+                                    "every project keeps its complete log"))
                 testCase "setsid PATH lookup skips blank entries and unusable files" (fun () ->
                     if OperatingSystem.IsLinux() then
                         temporary (fun root ->

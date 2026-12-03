@@ -1,3 +1,5 @@
+module Program
+
 open System
 open System.Collections.Generic
 open System.Diagnostics
@@ -58,11 +60,12 @@ let private targets =
         Dependencies = []
         Action = fun () -> dotnet [ "restore"; solution; "--locked-mode" ] }
       { Name = "tools"
-        Description = "Restore local dotnet tools (fantomas, fsharp-analyzers)"
+        Description = "Restore Fantomas"
         Dependencies = []
         Action = fun () -> dotnet [ "tool"; "restore" ] }
       { Name = "source-check"
-        Description = "Verify module boundaries and catch-all handler rules across src/"
+        Description =
+          "Verify module boundaries, exception handlers, and string comparisons across src/ and tools/Build/"
         Dependencies = []
         Action = fun () -> Galatea.Build.SourceChecks.checkRepository repo }
       { Name = "doc-check"
@@ -81,13 +84,9 @@ let private targets =
         Description = "Check solution and build project packages for vulnerabilities"
         Dependencies = [ "restore" ]
         Action = audit }
-      { Name = "analyze"
-        Description = "Run F# analyzers on analyzer-enabled projects"
-        Dependencies = [ "tools"; "restore" ]
-        Action = fun () -> dotnet [ "msbuild"; solution; "-t:AnalyzeFSharpProject"; "-v:quiet"; "-m:1" ] }
       { Name = "lint"
-        Description = "Run source-check, doc-check, format-check, audit, and analyze"
-        Dependencies = [ "source-check"; "doc-check"; "format-check"; "audit"; "analyze" ]
+        Description = "Run source-check, doc-check, format-check, and audit"
+        Dependencies = [ "source-check"; "doc-check"; "format-check"; "audit" ]
         Action = ignore }
       { Name = "build"
         Description = "Build the solution without restoring"
@@ -109,6 +108,10 @@ let private targets =
         Description = "Build and run integration and end-to-end test suites"
         Dependencies = [ "build" ]
         Action = fun () -> tests fullKinds }
+      { Name = "quick"
+        Description = "Run local source, documentation, formatting, and unit checks"
+        Dependencies = [ "source-check"; "doc-check"; "format-check"; "unit" ]
+        Action = ignore }
       { Name = "check"
         Description = "Run lint, unit, and full checks"
         Dependencies = [ "lint"; "build" ]
@@ -190,5 +193,6 @@ let main argv =
             eprintfn "Usage: dotnet run --project tools/Build -- [--target <name> | --list]"
             1
     with error ->
+        // boundary: Report the failed build target and return a nonzero process exit code.
         eprintfn "Build failed: %s" error.Message
         1

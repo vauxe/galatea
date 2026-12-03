@@ -73,7 +73,8 @@ dotnet run --project tools/Build -- --target check
 | `build` | Locked restore and solution build |
 | `unit` | Build and unit suites |
 | `full` | Build, integration, and e2e suites |
-| `lint` | Tool restore, formatting check, source boundary checks, doc link checks, locked restore, dependency audit, and F# analyzers |
+| `lint` | Tool restore, formatting check, source checks, doc link checks, locked restore, and dependency audit |
+| `quick` | Local lint checks (`source-check`, `doc-check`, `format-check`) and `unit` suites (skips online `audit` and `full`) |
 | `check` | `lint`, `unit`, and `full` (shared dependencies run once) |
 | `format` | Tool restore and Fantomas formatting of `src`, `tests`, and `tools` |
 
@@ -102,9 +103,9 @@ Read [Testing](docs/testing.md) when adding tests or changing the runner. It own
 ## Formatting and CI
 
 - `Directory.Build.props` treats compiler warnings as errors.
-- `tools/Build/SourceChecks.fs` (run by the `source-check` target) enforces module-boundary dependencies and catch-all handler rules across `src/`. Add catch-all handlers only to clean up before rethrowing, or at an owning operation or lifecycle boundary with a colocated `// boundary: <reason>` comment.
+- `tools/Build/SourceChecks.fs` (run by the `source-check` target) enforces module-boundary dependencies across `src/` and catch-all handler rules and explicit `StringComparison` on `StartsWith`/`EndsWith` across `src/` and `tools/Build/`. Add catch-all handlers only to clean up before rethrowing, or at an owning operation or lifecycle boundary with a colocated `// boundary: <reason>` comment.
 - Application and build dependencies use NuGet Central Package Management with committed `packages.lock.json` files. The Build project restores itself in locked mode.
-- `.config/dotnet-tools.json` pins Fantomas and the F# analyzer CLI. `Directory.Build.targets` promotes `GRA-STRING-001` and `GRA-STRING-002` to errors. Run analyzers alone with `dotnet msbuild galatea.slnx -t:AnalyzeFSharpProject -v:quiet -m:1`.
+- `.config/dotnet-tools.json` pins Fantomas.
 
 ## Secrets and configuration
 

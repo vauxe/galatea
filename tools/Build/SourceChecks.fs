@@ -10,6 +10,7 @@ open FSharp.Compiler.Text
 // 1. Catch-all handlers either rethrow unconditionally or carry a colocated `// boundary: <reason>` comment.
 // 2. Subsystem directories declare their assigned namespace and only reference allowed layers (`ARCHITECTURE.md`).
 // 3. InvalidOperationException handlers guard process termination races or JSON property-name decoding.
+// 4. StartsWith/EndsWith calls specify comparison semantics, except char literals/annotations and explicit spans.
 
 let rec private catchesEverything =
     function
@@ -199,6 +200,98 @@ let rec private withoutParens =
     function
     | SynExpr.Paren(expr = inner) -> withoutParens inner
     | expression -> expression
+
+let rec private withoutTypeParens =
+    function
+    | SynType.Paren(innerType = inner) -> withoutTypeParens inner
+    | syntax -> syntax
+
+let private isSpanName ids =
+    match withoutGlobalQualifier ids |> List.map _.idText with
+    | [ "Span" ]
+    | [ "ReadOnlySpan" ]
+    | [ "System"; "Span" ]
+    | [ "System"; "ReadOnlySpan" ] -> true
+    | _ -> false
+
+let rec private isSpanType syntax =
+    match withoutTypeParens syntax with
+    | SynType.LongIdent lid -> isSpanName lid.LongIdent
+    | SynType.App(typeName = name) -> isSpanType name
+    | _ -> false
+
+let rec private isSpanTarget expression =
+    match expression with
+    | SynExpr.Paren(expr = inner)
+    | SynExpr.TypeApp(expr = inner) -> isSpanTarget inner
+    | SynExpr.Ident ident -> isSpanName [ ident ]
+    | SynExpr.DotGet(longDotId = lid)
+    | SynExpr.LongIdent(longDotId = lid) ->
+        (List.last lid.LongIdent).idText = "AsSpan"
+        || (qualifiedIds expression |> Option.exists isSpanName)
+    | _ -> false
+
+// Only the resulting expression supplies span evidence; a nested AsSpan followed by
+// ToString, for example, must not exempt a culture-sensitive string call.
+let private isSpanExpression expression =
+    match withoutParens expression with
+    | SynExpr.App(funcExpr = target) -> isSpanTarget target
+    | SynExpr.Typed(targetType = name)
+    | SynExpr.New(targetType = name) -> isSpanType name
+    | _ -> false
+
+let rec private isCharExpression expression =
+    match withoutParens expression with
+    | SynExpr.Const(SynConst.Char _, _) -> true
+    | SynExpr.Typed(expr = inner; targetType = name) ->
+        isCharExpression inner
+        || match withoutTypeParens name with
+           | SynType.LongIdent lid ->
+               match withoutGlobalQualifier lid.LongIdent |> List.map _.idText with
+               | [ "char" ]
+               | [ "System"; "Char" ] -> true
+               | _ -> false
+           | _ -> false
+    | _ -> false
+
+let rec private comparisonMember shorthand expression =
+    match withoutParens expression with
+    | SynExpr.Typed(expr = inner) -> comparisonMember shorthand inner
+    | SynExpr.LongIdent(longDotId = lid) when lid.LongIdent.Length > 1 -> Some(List.last lid.LongIdent, false)
+    | SynExpr.DotGet(expr = receiver; longDotId = lid) -> Some(List.last lid.LongIdent, isSpanExpression receiver)
+    | SynExpr.Ident ident when shorthand -> Some(ident, false)
+    | SynExpr.DotLambda(expr = body) -> comparisonMember true body
+    | _ -> None
+
+// This syntax check recognizes direct members and explicit char/span evidence. Variable types,
+// method-value bindings, and custom AsSpan return types require name and type resolution.
+let private checkStringComparison path expression =
+    let checkCall target argument =
+        // _.StartsWith("x") wraps the application; _.StartsWith "x" wraps its target.
+        let shorthand =
+            match path with
+            | SyntaxNode.SynExpr(SynExpr.DotLambda _) :: _ -> true
+            | _ -> false
+
+        match comparisonMember shorthand target with
+        | Some(ident, spanReceiver) when ident.idText = "StartsWith" || ident.idText = "EndsWith" ->
+            match withoutParens argument with
+            | SynExpr.Tuple(isStruct = false; exprs = _ :: _ :: _)
+            | SynExpr.Const(SynConst.Unit, _) -> None
+            | _ when spanReceiver || isCharExpression argument || isSpanExpression argument -> None
+            | _ -> Some ident
+        | _ -> None
+
+    match expression with
+    | SynExpr.App(
+        funcExpr = SynExpr.App(isInfix = true; funcExpr = SynExpr.LongIdent(longDotId = op); argExpr = left)
+        argExpr = right) ->
+        match identText op with
+        | "op_PipeRight" -> checkCall right left
+        | "op_PipeLeft" -> checkCall left right
+        | _ -> None
+    | SynExpr.App(funcExpr = target; argExpr = argument) -> checkCall target argument
+    | _ -> None
 
 let private memberReceiver name expression =
     qualifiedIds (withoutParens expression)
@@ -498,9 +591,15 @@ let checkSource (relative: string) (source: string) =
             | None -> ignore
 
         ParsedInput.fold
-            (fun () _ node ->
+            (fun () path node ->
                 match node with
                 | SyntaxNode.SynExpr expression ->
+                    checkStringComparison path expression
+                    |> Option.iter (fun ident ->
+                        failures.Add(
+                            $"{relative}:{ident.idRange.StartLine}: {ident.idText} with one string argument must specify StringComparison or explicit ignoreCase and culture arguments."
+                        ))
+
                     match expression with
                     | SynExpr.TryWith(tryExpr = tryBody; withCases = clauses) ->
                         for SynMatchClause(pat = pattern; whenExpr = guard; resultExpr = body; range = clauseRange) in
@@ -595,7 +694,9 @@ let checkSource (relative: string) (source: string) =
 
 let checkRepository (repo: string) =
     let checks =
-        Directory.EnumerateFiles(Path.Combine(repo, "src"), "*.fs", SearchOption.AllDirectories)
+        [ "src"; "tools/Build" ]
+        |> Seq.collect (fun directory ->
+            Directory.EnumerateFiles(Path.Combine(repo, directory), "*.fs", SearchOption.AllDirectories))
         |> Seq.sort
         |> Seq.choose (fun path ->
             let relative = Path.GetRelativePath(repo, path).Replace('\\', '/')
@@ -618,7 +719,7 @@ let checkRepository (repo: string) =
         failwithf "Source checks failed with %d violation(s)." failures.Length
 
     printfn
-        "Checked %d files: %d catch-all handlers (%d boundary, %d rethrow); module boundaries clean."
+        "Checked %d files: %d catch-all handlers (%d boundary, %d rethrow); module boundaries and string comparisons clean."
         checks.Length
         (checks |> Array.sumBy _.CatchAlls)
         (checks |> Array.sumBy _.DocumentedBoundaries)

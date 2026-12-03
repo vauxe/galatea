@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 1'
 
 # Least privilege: the jobs only read the repo to build and test.
 permissions:
@@ -11,12 +14,12 @@ permissions:
 
 # Cancel superseded runs on the same branch / PR to save runner minutes.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.head_ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
   lint:
-    name: Lint (format + analyzers)
+    name: Lint (format + source checks)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -34,6 +37,7 @@ jobs:
         run: dotnet run --project tools/Build -- --target lint
 
   unit:
+    if: github.event_name != 'schedule'
     name: Unit (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -51,7 +55,6 @@ jobs:
           cache: true
           cache-dependency-path: |
             **/packages.lock.json
-            .config/dotnet-tools.json
       - name: Build and run unit suites
         run: dotnet run --project tools/Build -- --target unit
       - name: Run terminal device integration tests on macOS
@@ -103,6 +106,7 @@ jobs:
           if-no-files-found: ignore
 
   full:
+    if: github.event_name != 'schedule'
     name: Full suite (ubuntu)
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -116,7 +120,6 @@ jobs:
           cache: true
           cache-dependency-path: |
             **/packages.lock.json
-            .config/dotnet-tools.json
       - name: Install bubblewrap
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
       # Unit tests already run in the matrix. Full covers integration and e2e.
@@ -137,6 +140,7 @@ jobs:
           if-no-files-found: ignore
 
   avatar-native:
+    if: github.event_name != 'schedule'
     name: Avatar native build (Linux x64)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -150,7 +154,6 @@ jobs:
           cache: true
           cache-dependency-path: |
             **/packages.lock.json
-            .config/dotnet-tools.json
       - name: Reproduce glyph assets
         run: |
           dotnet run --project tools/Build -- --target avatar-glyphs

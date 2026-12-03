@@ -11,12 +11,6 @@
           "FSharp.Core": "4.7.0"
         }
       },
-      "G-Research.FSharp.Analyzers": {
-        "type": "Direct",
-        "requested": "[0.26.0, )",
-        "resolved": "0.26.0",
-        "contentHash": "UHl03E3O4qdgJJXBHBAP0ip+iYpZ7HRp58UX6/WdUiGYLp5DQCgk/OZOejO4EsAPYvwaJauWeTM8YRnl27pXJQ=="
-      },
       "Microsoft.Data.Sqlite": {
         "type": "Direct",
         "requested": "[10.0.14, )",

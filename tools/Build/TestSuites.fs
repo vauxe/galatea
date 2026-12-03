@@ -46,6 +46,7 @@ let runProcess (start: ProcessStartInfo) (timeout: TimeSpan) (log: string) =
 
         owner.completion.GetAwaiter().GetResult()
     with error ->
+        // boundary: Translate deadline cancellation to a suite timeout and propagate every other failure.
         if deadline.IsCancellationRequested then
             raise (TimeoutException($"Test process exceeded {timeout}.", error))
         else
@@ -68,11 +69,14 @@ let private invoke repo (project: string) arguments timeout log =
 
     runProcess start timeout log
 
-let private reportFailure log =
-    if File.Exists log then
-        eprintfn "%s" (File.ReadAllText log)
+let private consoleLock = obj ()
 
-    eprintfn "Full test log: %s" log
+let private reportFailure log =
+    lock consoleLock (fun () ->
+        if File.Exists log then
+            eprintfn "%s" (File.ReadAllText log)
+
+        eprintfn "Full test log: %s" log)
 
 let discover repo (projects: string list) =
     let directory = Path.Combine(repo, "artifacts", "test-results")
@@ -103,60 +107,83 @@ let discover repo (projects: string list) =
             reportFailure log
             reraise ())
 
-let run repo (projects: (string * Set<string>) list) (kinds: string list) =
+let internal maxParallelism processorCount = max 1 (min 4 (processorCount / 2))
+
+let internal runWith invoke repo (projects: (string * Set<string>) list) (kinds: string list) =
     let directory = Path.Combine(repo, "artifacts", "test-results")
     Directory.CreateDirectory directory |> ignore
-    printfn "Test reports and logs: %s" directory
+    lock consoleLock (fun () -> printfn "Test reports and logs: %s" directory)
 
     let failures = ResizeArray<string>()
 
-    for kind in kinds do
-        for project, available in projects do
-            let label = $"{Path.GetFileNameWithoutExtension project}-{kind}"
-            let report = Path.Combine(directory, label + ".xml")
-            let log = Path.Combine(directory, label + ".log")
-            File.Delete report
-            File.Delete log
+    let projects = projects |> List.sortBy fst |> List.toArray
 
-            if Set.contains kind available then
-                printfn "Running %s..." label
-                let timer = Stopwatch.StartNew()
+    let options =
+        ParallelOptions(MaxDegreeOfParallelism = maxParallelism Environment.ProcessorCount)
+
+    for kind in kinds do
+        let results = Array.create projects.Length None
+
+        Parallel.For(
+            0,
+            projects.Length,
+            options,
+            fun index ->
+                let project, available = projects[index]
+                let label = $"{Path.GetFileNameWithoutExtension project}-{kind}"
+                let report = Path.Combine(directory, label + ".xml")
+                let log = Path.Combine(directory, label + ".log")
 
                 try
-                    let code =
-                        invoke
-                            repo
-                            project
-                            [ "--filter-test-list"; kind; "--junit-summary"; report ]
-                            (TimeSpan.FromMinutes 10.)
-                            log
+                    File.Delete report
+                    File.Delete log
 
-                    if code <> 0 then
-                        failwithf "exit %d" code
+                    if Set.contains kind available then
+                        lock consoleLock (fun () -> printfn "Running %s..." label)
+                        let timer = Stopwatch.StartNew()
 
-                    let cases = XDocument.Load(report).Descendants(XName.Get "testcase") |> Seq.toArray
+                        let code =
+                            invoke
+                                repo
+                                project
+                                [ "--filter-test-list"; kind; "--junit-summary"; report ]
+                                (TimeSpan.FromMinutes 10.)
+                                log
 
-                    let has name (item: XElement) =
-                        item.Element(XName.Get name) |> isNull |> not
+                        if code <> 0 then
+                            failwithf "exit %d" code
 
-                    let skipped = cases |> Array.filter (has "skipped") |> Array.length
+                        let cases = XDocument.Load(report).Descendants(XName.Get "testcase") |> Seq.toArray
 
-                    if
-                        cases.Length = 0
-                        || cases |> Array.exists (fun item -> has "failure" item || has "error" item)
-                    then
-                        failwith "empty or failing test report"
+                        let has name (item: XElement) =
+                            item.Element(XName.Get name) |> isNull |> not
 
-                    printfn
-                        "%s: %d passed, %d skipped (%.2fs)"
-                        label
-                        (cases.Length - skipped)
-                        skipped
-                        timer.Elapsed.TotalSeconds
+                        let skipped = cases |> Array.filter (has "skipped") |> Array.length
+
+                        if
+                            cases.Length = 0
+                            || cases |> Array.exists (fun item -> has "failure" item || has "error" item)
+                        then
+                            failwith "empty or failing test report"
+
+                        lock consoleLock (fun () ->
+                            printfn
+                                "%s: %d passed, %d skipped (%.2fs)"
+                                label
+                                (cases.Length - skipped)
+                                skipped
+                                timer.Elapsed.TotalSeconds)
                 with failure ->
+                    // boundary: Preserve suite diagnostics and collect failures while the remaining suites finish.
                     reportFailure log
-                    failures.Add($"{label}: {failure.Message}")
+                    results[index] <- Some $"{label}: {failure.Message}"
+        )
+        |> ignore
+
+        failures.AddRange(results |> Array.choose id)
 
     if failures.Count > 0 then
         let summary = String.concat Environment.NewLine failures
         failwith $"Failed test suites:{Environment.NewLine}{summary}"
+
+let run repo projects kinds = runWith invoke repo projects kinds

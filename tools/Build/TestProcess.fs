@@ -70,21 +70,24 @@ let start (info: ProcessStartInfo) =
 
     let groupId = child.Id
 
-    let stop () =
+    let killChild () =
         try
-            match group with
-            | Some _ ->
-                if kill (-groupId, 9) <> 0 then
-                    let error = Marshal.GetLastPInvokeError()
-
-                    if error <> 3 then
-                        raise (System.ComponentModel.Win32Exception error)
-                    elif not child.HasExited then
-                        child.Kill true
-            | None when not child.HasExited -> child.Kill true
-            | None -> ()
+            child.Kill true
         with :? InvalidOperationException when child.HasExited ->
             ()
+
+    let stop () =
+        match group with
+        | Some _ ->
+            if kill (-groupId, 9) <> 0 then
+                let error = Marshal.GetLastPInvokeError()
+
+                if error <> 3 then
+                    raise (System.ComponentModel.Win32Exception error)
+                elif not child.HasExited then
+                    killChild ()
+        | None when not child.HasExited -> killChild ()
+        | None -> ()
 
     { child = child
       completion = completion
