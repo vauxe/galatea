@@ -6,16 +6,18 @@ open System.Threading
 open System.Threading.Tasks
 
 type internal HostToolTurnPorts =
-    { store: Store
-      config: HostConfig
-      runtime: HostRuntime
-      classifier: Classifier option
-      isOpen: SessionId -> bool
-      launch:
-          Session -> TaskRecord -> MessageId -> TaskDelivery -> ToolAdapter option -> Target -> (unit -> unit) -> Task
-      session: SessionId -> Session
-      publishTask: TaskId -> unit
-      taskRunner: HostTaskRunner }
+    {
+        store: Store
+        config: HostConfig
+        runtime: HostRuntime
+        classifier: Classifier option
+        isOpen: SessionId -> bool
+        launch:
+            Session -> TaskRecord -> MessageId -> TaskDelivery -> ToolAdapter option -> Target -> (unit -> unit) -> Task
+        session: SessionId -> Session
+        publishTask: TaskId -> unit
+        taskRunner: HostTaskRunner
+    }
 
 type internal HostToolTurn(ports: HostToolTurnPorts) =
     let store = ports.store
@@ -194,7 +196,10 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
 
         let groupYield =
             match runtime.GroupTurns.TryGetValue session with
-            | true, ({ post = GroupTurnPost.WaitRequested seq } as active) when requested -> Some(active, seq)
+            | true,
+              ({
+                   post = GroupTurnPost.WaitRequested seq
+               } as active) when requested -> Some(active, seq)
             | _ -> None
 
         let messages =
@@ -211,7 +216,8 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
         |> Option.iter (fun (active, _) ->
             runtime.GroupTurns[session] <-
                 { active with
-                    post = GroupTurnPost.Settled })
+                    post = GroupTurnPost.Settled
+                })
 
         for _, outcome in completed do
             runtime.Update(HostState.recordToolOutcome session outcome)
@@ -260,6 +266,9 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                                         | Some({ state = TaskState.Done outcome } as record) ->
                                             runtime.Transition(HostState.waitEnded record.id) |> ignore
                                             TaskReply.Finished outcome
+                                        | Some({ state = TaskState.Running } as record) ->
+                                            // A released worker can still have an uncommitted outcome. Recovery owns it.
+                                            TaskReply.Started(record.id, record.output)
                                         | Some record ->
                                             cancelled.Add record.id
                                             TaskReply.Finished Outcome.Cancelled
@@ -378,13 +387,15 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                                         | _ -> false)
                                 then
                                     runtime.Suspended[id] <-
-                                        { replies = ordered
-                                          yieldRequested = yieldRequested
-                                          interrupted = false
-                                          settled =
-                                            TaskCompletionSource<unit>(
-                                                TaskCreationOptions.RunContinuationsAsynchronously
-                                            ) }
+                                        {
+                                            replies = ordered
+                                            yieldRequested = yieldRequested
+                                            interrupted = false
+                                            settled =
+                                                TaskCompletionSource<unit>(
+                                                    TaskCreationOptions.RunContinuationsAsynchronously
+                                                )
+                                        }
 
                                     committed <- true
                                     [], [], false
@@ -417,6 +428,10 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
             runtime.Run(fun () ->
                 match runtime.Suspended.TryGetValue current.id with
                 | false, _ -> true, [], []
+                | true, turn when turn.settled.Task.IsCompleted ->
+                    // The worker could not persist its outcome. Startup recovery owns the unfinished rows.
+                    runtime.Suspended.Remove current.id |> ignore
+                    false, [], []
                 | true, turn ->
                     let tasks =
                         turn.replies
@@ -496,10 +511,11 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                             let notice = if turn.interrupted then Some "Interrupted." else None
 
                             let messages, completed, yielded =
-                                appendReplies current.id replies notice turn.yieldRequested
-
-                            runtime.Suspended.Remove current.id |> ignore
-                            turn.settled.SetResult()
+                                try
+                                    appendReplies current.id replies notice turn.yieldRequested
+                                finally
+                                    runtime.Suspended.Remove current.id |> ignore
+                                    turn.settled.SetResult()
 
                             if turn.interrupted then
                                 runtime.Update(HostState.interrupt current.id)

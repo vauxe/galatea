@@ -17,6 +17,7 @@ module internal Maintenance =
         try
             body ()
         with
+        | :? InvalidDataException
         | :? IOException as failure -> Error failure.Message
         | :? UnauthorizedAccessException as failure -> Error failure.Message
         | :? ArgumentException as failure -> Error failure.Message
@@ -35,18 +36,9 @@ module internal Maintenance =
             "The destination must be absent or empty."
 
     let private separate left right =
-        result {
-            let! realLeft = HostFilePath.resolveRealPath left
-            let! realRight = HostFilePath.resolveRealPath right
-
-            let overlaps left right =
-                HostFilePath.within left right || HostFilePath.within right left
-
-            do!
-                check
-                    (not (overlaps left right || overlaps realLeft realRight))
-                    "The store and backup directories must be separate."
-        }
+        check
+            (not (HostFilePath.within left right || HostFilePath.within right left))
+            "The store and backup directories must be separate."
 
     [<DllImport("libc", SetLastError = true)>]
     extern int private rename(string source, string destination)
@@ -60,36 +52,37 @@ module internal Maintenance =
                 return! Error failure.Message
         }
 
-    let private copyStore copy source parent publish =
+    let internal copyStore copy source parent publish =
         result {
-            let staged = Path.Combine(parent, ".galatea-copy-" + Guid.NewGuid().ToString("N"))
+            Directory.CreateDirectory parent |> ignore
 
-            Directory.CreateDirectory(
-                staged,
-                UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-            )
-            |> ignore
+            let container =
+                Path.Combine(parent, ".galatea-copy-" + Guid.NewGuid().ToString("N"))
+
+            Galatea.UnixFileStatus.createPrivateDirectory container
 
             try
+                let staged = Path.Combine(container, "store")
+                Galatea.UnixFileStatus.createPrivateDirectory staged
                 do! copy source staged
                 return! publish staged
             finally
-                if Directory.Exists staged then
-                    Directory.Delete(staged, recursive = true)
+                Directory.Delete(container, recursive = true)
         }
 
     /// Copies the store; workspaces, configuration, credentials, processes, and remote state are not part of a backup.
     let backup directory destination =
         guardIO (fun () ->
             result {
-                let! directory = HostFilePath.fullPath directory |> Result.map Path.TrimEndingDirectorySeparator
+                let! directory =
+                    HostFilePath.fullPath directory |> Result.map Path.TrimEndingDirectorySeparator
 
                 let! destination =
                     HostFilePath.fullPath destination
                     |> Result.map Path.TrimEndingDirectorySeparator
 
                 let source = Config.storeDirectory directory
-                do! check (hasStore source) "There is no store to back up."
+                do! check (hasStore source) "There is no galatea.sqlite store to back up."
                 do! separate source destination
                 use! _claim = BackendDiscovery.claimSupervisor directory
                 do! emptyDestination destination
@@ -102,9 +95,13 @@ module internal Maintenance =
     let restore directory source =
         guardIO (fun () ->
             result {
-                let! source = HostFilePath.fullPath source |> Result.map Path.TrimEndingDirectorySeparator
-                let! directory = HostFilePath.fullPath directory |> Result.map Path.TrimEndingDirectorySeparator
-                do! check (hasStore source) "The source is not a store backup."
+                let! source =
+                    HostFilePath.fullPath source |> Result.map Path.TrimEndingDirectorySeparator
+
+                let! directory =
+                    HostFilePath.fullPath directory |> Result.map Path.TrimEndingDirectorySeparator
+
+                do! check (hasStore source) "The backup must contain a regular galatea.sqlite file."
                 do! separate source directory
                 let store = Config.storeDirectory directory
                 do! emptyDestination store

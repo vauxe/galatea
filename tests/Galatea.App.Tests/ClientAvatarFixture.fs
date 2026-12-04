@@ -34,36 +34,42 @@ let palette = TerminalTheme.avatarPalette
 let interaction = AvatarInteraction.createCompanion CompanionOptions.defaults
 
 let session stepping =
-    { group_id = None
-      instance = "fixture"
-      session = "main"
-      selector = "main"
-      title = None
-      preview = ""
-      parent = None
-      root = "main"
-      profile = None
-      workspace = WorkspaceSnapshot.Dir("/tmp", SnapshotAccess.ReadWrite)
-      head = None
-      state =
-        if stepping then
-            SessionRunState.Running
-        else
-            SessionRunState.Idle
-      stepping = stepping
-      todos = None
-      question = None
-      binding =
-        { provider = Some "test"
-          model = "deepseek-reasoner"
-          reasoning_effort = None
-          tools = []
-          permission_mode = SessionPermissionMode.Auto }
-      budget_limit = None
-      tokens_charged = 0L
-      context =
-        { estimated_tokens = Some 0L
-          window_tokens = 1000L } }
+    {
+        group_id = None
+        instance = "fixture"
+        session = "main"
+        selector = "main"
+        title = None
+        preview = ""
+        parent = None
+        root = "main"
+        profile = None
+        workspace = WorkspaceSnapshot.Dir("/tmp", SnapshotAccess.ReadWrite)
+        head = None
+        state =
+            if stepping then
+                SessionRunState.Running
+            else
+                SessionRunState.Idle
+        stepping = stepping
+        todos = None
+        question = None
+        binding =
+            {
+                provider = Some "test"
+                model = "deepseek-reasoner"
+                reasoning_effort = None
+                tools = []
+                permission_mode = SessionPermissionMode.Auto
+            }
+        budget_limit = None
+        tokens_charged = 0L
+        context =
+            {
+                estimated_tokens = Some 0L
+                window_tokens = 1000L
+            }
+    }
 
 let state stepping =
     let initial = ClientState.create "/tmp" "main"
@@ -79,22 +85,25 @@ let state stepping =
                  |> ConversationState.bind ("main")
                  |> ConversationState.modelChoice (BindingChoice.Explicit current.binding.model)
                  |> ConversationState.providerChoice (BindingChoice.Explicit "test"))
-            ) }
+            )
+    }
 
 let item id kind status text tool =
-    ({ id = id
-       label = id
-       textContent = ClientText.ofString text
-       source = ClientItemSource.Local
-       state = status
-       call = None
-       turn = None
-       record = None
-       parts = []
-       availability = None
-       partCount = None
-       fullText = Map.empty
-       body = ClientItemBody.create kind text }
+    ({
+        id = id
+        label = id
+        textContent = ClientText.ofString text
+        source = ClientItemSource.Local
+        state = status
+        call = None
+        turn = None
+        record = None
+        parts = []
+        availability = None
+        partCount = None
+        fullText = Map.empty
+        body = ClientItemBody.create kind text
+     }
      |> ClientItem.toolIdentity (tool |> Option.map ToolIdentity.ofName))
 
 let withItems (items: ClientItem list) (snapshot: ClientSnapshot) =
@@ -103,12 +112,14 @@ let withItems (items: ClientItem list) (snapshot: ClientSnapshot) =
         (fun view ->
             { view with
                 items = items |> List.map (fun item -> item.id, item) |> Map.ofList
-                displayOrder = System.Collections.Immutable.ImmutableList.CreateRange(items |> List.map _.id) })
+                displayOrder = System.Collections.Immutable.ImmutableList.CreateRange(items |> List.map _.id)
+            })
         snapshot
 
 let settle (snapshot: ClientSnapshot) =
     { snapshot with
-        sessions = snapshot.sessions.Add("main", session false) }
+        sessions = snapshot.sessions.Add("main", session false)
+    }
 
 let waitFor label condition =
     task {
@@ -176,7 +187,10 @@ let selectCompanion mode (snapshot: ClientSnapshot) =
             { snapshot.preferences with
                 companion =
                     { snapshot.preferences.companion with
-                        Mode = mode } } }
+                        Mode = mode
+                    }
+            }
+    }
 
 let renderAsync (view: CompanionView) avatar snapshot width height =
     view.PublishScenario(width, height, avatar, snapshot)
@@ -186,7 +200,8 @@ let draw width height element =
     let bounds =
         { Rect.Empty with
             Width = width
-            Height = height }
+            Height = height
+        }
 
     let layout = UiLayout.arrange UiViewState.Empty "" element bounds bounds
     let cells = CellBuffer(width, height)
@@ -218,7 +233,8 @@ let elementBindings (element: Element) =
             member _.FocusPrevious() = ()
             member _.FocusVertical _ = ()
             member _.FocusHorizontal _ = ()
-            member _.Focus _ = () }
+            member _.Focus _ = ()
+        }
 
     let bindings = Bindings(focus)
     element.Configure |> List.iter (fun configure -> configure bindings)
@@ -226,14 +242,16 @@ let elementBindings (element: Element) =
 
 let click column row bounds (bindings: Bindings) =
     bindings.Click.Value
-        { Column = column
-          Row = row
-          LocalColumn = column - bounds.X
-          LocalRow = row - bounds.Y
-          Bounds = bounds
-          Button = Left
-          Modifiers = Modifiers.None
-          ClickCount = 1 }
+        {
+            Column = column
+            Row = row
+            LocalColumn = column - bounds.X
+            LocalRow = row - bounds.Y
+            Bounds = bounds
+            Button = Left
+            Modifiers = Modifiers.None
+            ClickCount = 1
+        }
 
 type Renderer(?settledFrames: SemaphoreSlim, ?firstFrameRelease: Task) =
     let requests = ConcurrentQueue<FrameRequest>()
@@ -284,7 +302,8 @@ let switchTo target stepping (snapshot: ClientSnapshot) =
     let current =
         { session stepping with
             session = target
-            root = target }
+            root = target
+        }
 
     { snapshot with
         active = ActiveSurface.Session target
@@ -294,5 +313,7 @@ let switchTo target stepping (snapshot: ClientSnapshot) =
                 target,
                 { snapshot.conversations["main"] with
                     items = Map.empty
-                    displayOrder = System.Collections.Immutable.ImmutableList.Empty }
-            ) }
+                    displayOrder = System.Collections.Immutable.ImmutableList.Empty
+                }
+            )
+    }

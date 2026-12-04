@@ -135,28 +135,51 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                 let outcome =
                     if record.name = SessionQuery.spec.name then
                         { outcome with
-                            outcome = SessionQuery.boundOutcome config.inlineChars outcome.outcome }
+                            outcome = SessionQuery.boundOutcome config.inlineChars outcome.outcome
+                        }
                     else
                         outcome
 
-                let mutable decision = Report.None
+                let release () =
+                    lock gate (fun () -> tokens.Remove record.id |> ignore)
 
-                try
-                    let changed = settle outcome
+                let settleAndPublish () =
+                    let failCompletion (failure: exn) =
+                        try
+                            finished None release |> ignore
+                        finally
+                            cancellation.Dispose()
+                            completion.SetException failure
+                            // A background call may have no inline waiter. HostRuntime also observes the worker.
+                            completion.Task.Exception |> ignore
 
-                    if changed then
-                        publishTask record.id
-                finally
+                    let changed =
+                        try
+                            settle outcome
+                        with failure ->
+                            failCompletion failure
+                            reraise ()
+
+                    // A subscriber can fail after commit. The model must still receive the durable result.
                     try
-                        decision <-
-                            finished outcome.outcome (fun () -> lock gate (fun () -> tokens.Remove record.id |> ignore))
+                        if changed then
+                            publishTask record.id
                     finally
-                        cancellation.Dispose()
-                        completion.TrySetResult() |> ignore
+                        let decision =
+                            try
+                                finished (Some outcome.outcome) release
+                            with failure ->
+                                failCompletion failure
+                                reraise ()
 
-                    match decision with
-                    | Report.Notify outcome -> report outcome
-                    | _ -> ()
+                        cancellation.Dispose()
+                        completion.SetResult()
+
+                        match decision with
+                        | Report.Notify outcome -> report outcome
+                        | _ -> ()
+
+                settleAndPublish ()
             }
 
         completion.Task :> Task, Task.Run(fun () -> execute () :> Task)

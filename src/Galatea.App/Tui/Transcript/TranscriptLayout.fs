@@ -28,7 +28,8 @@ module internal TranscriptLayout =
                 role = CellRole.Decoration
                 copyText = ""
                 sourceStart = -1
-                sourceEnd = -1 })
+                sourceEnd = -1
+            })
 
     let private headerRows width (entry: TranscriptEntry) showDisclosure hidden =
         let toolOrReasoning = entry.kind = Tool || entry.kind = Reasoning
@@ -68,7 +69,8 @@ module internal TranscriptLayout =
                                 CellRole.Decoration
                         copyText = ""
                         sourceStart = -1
-                        sourceEnd = -1 })
+                        sourceEnd = -1
+                    })
 
             let minimum = TextWidth.measure marker + max 1 badgeWidth
 
@@ -82,7 +84,8 @@ module internal TranscriptLayout =
                     decoration " ✓"
                     |> Array.map (fun cell ->
                         { cell with
-                            role = CellRole.DetailSuccess })
+                            role = CellRole.DetailSuccess
+                        })
                 else
                     [||]
 
@@ -153,7 +156,8 @@ module internal TranscriptLayout =
             |> Array.map (fun cell ->
                 { cell with
                     sourceStart = -1
-                    sourceEnd = -1 })
+                    sourceEnd = -1
+                })
 
         row entry cells true false Omission -1 -1
 
@@ -169,13 +173,15 @@ module internal TranscriptLayout =
         let rendered = ResizeArray<TranscriptRow>()
 
         for line in lines do
-            let { cells = cells
-                  breakAfter = hardBreak
-                  horizontal = horizontal
-                  style = style
-                  lineStart = start
-                  lineEnd = finish
-                  tableSubRow = tableSubRow } =
+            let {
+                    cells = cells
+                    breakAfter = hardBreak
+                    horizontal = horizontal
+                    style = style
+                    lineStart = start
+                    lineEnd = finish
+                    tableSubRow = tableSubRow
+                } =
                 line
 
             let vocalMeasure =
@@ -218,11 +224,14 @@ module internal TranscriptLayout =
                 let lineWidth = vocalMeasure - 2 * railCount
 
                 let quoteRail =
-                    [| for depth in 0 .. railCount - 1 do
-                           for cell in decoration "▎ " do
-                               yield
-                                   { cell with
-                                       role = CellRole.QuoteRail depth } |]
+                    [|
+                        for depth in 0 .. railCount - 1 do
+                            for cell in decoration "▎ " do
+                                yield
+                                    { cell with
+                                        role = CellRole.QuoteRail depth
+                                    }
+                    |]
 
                 let emitSlice content breakAfter sStart sFinish =
                     let item = row entry content breakAfter false style sStart sFinish
@@ -383,7 +392,8 @@ module internal TranscriptLayout =
                                  CellRole.Decoration
                          copyText = ""
                          sourceStart = -1
-                         sourceEnd = -1 }))
+                         sourceEnd = -1
+                     }))
                 labelCells
 
         let centerWidth = centerCells |> Array.sumBy _.width
@@ -401,12 +411,15 @@ module internal TranscriptLayout =
                         { cell with
                             copyText = ""
                             sourceStart = -1
-                            sourceEnd = -1 })
+                            sourceEnd = -1
+                        })
 
                 Array.concat
-                    [ makeRule (String.replicate leftLen ruleChar + " ")
-                      centerCells
-                      makeRule (" " + String.replicate rightLen ruleChar) ]
+                    [
+                        makeRule (String.replicate leftLen ruleChar + " ")
+                        centerCells
+                        makeRule (" " + String.replicate rightLen ruleChar)
+                    ]
             else
                 centerCells
 
@@ -429,14 +442,18 @@ module internal TranscriptLayout =
                      else
                          continuation)
                     entry
-                    [| { quoteDepth = 0
-                         cells = decoration "Full text could not be loaded. Press Enter on this message to retry."
-                         breakAfter = true
-                         horizontal = false
-                         style = ReadFailure
-                         lineStart = -1
-                         lineEnd = -1
-                         tableSubRow = None } |]
+                    [|
+                        {
+                            quoteDepth = 0
+                            cells = decoration "Full text could not be loaded. Press Enter on this message to retry."
+                            breakAfter = true
+                            horizontal = false
+                            style = ReadFailure
+                            lineStart = -1
+                            lineEnd = -1
+                            tableSubRow = None
+                        }
+                    |]
             else
                 []
 

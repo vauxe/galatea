@@ -64,46 +64,54 @@ let private exchange (connection: IClientConnection) maximumBytes json (cancella
     }
 
 let private session =
-    { group_id = None
-      session = "s"
-      selector = "main"
-      title = None
-      preview = ""
-      parent = None
-      state = SessionRunState.Idle
-      stepping = false
-      binding =
-        { provider = None
-          model = "echo"
-          reasoning_effort = Some "high"
-          tools = []
-          permission_mode = SessionPermissionMode.Ask }
-      todos = None
-      question = None
-      root = "s"
-      profile = None
-      workspace = WorkspaceSnapshot.Dir("/tmp", SnapshotAccess.ReadWrite)
-      head = None
-      budget_limit = Some 100L
-      instance = "fixture"
-      tokens_charged = 3L
-      context =
-        { estimated_tokens = Some 20L
-          window_tokens = 1000L } }
+    {
+        group_id = None
+        session = "s"
+        selector = "main"
+        title = None
+        preview = ""
+        parent = None
+        state = SessionRunState.Idle
+        stepping = false
+        binding =
+            {
+                provider = None
+                model = "echo"
+                reasoning_effort = Some "high"
+                tools = []
+                permission_mode = SessionPermissionMode.Ask
+            }
+        todos = None
+        question = None
+        root = "s"
+        profile = None
+        workspace = WorkspaceSnapshot.Dir("/tmp", SnapshotAccess.ReadWrite)
+        head = None
+        budget_limit = Some 100L
+        instance = "fixture"
+        tokens_charged = 3L
+        context =
+            {
+                estimated_tokens = Some 20L
+                window_tokens = 1000L
+            }
+    }
 
 let private call state _observation sequence =
-    { session = "s"
-      call = "turn"
-      target = CallTargetView.Model
-      state = state
-      sequence = sequence
+    {
+        session = "s"
+        call = "turn"
+        target = CallTargetView.Model
+        state = state
+        sequence = sequence
 
-      arguments = None
-      result = None
-      summary = None
-      facts = None
-      awaitingApproval = false
-      problem = None }
+        arguments = None
+        result = None
+        summary = None
+        facts = None
+        awaitingApproval = false
+        problem = None
+    }
 
 let private act action state =
     (ClientTransition.update 0L) (ClientEvent.Act action) state
@@ -138,1844 +146,2011 @@ let private sentSettings effects =
 
 let private projectDefaults workdir model effort =
     JsonFixture.objectValue
-        [ "saved",
-          JsonFixture.objectValue
-              [ "model", JsonFixture.value "global"
-                "reasoning_effort", JsonFixture.value "low" ]
-          "project",
-          JsonFixture.objectValue
-              [ "provider", JsonFixture.value "openai"
-                "workdir", JsonFixture.value workdir
-                "model", JsonFixture.value model
-                "reasoning_effort", JsonFixture.value effort ] ]
+        [
+            "saved",
+            JsonFixture.objectValue
+                [
+                    "model", JsonFixture.value "global"
+                    "reasoning_effort", JsonFixture.value "low"
+                ]
+            "project",
+            JsonFixture.objectValue
+                [
+                    "provider", JsonFixture.value "openai"
+                    "workdir", JsonFixture.value workdir
+                    "model", JsonFixture.value model
+                    "reasoning_effort", JsonFixture.value effort
+                ]
+        ]
 
 let tests =
     testList
         "terminal client"
-        [ testList
-              "unit"
-              [ testCase "tool rows come from model tool calls, never from the model step itself"
-                <| fun () ->
-                    for name in [ "model"; "compact"; "reply" ] do
-                        let initial = ClientState.create "/tmp" "main"
+        [
+            testList
+                "unit"
+                [
+                    testCase "tool rows come from model tool calls, never from the model step itself"
+                    <| fun () ->
+                        for name in [ "model"; "compact"; "reply" ] do
+                            let initial = ClientState.create "/tmp" "main"
 
-                        let receive notification state =
-                            ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
+                            let receive notification state =
+                                ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
-                        let updated =
-                            initial
-                            |> receive (Notification.Session session)
-                            |> receive (Notification.Delta("s", Some "input", false, "working"))
-                            |> receive (
-                                Notification.Message(
-                                    HistoryResponseFixtures.assistant
-                                        "s"
-                                        "a1"
-                                        (Some "input")
-                                        2L
-                                        ""
-                                        [ HistoryResponseFixtures.call "c1" name "{}" ]
+                            let updated =
+                                initial
+                                |> receive (Notification.Session session)
+                                |> receive (Notification.Delta("s", Some "input", false, "working"))
+                                |> receive (
+                                    Notification.Message(
+                                        HistoryResponseFixtures.assistant
+                                            "s"
+                                            "a1"
+                                            (Some "input")
+                                            2L
+                                            ""
+                                            [ HistoryResponseFixtures.call "c1" name "{}" ]
+                                    )
                                 )
-                            )
 
-                        let items = updated.conversations["main"].items
-                        Expect.isTrue (items.ContainsKey "call:a1/c1") ("a tool named " + name + " has a row")
-
-                        Expect.equal
-                            (items |> Map.filter (fun _ item -> item.kind = ItemKind.Tool) |> Map.count)
-                            1
-                            "the model step has no tool row"
-                testCase "rename uses the selected Session ID and preserves Unicode title"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "random-selector"
-
-                    let bound, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Session
-                                    { session with
-                                        selector = "random-selector" }
-                            ))
-                            initial
-
-                    let pending, effects = rename "中文标题 🌟" bound
-
-                    let request =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Rename(id, body)) -> Some(id, body)
-                            | _ -> None)
-
-                    let id, body = request
-                    Expect.equal body.session_id "s" "route by ID"
-                    Expect.equal body.title "中文标题 🌟" "preserve Unicode"
-
-                    let renameEntry =
-                        CommandRegistry.registry
-                        |> List.find (fun entry -> entry.action = ClientAction.OpenPanel PanelKind.Rename)
-
-                    Expect.equal renameEntry.name "rename" "registry advertises rename panel"
-
-                    let wire = ClientProtocol.encode (Request.Rename(id, body))
-
-                    match Protocol.decode 4096 wire with
-                    | Ok(Request.Rename(decodedId, decodedBody)) ->
-                        Expect.equal decodedId id "request ID survives wire"
-                        Expect.equal decodedBody.title "中文标题 🌟" "wire keeps Unicode"
-                    | other -> failtestf "Unexpected decoded request: %A" other
-
-                    let confirmed, receiptEffects =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Renamed(id, "s"))) pending
-
-                    Expect.isFalse (confirmed.pending.ContainsKey id) "receipt clears pending request"
-                    Expect.equal confirmed.notice (Some "Session renamed.") "receipt is visible"
-
-                    Expect.isEmpty receiptEffects "rename receipt performs no I/O effect"
-
-                    Expect.equal
-                        (SessionDisplay.snapshot confirmed.sessions["s"])
-                        "New session"
-                        "title waits for Session update"
-
-                    let refreshed, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Session
-                                    { session with
-                                        selector = "random-selector"
-                                        title = Some "中文标题 🌟" }
-                            ))
-                            confirmed
-
-                    Expect.equal
-                        (SessionDisplay.snapshot refreshed.sessions["s"])
-                        "中文标题 🌟"
-                        "notification updates title"
-                testCase "rename refusal keeps the title and reports the error"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-
-                    let bound, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Session { session with title = Some "Before" }))
-                            initial
-
-                    let pending, effects = rename "After" bound
-
-                    let id =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send request -> Some(Request.id request)
-                            | _ -> None)
-
-                    let refused, retry =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Problem
-                                    { id = Some id
-                                      session = None
-                                      code = ProblemCode.Refused
-                                      text = "rename refused" }
-                            ))
-                            pending
-
-                    Expect.isEmpty retry "rename is never automatically retried"
-                    Expect.equal refused.notice (Some "rename refused") "error is visible"
-
-                    Expect.equal
-                        (SessionDisplay.snapshot refused.sessions["s"])
-                        "Before"
-                        "failed rename does not change title"
-                testCase "session display falls back to preview then generic label"
-                <| fun _ ->
-                    Expect.equal
-                        (SessionDisplay.snapshot
-                            { session with
-                                title = Some " 题目 "
-                                preview = "Other" })
-                        "题目"
-                        "title wins"
-
-                    Expect.equal
-                        (SessionDisplay.snapshot
-                            { session with
-                                title = None
-                                preview = "Brief excerpt" })
-                        "Brief excerpt"
-                        "preview follows"
-
-                    Expect.equal
-                        (SessionDisplay.snapshot
-                            { session with
-                                title = Some " "
-                                preview = "" })
-                        "New session"
-                        "empty values are generic"
-
-                    let listed =
-                        HostJson.serializeToElement
-                            {| title = "日程"
-                               preview = "Other"
-                               selector = "random" |}
-
-                    Expect.equal
-                        (SessionDisplay.listed (QueryResponseFixtures.entry listed))
-                        "日程"
-                        "list uses same display rule"
-                testCase "new Session queues later messages until the first admission"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp/chosen" "main"
-
-                    let first, effects =
-                        ClientDrafts.beginMessage initial.selected "one" "first" MessageOrigin.Composer initial
-
-                    Expect.isNone (Message.sessionId (sentMessage effects)) "first admission creates the Session"
-
-                    Expect.equal
-                        first.conversations["main"].items["pending:one"].state
-                        ItemState.Sending
-                        "message is visibly pending"
-
-                    let second, effects =
-                        ClientDrafts.beginMessage first.selected "two" "second" MessageOrigin.Composer first
-
-                    Expect.isEmpty effects "dependent message waits"
-                    Expect.equal second.conversations["main"].queued.Length 1 "queued content retained"
-
-                    let admitted, effects =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Accepted("one", "s", "input", 1L)))
-                            second
-
-                    let sent = sentMessage effects
-                    Expect.equal sent.id "two" "same message identity"
-                    Expect.equal (Message.sessionId sent) (Some "s") "explicit Session identity after admission"
-                    Expect.isNone (Message.workdir sent) "creation-only workdir is omitted"
-                    Expect.isEmpty admitted.conversations["main"].queued "queue drained once"
-
-                    Expect.isFalse
-                        (admitted.conversations["main"].items.ContainsKey "pending:one")
-                        "accepted indicator is removed"
-
-                    Expect.equal
-                        admitted.conversations["main"].items["input:input"].label
-                        "You"
-                        "accepted message has no permanent sending label"
-
-                    Expect.equal
-                        admitted.conversations["main"].items["input:input"].state
-                        ItemState.Complete
-                        "accepted message is settled"
-                testCase "rejected first admission restores dependent drafts without later delivery"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp/chosen" "main"
-
-                    let first, effects =
-                        ClientDrafts.beginMessage initial.selected "one" "first" MessageOrigin.Composer initial
-
-                    Expect.equal (sentMessage effects).text "first" "admission carries the draft"
-
-                    let waiting, _ =
-                        ClientDrafts.beginMessage first.selected "two" "second" MessageOrigin.Composer first
-
-                    let refused, effects =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Problem
-                                    { id = Some "one"
-                                      session = None
-                                      code = ProblemCode.Refused
-                                      text = "refused" }
-                            ))
-                            waiting
-
-                    Expect.isEmpty effects "draft recovery is a state transition"
-
-                    Expect.equal
-                        (ClientState.composerEditor refused).Text
-                        "second"
-                        "the latest prompt returns to the empty composer"
-
-                    Expect.equal
-                        ((refused.recoveredDrafts |> List.find (fst >> (=) "one") |> snd).editor.Text)
-                        "first"
-                        "the earlier prompt remains available in Alerts"
-
-                    Expect.isEmpty refused.conversations["main"].queued "dependent request cannot send later"
-
-                    Expect.isFalse
-                        ((ClientState.conversation refused).items.ContainsKey "pending:one")
-                        "rejected pending row is removed"
-
-                    let _, late =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Accepted("one", "s", "i", 1L)))
-                            refused
-
-                    Expect.isEmpty late "stale receipt has no effect"
-                testCase "disconnect restores once and retry uses the original request identity"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-
-                    let pending, _ =
-                        ClientDrafts.beginMessage initial.selected "one" "first" MessageOrigin.Composer initial
-
-                    let disconnected, firstEffects =
-                        (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") pending
-
-                    Expect.isEmpty firstEffects "draft recovery is a state transition"
-
-                    Expect.equal
-                        (ClientState.composerEditor disconnected).Text
-                        "first"
-                        "the uncertain prompt returns to the empty composer"
-
-                    Expect.isTrue (disconnected.pending.ContainsKey "one") "uncertain request retained"
-
-                    let repeated, secondEffects =
-                        (ClientTransition.update 0L) (ClientEvent.Disconnected "again") disconnected
-
-                    Expect.isEmpty secondEffects "no repeated draft restoration"
-
-                    let reconnected, effects =
-                        (ClientTransition.update 0L) ClientEvent.Reconnected repeated
-
-                    Expect.isEmpty effects "reconnect never resends an unconfirmed message"
-                    let _, retry = act (ClientAction.RetryPending "one") reconnected
-                    Expect.equal (sentMessage retry).id "one" "explicit retry reuses deduplication identity"
-                testCase "message sends during active execution without interrupting it"
-                <| fun _ ->
-                    let running =
-                        { session with
-                            state = SessionRunState.Running }
-
-                    let bound, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Session running))
-                            (ClientState.create "/tmp" "main")
-
-                    let pending, effects =
-                        ClientDrafts.beginMessage
-                            bound.selected
-                            "while-running"
-                            "next request"
-                            MessageOrigin.Composer
-                            bound
-
-                    Expect.equal effects.Length 1 "send emits one effect"
-
-                    let message = sentMessage effects
-                    Expect.equal (Message.sessionId message) (Some "s") "new message targets the active Session"
-                    Expect.equal message.text "next request" "message remains available to the next model request"
-
-                    Expect.equal
-                        pending.conversations["main"].items["pending:while-running"].state
-                        ItemState.Sending
-                        "message stays pending until admission"
-
-                    let accepted, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Accepted("while-running", "s", "next-input", 2L)))
-                            pending
-
-                    Expect.isFalse
-                        (accepted.conversations["main"].items.ContainsKey "pending:while-running")
-                        "admission removes the pending indicator"
-
-                    Expect.equal
-                        accepted.conversations["main"].items["input:next-input"].text
-                        "next request"
-                        "accepted content remains visible"
-
-                    Expect.equal
-                        accepted.sessions["s"].state
-                        SessionRunState.Running
-                        "accepting a message does not interrupt the active work"
-                testCase "one shell action owns a noninteractive effect and shares capture completeness once"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-                    let running, effects = Composer.runShell "run" "printf done" initial
-
-                    match effects with
-                    | [ ClientEffect.RunShell(target, id, directory, command, share) ] ->
-                        Expect.equal
-                            (target, id, directory, command, share)
-                            ("main", "run", "/tmp", "printf done", true)
-                            "one noninteractive shell effect"
-                    | other -> failtestf "Expected one shell effect, got %A" other
-
-                    Expect.equal (ClientState.conversation running).shellRunning (Some "run") "command is active"
-
-                    let result =
-                        { command = "printf done"
-                          directory = "/tmp"
-                          stdout = "done"
-                          stderr = ""
-                          exitCode = Some 0
-                          interrupted = false
-                          truncated = true
-                          captured = true
-                          screenOmitted = true
-                          partial = true
-                          problem = None }
-
-                    let finished, effects =
-                        (ClientTransition.update 0L) (ClientEvent.ShellFinished("main", "run", true, result)) running
-
-                    let sent = sentMessage effects
-                    Expect.isTrue sent.context_only "a shell result does not wake the model"
-                    Expect.stringContains sent.text "Directory: /tmp" "shared body retains the execution directory"
-                    Expect.stringContains sent.text "done" "ordinary output remains shareable"
-
-                    for marker in
-                        [ "[Screen-control output omitted]"
-                          "[Command output capture partial]"
-                          "[Output capture limit reached]" ] do
-                        Expect.equal
-                            (sent.text.Split(marker, StringSplitOptions.None).Length)
-                            2
-                            (marker + " appears once")
-
-                    let metadata =
-                        finished.conversations["main"].items["shell:run"].metadata.Value.shell.Value
-
-                    use submitted = JsonDocument.Parse(ClientProtocol.encode (Request.Message sent))
-                    Expect.isFalse (fst (submitted.RootElement.TryGetProperty "capture")) "capture metadata stays local"
-
-                    match metadata with
-                    | ShellMetadata.Completed capture ->
-                        Expect.contains capture.warnings "Screen-control output omitted" "screen omission is displayed"
-                        Expect.contains capture.warnings "Output capture partial" "partial capture is displayed"
-                    | _ -> failtest "expected local shell metadata"
-
-                    Expect.stringContains
-                        (finished.conversations["main"].items["shell:run"].text)
-                        "done"
-                        "local result remains readable"
-                testCase "history refresh retains the older page cursor"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-
-                    let bound, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
-
-                    let request, effects = act (ClientAction.LoadHistory(None, None)) bound
-                    let payload = sentHistoryRead effects
-                    Expect.equal (ClientJson.text "session_id" payload) "s" "recall targets explicit Session"
-                    Expect.isNone (ClientJson.field "session" payload) "recall does not send selector field"
-                    use page = JsonDocument.Parse "{\"entries\":[],\"cursor\":\"older\"}"
-
-                    let firstId =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
-                            | _ -> None)
-
-                    let loaded, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (firstId, page.RootElement)))
-                            request
-
-                    let refresh, effects = act (ClientAction.LoadHistory(None, None)) loaded
-
-                    let refreshId =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
-                            | _ -> None)
-
-                    use newest = JsonDocument.Parse "{\"entries\":[]}"
-
-                    let refreshed, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (refreshId, newest.RootElement)))
-                            refresh
-
-                    Expect.equal
-                        (ClientState.conversation refreshed).cursor
-                        (Some "older")
-                        "refresh keeps paging cursor"
-
-                    let paging, effects = act (ClientAction.LoadHistory(Some "older", None)) refreshed
-
-                    let pageId =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
-                            | _ -> None)
-
-                    let exhausted, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (pageId, newest.RootElement)))
-                            paging
-
-                    Expect.isNone (ClientState.conversation exhausted).cursor "explicit page load may exhaust cursor"
-                testCase "workdir binding changes preserve reasoning effort"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-                    let chosen, _ = act (ClientAction.SetBinding(None, None, Some "high")) initial
-                    let changed, _ = act (ClientAction.SetBinding(Some "/project", None, None)) chosen
-                    Expect.equal (ClientState.conversation changed).effort (Some "high") "local choice remains"
-
-                    let bound, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) changed
-
-                    let _, effects = act (ClientAction.SetBinding(Some "/other", None, None)) bound
-
-                    let payload =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(ControlRequest(_, body)) -> Some body
-                            | _ -> None)
-
-                    Expect.isNone (ClientJson.field "reasoning_effort" payload) "omitted override stays omitted"
-                    Expect.equal (ClientJson.text "workdir" payload) "/other" "directory updated"
-                testCase "detail queries use session_id while settings are untargeted"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-
-                    let bound, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
-
-                    let _, effects = act (ClientAction.OpenPanel PanelKind.Settings) bound
-
-                    let payload =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(SettingsRequest(_, body)) -> Some body
-                            | _ -> None)
-
-                    Expect.isNone (ClientJson.field "session_id" payload) "settings query has no Session target"
-
-                    let _, effects = act (ClientAction.LoadHistory(None, None)) bound
-                    Expect.equal (ClientJson.text "session_id" (sentHistoryRead effects)) "s" "detail uses ID"
-                testCase "permission mode cycles Auto, Ask, and Plan without entering Bypass"
-                <| fun () ->
-                    for current, expected in
-                        [ SessionPermissionMode.Ask, SessionPermissionMode.Plan
-                          SessionPermissionMode.Auto, SessionPermissionMode.Ask
-                          SessionPermissionMode.Plan, SessionPermissionMode.Auto
-                          SessionPermissionMode.Bypass, SessionPermissionMode.Ask ] do
-                        let snapshot =
-                            { session with
-                                binding =
-                                    { session.binding with
-                                        permission_mode = current } }
+                            let items = updated.conversations["main"].items
+                            Expect.isTrue (items.ContainsKey "call:a1/c1") ("a tool named " + name + " has a row")
+
+                            Expect.equal
+                                (items |> Map.filter (fun _ item -> item.kind = ItemKind.Tool) |> Map.count)
+                                1
+                                "the model step has no tool row"
+                    testCase "rename uses the selected Session ID and preserves Unicode title"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "random-selector"
 
                         let bound, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Session snapshot))
-                                (ClientState.create "/tmp" "main")
+                                (ClientEvent.Received(
+                                    Notification.Session
+                                        { session with
+                                            selector = "random-selector"
+                                        }
+                                ))
+                                initial
 
-                        let _, effects = act ClientAction.CyclePermissionMode bound
-
-                        match
-                            effects
-                            |> List.tryPick (function
-                                | ClientEffect.Send request -> Some request
-                                | _ -> None)
-                        with
-                        | Some(Request.Control(_, ControlRequest.Bind(owner, change))) ->
-                            Expect.equal owner "s" "the selected Session is bound"
-                            Expect.equal change.permission_mode (Some expected) "next mode"
-                            Expect.isNone change.model "only the mode changes"
-                        | other -> failtestf "expected a bind control, got %A" other
-
-                testCase "/plan toggles draft and bound Session modes back to Ask"
-                <| fun () ->
-                    let draft = ClientState.create "/tmp" "main"
-                    let ask, _ = act ClientAction.CyclePermissionMode draft
-                    let plan, _ = act ClientAction.TogglePlanMode ask
-                    Expect.equal (ClientState.permissionMode None plan) SessionPermissionMode.Plan "unbound Plan"
-
-                    let restored, _ = act ClientAction.TogglePlanMode plan
-
-                    Expect.equal
-                        (ClientState.permissionMode None restored)
-                        SessionPermissionMode.Ask
-                        "draft returns to Ask"
-
-                    let bound, _ =
-                        ClientTransition.update 0L (ClientEvent.Received(Notification.Session session)) draft
-
-                    let entering, effects = act ClientAction.TogglePlanMode bound
-
-                    let binding effects =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Control(_, ControlRequest.Bind(_, change))) ->
-                                change.permission_mode
-                            | _ -> None)
-
-                    Expect.equal (binding effects) SessionPermissionMode.Plan "bound Plan request"
-
-                    let snapshot =
-                        { session with
-                            binding =
-                                { session.binding with
-                                    permission_mode = SessionPermissionMode.Plan } }
-
-                    let plan, _ =
-                        ClientTransition.update 0L (ClientEvent.Received(Notification.Session snapshot)) entering
-
-                    let _, effects = act ClientAction.TogglePlanMode plan
-                    Expect.equal (binding effects) SessionPermissionMode.Ask "bound Session returns to Ask"
-
-                testCase "/plan exits an explicit or configured Bypass through Auto"
-                <| fun () ->
-                    let receive snapshot state =
-                        ClientTransition.update 0L (ClientEvent.Received(Notification.Session snapshot)) state
-                        |> fst
-
-                    let withMode mode =
-                        { session with
-                            binding =
-                                { session.binding with
-                                    permission_mode = mode } }
-
-                    let bypass =
-                        ClientState.create "/tmp" "main"
-                        |> receive (withMode SessionPermissionMode.Bypass)
-
-                    let entering, _ = act ClientAction.TogglePlanMode bypass
-
-                    Expect.isNone
-                        (ClientState.conversation entering).previousPermissionMode
-                        "Bypass is not saved for automatic restoration"
-
-                    let plan = receive (withMode SessionPermissionMode.Plan) entering
-                    let _, effects = act ClientAction.TogglePlanMode plan
-
-                    let left =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Control(_, ControlRequest.Bind(_, binding))) ->
-                                binding.permission_mode
-                            | _ -> None)
-
-                    Expect.equal left SessionPermissionMode.Auto "leave Plan in Auto"
-
-                testCase "a changed Session permission mode is confirmed with a typed draft"
-                <| fun () ->
-                    let receive notification state =
-                        ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
-
-                    let bound =
-                        ClientState.create "/tmp" "main" |> receive (Notification.Session session)
-
-                    let typed, _ =
-                        act
-                            (ClientAction.SetEditor(
-                                EditorKey.Message "main",
-                                Galatea.Terminal.TextEditor("still typing")
-                            ))
-                            bound
-
-                    let requesting, effects = act ClientAction.CyclePermissionMode typed
-
-                    let id =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Control(id, ControlRequest.Bind _)) -> Some id
-                            | _ -> None)
-
-                    let snapshot =
-                        { session with
-                            binding =
-                                { session.binding with
-                                    permission_mode = SessionPermissionMode.Plan } }
-
-                    let observed = requesting |> receive (Notification.Session snapshot)
-                    Expect.isTrue (observed.pending.ContainsKey id) "binding awaits acceptance"
-                    Expect.equal observed.feedback.transient (Some "Permission mode: plan.") "the change is reported"
-
-                    let accepted =
-                        observed
-                        |> receive (Notification.Accepted(id, session.session, "control-" + id, 0L))
-
-                    Expect.isFalse (accepted.pending.ContainsKey id) "acceptance removes the pending binding"
-                    Expect.equal (ClientState.composerEditor accepted).Text "still typing" "acceptance keeps the draft"
-
-                    Expect.stringContains
-                        (BottomChrome.supporting 120 accepted).context
-                        "Permission mode: plan."
-                        "footer confirms the permission mode with a draft"
-
-                testCase "typed binding controls preserve omitted set and cleared effort"
-                <| fun () ->
-                    let bound, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Session session))
-                            (ClientState.create "/tmp" "main")
-
-                    let picker =
-                        bound
-                        |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.ModelPicker "" |> Option.get))
-                        |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
-
-                    for start, action, model, effort in
-                        [ bound, ClientAction.SetBinding(None, Some "next", None), Some "next", None
-                          bound, ClientAction.SetBinding(None, None, Some "high"), None, Some(Some "high")
-                          picker,
-                          ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(Some "openai", "gpt-4o")),
-                          Some "gpt-4o",
-                          Some None ] do
-                        let _, effects = act action start
+                        let pending, effects = rename "中文标题 🌟" bound
 
                         let request =
                             effects
                             |> List.pick (function
-                                | ClientEffect.Send request -> Some request
+                                | ClientEffect.Send(Request.Rename(id, body)) -> Some(id, body)
                                 | _ -> None)
 
-                        match request with
-                        | Request.Control(_, ControlRequest.Bind(owner, change)) ->
-                            Expect.equal owner "s" "control uses the established Session identity"
-                            Expect.equal change.model model "unrelated model choice is omitted"
-                            Expect.equal change.reasoning_effort effort "clear remains distinct from omission"
+                        let id, body = request
+                        Expect.equal body.session_id "s" "route by ID"
+                        Expect.equal body.title "中文标题 🌟" "preserve Unicode"
 
-                            Expect.equal
-                                (request
-                                 |> ClientProtocol.encode
-                                 |> Protocol.decode ClientLimits.maxObjectUtf8Bytes)
-                                (Ok request)
-                                "wire encoding preserves the typed control"
-                        | _ -> failtest "Expected a typed binding control."
+                        let renameEntry =
+                            CommandRegistry.registry
+                            |> List.find (fun entry -> entry.action = ClientAction.OpenPanel PanelKind.Rename)
 
-                testCase "accepted panel control clears loading while keeping later state authoritative"
-                <| fun _ ->
-                    let bound, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Session session))
-                            (ClientState.create "/tmp" "main")
+                        Expect.equal renameEntry.name "rename" "registry advertises rename panel"
 
-                    let opened, _ = act (ClientAction.OpenPanel PanelKind.Settings) bound
+                        let wire = ClientProtocol.encode (Request.Rename(id, body))
 
-                    let requesting, effects =
-                        ClientState.sendControl
-                            (fun session ->
-                                ControlRequest.Bind(
-                                    session,
-                                    { BindingRequest.empty with
-                                        tools = Some [ "open" ] }
+                        match Protocol.decode 4096 wire with
+                        | Ok(Request.Rename(decodedId, decodedBody)) ->
+                            Expect.equal decodedId id "request ID survives wire"
+                            Expect.equal decodedBody.title "中文标题 🌟" "wire keeps Unicode"
+                        | other -> failtestf "Unexpected decoded request: %A" other
+
+                        let confirmed, receiptEffects =
+                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Renamed(id, "s"))) pending
+
+                        Expect.isFalse (confirmed.pending.ContainsKey id) "receipt clears pending request"
+                        Expect.equal confirmed.notice (Some "Session renamed.") "receipt is visible"
+
+                        Expect.isEmpty receiptEffects "rename receipt performs no I/O effect"
+
+                        Expect.equal
+                            (SessionDisplay.snapshot confirmed.sessions["s"])
+                            "New session"
+                            "title waits for Session update"
+
+                        let refreshed, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Session
+                                        { session with
+                                            selector = "random-selector"
+                                            title = Some "中文标题 🌟"
+                                        }
                                 ))
-                            opened
+                                confirmed
 
-                    let id =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send request -> Some(Request.id request)
-                            | _ -> None)
-
-                    Expect.equal requesting.panel.Value.request (Some id) "settings shows pending admission"
-
-                    let accepted, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Accepted(id, "s", "control-input", 9L)))
-                            requesting
-
-                    Expect.isNone accepted.panel.Value.request "admission clears the pending indicator"
-
-                    Expect.equal
-                        accepted.sessions["s"].binding
-                        session.binding
-                        "receipt does not invent a resulting binding"
-                testCase "saved settings seed only unbound choices"
-                <| fun _ ->
-                    let state = ClientState.create "/tmp" "main"
-                    let chosen, _ = act (ClientAction.SetBinding(None, Some "personal", None)) state
-
-                    let awaiting, effects =
-                        ClientTransition.update 0L ClientEvent.LoadConfiguration chosen
-
-                    let id =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(SettingsRequest(id, _)) -> Some id
-                            | _ -> None)
-
-                    use response =
-                        JsonDocument.Parse "{\"saved\":{\"model\":\"later\",\"reasoning_effort\":\"medium\"}}"
-
-                    let learned, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Settings(id, SettingsFixtures.snapshot response.RootElement)
-                            ))
-                            awaiting
-
-                    Expect.equal (ClientState.conversation learned).model (Some "personal") "user choice remains"
-
-                    Expect.equal
-                        (ClientState.conversation learned).effort
-                        (Some "medium")
-                        "missing choice uses saved defaults"
-
-                    let fresh, _ = act (ClientAction.NewSession "another") learned
-                    Expect.equal (ClientState.conversation fresh).model (Some "later") "new draft uses the saved model"
-
-                    Expect.equal
-                        (ClientState.conversation fresh).effort
-                        (Some "medium")
-                        "new effort uses the saved default"
-                testCase "project defaults are displayed without becoming explicit first-message overrides"
-                <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
-
-                    let loading, effects =
-                        ClientTransition.update 0L ClientEvent.LoadConfiguration initial
-
-                    let id, request = sentSettings effects
-                    Expect.equal (ClientJson.text "workdir" request) "/project" "query names this draft directory"
-
-                    let _, effects =
-                        ClientDrafts.beginMessage
-                            loading.selected
-                            "before-defaults"
-                            "hello"
-                            MessageOrigin.Composer
-                            loading
-
-                    let before = sentMessage effects
-                    Expect.isNone (Message.model before) "first message need not wait for model defaults"
-                    Expect.isNone (Message.reasoningEffort before) "first message need not wait for effort defaults"
-
-                    let loaded, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Settings(
-                                    id,
-                                    SettingsFixtures.snapshot (projectDefaults "/project" "project-model" "high")
-                                )
-                            ))
-                            loading
-
-                    Expect.equal (ClientState.conversation loaded).model (Some "project-model") "project model is shown"
-                    Expect.equal (ClientState.conversation loaded).effort (Some "high") "project effort is shown"
-
-                    Expect.equal
-                        loaded.conversationDefaults.Value.saved.Value.model
-                        "global"
-                        "the global model remains available"
-
-                    let _, effects =
-                        ClientDrafts.beginMessage loaded.selected "after-defaults" "hello" MessageOrigin.Composer loaded
-
-                    let after = sentMessage effects
-                    Expect.isNone (Message.model after) "automatic model is resolved by the backend at admission"
-
-                    Expect.isNone
-                        (Message.reasoningEffort after)
-                        "automatic effort is resolved by the backend at admission"
-                testCase "directory changes refresh automatic defaults and preserve explicit choices"
-                <| fun _ ->
-                    let initial = ClientState.create "/first" "main"
-
-                    let loading, effects =
-                        ClientTransition.update 0L ClientEvent.LoadConfiguration initial
-
-                    let id, _ = sentSettings effects
-
-                    let loaded, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Settings(
-                                    id,
-                                    SettingsFixtures.snapshot (projectDefaults "/first" "first-model" "medium")
-                                )
-                            ))
-                            loading
-
-                    let chosen, _ =
-                        act (ClientAction.SetBinding(None, Some "personal-model", None)) loaded
-
-                    let moved, effects =
-                        act (ClientAction.SetBinding(Some "/second", None, None)) chosen
-
-                    let id, request = sentSettings effects
-                    Expect.equal (ClientJson.text "workdir" request) "/second" "new directory receives its own query"
-
-                    Expect.equal
-                        (ClientState.conversation moved).model
-                        (Some "personal-model")
-                        "explicit model survives directory change"
-
-                    Expect.isNone
-                        (ClientState.conversation moved).effort
-                        "old automatic effort is cleared while loading"
-
-                    let refreshed, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Settings(
-                                    id,
-                                    SettingsFixtures.snapshot (projectDefaults "/second" "second-model" "high")
-                                )
-                            ))
-                            moved
-
-                    Expect.equal
-                        (ClientState.conversation refreshed).model
-                        (Some "personal-model")
-                        "query preserves explicit model"
-
-                    Expect.equal
-                        (ClientState.conversation refreshed).effort
-                        (Some "high")
-                        "query refreshes automatic effort"
-
-                    let explicit, _ = act (ClientAction.SetBinding(None, None, Some "max")) refreshed
-
-                    let _, effects =
-                        ClientDrafts.beginMessage explicit.selected "explicit" "hello" MessageOrigin.Composer explicit
-
-                    let message = sentMessage effects
-                    Expect.equal (Message.model message) (Some "personal-model") "first message carries explicit model"
-                    Expect.equal (Message.reasoningEffort message) (Some "max") "first message carries explicit effort"
-
-                    let picker =
-                        explicit
-                        |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.ModelPicker "" |> Option.get))
-                        |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
-
-                    let cleared, _ =
-                        act (ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(Some "openai", "gpt-4o"))) picker
-
-                    Expect.isNone (ClientState.conversation cleared).effort "non-reasoning model clears project effort"
-
-                    let _, effects =
-                        ClientDrafts.beginMessage cleared.selected "reset" "hello" MessageOrigin.Composer cleared
-
-                    match (sentMessage effects).target with
-                    | MessageTarget.Selector(_, setup) ->
                         Expect.equal
-                            setup.reasoning_effort
-                            (Some None)
-                            "explicit null suppresses inheritance at admission"
-                    | _ -> failtest "Expected draft selector"
-                testCase "late defaults stay with their originating draft and latest directory query"
-                <| fun _ ->
-                    let initial = ClientState.create "/first" "main"
+                            (SessionDisplay.snapshot refreshed.sessions["s"])
+                            "中文标题 🌟"
+                            "notification updates title"
+                    testCase "rename refusal keeps the title and reports the error"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "main"
+
+                        let bound, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(Notification.Session { session with title = Some "Before" }))
+                                initial
+
+                        let pending, effects = rename "After" bound
+
+                        let id =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send request -> Some(Request.id request)
+                                | _ -> None)
+
+                        let refused, retry =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Problem
+                                        {
+                                            id = Some id
+                                            session = None
+                                            code = ProblemCode.Refused
+                                            text = "rename refused"
+                                        }
+                                ))
+                                pending
+
+                        Expect.isEmpty retry "rename is never automatically retried"
+                        Expect.equal refused.notice (Some "rename refused") "error is visible"
 
-                    let loading, effects =
-                        ClientTransition.update 0L ClientEvent.LoadConfiguration initial
-
-                    let firstId, _ = sentSettings effects
-                    let second, _ = act (ClientAction.SetBinding(Some "/second", None, None)) loading
-                    let back, effects = act (ClientAction.SetBinding(Some "/first", None, None)) second
-                    let latestId, _ = sentSettings effects
-
-                    let latest, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Settings(
-                                    latestId,
-                                    SettingsFixtures.snapshot (projectDefaults "/first" "latest-model" "high")
-                                )
-                            ))
-                            back
-
-                    let stale, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Settings(
-                                    firstId,
-                                    SettingsFixtures.snapshot (projectDefaults "/first" "old-model" "low")
-                                )
-                            ))
-                            latest
-
-                    Expect.equal
-                        (ClientState.conversation stale).model
-                        (Some "latest-model")
-                        "old response from the same directory cannot replace a newer query"
-
-                    let loading, effects =
-                        ClientTransition.update 0L ClientEvent.LoadConfiguration stale
-
-                    let id, _ = sentSettings effects
-                    let other, _ = act (ClientAction.NewSession "other") loading
-                    let other, _ = act (ClientAction.SetBinding(Some "/third", None, None)) other
-
-                    let received, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Settings(
-                                    id,
-                                    SettingsFixtures.snapshot (projectDefaults "/first" "main-model" "medium")
-                                )
-                            ))
-                            other
-
-                    Expect.equal received.selected "other" "reply does not change selected draft"
-
-                    Expect.equal
-                        received.conversations["main"].model
-                        (Some "main-model")
-                        "reply updates its source draft"
-
-                    Expect.isNone received.conversations["other"].model "reply does not seed another directory"
-                testCase "defaults replies cannot rebind an admitted Session"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-
-                    let loading, effects =
-                        ClientTransition.update 0L ClientEvent.LoadConfiguration initial
-
-                    let id, _ = sentSettings effects
-
-                    let bound, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) loading
-
-                    let after, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Settings(
-                                    id,
-                                    SettingsFixtures.snapshot (projectDefaults "/tmp" "project-model" "low")
-                                )
-                            ))
-                            bound
-
-                    Expect.equal
-                        (ClientState.conversation after).model
-                        (Some session.binding.model)
-                        "saved binding remains authoritative"
-
-                    Expect.equal
-                        (ClientState.conversation after).effort
-                        session.binding.reasoning_effort
-                        "saved effort remains authoritative"
-                testCase "failed project defaults clear automatic display values and keep explicit choices"
-                <| fun _ ->
-                    let initial = ClientState.create "/project" "main"
-
-                    let loading, effects =
-                        ClientTransition.update 0L ClientEvent.LoadConfiguration initial
-
-                    let id, _ = sentSettings effects
-
-                    let loaded, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Settings(
-                                    id,
-                                    SettingsFixtures.snapshot (projectDefaults "/project" "project-model" "high")
-                                )
-                            ))
-                            loading
-
-                    let chosen, _ =
-                        act (ClientAction.SetBinding(None, Some "personal-model", None)) loaded
-
-                    let loading, effects =
-                        ClientTransition.update 0L ClientEvent.LoadConfiguration chosen
-
-                    let id, _ = sentSettings effects
-
-                    let failed, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Problem
-                                    { id = Some id
-                                      session = None
-                                      code = ProblemCode.Refused
-                                      text = "Invalid project configuration." }
-                            ))
-                            loading
-
-                    Expect.equal
-                        (ClientState.conversation failed).model
-                        (Some "personal-model")
-                        "explicit model remains available"
-
-                    Expect.isNone (ClientState.conversation failed).effort "failed automatic effort is unavailable"
-                    Expect.equal failed.notice (Some "Invalid project configuration.") "configuration error is visible"
-                testCase "global configuration with a null project loads without rebinding a Session"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-
-                    let bound, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
-
-                    let loading, effects =
-                        ClientTransition.update 0L ClientEvent.LoadConfiguration bound
-
-                    let id, request = sentSettings effects
-                    Expect.isNone (ClientJson.field "workdir" request) "existing Session queries global configuration"
-
-                    use response = JsonDocument.Parse """{"saved":{"model":"global"},"project":null}"""
-
-                    let loaded, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Settings(id, SettingsFixtures.snapshot response.RootElement)
-                            ))
-                            loading
-
-                    Expect.isSome loaded.conversationDefaults "global response is retained"
-                    let configuration = loaded.conversationDefaults.Value
-
-                    Expect.equal configuration.saved.Value.model "global" "global model is available"
-
-                    Expect.equal
-                        (ClientState.conversation loaded).model
-                        (Some session.binding.model)
-                        "existing binding is preserved"
-                testCase "history around target remains until revealed"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-
-                    let bound, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
-
-                    let loading, effects =
-                        act
-                            (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "record"))))
-                            bound
-
-                    Expect.isNonEmpty effects "around request sent"
-
-                    Expect.equal
-                        (ClientState.conversation loading).reveal
-                        (Some(HistoryTarget.recordOnly (RecordId.create "record")))
-                        "target retained"
-
-                    let cleared, _ = act ClientAction.JumpToLatest loading
-
-                    Expect.isNone (ClientState.conversation cleared).reveal "reveal consumed"
-                testCase "a stored model turn completes its streamed item"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-
-                    let bound, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
-
-                    let streamed, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Delta("s", Some "turn", false, "partial")))
-                            bound
-
-                    let settled, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(HistoryResponseFixtures.reply "s" "turn" 2L "partial and done"))
-                            streamed
-
-                    let item = settled.conversations["main"].items["stream:turn"]
-                    Expect.equal item.state ItemState.Complete "the stored turn completes the streamed item"
-                    Expect.equal item.text "partial and done" "the stored text replaces the streamed text"
-                testCase "expanding visible reasoning never inserts raw model-call detail into the conversation"
-                <| fun _ ->
-                    let bound, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Session session))
-                            (ClientState.create "/tmp" "main")
-
-                    let streamed, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Delta("s", Some "turn", true, "Visible summary")))
-                            bound
-
-                    let expanded, effects =
-                        act (ClientAction.ToggleDetails "stream:turn:reasoning") streamed
-
-                    Expect.isEmpty effects "reasoning text is already present; tool detail query is inappropriate"
-
-                    Expect.isTrue
-                        (expanded.conversations["main"].expanded.Contains "stream:turn:reasoning")
-                        "reasoning expands locally"
-
-                    Expect.equal expanded.conversations["main"].items.Count 1 "no model or reply Call rows appear"
-                testCase "shared shell result keeps one display entry through admission and history"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-
-                    let bound, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
-
-                    let result =
-                        { command = "pwd"
-                          directory = "/tmp"
-                          stdout = "/tmp"
-                          stderr = ""
-                          exitCode = Some 0
-                          interrupted = false
-                          truncated = false
-                          captured = true
-                          screenOmitted = false
-                          partial = false
-                          problem = None }
-
-                    let sharing, effects =
-                        (ClientTransition.update 0L) (ClientEvent.ShellFinished("main", "run", true, result)) bound
-
-                    let message = sentMessage effects
-                    Expect.equal message.id "shell-run" "share request tracks local command"
-                    Expect.equal sharing.conversations["main"].items.Count 1 "single sharing row"
-
-                    let projected = ClientPresentationFixture.initialize 80 24 sharing
-
-                    let shell =
-                        projected.interaction.readers[(ReaderKey.Conversation "main")].Entries
-                        |> List.find (fun entry -> entry.id = "shell:run")
-
-                    Expect.isTrue
-                        shell.complete
-                        "sharing admission does not turn finished command output into a live tail"
-
-                    let pending = sharing.pending[message.id]
-
-                    let renamed =
-                        { message with
-                            id = "opaque/request · 1" }
-
-                    let sharing =
-                        { sharing with
-                            pending =
-                                sharing.pending
-                                    .Remove(message.id)
-                                    .Add(
-                                        renamed.id,
-                                        { pending with
-                                            request = Request.Message renamed }
-                                    ) }
-
-                    let admitted, effects =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Accepted(renamed.id, "s", "input-id", 2L)))
-                            sharing
-
-                    Expect.equal admitted.conversations["main"].items.Count 1 "admission updates same row"
-
-                    Expect.equal
-                        admitted.conversations["main"].items["shell:run"].state
-                        ItemState.Shared
-                        "explicit origin survives an opaque request id"
-
-                    Expect.isTrue (admitted.conversations["main"].items.ContainsKey "shell:run") "stable local identity"
-
-                    let recallId =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
-                            | _ -> None)
-
-                    use page =
-                        JsonDocument.Parse
-                            "{\"entries\":[{\"id\":\"input:input-id\",\"kind\":\"context\",\"text\":\"retained copy\",\"sequence\":2,\"state\":\"complete\"}]}"
-
-                    let retained, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (recallId, page.RootElement)))
-                            admitted
-
-                    Expect.equal retained.conversations["main"].items.Count 1 "history merges into the same row"
-
-                    Expect.equal
-                        retained.conversations["main"].items["shell:run"].text
-                        "/tmp"
-                        "display body is captured output, without execution metadata"
-
-                    let metadata =
-                        retained.conversations["main"].items["shell:run"].metadata.Value.shell.Value
-
-                    match metadata with
-                    | ShellMetadata.Completed capture ->
                         Expect.equal
-                            (capture.command, capture.outcome, capture.warnings)
-                            ("pwd", Some "Exit 0", [])
-                            "local execution facts remain inspectable"
-                    | _ -> failtest "expected captured output"
-                testCase "reopened shell copies output separately from the shared model record"
-                <| fun _ ->
-                    let bound, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Session session))
-                            (ClientState.create "/tmp" "main")
+                            (SessionDisplay.snapshot refused.sessions["s"])
+                            "Before"
+                            "failed rename does not change title"
+                    testCase "session display falls back to preview then generic label"
+                    <| fun _ ->
+                        Expect.equal
+                            (SessionDisplay.snapshot
+                                { session with
+                                    title = Some " 题目 "
+                                    preview = "Other"
+                                })
+                            "题目"
+                            "title wins"
 
-                    let result =
-                        { command = "printf 中文"
-                          directory = "/tmp/工作"
-                          stdout = "中文🙂\nUser shell: literal output"
-                          stderr = "warning"
-                          exitCode = Some 0
-                          interrupted = false
-                          truncated = false
-                          captured = true
-                          screenOmitted = false
-                          partial = false
-                          problem = None }
+                        Expect.equal
+                            (SessionDisplay.snapshot
+                                { session with
+                                    title = None
+                                    preview = "Brief excerpt"
+                                })
+                            "Brief excerpt"
+                            "preview follows"
 
-                    let local, effects =
-                        (ClientTransition.update 0L) (ClientEvent.ShellFinished("main", "run", true, result)) bound
+                        Expect.equal
+                            (SessionDisplay.snapshot
+                                { session with
+                                    title = Some " "
+                                    preview = ""
+                                })
+                            "New session"
+                            "empty values are generic"
 
-                    let message = sentMessage effects
-                    let localItem = local.conversations["main"].items["shell:run"]
-                    let retainedText = message.text
+                        let listed =
+                            HostJson.serializeToElement
+                                {|
+                                    title = "日程"
+                                    preview = "Other"
+                                    selector = "random"
+                                |}
 
-                    let reopenedItem =
-                        ({ localItem with
-                            id = "input:retained"
-                            textContent = ClientText.ofString retainedText
-                            availability = Some ContentAvailability.Exact }
-                         |> ClientItem.kind (ItemKind.Context))
+                        Expect.equal
+                            (SessionDisplay.listed (QueryResponseFixtures.entry listed))
+                            "日程"
+                            "list uses same display rule"
+                    testCase "new Session queues later messages until the first admission"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp/chosen" "main"
 
-                    let view = bound.conversations["main"]
+                        let first, effects =
+                            ClientDrafts.beginMessage initial.selected "one" "first" MessageOrigin.Composer initial
 
-                    let reopened =
-                        { bound with
-                            conversations =
-                                bound.conversations.Add(
-                                    "main",
-                                    { view with
-                                        items = Map.ofList [ reopenedItem.id, reopenedItem ] }
-                                ) }
+                        Expect.isNone (Message.sessionId (sentMessage effects)) "first admission creates the Session"
 
-                    let _, outputEffects =
-                        act (ClientAction.CopyItem(reopenedItem.id, CopyContent.ShellOutput)) reopened
+                        Expect.equal
+                            first.conversations["main"].items["pending:one"].state
+                            ItemState.Sending
+                            "message is visibly pending"
 
-                    let _, sourceEffects =
-                        act (ClientAction.CopyItem(reopenedItem.id, CopyContent.Record RecordField.Text)) reopened
+                        let second, effects =
+                            ClientDrafts.beginMessage first.selected "two" "second" MessageOrigin.Composer first
 
-                    Expect.equal
-                        outputEffects
-                        [ ClientEffect.Copy("main", result.output) ]
-                        "copy excludes model record prefix and preserves Unicode and channel labels"
+                        Expect.isEmpty effects "dependent message waits"
+                        Expect.equal second.conversations["main"].queued.Length 1 "queued content retained"
 
-                    Expect.equal
-                        sourceEffects
-                        [ ClientEffect.Copy("main", retainedText) ]
-                        "source copy preserves the exact shared record"
+                        let admitted, effects =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(Notification.Accepted("one", "s", "input", 1L)))
+                                second
 
-                    Expect.isTrue
-                        (retainedText.Contains "Directory: /tmp/工作")
-                        "model context keeps execution information"
+                        let sent = sentMessage effects
+                        Expect.equal sent.id "two" "same message identity"
+                        Expect.equal (Message.sessionId sent) (Some "s") "explicit Session identity after admission"
+                        Expect.isNone (Message.workdir sent) "creation-only workdir is omitted"
+                        Expect.isEmpty admitted.conversations["main"].queued "queue drained once"
 
-                    let _, localEffects =
-                        act (ClientAction.CopyItem(localItem.id, CopyContent.ShellOutput)) local
+                        Expect.isFalse
+                            (admitted.conversations["main"].items.ContainsKey "pending:one")
+                            "accepted indicator is removed"
 
-                    Expect.equal localEffects outputEffects "live and reopened output copying agree"
+                        Expect.equal
+                            admitted.conversations["main"].items["input:input"].label
+                            "You"
+                            "accepted message has no permanent sending label"
 
-                testCase "uncaptured local shell result retains execution details without inventing output"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
+                        Expect.equal
+                            admitted.conversations["main"].items["input:input"].state
+                            ItemState.Complete
+                            "accepted message is settled"
+                    testCase "rejected first admission restores dependent drafts without later delivery"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp/chosen" "main"
 
-                    let result =
-                        { command = "top"
-                          directory = "/work"
-                          stdout = ""
-                          stderr = ""
-                          exitCode = Some 0
-                          interrupted = false
-                          truncated = false
-                          captured = false
-                          screenOmitted = false
-                          partial = false
-                          problem = None }
+                        let first, effects =
+                            ClientDrafts.beginMessage initial.selected "one" "first" MessageOrigin.Composer initial
 
-                    let finished, effects =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.ShellFinished("main", "terminal", false, result))
-                            initial
+                        Expect.equal (sentMessage effects).text "first" "admission carries the draft"
 
-                    Expect.isEmpty effects "local shell does not create a host message"
+                        let waiting, _ =
+                            ClientDrafts.beginMessage first.selected "two" "second" MessageOrigin.Composer first
 
-                    let item = finished.conversations["main"].items["shell:terminal"]
-                    Expect.equal item.state ItemState.LocalOnly "local result is marked unshared"
-                    Expect.equal item.text "" "no invented output or metadata preamble"
-                    let metadata = item.metadata.Value.shell.Value
+                        let refused, effects =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Problem
+                                        {
+                                            id = Some "one"
+                                            session = None
+                                            code = ProblemCode.Refused
+                                            text = "refused"
+                                        }
+                                ))
+                                waiting
 
-                    match metadata with
-                    | ShellMetadata.Completed { command = "top"; warnings = warnings } ->
-                        Expect.contains warnings "Output was not captured" "capture state remains explicit"
-                    | _ -> failtest "expected the original local shell command"
-                testCase "retained copy completes once even if the user switches Sessions"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
+                        Expect.isEmpty effects "draft recovery is a state transition"
 
-                    let bound, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+                        Expect.equal
+                            (ClientState.composerEditor refused).Text
+                            "second"
+                            "the latest prompt returns to the empty composer"
 
-                    let loading, effects = act (ClientAction.LoadHistory(None, None)) bound
+                        Expect.equal
+                            ((refused.recoveredDrafts |> List.find (fst >> (=) "one") |> snd).editor.Text)
+                            "first"
+                            "the earlier prompt remains available in Alerts"
 
-                    let historyId =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
-                            | _ -> None)
+                        Expect.isEmpty refused.conversations["main"].queued "dependent request cannot send later"
 
-                    use page =
-                        JsonDocument.Parse
-                            "{\"entries\":[{\"id\":\"stream:turn\",\"record\":\"observation-raw\",\"kind\":\"assistant\",\"label\":\"Assistant\",\"text\":\"preview\",\"sequence\":5,\"state\":\"complete\",\"availability\":\"chunked\",\"part_count\":1}]}"
+                        Expect.isFalse
+                            ((ClientState.conversation refused).items.ContainsKey "pending:one")
+                            "rejected pending row is removed"
 
-                    let listed, background =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (historyId, page.RootElement)))
-                            loading
+                        let _, late =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(Notification.Accepted("one", "s", "i", 1L)))
+                                refused
 
-                    let reference = HistoryPart.Saved("files/notes.txt", "", None)
+                        Expect.isEmpty late "stale receipt has no effect"
+                    testCase "disconnect restores once and retry uses the original request identity"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "main"
 
-                    let view = listed.conversations["main"]
+                        let pending, _ =
+                            ClientDrafts.beginMessage initial.selected "one" "first" MessageOrigin.Composer initial
 
-                    let referenced =
-                        { listed with
-                            conversations =
-                                listed.conversations.Add(
-                                    "main",
-                                    { view with
-                                        items =
-                                            view.items.Add(
-                                                "stream:turn",
-                                                { view.items["stream:turn"] with
-                                                    record = Some(RecordId.create "other-record")
-                                                    availability = Some ContentAvailability.Exact
-                                                    parts = [ reference ] }
-                                            ) }
-                                ) }
+                        let disconnected, firstEffects =
+                            (ClientTransition.update 0L) (ClientEvent.Disconnected "lost") pending
 
-                    let _, referenceEffects = act ClientAction.CopyLatest referenced
+                        Expect.isEmpty firstEffects "draft recovery is a state transition"
 
-                    Expect.equal
-                        (ClientJson.text "view" (sentHistoryRead referenceEffects))
-                        "record_text"
-                        "an exact record containing references still requires source loading"
+                        Expect.equal
+                            (ClientState.composerEditor disconnected).Text
+                            "first"
+                            "the uncertain prompt returns to the empty composer"
 
-                    let copy = ClientAction.CopyItem("stream:turn", CopyContent.Record RecordField.Text)
-                    let requesting, effects = act copy listed
+                        Expect.isTrue (disconnected.pending.ContainsKey "one") "uncertain request retained"
 
-                    Expect.isFalse
-                        (effects
-                         |> List.exists (function
-                             | ClientEffect.Copy _ -> true
-                             | _ -> false))
-                        "preview is never copied"
+                        let repeated, secondEffects =
+                            (ClientTransition.update 0L) (ClientEvent.Disconnected "again") disconnected
 
-                    let _, repeated = act copy requesting
-                    Expect.isEmpty repeated "repeated copy reuses the in-flight read"
+                        Expect.isEmpty secondEffects "no repeated draft restoration"
 
-                    let firstId, firstBody =
-                        background
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
-                            | _ -> None)
+                        let reconnected, effects =
+                            (ClientTransition.update 0L) ClientEvent.Reconnected repeated
 
-                    Expect.isEmpty effects "copy reuses the transcript's in-flight read"
-                    Expect.equal (ClientJson.text "record" firstBody) "m-turn" "the read names the stored message"
-                    Expect.isFalse (fst (firstBody.TryGetProperty "entry")) "display identity stays client-side"
-                    Expect.equal (ClientJson.number "maximum_bytes" firstBody) 16384L "backend chunk bound"
+                        Expect.isEmpty effects "reconnect never resends an unconfirmed message"
+                        let _, retry = act (ClientAction.RetryPending "one") reconnected
+                        Expect.equal (sentMessage retry).id "one" "explicit retry reuses deduplication identity"
+                    testCase "message sends during active execution without interrupting it"
+                    <| fun _ ->
+                        let running =
+                            { session with
+                                state = SessionRunState.Running
+                            }
 
-                    use chunk1 =
-                        JsonDocument.Parse
-                            "{\"record\":\"m-turn\",\"field\":\"text\",\"range_start\":0,\"range_end\":3,\"total_bytes\":8,\"complete\":false,\"text\":\"界\"}"
+                        let bound, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(Notification.Session running))
+                                (ClientState.create "/tmp" "main")
 
-                    let partial, effects =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (firstId, chunk1.RootElement)))
-                            requesting
+                        let pending, effects =
+                            ClientDrafts.beginMessage
+                                bound.selected
+                                "while-running"
+                                "next request"
+                                MessageOrigin.Composer
+                                bound
 
-                    let secondId, secondBody =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
-                            | _ -> None)
+                        Expect.equal effects.Length 1 "send emits one effect"
 
-                    Expect.equal (ClientJson.number "offset" secondBody) 3L "next chunk starts at byte boundary"
+                        let message = sentMessage effects
+                        Expect.equal (Message.sessionId message) (Some "s") "new message targets the active Session"
+                        Expect.equal message.text "next request" "message remains available to the next model request"
 
-                    Expect.equal
-                        partial.conversations["main"].items["stream:turn"].text
-                        "preview"
-                        "preview remains until complete"
+                        Expect.equal
+                            pending.conversations["main"].items["pending:while-running"].state
+                            ItemState.Sending
+                            "message stays pending until admission"
 
-                    use chunk2 =
-                        JsonDocument.Parse
-                            "{\"record\":\"m-turn\",\"field\":\"text\",\"range_start\":3,\"range_end\":8,\"total_bytes\":8,\"complete\":true,\"text\":\" done\"}"
+                        let accepted, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(Notification.Accepted("while-running", "s", "next-input", 2L)))
+                                pending
 
-                    let loaded, copied =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
-                            partial
+                        Expect.isFalse
+                            (accepted.conversations["main"].items.ContainsKey "pending:while-running")
+                            "admission removes the pending indicator"
 
-                    let item = loaded.conversations["main"].items["stream:turn"]
-                    Expect.equal item.text "界 done" "complete text replaces preview"
-                    Expect.equal item.availability (Some ContentAvailability.Exact) "copy can distinguish completeness"
+                        Expect.equal
+                            accepted.conversations["main"].items["input:next-input"].text
+                            "next request"
+                            "accepted content remains visible"
 
-                    Expect.equal
-                        copied
-                        [ ClientEffect.Copy("main", "界 done") ]
-                        "the original copy action completes without another click"
+                        Expect.equal
+                            accepted.sessions["s"].state
+                            SessionRunState.Running
+                            "accepting a message does not interrupt the active work"
+                    testCase "one shell action owns a noninteractive effect and shares capture completeness once"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "main"
+                        let running, effects = Composer.runShell "run" "printf done" initial
 
-                    let _, duplicate =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
-                            loaded
+                        match effects with
+                        | [ ClientEffect.RunShell(target, id, directory, command, share) ] ->
+                            Expect.equal
+                                (target, id, directory, command, share)
+                                ("main", "run", "/tmp", "printf done", true)
+                                "one noninteractive shell effect"
+                        | other -> failtestf "Expected one shell effect, got %A" other
 
-                    Expect.isEmpty duplicate "duplicate response cannot overwrite the clipboard twice"
+                        Expect.equal (ClientState.conversation running).shellRunning (Some "run") "command is active"
 
-                    let switched, _ = act (ClientAction.NewSession "elsewhere") partial
+                        let result =
+                            {
+                                command = "printf done"
+                                directory = "/tmp"
+                                stdout = "done"
+                                stderr = ""
+                                exitCode = Some 0
+                                interrupted = false
+                                truncated = true
+                                captured = true
+                                screenOmitted = true
+                                partial = true
+                                problem = None
+                            }
 
-                    let elsewhere, copied =
-                        ClientTransition.update
-                            0L
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
-                            switched
+                        let finished, effects =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.ShellFinished("main", "run", true, result))
+                                running
 
-                    Expect.equal elsewhere.selected "elsewhere" "copy completion leaves the selected Session in place"
+                        let sent = sentMessage effects
+                        Expect.isTrue sent.context_only "a shell result does not wake the model"
+                        Expect.stringContains sent.text "Directory: /tmp" "shared body retains the execution directory"
+                        Expect.stringContains sent.text "done" "ordinary output remains shareable"
 
-                    Expect.equal
-                        copied
-                        [ ClientEffect.Copy("main", "界 done") ]
-                        "the pending copy survives switching Sessions"
+                        for marker in
+                            [
+                                "[Screen-control output omitted]"
+                                "[Command output capture partial]"
+                                "[Output capture limit reached]"
+                            ] do
+                            Expect.equal
+                                (sent.text.Split(marker, StringSplitOptions.None).Length)
+                                2
+                                (marker + " appears once")
 
-                    let failed, failedEffects =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                Notification.Problem
-                                    { id = Some secondId
-                                      session = None
-                                      code = ProblemCode.Refused
-                                      text = "Content is unavailable." }
-                            ))
-                            partial
+                        let metadata =
+                            finished.conversations["main"].items["shell:run"].metadata.Value.shell.Value
 
-                    Expect.isEmpty failedEffects "read failure never copies a preview"
-                    Expect.isNone failed.pendingCopy "failure retires the copy intent"
-                    Expect.equal failed.notice (Some "Content is unavailable.") "failure is visible"
+                        use submitted = JsonDocument.Parse(ClientProtocol.encode (Request.Message sent))
 
-                    let disconnected, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Disconnected "closed") partial
+                        Expect.isFalse
+                            (fst (submitted.RootElement.TryGetProperty "capture"))
+                            "capture metadata stays local"
 
-                    let _, late =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
-                            disconnected
+                        match metadata with
+                        | ShellMetadata.Completed capture ->
+                            Expect.contains
+                                capture.warnings
+                                "Screen-control output omitted"
+                                "screen omission is displayed"
 
-                    Expect.isEmpty late "disconnected queries cannot copy late results"
+                            Expect.contains capture.warnings "Output capture partial" "partial capture is displayed"
+                        | _ -> failtest "expected local shell metadata"
 
-                    let replaced, immediate = act (ClientAction.Copy "selected text") partial
-                    Expect.equal immediate [ ClientEffect.Copy("main", "selected text") ] "new explicit copy wins"
+                        Expect.stringContains
+                            (finished.conversations["main"].items["shell:run"].text)
+                            "done"
+                            "local result remains readable"
+                    testCase "history refresh retains the older page cursor"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "main"
 
-                    let _, lateCopy =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
-                            replaced
+                        let bound, _ =
+                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
 
-                    Expect.isEmpty lateCopy "the old background load cannot overwrite the newer selection" ]
-          testList
-              "integration"
-              [ testCaseTask "clients share an explicit host and disconnect preserves admitted work"
-                <| fun () ->
-                    task {
-                        if OperatingSystem.IsLinux() then
-                            let root = TestPaths.temporaryPath "galatea-tui-open-"
+                        let request, effects = act (ClientAction.LoadHistory(None, None)) bound
+                        let payload = sentHistoryRead effects
+                        Expect.equal (ClientJson.text "session_id" payload) "s" "recall targets explicit Session"
+                        Expect.isNone (ClientJson.field "session" payload) "recall does not send selector field"
+                        use page = JsonDocument.Parse "{\"entries\":[],\"cursor\":\"older\"}"
 
+                        let firstId =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
+                                | _ -> None)
+
+                        let loaded, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(HistoryResponseFixtures.notification (firstId, page.RootElement)))
+                                request
+
+                        let refresh, effects = act (ClientAction.LoadHistory(None, None)) loaded
+
+                        let refreshId =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
+                                | _ -> None)
+
+                        use newest = JsonDocument.Parse "{\"entries\":[]}"
+
+                        let refreshed, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    HistoryResponseFixtures.notification (refreshId, newest.RootElement)
+                                ))
+                                refresh
+
+                        Expect.equal
+                            (ClientState.conversation refreshed).cursor
+                            (Some "older")
+                            "refresh keeps paging cursor"
+
+                        let paging, effects = act (ClientAction.LoadHistory(Some "older", None)) refreshed
+
+                        let pageId =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
+                                | _ -> None)
+
+                        let exhausted, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(HistoryResponseFixtures.notification (pageId, newest.RootElement)))
+                                paging
+
+                        Expect.isNone
+                            (ClientState.conversation exhausted).cursor
+                            "explicit page load may exhaust cursor"
+                    testCase "workdir binding changes preserve reasoning effort"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "main"
+                        let chosen, _ = act (ClientAction.SetBinding(None, None, Some "high")) initial
+                        let changed, _ = act (ClientAction.SetBinding(Some "/project", None, None)) chosen
+                        Expect.equal (ClientState.conversation changed).effort (Some "high") "local choice remains"
+
+                        let bound, _ =
+                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) changed
+
+                        let _, effects = act (ClientAction.SetBinding(Some "/other", None, None)) bound
+
+                        let payload =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(ControlRequest(_, body)) -> Some body
+                                | _ -> None)
+
+                        Expect.isNone (ClientJson.field "reasoning_effort" payload) "omitted override stays omitted"
+                        Expect.equal (ClientJson.text "workdir" payload) "/other" "directory updated"
+                    testCase "detail queries use session_id while settings are untargeted"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "main"
+
+                        let bound, _ =
+                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+
+                        let _, effects = act (ClientAction.OpenPanel PanelKind.Settings) bound
+
+                        let payload =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(SettingsRequest(_, body)) -> Some body
+                                | _ -> None)
+
+                        Expect.isNone (ClientJson.field "session_id" payload) "settings query has no Session target"
+
+                        let _, effects = act (ClientAction.LoadHistory(None, None)) bound
+                        Expect.equal (ClientJson.text "session_id" (sentHistoryRead effects)) "s" "detail uses ID"
+                    testCase "permission mode cycles Auto, Ask, and Plan without entering Bypass"
+                    <| fun () ->
+                        for current, expected in
+                            [
+                                SessionPermissionMode.Ask, SessionPermissionMode.Plan
+                                SessionPermissionMode.Auto, SessionPermissionMode.Ask
+                                SessionPermissionMode.Plan, SessionPermissionMode.Auto
+                                SessionPermissionMode.Bypass, SessionPermissionMode.Ask
+                            ] do
+                            let snapshot =
+                                { session with
+                                    binding =
+                                        { session.binding with
+                                            permission_mode = current
+                                        }
+                                }
+
+                            let bound, _ =
+                                (ClientTransition.update 0L)
+                                    (ClientEvent.Received(Notification.Session snapshot))
+                                    (ClientState.create "/tmp" "main")
+
+                            let _, effects = act ClientAction.CyclePermissionMode bound
+
+                            match
+                                effects
+                                |> List.tryPick (function
+                                    | ClientEffect.Send request -> Some request
+                                    | _ -> None)
+                            with
+                            | Some(Request.Control(_, ControlRequest.Bind(owner, change))) ->
+                                Expect.equal owner "s" "the selected Session is bound"
+                                Expect.equal change.permission_mode (Some expected) "next mode"
+                                Expect.isNone change.model "only the mode changes"
+                            | other -> failtestf "expected a bind control, got %A" other
+
+                    testCase "/plan toggles draft and bound Session modes back to Ask"
+                    <| fun () ->
+                        let draft = ClientState.create "/tmp" "main"
+                        let ask, _ = act ClientAction.CyclePermissionMode draft
+                        let plan, _ = act ClientAction.TogglePlanMode ask
+                        Expect.equal (ClientState.permissionMode None plan) SessionPermissionMode.Plan "unbound Plan"
+
+                        let restored, _ = act ClientAction.TogglePlanMode plan
+
+                        Expect.equal
+                            (ClientState.permissionMode None restored)
+                            SessionPermissionMode.Ask
+                            "draft returns to Ask"
+
+                        let bound, _ =
+                            ClientTransition.update 0L (ClientEvent.Received(Notification.Session session)) draft
+
+                        let entering, effects = act ClientAction.TogglePlanMode bound
+
+                        let binding effects =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(Request.Control(_, ControlRequest.Bind(_, change))) ->
+                                    change.permission_mode
+                                | _ -> None)
+
+                        Expect.equal (binding effects) SessionPermissionMode.Plan "bound Plan request"
+
+                        let snapshot =
+                            { session with
+                                binding =
+                                    { session.binding with
+                                        permission_mode = SessionPermissionMode.Plan
+                                    }
+                            }
+
+                        let plan, _ =
+                            ClientTransition.update 0L (ClientEvent.Received(Notification.Session snapshot)) entering
+
+                        let _, effects = act ClientAction.TogglePlanMode plan
+                        Expect.equal (binding effects) SessionPermissionMode.Ask "bound Session returns to Ask"
+
+                    testCase "/plan exits an explicit or configured Bypass through Auto"
+                    <| fun () ->
+                        let receive snapshot state =
+                            ClientTransition.update 0L (ClientEvent.Received(Notification.Session snapshot)) state
+                            |> fst
+
+                        let withMode mode =
+                            { session with
+                                binding =
+                                    { session.binding with
+                                        permission_mode = mode
+                                    }
+                            }
+
+                        let bypass =
+                            ClientState.create "/tmp" "main"
+                            |> receive (withMode SessionPermissionMode.Bypass)
+
+                        let entering, _ = act ClientAction.TogglePlanMode bypass
+
+                        Expect.isNone
+                            (ClientState.conversation entering).previousPermissionMode
+                            "Bypass is not saved for automatic restoration"
+
+                        let plan = receive (withMode SessionPermissionMode.Plan) entering
+                        let _, effects = act ClientAction.TogglePlanMode plan
+
+                        let left =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(Request.Control(_, ControlRequest.Bind(_, binding))) ->
+                                    binding.permission_mode
+                                | _ -> None)
+
+                        Expect.equal left SessionPermissionMode.Auto "leave Plan in Auto"
+
+                    testCase "a changed Session permission mode is confirmed with a typed draft"
+                    <| fun () ->
+                        let receive notification state =
+                            ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
+
+                        let bound =
+                            ClientState.create "/tmp" "main" |> receive (Notification.Session session)
+
+                        let typed, _ =
+                            act
+                                (ClientAction.SetEditor(
+                                    EditorKey.Message "main",
+                                    Galatea.Terminal.TextEditor("still typing")
+                                ))
+                                bound
+
+                        let requesting, effects = act ClientAction.CyclePermissionMode typed
+
+                        let id =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(Request.Control(id, ControlRequest.Bind _)) -> Some id
+                                | _ -> None)
+
+                        let snapshot =
+                            { session with
+                                binding =
+                                    { session.binding with
+                                        permission_mode = SessionPermissionMode.Plan
+                                    }
+                            }
+
+                        let observed = requesting |> receive (Notification.Session snapshot)
+                        Expect.isTrue (observed.pending.ContainsKey id) "binding awaits acceptance"
+
+                        Expect.equal
+                            observed.feedback.transient
+                            (Some "Permission mode: plan.")
+                            "the change is reported"
+
+                        let accepted =
+                            observed
+                            |> receive (Notification.Accepted(id, session.session, "control-" + id, 0L))
+
+                        Expect.isFalse (accepted.pending.ContainsKey id) "acceptance removes the pending binding"
+
+                        Expect.equal
+                            (ClientState.composerEditor accepted).Text
+                            "still typing"
+                            "acceptance keeps the draft"
+
+                        Expect.stringContains
+                            (BottomChrome.supporting 120 accepted).context
+                            "Permission mode: plan."
+                            "footer confirms the permission mode with a draft"
+
+                    testCase "typed binding controls preserve omitted set and cleared effort"
+                    <| fun () ->
+                        let bound, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(Notification.Session session))
+                                (ClientState.create "/tmp" "main")
+
+                        let picker =
+                            bound
+                            |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.ModelPicker "" |> Option.get))
+                            |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
+
+                        for start, action, model, effort in
+                            [
+                                bound, ClientAction.SetBinding(None, Some "next", None), Some "next", None
+                                bound, ClientAction.SetBinding(None, None, Some "high"), None, Some(Some "high")
+                                picker,
+                                ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(Some "openai", "gpt-4o")),
+                                Some "gpt-4o",
+                                Some None
+                            ] do
+                            let _, effects = act action start
+
+                            let request =
+                                effects
+                                |> List.pick (function
+                                    | ClientEffect.Send request -> Some request
+                                    | _ -> None)
+
+                            match request with
+                            | Request.Control(_, ControlRequest.Bind(owner, change)) ->
+                                Expect.equal owner "s" "control uses the established Session identity"
+                                Expect.equal change.model model "unrelated model choice is omitted"
+                                Expect.equal change.reasoning_effort effort "clear remains distinct from omission"
+
+                                Expect.equal
+                                    (request
+                                     |> ClientProtocol.encode
+                                     |> Protocol.decode ClientLimits.maxObjectUtf8Bytes)
+                                    (Ok request)
+                                    "wire encoding preserves the typed control"
+                            | _ -> failtest "Expected a typed binding control."
+
+                    testCase "accepted panel control clears loading while keeping later state authoritative"
+                    <| fun _ ->
+                        let bound, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(Notification.Session session))
+                                (ClientState.create "/tmp" "main")
+
+                        let opened, _ = act (ClientAction.OpenPanel PanelKind.Settings) bound
+
+                        let requesting, effects =
+                            ClientState.sendControl
+                                (fun session ->
+                                    ControlRequest.Bind(
+                                        session,
+                                        { BindingRequest.empty with
+                                            tools = Some [ "open" ]
+                                        }
+                                    ))
+                                opened
+
+                        let id =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send request -> Some(Request.id request)
+                                | _ -> None)
+
+                        Expect.equal requesting.panel.Value.request (Some id) "settings shows pending admission"
+
+                        let accepted, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(Notification.Accepted(id, "s", "control-input", 9L)))
+                                requesting
+
+                        Expect.isNone accepted.panel.Value.request "admission clears the pending indicator"
+
+                        Expect.equal
+                            accepted.sessions["s"].binding
+                            session.binding
+                            "receipt does not invent a resulting binding"
+                    testCase "saved settings seed only unbound choices"
+                    <| fun _ ->
+                        let state = ClientState.create "/tmp" "main"
+                        let chosen, _ = act (ClientAction.SetBinding(None, Some "personal", None)) state
+
+                        let awaiting, effects =
+                            ClientTransition.update 0L ClientEvent.LoadConfiguration chosen
+
+                        let id =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(SettingsRequest(id, _)) -> Some id
+                                | _ -> None)
+
+                        use response =
+                            JsonDocument.Parse "{\"saved\":{\"model\":\"later\",\"reasoning_effort\":\"medium\"}}"
+
+                        let learned, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Settings(id, SettingsFixtures.snapshot response.RootElement)
+                                ))
+                                awaiting
+
+                        Expect.equal (ClientState.conversation learned).model (Some "personal") "user choice remains"
+
+                        Expect.equal
+                            (ClientState.conversation learned).effort
+                            (Some "medium")
+                            "missing choice uses saved defaults"
+
+                        let fresh, _ = act (ClientAction.NewSession "another") learned
+
+                        Expect.equal
+                            (ClientState.conversation fresh).model
+                            (Some "later")
+                            "new draft uses the saved model"
+
+                        Expect.equal
+                            (ClientState.conversation fresh).effort
+                            (Some "medium")
+                            "new effort uses the saved default"
+                    testCase "project defaults are displayed without becoming explicit first-message overrides"
+                    <| fun _ ->
+                        let initial = ClientState.create "/project" "main"
+
+                        let loading, effects =
+                            ClientTransition.update 0L ClientEvent.LoadConfiguration initial
+
+                        let id, request = sentSettings effects
+                        Expect.equal (ClientJson.text "workdir" request) "/project" "query names this draft directory"
+
+                        let _, effects =
+                            ClientDrafts.beginMessage
+                                loading.selected
+                                "before-defaults"
+                                "hello"
+                                MessageOrigin.Composer
+                                loading
+
+                        let before = sentMessage effects
+                        Expect.isNone (Message.model before) "first message need not wait for model defaults"
+                        Expect.isNone (Message.reasoningEffort before) "first message need not wait for effort defaults"
+
+                        let loaded, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Settings(
+                                        id,
+                                        SettingsFixtures.snapshot (projectDefaults "/project" "project-model" "high")
+                                    )
+                                ))
+                                loading
+
+                        Expect.equal
+                            (ClientState.conversation loaded).model
+                            (Some "project-model")
+                            "project model is shown"
+
+                        Expect.equal (ClientState.conversation loaded).effort (Some "high") "project effort is shown"
+
+                        Expect.equal
+                            loaded.conversationDefaults.Value.saved.Value.model
+                            "global"
+                            "the global model remains available"
+
+                        let _, effects =
+                            ClientDrafts.beginMessage
+                                loaded.selected
+                                "after-defaults"
+                                "hello"
+                                MessageOrigin.Composer
+                                loaded
+
+                        let after = sentMessage effects
+                        Expect.isNone (Message.model after) "automatic model is resolved by the backend at admission"
+
+                        Expect.isNone
+                            (Message.reasoningEffort after)
+                            "automatic effort is resolved by the backend at admission"
+                    testCase "directory changes refresh automatic defaults and preserve explicit choices"
+                    <| fun _ ->
+                        let initial = ClientState.create "/first" "main"
+
+                        let loading, effects =
+                            ClientTransition.update 0L ClientEvent.LoadConfiguration initial
+
+                        let id, _ = sentSettings effects
+
+                        let loaded, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Settings(
+                                        id,
+                                        SettingsFixtures.snapshot (projectDefaults "/first" "first-model" "medium")
+                                    )
+                                ))
+                                loading
+
+                        let chosen, _ =
+                            act (ClientAction.SetBinding(None, Some "personal-model", None)) loaded
+
+                        let moved, effects =
+                            act (ClientAction.SetBinding(Some "/second", None, None)) chosen
+
+                        let id, request = sentSettings effects
+
+                        Expect.equal
+                            (ClientJson.text "workdir" request)
+                            "/second"
+                            "new directory receives its own query"
+
+                        Expect.equal
+                            (ClientState.conversation moved).model
+                            (Some "personal-model")
+                            "explicit model survives directory change"
+
+                        Expect.isNone
+                            (ClientState.conversation moved).effort
+                            "old automatic effort is cleared while loading"
+
+                        let refreshed, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Settings(
+                                        id,
+                                        SettingsFixtures.snapshot (projectDefaults "/second" "second-model" "high")
+                                    )
+                                ))
+                                moved
+
+                        Expect.equal
+                            (ClientState.conversation refreshed).model
+                            (Some "personal-model")
+                            "query preserves explicit model"
+
+                        Expect.equal
+                            (ClientState.conversation refreshed).effort
+                            (Some "high")
+                            "query refreshes automatic effort"
+
+                        let explicit, _ = act (ClientAction.SetBinding(None, None, Some "max")) refreshed
+
+                        let _, effects =
+                            ClientDrafts.beginMessage
+                                explicit.selected
+                                "explicit"
+                                "hello"
+                                MessageOrigin.Composer
+                                explicit
+
+                        let message = sentMessage effects
+
+                        Expect.equal
+                            (Message.model message)
+                            (Some "personal-model")
+                            "first message carries explicit model"
+
+                        Expect.equal
+                            (Message.reasoningEffort message)
+                            (Some "max")
+                            "first message carries explicit effort"
+
+                        let picker =
+                            explicit
+                            |> PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.ModelPicker "" |> Option.get))
+                            |> PanelRouter.update (ClientPanel.acceptSettings SettingsFixtures.defaults)
+
+                        let cleared, _ =
+                            act
+                                (ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(Some "openai", "gpt-4o")))
+                                picker
+
+                        Expect.isNone
+                            (ClientState.conversation cleared).effort
+                            "non-reasoning model clears project effort"
+
+                        let _, effects =
+                            ClientDrafts.beginMessage cleared.selected "reset" "hello" MessageOrigin.Composer cleared
+
+                        match (sentMessage effects).target with
+                        | MessageTarget.Selector(_, setup) ->
+                            Expect.equal
+                                setup.reasoning_effort
+                                (Some None)
+                                "explicit null suppresses inheritance at admission"
+                        | _ -> failtest "Expected draft selector"
+                    testCase "late defaults stay with their originating draft and latest directory query"
+                    <| fun _ ->
+                        let initial = ClientState.create "/first" "main"
+
+                        let loading, effects =
+                            ClientTransition.update 0L ClientEvent.LoadConfiguration initial
+
+                        let firstId, _ = sentSettings effects
+                        let second, _ = act (ClientAction.SetBinding(Some "/second", None, None)) loading
+                        let back, effects = act (ClientAction.SetBinding(Some "/first", None, None)) second
+                        let latestId, _ = sentSettings effects
+
+                        let latest, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Settings(
+                                        latestId,
+                                        SettingsFixtures.snapshot (projectDefaults "/first" "latest-model" "high")
+                                    )
+                                ))
+                                back
+
+                        let stale, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Settings(
+                                        firstId,
+                                        SettingsFixtures.snapshot (projectDefaults "/first" "old-model" "low")
+                                    )
+                                ))
+                                latest
+
+                        Expect.equal
+                            (ClientState.conversation stale).model
+                            (Some "latest-model")
+                            "old response from the same directory cannot replace a newer query"
+
+                        let loading, effects =
+                            ClientTransition.update 0L ClientEvent.LoadConfiguration stale
+
+                        let id, _ = sentSettings effects
+                        let other, _ = act (ClientAction.NewSession "other") loading
+                        let other, _ = act (ClientAction.SetBinding(Some "/third", None, None)) other
+
+                        let received, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Settings(
+                                        id,
+                                        SettingsFixtures.snapshot (projectDefaults "/first" "main-model" "medium")
+                                    )
+                                ))
+                                other
+
+                        Expect.equal received.selected "other" "reply does not change selected draft"
+
+                        Expect.equal
+                            received.conversations["main"].model
+                            (Some "main-model")
+                            "reply updates its source draft"
+
+                        Expect.isNone received.conversations["other"].model "reply does not seed another directory"
+                    testCase "defaults replies cannot rebind an admitted Session"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "main"
+
+                        let loading, effects =
+                            ClientTransition.update 0L ClientEvent.LoadConfiguration initial
+
+                        let id, _ = sentSettings effects
+
+                        let bound, _ =
+                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) loading
+
+                        let after, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Settings(
+                                        id,
+                                        SettingsFixtures.snapshot (projectDefaults "/tmp" "project-model" "low")
+                                    )
+                                ))
+                                bound
+
+                        Expect.equal
+                            (ClientState.conversation after).model
+                            (Some session.binding.model)
+                            "saved binding remains authoritative"
+
+                        Expect.equal
+                            (ClientState.conversation after).effort
+                            session.binding.reasoning_effort
+                            "saved effort remains authoritative"
+                    testCase "failed project defaults clear automatic display values and keep explicit choices"
+                    <| fun _ ->
+                        let initial = ClientState.create "/project" "main"
+
+                        let loading, effects =
+                            ClientTransition.update 0L ClientEvent.LoadConfiguration initial
+
+                        let id, _ = sentSettings effects
+
+                        let loaded, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Settings(
+                                        id,
+                                        SettingsFixtures.snapshot (projectDefaults "/project" "project-model" "high")
+                                    )
+                                ))
+                                loading
+
+                        let chosen, _ =
+                            act (ClientAction.SetBinding(None, Some "personal-model", None)) loaded
+
+                        let loading, effects =
+                            ClientTransition.update 0L ClientEvent.LoadConfiguration chosen
+
+                        let id, _ = sentSettings effects
+
+                        let failed, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Problem
+                                        {
+                                            id = Some id
+                                            session = None
+                                            code = ProblemCode.Refused
+                                            text = "Invalid project configuration."
+                                        }
+                                ))
+                                loading
+
+                        Expect.equal
+                            (ClientState.conversation failed).model
+                            (Some "personal-model")
+                            "explicit model remains available"
+
+                        Expect.isNone (ClientState.conversation failed).effort "failed automatic effort is unavailable"
+
+                        Expect.equal
+                            failed.notice
+                            (Some "Invalid project configuration.")
+                            "configuration error is visible"
+                    testCase "global configuration with a null project loads without rebinding a Session"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "main"
+
+                        let bound, _ =
+                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+
+                        let loading, effects =
+                            ClientTransition.update 0L ClientEvent.LoadConfiguration bound
+
+                        let id, request = sentSettings effects
+
+                        Expect.isNone
+                            (ClientJson.field "workdir" request)
+                            "existing Session queries global configuration"
+
+                        use response = JsonDocument.Parse """{"saved":{"model":"global"},"project":null}"""
+
+                        let loaded, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Settings(id, SettingsFixtures.snapshot response.RootElement)
+                                ))
+                                loading
+
+                        Expect.isSome loaded.conversationDefaults "global response is retained"
+                        let configuration = loaded.conversationDefaults.Value
+
+                        Expect.equal configuration.saved.Value.model "global" "global model is available"
+
+                        Expect.equal
+                            (ClientState.conversation loaded).model
+                            (Some session.binding.model)
+                            "existing binding is preserved"
+                    testCase "history around target remains until revealed"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "main"
+
+                        let bound, _ =
+                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+
+                        let loading, effects =
+                            act
+                                (ClientAction.LoadHistory(
+                                    None,
+                                    Some(HistoryTarget.recordOnly (RecordId.create "record"))
+                                ))
+                                bound
+
+                        Expect.isNonEmpty effects "around request sent"
+
+                        Expect.equal
+                            (ClientState.conversation loading).reveal
+                            (Some(HistoryTarget.recordOnly (RecordId.create "record")))
+                            "target retained"
+
+                        let cleared, _ = act ClientAction.JumpToLatest loading
+
+                        Expect.isNone (ClientState.conversation cleared).reveal "reveal consumed"
+                    testCase "a stored model turn completes its streamed item"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "main"
+
+                        let bound, _ =
+                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+
+                        let streamed, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(Notification.Delta("s", Some "turn", false, "partial")))
+                                bound
+
+                        let settled, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(HistoryResponseFixtures.reply "s" "turn" 2L "partial and done"))
+                                streamed
+
+                        let item = settled.conversations["main"].items["stream:turn"]
+                        Expect.equal item.state ItemState.Complete "the stored turn completes the streamed item"
+                        Expect.equal item.text "partial and done" "the stored text replaces the streamed text"
+                    testCase "expanding visible reasoning never inserts raw model-call detail into the conversation"
+                    <| fun _ ->
+                        let bound, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(Notification.Session session))
+                                (ClientState.create "/tmp" "main")
+
+                        let streamed, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(Notification.Delta("s", Some "turn", true, "Visible summary")))
+                                bound
+
+                        let expanded, effects =
+                            act (ClientAction.ToggleDetails "stream:turn:reasoning") streamed
+
+                        Expect.isEmpty effects "reasoning text is already present; tool detail query is inappropriate"
+
+                        Expect.isTrue
+                            (expanded.conversations["main"].expanded.Contains "stream:turn:reasoning")
+                            "reasoning expands locally"
+
+                        Expect.equal expanded.conversations["main"].items.Count 1 "no model or reply Call rows appear"
+                    testCase "shared shell result keeps one display entry through admission and history"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "main"
+
+                        let bound, _ =
+                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+
+                        let result =
+                            {
+                                command = "pwd"
+                                directory = "/tmp"
+                                stdout = "/tmp"
+                                stderr = ""
+                                exitCode = Some 0
+                                interrupted = false
+                                truncated = false
+                                captured = true
+                                screenOmitted = false
+                                partial = false
+                                problem = None
+                            }
+
+                        let sharing, effects =
+                            (ClientTransition.update 0L) (ClientEvent.ShellFinished("main", "run", true, result)) bound
+
+                        let message = sentMessage effects
+                        Expect.equal message.id "shell-run" "share request tracks local command"
+                        Expect.equal sharing.conversations["main"].items.Count 1 "single sharing row"
+
+                        let projected = ClientPresentationFixture.initialize 80 24 sharing
+
+                        let shell =
+                            projected.interaction.readers[(ReaderKey.Conversation "main")].Entries
+                            |> List.find (fun entry -> entry.id = "shell:run")
+
+                        Expect.isTrue
+                            shell.complete
+                            "sharing admission does not turn finished command output into a live tail"
+
+                        let pending = sharing.pending[message.id]
+
+                        let renamed =
+                            { message with
+                                id = "opaque/request · 1"
+                            }
+
+                        let sharing =
+                            { sharing with
+                                pending =
+                                    sharing.pending
+                                        .Remove(message.id)
+                                        .Add(
+                                            renamed.id,
+                                            { pending with
+                                                request = Request.Message renamed
+                                            }
+                                        )
+                            }
+
+                        let admitted, effects =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(Notification.Accepted(renamed.id, "s", "input-id", 2L)))
+                                sharing
+
+                        Expect.equal admitted.conversations["main"].items.Count 1 "admission updates same row"
+
+                        Expect.equal
+                            admitted.conversations["main"].items["shell:run"].state
+                            ItemState.Shared
+                            "explicit origin survives an opaque request id"
+
+                        Expect.isTrue
+                            (admitted.conversations["main"].items.ContainsKey "shell:run")
+                            "stable local identity"
+
+                        let recallId =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
+                                | _ -> None)
+
+                        use page =
+                            JsonDocument.Parse
+                                "{\"entries\":[{\"id\":\"input:input-id\",\"kind\":\"context\",\"text\":\"retained copy\",\"sequence\":2,\"state\":\"complete\"}]}"
+
+                        let retained, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(HistoryResponseFixtures.notification (recallId, page.RootElement)))
+                                admitted
+
+                        Expect.equal retained.conversations["main"].items.Count 1 "history merges into the same row"
+
+                        Expect.equal
+                            retained.conversations["main"].items["shell:run"].text
+                            "/tmp"
+                            "display body is captured output, without execution metadata"
+
+                        let metadata =
+                            retained.conversations["main"].items["shell:run"].metadata.Value.shell.Value
+
+                        match metadata with
+                        | ShellMetadata.Completed capture ->
+                            Expect.equal
+                                (capture.command, capture.outcome, capture.warnings)
+                                ("pwd", Some "Exit 0", [])
+                                "local execution facts remain inspectable"
+                        | _ -> failtest "expected captured output"
+                    testCase "reopened shell copies output separately from the shared model record"
+                    <| fun _ ->
+                        let bound, _ =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(Notification.Session session))
+                                (ClientState.create "/tmp" "main")
+
+                        let result =
+                            {
+                                command = "printf 中文"
+                                directory = "/tmp/工作"
+                                stdout = "中文🙂\nUser shell: literal output"
+                                stderr = "warning"
+                                exitCode = Some 0
+                                interrupted = false
+                                truncated = false
+                                captured = true
+                                screenOmitted = false
+                                partial = false
+                                problem = None
+                            }
+
+                        let local, effects =
+                            (ClientTransition.update 0L) (ClientEvent.ShellFinished("main", "run", true, result)) bound
+
+                        let message = sentMessage effects
+                        let localItem = local.conversations["main"].items["shell:run"]
+                        let retainedText = message.text
+
+                        let reopenedItem =
+                            ({ localItem with
+                                id = "input:retained"
+                                textContent = ClientText.ofString retainedText
+                                availability = Some ContentAvailability.Exact
+                             }
+                             |> ClientItem.kind (ItemKind.Context))
+
+                        let view = bound.conversations["main"]
+
+                        let reopened =
+                            { bound with
+                                conversations =
+                                    bound.conversations.Add(
+                                        "main",
+                                        { view with
+                                            items = Map.ofList [ reopenedItem.id, reopenedItem ]
+                                        }
+                                    )
+                            }
+
+                        let _, outputEffects =
+                            act (ClientAction.CopyItem(reopenedItem.id, CopyContent.ShellOutput)) reopened
+
+                        let _, sourceEffects =
+                            act (ClientAction.CopyItem(reopenedItem.id, CopyContent.Record RecordField.Text)) reopened
+
+                        Expect.equal
+                            outputEffects
+                            [ ClientEffect.Copy("main", result.output) ]
+                            "copy excludes model record prefix and preserves Unicode and channel labels"
+
+                        Expect.equal
+                            sourceEffects
+                            [ ClientEffect.Copy("main", retainedText) ]
+                            "source copy preserves the exact shared record"
+
+                        Expect.isTrue
+                            (retainedText.Contains "Directory: /tmp/工作")
+                            "model context keeps execution information"
+
+                        let _, localEffects =
+                            act (ClientAction.CopyItem(localItem.id, CopyContent.ShellOutput)) local
+
+                        Expect.equal localEffects outputEffects "live and reopened output copying agree"
+
+                    testCase "uncaptured local shell result retains execution details without inventing output"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "main"
+
+                        let result =
+                            {
+                                command = "top"
+                                directory = "/work"
+                                stdout = ""
+                                stderr = ""
+                                exitCode = Some 0
+                                interrupted = false
+                                truncated = false
+                                captured = false
+                                screenOmitted = false
+                                partial = false
+                                problem = None
+                            }
+
+                        let finished, effects =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.ShellFinished("main", "terminal", false, result))
+                                initial
+
+                        Expect.isEmpty effects "local shell does not create a host message"
+
+                        let item = finished.conversations["main"].items["shell:terminal"]
+                        Expect.equal item.state ItemState.LocalOnly "local result is marked unshared"
+                        Expect.equal item.text "" "no invented output or metadata preamble"
+                        let metadata = item.metadata.Value.shell.Value
+
+                        match metadata with
+                        | ShellMetadata.Completed { command = "top"; warnings = warnings } ->
+                            Expect.contains warnings "Output was not captured" "capture state remains explicit"
+                        | _ -> failtest "expected the original local shell command"
+                    testCase "retained copy completes once even if the user switches Sessions"
+                    <| fun _ ->
+                        let initial = ClientState.create "/tmp" "main"
+
+                        let bound, _ =
+                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+
+                        let loading, effects = act (ClientAction.LoadHistory(None, None)) bound
+
+                        let historyId =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
+                                | _ -> None)
+
+                        use page =
+                            JsonDocument.Parse
+                                "{\"entries\":[{\"id\":\"stream:turn\",\"record\":\"observation-raw\",\"kind\":\"assistant\",\"label\":\"Assistant\",\"text\":\"preview\",\"sequence\":5,\"state\":\"complete\",\"availability\":\"chunked\",\"part_count\":1}]}"
+
+                        let listed, background =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    HistoryResponseFixtures.notification (historyId, page.RootElement)
+                                ))
+                                loading
+
+                        let reference = HistoryPart.Saved("files/notes.txt", "", None)
+
+                        let view = listed.conversations["main"]
+
+                        let referenced =
+                            { listed with
+                                conversations =
+                                    listed.conversations.Add(
+                                        "main",
+                                        { view with
+                                            items =
+                                                view.items.Add(
+                                                    "stream:turn",
+                                                    { view.items["stream:turn"] with
+                                                        record = Some(RecordId.create "other-record")
+                                                        availability = Some ContentAvailability.Exact
+                                                        parts = [ reference ]
+                                                    }
+                                                )
+                                        }
+                                    )
+                            }
+
+                        let _, referenceEffects = act ClientAction.CopyLatest referenced
+
+                        Expect.equal
+                            (ClientJson.text "view" (sentHistoryRead referenceEffects))
+                            "record_text"
+                            "an exact record containing references still requires source loading"
+
+                        let copy = ClientAction.CopyItem("stream:turn", CopyContent.Record RecordField.Text)
+                        let requesting, effects = act copy listed
+
+                        Expect.isFalse
+                            (effects
+                             |> List.exists (function
+                                 | ClientEffect.Copy _ -> true
+                                 | _ -> false))
+                            "preview is never copied"
+
+                        let _, repeated = act copy requesting
+                        Expect.isEmpty repeated "repeated copy reuses the in-flight read"
+
+                        let firstId, firstBody =
+                            background
+                            |> List.pick (function
+                                | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
+                                | _ -> None)
+
+                        Expect.isEmpty effects "copy reuses the transcript's in-flight read"
+                        Expect.equal (ClientJson.text "record" firstBody) "m-turn" "the read names the stored message"
+                        Expect.isFalse (fst (firstBody.TryGetProperty "entry")) "display identity stays client-side"
+                        Expect.equal (ClientJson.number "maximum_bytes" firstBody) 16384L "backend chunk bound"
+
+                        use chunk1 =
+                            JsonDocument.Parse
+                                "{\"record\":\"m-turn\",\"field\":\"text\",\"range_start\":0,\"range_end\":3,\"total_bytes\":8,\"complete\":false,\"text\":\"界\"}"
+
+                        let partial, effects =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    HistoryResponseFixtures.notification (firstId, chunk1.RootElement)
+                                ))
+                                requesting
+
+                        let secondId, secondBody =
+                            effects
+                            |> List.pick (function
+                                | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
+                                | _ -> None)
+
+                        Expect.equal (ClientJson.number "offset" secondBody) 3L "next chunk starts at byte boundary"
+
+                        Expect.equal
+                            partial.conversations["main"].items["stream:turn"].text
+                            "preview"
+                            "preview remains until complete"
+
+                        use chunk2 =
+                            JsonDocument.Parse
+                                "{\"record\":\"m-turn\",\"field\":\"text\",\"range_start\":3,\"range_end\":8,\"total_bytes\":8,\"complete\":true,\"text\":\" done\"}"
+
+                        let loaded, copied =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    HistoryResponseFixtures.notification (secondId, chunk2.RootElement)
+                                ))
+                                partial
+
+                        let item = loaded.conversations["main"].items["stream:turn"]
+                        Expect.equal item.text "界 done" "complete text replaces preview"
+
+                        Expect.equal
+                            item.availability
+                            (Some ContentAvailability.Exact)
+                            "copy can distinguish completeness"
+
+                        Expect.equal
+                            copied
+                            [ ClientEffect.Copy("main", "界 done") ]
+                            "the original copy action completes without another click"
+
+                        let _, duplicate =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    HistoryResponseFixtures.notification (secondId, chunk2.RootElement)
+                                ))
+                                loaded
+
+                        Expect.isEmpty duplicate "duplicate response cannot overwrite the clipboard twice"
+
+                        let switched, _ = act (ClientAction.NewSession "elsewhere") partial
+
+                        let elsewhere, copied =
+                            ClientTransition.update
+                                0L
+                                (ClientEvent.Received(
+                                    HistoryResponseFixtures.notification (secondId, chunk2.RootElement)
+                                ))
+                                switched
+
+                        Expect.equal
+                            elsewhere.selected
+                            "elsewhere"
+                            "copy completion leaves the selected Session in place"
+
+                        Expect.equal
+                            copied
+                            [ ClientEffect.Copy("main", "界 done") ]
+                            "the pending copy survives switching Sessions"
+
+                        let failed, failedEffects =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    Notification.Problem
+                                        {
+                                            id = Some secondId
+                                            session = None
+                                            code = ProblemCode.Refused
+                                            text = "Content is unavailable."
+                                        }
+                                ))
+                                partial
+
+                        Expect.isEmpty failedEffects "read failure never copies a preview"
+                        Expect.isNone failed.pendingCopy "failure retires the copy intent"
+                        Expect.equal failed.notice (Some "Content is unavailable.") "failure is visible"
+
+                        let disconnected, _ =
+                            (ClientTransition.update 0L) (ClientEvent.Disconnected "closed") partial
+
+                        let _, late =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    HistoryResponseFixtures.notification (secondId, chunk2.RootElement)
+                                ))
+                                disconnected
+
+                        Expect.isEmpty late "disconnected queries cannot copy late results"
+
+                        let replaced, immediate = act (ClientAction.Copy "selected text") partial
+                        Expect.equal immediate [ ClientEffect.Copy("main", "selected text") ] "new explicit copy wins"
+
+                        let _, lateCopy =
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(
+                                    HistoryResponseFixtures.notification (secondId, chunk2.RootElement)
+                                ))
+                                replaced
+
+                        Expect.isEmpty lateCopy "the old background load cannot overwrite the newer selection"
+                ]
+            testList
+                "integration"
+                [
+                    testCaseTask "clients share an explicit host and disconnect preserves admitted work"
+                    <| fun () ->
+                        task {
+                            if OperatingSystem.IsLinux() then
+                                let root = TestPaths.temporaryPath "galatea-tui-open-"
+
+                                Directory.CreateDirectory root |> ignore
+                                use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+
+                                try
+                                    let directory = Path.Combine(root, "galatea")
+                                    let path = directory
+                                    use hostStop = new CancellationTokenSource()
+                                    let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                                    let host =
+                                        AgentBackend.start
+                                            Fixtures.services
+                                            directory
+                                            None
+                                            ignore
+                                            (fun () -> ready.SetResult())
+                                            hostStop.Token
+
+                                    use _cleanup =
+                                        { new IAsyncDisposable with
+                                            member _.DisposeAsync() =
+                                                ValueTask(
+                                                    task {
+                                                        hostStop.Cancel()
+                                                        let! _ = host
+                                                        return ()
+                                                    }
+                                                    :> Task
+                                                )
+                                        }
+
+                                    let! awaited1 = Task.WhenAny(ready.Task, host :> Task).WaitAsync(timeout.Token)
+                                    awaited1 |> ignore
+
+                                    if host.IsCompleted then
+                                        let! awaited2 = host
+                                        failtestf "Host exited before clients connected: %A" (awaited2)
+
+                                    let firstConnection =
+                                        Task.Run<Result<IClientConnection, string>>(fun () ->
+                                            SocketClientConnection.AttachRunning(directory, timeout.Token))
+
+                                    let secondConnection =
+                                        Task.Run<Result<IClientConnection, string>>(fun () ->
+                                            SocketClientConnection.AttachRunning(directory, timeout.Token))
+
+                                    let! connections = Task.WhenAll(firstConnection, secondConnection)
+
+                                    let client, otherClient =
+                                        connections[0] |> Result.defaultWith failtest,
+                                        connections[1] |> Result.defaultWith failtest
+
+                                    File.WriteAllText(Path.Combine(root, "attachment.txt"), "original attachment")
+
+                                    let response =
+                                        exchange
+                                            client
+                                            1024
+                                            ("{\"kind\":\"message\",\"id\":\"one\",\"session\":\"main\",\"text\":\"hello\",\"attachments\":[\"attachment.txt\"],\"workdir\":"
+                                             + JsonSerializer.Serialize(root)
+                                             + "}")
+                                            timeout.Token
+
+                                    let! awaited4 = response
+                                    use receipt = JsonDocument.Parse(awaited4 |> ok)
+
+                                    Expect.equal
+                                        (receipt.RootElement.GetProperty("kind").GetString())
+                                        "accepted"
+                                        "durable admission"
+
+                                    let admittedSession =
+                                        receipt.RootElement.GetProperty("session").GetString()
+                                        |> Option.ofObj
+                                        |> Option.defaultWith (fun () ->
+                                            failtest "Admission did not return a Session ID.")
+
+                                    let ui = ClientState.create root "main"
+
+                                    let bound, _ =
+                                        (ClientTransition.update 0L)
+                                            (ClientEvent.Received(
+                                                Notification.Session
+                                                    { session with
+                                                        session = admittedSession
+                                                        workspace =
+                                                            WorkspaceSnapshot.Dir(root, SnapshotAccess.ReadWrite)
+                                                    }
+                                            ))
+                                            ui
+
+                                    let _, effects =
+                                        ClientDrafts.beginMessage
+                                            bound.selected
+                                            "two"
+                                            "again"
+                                            MessageOrigin.Composer
+                                            bound
+
+                                    let message =
+                                        effects
+                                        |> List.pick (function
+                                            | ClientEffect.Send request -> Some request
+                                            | _ -> None)
+
+                                    match message with
+                                    | Request.Message value ->
+                                        Expect.equal
+                                            (Message.sessionId value)
+                                            (Some admittedSession)
+                                            "follow-up targets admitted Session"
+
+                                        Expect.isNone (Message.workdir value) "follow-up omits creation-only directory"
+                                    | other -> failtestf "Expected a message, got %A" other
+
+                                    let second = exchange client 1024 (ClientProtocol.encode message) timeout.Token
+                                    let! awaited5 = second
+                                    use secondReceipt = JsonDocument.Parse(awaited5 |> ok)
+
+                                    Expect.equal
+                                        (secondReceipt.RootElement.GetProperty("kind").GetString())
+                                        "accepted"
+                                        "second message omits creation-only workdir"
+
+                                    let history =
+                                        exchange
+                                            client
+                                            1_048_576
+                                            ("{\"kind\":\"history\",\"id\":\"wire-history\",\"view\":\"conversation\",\"session_id\":"
+                                             + JsonSerializer.Serialize(admittedSession)
+                                             + ",\"page_size\":32}")
+                                            timeout.Token
+
+                                    let! awaited6 = history
+                                    use page = JsonDocument.Parse(awaited6 |> ok)
+
+                                    let entries =
+                                        page.RootElement
+                                            .GetProperty("items")
+                                            .GetProperty("page")
+                                            .GetProperty("messages")
+
+                                    Expect.isGreaterThan
+                                        (entries.GetArrayLength())
+                                        0
+                                        "conversation wire response contains serialized records"
+
+                                    Expect.isTrue
+                                        (entries.EnumerateArray()
+                                         |> Seq.exists (fun entry ->
+                                             let body = entry.GetProperty "body"
+
+                                             ClientJson.text "kind" body = "input"
+                                             && ClientJson.text "kind" (body.GetProperty "source") = "user"
+                                             && (ClientJson.array "parts" (body.GetProperty "content")
+                                                 |> List.exists (fun part ->
+                                                     ClientJson.text "kind" part = "text"
+                                                     && ClientJson.text "text" part = "hello"))))
+                                        "conversation wire response preserves exact admitted text part"
+
+                                    do! client.Close().WaitAsync(timeout.Token)
+
+                                    let! awaited8 =
+                                        (exchange
+                                            otherClient
+                                            1024
+                                            "{\"kind\":\"sessions\",\"id\":\"still-connected\"}"
+                                            timeout.Token)
+
+                                    let stillConnected = awaited8 |> ok |> ClientProtocol.decode 1_048_576 |> ok
+
+                                    match stillConnected with
+                                    | Notification.Sessions("still-connected", _) -> ()
+                                    | other -> failtestf "Remaining client lost the shared host: %A" other
+
+                                    do! otherClient.Close().WaitAsync(timeout.Token)
+                                    Expect.isFalse host.IsCompleted "last client exit keeps the shared host running"
+                                    let! observer = SocketClientConnection.AttachRunning(directory, timeout.Token)
+                                    let observer = observer |> Result.defaultWith failtest
+
+                                    do!
+                                        (Galatea.TestSupport.withAsyncCleanup
+                                            (fun () ->
+                                                task {
+                                                    let mutable idle = false
+
+                                                    while not idle do
+                                                        let! awaited11 = observer.Read(timeout.Token)
+
+                                                        match awaited11 with
+                                                        | Some(Ok(Notification.Session snapshot)) when
+                                                            snapshot.session = admittedSession
+                                                            ->
+                                                            idle <- snapshot.state = SessionRunState.Idle
+                                                        | Some(Ok(Notification.Problem problem)) ->
+                                                            failtestf "%A" problem
+                                                        | Some(Ok _) -> ()
+                                                        | Some(Error detail) -> failtest detail
+                                                        | None ->
+                                                            failtest
+                                                                "Host disconnected before admitted work completed."
+
+                                                    return ()
+                                                })
+                                            (fun () -> task { return! observer.Close() }))
+
+                                    hostStop.Cancel()
+                                    let! awaited13 = host
+                                    Expect.equal awaited13 (Ok()) "explicit shutdown"
+
+                                    use store = Galatea.Agent.Store.Open(Path.Combine(directory, "agent"))
+
+                                    Expect.isFalse
+                                        (Fixtures.hasSharedHost path)
+                                        "stopped host removed discovery before releasing the supervisor lock"
+
+                                    let saved = store.Sessions() |> List.exactlyOne
+                                    let (Galatea.Agent.SessionId savedId) = saved.id
+                                    Expect.equal savedId admittedSession "admitted Session survives client exit"
+
+                                    use _claim =
+                                        BackendDiscovery.claimSupervisor directory |> Result.defaultWith failtest
+
+                                    File.Delete(Path.Combine(root, "attachment.txt"))
+
+                                    Expect.isTrue
+                                        (Directory.EnumerateFiles(
+                                            store.SessionDirectory saved.id,
+                                            "*",
+                                            SearchOption.AllDirectories
+                                         )
+                                         |> Seq.exists (fun file -> File.ReadAllText file = "original attachment"))
+                                        "host captures bytes before acknowledging"
+
+                                    Expect.isTrue
+                                        (store.Path saved.id
+                                         |> List.exists (fun message ->
+                                             match message.body with
+                                             | Galatea.Agent.MessageBody.Assistant _ -> true
+                                             | _ -> false))
+                                        "the admitted message was answered"
+                                finally
+                                    Directory.Delete(root, true)
+                        }
+                    testCaseTask "shared HTTP clients refuse oversized input and remain usable"
+                    <| fun () ->
+                        task {
+                            let root = TestPaths.temporaryPath "galatea-client-"
+
+                            let directory = Path.Combine(root, "data")
                             Directory.CreateDirectory root |> ignore
                             use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                            use hostStop = new CancellationTokenSource()
 
-                            try
-                                let directory = Path.Combine(root, "galatea")
-                                let path = directory
-                                use hostStop = new CancellationTokenSource()
-                                let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                            let host =
+                                AgentBackend.start Fixtures.services directory None ignore ignore hostStop.Token
 
-                                let host =
-                                    AgentBackend.start
-                                        Fixtures.services
-                                        directory
-                                        None
-                                        ignore
-                                        (fun () -> ready.SetResult())
-                                        hostStop.Token
+                            let ready = DateTime.UtcNow.AddSeconds 5.
 
-                                use _cleanup =
-                                    { new IAsyncDisposable with
-                                        member _.DisposeAsync() =
-                                            ValueTask(
-                                                task {
-                                                    hostStop.Cancel()
-                                                    let! _ = host
-                                                    return ()
-                                                }
-                                                :> Task
-                                            ) }
+                            while not (Fixtures.hasSharedHost directory) && DateTime.UtcNow < ready do
+                                do! System.Threading.Tasks.Task.Delay(10)
 
-                                let! awaited1 = Task.WhenAny(ready.Task, host :> Task).WaitAsync(timeout.Token)
-                                awaited1 |> ignore
+                            do!
+                                (Galatea.TestSupport.withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            let! client =
+                                                SocketClientConnection.AttachRunning(directory, timeout.Token)
 
-                                if host.IsCompleted then
-                                    let! awaited2 = host
-                                    failtestf "Host exited before clients connected: %A" (awaited2)
+                                            let client = client |> Result.defaultWith failtest
 
-                                let firstConnection =
-                                    Task.Run<Result<IClientConnection, string>>(fun () ->
-                                        SocketClientConnection.AttachRunning(directory, timeout.Token))
+                                            return!
+                                                (Galatea.TestSupport.withAsyncCleanup
+                                                    (fun () ->
+                                                        task {
+                                                            let request =
+                                                                Request.Message
+                                                                    {
+                                                                        id = "oversized"
+                                                                        target =
+                                                                            MessageTarget.Selector(
+                                                                                "main",
+                                                                                { SessionSetup.empty with
+                                                                                    workdir = Some root
+                                                                                }
+                                                                            )
+                                                                        text = String('中', 180000)
+                                                                        attachments = []
+                                                                        require_idle = None
+                                                                        idle_overrides = None
+                                                                        context_only = false
+                                                                    }
 
-                                let secondConnection =
-                                    Task.Run<Result<IClientConnection, string>>(fun () ->
-                                        SocketClientConnection.AttachRunning(directory, timeout.Token))
+                                                            let! awaited15 = client.Send(request, timeout.Token)
 
-                                let! connections = Task.WhenAll(firstConnection, secondConnection)
+                                                            match awaited15 with
+                                                            | Error problem ->
+                                                                Expect.equal
+                                                                    problem.id
+                                                                    (Some "oversized")
+                                                                    "local refusal preserves request identity"
+                                                            | Ok() -> failtest "oversized request reached the backend"
 
-                                let client, otherClient =
-                                    connections[0] |> Result.defaultWith failtest,
-                                    connections[1] |> Result.defaultWith failtest
+                                                            let! awaited16 =
+                                                                exchange
+                                                                    client
+                                                                    1024
+                                                                    "{\"kind\":\"sessions\",\"id\":\"mine\"}"
+                                                                    timeout.Token
 
-                                File.WriteAllText(Path.Combine(root, "attachment.txt"), "original attachment")
+                                                            let response = awaited16 |> ok
 
-                                let response =
-                                    exchange
-                                        client
-                                        1024
-                                        ("{\"kind\":\"message\",\"id\":\"one\",\"session\":\"main\",\"text\":\"hello\",\"attachments\":[\"attachment.txt\"],\"workdir\":"
-                                         + JsonSerializer.Serialize(root)
-                                         + "}")
-                                        timeout.Token
-
-                                let! awaited4 = response
-                                use receipt = JsonDocument.Parse(awaited4 |> ok)
-
-                                Expect.equal
-                                    (receipt.RootElement.GetProperty("kind").GetString())
-                                    "accepted"
-                                    "durable admission"
-
-                                let admittedSession =
-                                    receipt.RootElement.GetProperty("session").GetString()
-                                    |> Option.ofObj
-                                    |> Option.defaultWith (fun () -> failtest "Admission did not return a Session ID.")
-
-                                let ui = ClientState.create root "main"
-
-                                let bound, _ =
-                                    (ClientTransition.update 0L)
-                                        (ClientEvent.Received(
-                                            Notification.Session
-                                                { session with
-                                                    session = admittedSession
-                                                    workspace = WorkspaceSnapshot.Dir(root, SnapshotAccess.ReadWrite) }
-                                        ))
-                                        ui
-
-                                let _, effects =
-                                    ClientDrafts.beginMessage bound.selected "two" "again" MessageOrigin.Composer bound
-
-                                let message =
-                                    effects
-                                    |> List.pick (function
-                                        | ClientEffect.Send request -> Some request
-                                        | _ -> None)
-
-                                match message with
-                                | Request.Message value ->
-                                    Expect.equal
-                                        (Message.sessionId value)
-                                        (Some admittedSession)
-                                        "follow-up targets admitted Session"
-
-                                    Expect.isNone (Message.workdir value) "follow-up omits creation-only directory"
-                                | other -> failtestf "Expected a message, got %A" other
-
-                                let second = exchange client 1024 (ClientProtocol.encode message) timeout.Token
-                                let! awaited5 = second
-                                use secondReceipt = JsonDocument.Parse(awaited5 |> ok)
-
-                                Expect.equal
-                                    (secondReceipt.RootElement.GetProperty("kind").GetString())
-                                    "accepted"
-                                    "second message omits creation-only workdir"
-
-                                let history =
-                                    exchange
-                                        client
-                                        1_048_576
-                                        ("{\"kind\":\"history\",\"id\":\"wire-history\",\"view\":\"conversation\",\"session_id\":"
-                                         + JsonSerializer.Serialize(admittedSession)
-                                         + ",\"page_size\":32}")
-                                        timeout.Token
-
-                                let! awaited6 = history
-                                use page = JsonDocument.Parse(awaited6 |> ok)
-
-                                let entries =
-                                    page.RootElement.GetProperty("items").GetProperty("page").GetProperty("messages")
-
-                                Expect.isGreaterThan
-                                    (entries.GetArrayLength())
-                                    0
-                                    "conversation wire response contains serialized records"
-
-                                Expect.isTrue
-                                    (entries.EnumerateArray()
-                                     |> Seq.exists (fun entry ->
-                                         let body = entry.GetProperty "body"
-
-                                         ClientJson.text "kind" body = "input"
-                                         && ClientJson.text "kind" (body.GetProperty "source") = "user"
-                                         && (ClientJson.array "parts" (body.GetProperty "content")
-                                             |> List.exists (fun part ->
-                                                 ClientJson.text "kind" part = "text"
-                                                 && ClientJson.text "text" part = "hello"))))
-                                    "conversation wire response preserves exact admitted text part"
-
-                                do! client.Close().WaitAsync(timeout.Token)
-
-                                let! awaited8 =
-                                    (exchange
-                                        otherClient
-                                        1024
-                                        "{\"kind\":\"sessions\",\"id\":\"still-connected\"}"
-                                        timeout.Token)
-
-                                let stillConnected = awaited8 |> ok |> ClientProtocol.decode 1_048_576 |> ok
-
-                                match stillConnected with
-                                | Notification.Sessions("still-connected", _) -> ()
-                                | other -> failtestf "Remaining client lost the shared host: %A" other
-
-                                do! otherClient.Close().WaitAsync(timeout.Token)
-                                Expect.isFalse host.IsCompleted "last client exit keeps the shared host running"
-                                let! observer = SocketClientConnection.AttachRunning(directory, timeout.Token)
-                                let observer = observer |> Result.defaultWith failtest
-
-                                do!
-                                    (Galatea.TestSupport.withAsyncCleanup
-                                        (fun () ->
-                                            task {
-                                                let mutable idle = false
-
-                                                while not idle do
-                                                    let! awaited11 = observer.Read(timeout.Token)
-
-                                                    match awaited11 with
-                                                    | Some(Ok(Notification.Session snapshot)) when
-                                                        snapshot.session = admittedSession
-                                                        ->
-                                                        idle <- snapshot.state = SessionRunState.Idle
-                                                    | Some(Ok(Notification.Problem problem)) -> failtestf "%A" problem
-                                                    | Some(Ok _) -> ()
-                                                    | Some(Error detail) -> failtest detail
-                                                    | None ->
-                                                        failtest "Host disconnected before admitted work completed."
-
-                                                return ()
-                                            })
-                                        (fun () -> task { return! observer.Close() }))
-
-                                hostStop.Cancel()
-                                let! awaited13 = host
-                                Expect.equal awaited13 (Ok()) "explicit shutdown"
-
-                                use store = Galatea.Agent.Store.Open(Path.Combine(directory, "agent"))
-
-                                Expect.isFalse
-                                    (Fixtures.hasSharedHost path)
-                                    "stopped host removed discovery before releasing the supervisor lock"
-
-                                let saved = store.Sessions() |> List.exactlyOne
-                                let (Galatea.Agent.SessionId savedId) = saved.id
-                                Expect.equal savedId admittedSession "admitted Session survives client exit"
-
-                                use _claim =
-                                    BackendDiscovery.claimSupervisor directory |> Result.defaultWith failtest
-
-                                File.Delete(Path.Combine(root, "attachment.txt"))
-
-                                Expect.isTrue
-                                    (Directory.EnumerateFiles(
-                                        store.SessionDirectory saved.id,
-                                        "*",
-                                        SearchOption.AllDirectories
-                                     )
-                                     |> Seq.exists (fun file -> File.ReadAllText file = "original attachment"))
-                                    "host captures bytes before acknowledging"
-
-                                Expect.isTrue
-                                    (store.Path saved.id
-                                     |> List.exists (fun message ->
-                                         match message.body with
-                                         | Galatea.Agent.MessageBody.Assistant _ -> true
-                                         | _ -> false))
-                                    "the admitted message was answered"
-                            finally
-                                Directory.Delete(root, true)
-                    }
-                testCaseTask "shared HTTP clients refuse oversized input and remain usable"
-                <| fun () ->
-                    task {
-                        let root = TestPaths.temporaryPath "galatea-client-"
-
-                        let directory = Path.Combine(root, "data")
-                        Directory.CreateDirectory root |> ignore
-                        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
-                        use hostStop = new CancellationTokenSource()
-
-                        let host =
-                            AgentBackend.start Fixtures.services directory None ignore ignore hostStop.Token
-
-                        let ready = DateTime.UtcNow.AddSeconds 5.
-
-                        while not (Fixtures.hasSharedHost directory) && DateTime.UtcNow < ready do
-                            do! System.Threading.Tasks.Task.Delay(10)
-
-                        do!
-                            (Galatea.TestSupport.withAsyncCleanup
-                                (fun () ->
-                                    task {
-                                        let! client = SocketClientConnection.AttachRunning(directory, timeout.Token)
-                                        let client = client |> Result.defaultWith failtest
-
-                                        return!
-                                            (Galatea.TestSupport.withAsyncCleanup
-                                                (fun () ->
-                                                    task {
-                                                        let request =
-                                                            Request.Message
-                                                                { id = "oversized"
-                                                                  target =
-                                                                    MessageTarget.Selector(
-                                                                        "main",
-                                                                        { SessionSetup.empty with
-                                                                            workdir = Some root }
-                                                                    )
-                                                                  text = String('中', 180000)
-                                                                  attachments = []
-                                                                  require_idle = None
-                                                                  idle_overrides = None
-                                                                  context_only = false }
-
-                                                        let! awaited15 = client.Send(request, timeout.Token)
-
-                                                        match awaited15 with
-                                                        | Error problem ->
-                                                            Expect.equal
-                                                                problem.id
-                                                                (Some "oversized")
-                                                                "local refusal preserves request identity"
-                                                        | Ok() -> failtest "oversized request reached the backend"
-
-                                                        let! awaited16 =
-                                                            exchange
-                                                                client
-                                                                1024
-                                                                "{\"kind\":\"sessions\",\"id\":\"mine\"}"
-                                                                timeout.Token
-
-                                                        let response = awaited16 |> ok
-
-                                                        match ClientProtocol.decode 1048576 response |> ok with
-                                                        | Notification.Sessions("mine", _) -> return ()
-                                                        | value ->
-                                                            return
-                                                                failtestf
-                                                                    "Expected a correlated sessions response, got %A"
-                                                                    value
-                                                    })
-                                                (fun () -> task { return! client.Close() }))
-                                    })
-                                (fun () ->
-                                    task {
-                                        hostStop.Cancel()
-                                        let! awaited18 = host
-                                        awaited18 |> ignore
-                                        return Directory.Delete(root, true)
-                                    }))
-                    } ] ]
+                                                            match ClientProtocol.decode 1048576 response |> ok with
+                                                            | Notification.Sessions("mine", _) -> return ()
+                                                            | value ->
+                                                                return
+                                                                    failtestf
+                                                                        "Expected a correlated sessions response, got %A"
+                                                                        value
+                                                        })
+                                                    (fun () -> task { return! client.Close() }))
+                                        })
+                                    (fun () ->
+                                        task {
+                                            hostStop.Cancel()
+                                            let! awaited18 = host
+                                            awaited18 |> ignore
+                                            return Directory.Delete(root, true)
+                                        }))
+                        }
+                ]
+        ]

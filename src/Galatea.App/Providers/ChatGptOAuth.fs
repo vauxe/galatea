@@ -84,35 +84,45 @@ module internal ChatGptOAuth =
         RandomNumberGenerator.GetBytes 32 |> base64
 
     type Identity =
-        { subject: string
-          email: string option }
+        {
+            subject: string
+            email: string option
+        }
 
     type Tokens =
-        { accessToken: string
-          refreshToken: string option
-          idToken: string
-          expiresAt: DateTimeOffset
-          scopes: string list }
+        {
+            accessToken: string
+            refreshToken: string option
+            idToken: string
+            expiresAt: DateTimeOffset
+            scopes: string list
+        }
 
     type Registration =
-        { clientId: string
-          subject: string
-          email: string option
-          tokens: Tokens option }
+        {
+            clientId: string
+            subject: string
+            email: string option
+            tokens: Tokens option
+        }
 
     type Attempt =
-        { state: string
-          nonce: string
-          verifier: string
-          redirectUri: string
-          existing: Registration option }
+        {
+            state: string
+            nonce: string
+            verifier: string
+            redirectUri: string
+            existing: Registration option
+        }
 
     let attempt redirectUri existing =
-        { state = random ()
-          nonce = random ()
-          verifier = random ()
-          redirectUri = redirectUri
-          existing = existing }
+        {
+            state = random ()
+            nonce = random ()
+            verifier = random ()
+            redirectUri = redirectUri
+            existing = existing
+        }
 
     let form pairs =
         new FormUrlEncodedContent(pairs |> List.map (fun (k, v) -> KeyValuePair(k, v)))
@@ -121,26 +131,28 @@ module internal ChatGptOAuth =
         let existing = attempt.existing
 
         let pairs =
-            [ "client_id", existing |> Option.map _.clientId |> Option.defaultValue dynamicClient
-              "redirect_uri", attempt.redirectUri
-              "response_type", "code"
-              "scope", scopes
-              "resource", resource
-              "state", attempt.state
-              "nonce", attempt.nonce
-              "code_challenge_method", "S256"
-              "code_challenge", SHA256.HashData(Utf8.encode attempt.verifier) |> base64
-              "ext_agent_host_id", host
-              if existing.IsNone then
-                  "agent_name_hint", "Galatea"
-              if consent then
-                  "prompt", "consent"
-              match existing |> Option.bind _.tokens with
-              | Some t -> "id_token_hint", t.idToken
-              | None -> ()
-              match existing |> Option.bind _.email with
-              | Some email -> "login_hint", email
-              | None -> () ]
+            [
+                "client_id", existing |> Option.map _.clientId |> Option.defaultValue dynamicClient
+                "redirect_uri", attempt.redirectUri
+                "response_type", "code"
+                "scope", scopes
+                "resource", resource
+                "state", attempt.state
+                "nonce", attempt.nonce
+                "code_challenge_method", "S256"
+                "code_challenge", SHA256.HashData(Utf8.encode attempt.verifier) |> base64
+                "ext_agent_host_id", host
+                if existing.IsNone then
+                    "agent_name_hint", "Galatea"
+                if consent then
+                    "prompt", "consent"
+                match existing |> Option.bind _.tokens with
+                | Some t -> "id_token_hint", t.idToken
+                | None -> ()
+                match existing |> Option.bind _.email with
+                | Some email -> "login_hint", email
+                | None -> ()
+            ]
 
         issuer
         + "/api/accounts/authorize?"
@@ -337,11 +349,13 @@ module internal ChatGptOAuth =
             let! access = required "access_token" root
 
             return
-                { accessToken = access
-                  refreshToken = refresh
-                  idToken = idToken
-                  expiresAt = now.AddSeconds(float lifetime)
-                  scopes = granted }
+                {
+                    accessToken = access
+                    refreshToken = refresh
+                    idToken = idToken
+                    expiresAt = now.AddSeconds(float lifetime)
+                    scopes = granted
+                }
         }
 
     let internal getJsonUsing
@@ -358,7 +372,8 @@ module internal ChatGptOAuth =
                 for name, value in headers do
                     request.Headers.Add(name, value)
 
-                use! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
+                use! response =
+                    client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
 
                 if not response.IsSuccessStatusCode then
                     let! body =

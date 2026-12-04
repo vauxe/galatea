@@ -6,33 +6,35 @@ open System.Threading
 open System.Threading.Tasks
 
 type internal HostControlPorts =
-    { config: HostConfig
-      worktrees: HostWorktrees
-      store: Store
-      runtime: HostRuntime
-      shutdown: CancellationTokenSource
-      publishTask: TaskId -> unit
-      cacheInstructions: Session -> InstructionSnapshot -> unit
-      forgetInstructions: SessionId -> unit
-      forgetSession: SessionId -> unit
-      requireOpen: SessionId -> Result<Session, string>
-      wake: SessionId -> unit
-      startInput: StoredMessage -> unit
-      syncTools: SessionId -> (Set<string> -> Set<string>) -> bool
-      isStepping: SessionId -> bool
-      clearClosed: SessionId list -> unit
-      subtree: Session -> Session list
-      openOrActive: Session -> bool
-      sealStopped: SessionId -> Task<Result<WorktreeRecord option, string>>
-      stopClosed: SessionId -> unit
-      waitForIdle: TimeSpan -> (unit -> Task array) -> Task<bool>
-      cancel: CancellationTokenSource -> unit
-      stopTask: TaskId -> unit
-      interruptSuspended: SessionId -> (unit -> unit) list option
-      isOpen: SessionId -> bool
-      onBranch: SessionId -> MessageId -> bool
-      prepareStopTask: TaskRecord -> bool -> (unit -> unit)
-      clearContext: SessionId -> unit }
+    {
+        config: HostConfig
+        worktrees: HostWorktrees
+        store: Store
+        runtime: HostRuntime
+        shutdown: CancellationTokenSource
+        publishTask: TaskId -> unit
+        cacheInstructions: Session -> InstructionSnapshot -> unit
+        forgetInstructions: SessionId -> unit
+        forgetSession: SessionId -> unit
+        requireOpen: SessionId -> Result<Session, string>
+        wake: SessionId -> unit
+        startInput: StoredMessage -> unit
+        syncTools: SessionId -> (Set<string> -> Set<string>) -> bool
+        isStepping: SessionId -> bool
+        clearClosed: SessionId list -> unit
+        subtree: Session -> Session list
+        openOrActive: Session -> bool
+        sealStopped: SessionId -> Task<Result<WorktreeRecord option, string>>
+        stopClosed: SessionId -> unit
+        waitForIdle: TimeSpan -> (unit -> Task array) -> Task<bool>
+        cancel: CancellationTokenSource -> unit
+        stopTask: TaskId -> unit
+        interruptSuspended: SessionId -> (unit -> unit) list option
+        isOpen: SessionId -> bool
+        onBranch: SessionId -> MessageId -> bool
+        prepareStopTask: TaskRecord -> bool -> (unit -> unit)
+        clearContext: SessionId -> unit
+    }
 
 type internal HostControl(ports: HostControlPorts) =
     let now () = ports.config.clock ()
@@ -138,8 +140,10 @@ type internal HostControl(ports: HostControlPorts) =
                     | Source.User ->
                         ports.runtime.ClientTurns.Add(
                             id,
-                            { receipt = stored.message.id
-                              interrupt = None }
+                            {
+                                receipt = stored.message.id
+                                interrupt = None
+                            }
                         )
 
                         ports.runtime.Update(HostState.resetStopBlocks id)
@@ -197,22 +201,24 @@ type internal HostControl(ports: HostControlPorts) =
 
         let draining () =
             ports.runtime.Run(fun () ->
-                [| for adapters, completion in ports.runtime.ActiveToolSteps.Values do
-                       if adapters |> Map.exists (fun _ adapter -> isRetired adapter.spec) then
-                           yield completion.Task :> Task
+                [|
+                    for adapters, completion in ports.runtime.ActiveToolSteps.Values do
+                        if adapters |> Map.exists (fun _ adapter -> isRetired adapter.spec) then
+                            yield completion.Task :> Task
 
-                   for turn in ports.runtime.Suspended.Values do
-                       if
-                           turn.replies
-                           |> List.exists (function
-                               | _, CallReply.Waiting(_, _, Some adapter) -> isRetired adapter.spec
-                               | _ -> false)
-                       then
-                           yield turn.settled.Task :> Task
+                    for turn in ports.runtime.Suspended.Values do
+                        if
+                            turn.replies
+                            |> List.exists (function
+                                | _, CallReply.Waiting(_, _, Some adapter) -> isRetired adapter.spec
+                                | _ -> false)
+                        then
+                            yield turn.settled.Task :> Task
 
-                   for spec, completion in ports.runtime.ActiveAdapterTasks.Values do
-                       if isRetired spec && not completion.IsCompleted then
-                           yield completion |])
+                    for spec, completion in ports.runtime.ActiveAdapterTasks.Values do
+                        if isRetired spec && not completion.IsCompleted then
+                            yield completion
+                |])
 
         ports.runtime.Run replace
 
@@ -264,7 +270,9 @@ type internal HostControl(ports: HostControlPorts) =
                 let prompt =
                     ports.runtime.Run(fun () ->
                         match ports.store.Task id with
-                        | Some({ state = TaskState.WaitingForPermission directory } as task) ->
+                        | Some({
+                                   state = TaskState.WaitingForPermission directory
+                               } as task) ->
                             ports.requireOpen task.session
                             |> Result.bind (fun current ->
                                 if allow && current.settings.directory <> directory then

@@ -16,30 +16,36 @@ open Galatea.Terminal
 open Galatea.Tui
 
 let private options =
-    { Model = Path.Combine(AppContext.BaseDirectory, "unused-worker-model.pmx")
-      Display = (AvatarDisplay.Cell CellDisplay.Chars)
-      Color = StageColor.Color }
+    {
+        Model = Path.Combine(AppContext.BaseDirectory, "unused-worker-model.pmx")
+        Display = (AvatarDisplay.Cell CellDisplay.Chars)
+        Color = StageColor.Color
+    }
 
 let private deadlines =
     { WorkerProcess.deadlines with
-        Shutdown = TimeSpan.FromSeconds 1. }
+        Shutdown = TimeSpan.FromSeconds 1.
+    }
 
 let private startupHang =
     { deadlines with
-        Startup = TimeSpan.FromSeconds 5. }
+        Startup = TimeSpan.FromSeconds 5.
+    }
 
 let private watchdog = TimeSpan.FromSeconds 15.
 
 let private request =
-    { State = Scene.initial
-      Columns = 60
-      Rows = 13
-      CellPixelWidth = 8
-      CellPixelHeight = 16
-      Scrims = []
-      Animating = true
-      MotionActive = false
-      InputChangedAt = 0L }
+    {
+        State = Scene.initial
+        Columns = 60
+        Rows = 13
+        CellPixelWidth = 8
+        CellPixelHeight = 16
+        Scrims = []
+        Animating = true
+        MotionActive = false
+        InputChangedAt = 0L
+    }
 
 let private startInfo arguments =
     let info =
@@ -100,14 +106,18 @@ let private fake mode marker (received: AvatarOptions) =
 
     { new IWorkerRenderer with
         member _.Camera =
-            { Description = "Process fixture"
-              IsSoftware = true
-              Face = Vector3.UnitY
-              Height = 2.f
-              Bounds =
-                [| for x in [ -1.f; 1.f ] do
-                       for y in [ 0.f; 2.f ] do
-                           for z in [ -1.f; 1.f ] -> Vector3(x, y, z) |] }
+            {
+                Description = "Process fixture"
+                IsSoftware = true
+                Face = Vector3.UnitY
+                Height = 2.f
+                Bounds =
+                    [|
+                        for x in [ -1.f; 1.f ] do
+                            for y in [ 0.f; 2.f ] do
+                                for z in [ -1.f; 1.f ] -> Vector3(x, y, z)
+                    |]
+            }
 
         member _.Render(_, columns, rows, _, _, _) =
             phase "render"
@@ -132,7 +142,8 @@ let private fake mode marker (received: AvatarOptions) =
             phase "shutdown"
 
             if mode = "shutdown-error" then
-                raise (IOException "Fixture cleanup failed.") }
+                raise (IOException "Fixture cleanup failed.")
+    }
 
 let private renderOnce (renderer: WorkerRenderer) =
     task {
@@ -194,393 +205,359 @@ let private adapter (renderer: WorkerRenderer) =
         member _.Pan(width, height, dx, dy, state) =
             renderer.Pan(width, height, dx, dy, state)
 
-        member _.Dispose() = (renderer :> IDisposable).Dispose() }
+        member _.Dispose() = (renderer :> IDisposable).Dispose()
+    }
 
 let tests =
     testList
         "avatar worker"
-        [ testList
-              "unit"
-              [ testCase "camera cursor rejects every truncated prefix and trailing data" (fun () ->
-                    let camera: WorkerCamera =
-                        { Description = "fixture"
-                          IsSoftware = false
-                          Face = Vector3.One
-                          Height = 2.f
-                          Bounds = Array.create 8 Vector3.Zero }
+        [
+            testList
+                "unit"
+                [
+                    testCase "camera cursor rejects every truncated prefix and trailing data" (fun () ->
+                        let camera: WorkerCamera =
+                            {
+                                Description = "fixture"
+                                IsSoftware = false
+                                Face = Vector3.One
+                                Height = 2.f
+                                Bounds = Array.create 8 Vector3.Zero
+                            }
 
-                    let bytes = WorkerProtocol.encodeCamera camera
-                    Expect.equal (WorkerProtocol.decodeCamera bytes) camera "sequential fields round trip"
+                        let bytes = WorkerProtocol.encodeCamera camera
+                        Expect.equal (WorkerProtocol.decodeCamera bytes) camera "sequential fields round trip"
 
-                    for length in 0 .. bytes.Length - 1 do
-                        Expect.throwsT<EndOfStreamException>
-                            (fun () -> WorkerProtocol.decodeCamera bytes[.. length - 1] |> ignore)
-                            "each field is bounded by the remaining bytes"
+                        for length in 0 .. bytes.Length - 1 do
+                            Expect.throwsT<EndOfStreamException>
+                                (fun () -> WorkerProtocol.decodeCamera bytes[.. length - 1] |> ignore)
+                                "each field is bounded by the remaining bytes"
 
-                    Expect.throwsT<InvalidDataException>
-                        (fun () -> WorkerProtocol.decodeCamera (Array.append bytes [| 0uy |]) |> ignore)
-                        "camera bodies have no trailing fields")
-                testCase "cell response framing rejects every control message kind" (fun () ->
-                    use frame = new CellFrame(1, 1)
-                    frame.Buffer.AsSpan(0, 5).Clear()
-                    frame.Buffer[0] <- 0x20u
-                    let bytes = WorkerProtocol.encodeFrame frame
-                    use decoded = WorkerProtocol.decodeFrame 1 1 bytes
-                    Expect.sequenceEqual (decoded.Words.ToArray()) (frame.Words.ToArray()) "cell kind preserves words"
-
-                    for kind in
-                        [ WorkerProtocol.initialize
-                          WorkerProtocol.camera
-                          WorkerProtocol.error
-                          WorkerProtocol.render
-                          WorkerProtocol.stop
-                          255uy ] do
                         Expect.throwsT<InvalidDataException>
-                            (fun () ->
-                                use _decoded = WorkerProtocol.decodeFrameWithKind kind 1 1 (ReadOnlyMemory bytes) in
-                                ())
-                            "a control message cannot be interpreted as a frame")
-                testCase "active and calm pacing respect renderer and user caps"
-                <| fun () ->
-                    for mode in CellDisplay.Ordered do
-                        let mode = AvatarRenderMode.Cell mode
-                        Expect.equal (FramePacing.target mode true true 60.) 24. "software cell cap"
-                        Expect.equal (FramePacing.target mode false true 120.) 60. "hardware cell cap"
-                        Expect.equal (FramePacing.target mode true false 60.) 15. "calm software cells"
-                        Expect.equal (FramePacing.target mode false false 60.) 15. "calm hardware cells"
+                            (fun () -> WorkerProtocol.decodeCamera (Array.append bytes [| 0uy |]) |> ignore)
+                            "camera bodies have no trailing fields")
+                    testCase "cell response framing rejects every control message kind" (fun () ->
+                        use frame = new CellFrame(1, 1)
+                        frame.Buffer.AsSpan(0, 5).Clear()
+                        frame.Buffer[0] <- 0x20u
+                        let bytes = WorkerProtocol.encodeFrame frame
+                        use decoded = WorkerProtocol.decodeFrame 1 1 bytes
 
-                    for mode, cap in [ AvatarRenderMode.Graphics, 30.; AvatarRenderMode.Sixel, 24. ] do
-                        Expect.equal (FramePacing.target mode false true 60.) cap "active graphics cap"
-                        Expect.equal (FramePacing.target mode false false 60.) 15. "calm graphics cap"
-                        Expect.equal (FramePacing.target mode false false 10.) 10. "lower target remains effective"
-                        Expect.equal (FramePacing.target mode false true 0.) 0. "zero stays uncapped"
+                        Expect.sequenceEqual
+                            (decoded.Words.ToArray())
+                            (frame.Words.ToArray())
+                            "cell kind preserves words"
 
-                testCase "scene messages round trip and reject excess or nonfinite data"
-                <| fun () ->
-                    let value =
-                        { request with
-                            CellPixelWidth = 10
-                            CellPixelHeight = 20
-                            Scrims =
-                                [ { Column = 2
-                                    Row = 1
-                                    Columns = 6
-                                    Rows = 1
-                                    Tint = struct (10uy, 15uy, 21uy)
-                                    Amount = 0.76 } ]
-                            State =
-                                { Scene.initial with
-                                    Action = Galatea.Avatar.Action.Dance
-                                    Presence = AvatarPresence.Sleeping
-                                    PresenceStart = -10.
-                                    PresenceFrom = 0.4f
-                                    Expression = Expression.Shy
-                                    Gaze = Vector2(0.2f, 0.5f)
-                                    Mode = AvatarRenderMode.Sixel } }
+                        for kind in
+                            [
+                                WorkerProtocol.initialize
+                                WorkerProtocol.camera
+                                WorkerProtocol.error
+                                WorkerProtocol.render
+                                WorkerProtocol.stop
+                                255uy
+                            ] do
+                            Expect.throwsT<InvalidDataException>
+                                (fun () ->
+                                    use _decoded = WorkerProtocol.decodeFrameWithKind kind 1 1 (ReadOnlyMemory bytes) in
+                                    ())
+                                "a control message cannot be interpreted as a frame")
+                    testCase "active and calm pacing respect renderer and user caps"
+                    <| fun () ->
+                        for mode in CellDisplay.Ordered do
+                            let mode = AvatarRenderMode.Cell mode
+                            Expect.equal (FramePacing.target mode true true 60.) 24. "software cell cap"
+                            Expect.equal (FramePacing.target mode false true 120.) 60. "hardware cell cap"
+                            Expect.equal (FramePacing.target mode true false 60.) 15. "calm software cells"
+                            Expect.equal (FramePacing.target mode false false 60.) 15. "calm hardware cells"
 
-                    let bytes = WorkerProtocol.encodeRequest value
-                    let state, columns, rows, cw, ch, scrims = WorkerProtocol.decodeRequest bytes
+                        for mode, cap in [ AvatarRenderMode.Graphics, 30.; AvatarRenderMode.Sixel, 24. ] do
+                            Expect.equal (FramePacing.target mode false true 60.) cap "active graphics cap"
+                            Expect.equal (FramePacing.target mode false false 60.) 15. "calm graphics cap"
+                            Expect.equal (FramePacing.target mode false false 10.) 10. "lower target remains effective"
+                            Expect.equal (FramePacing.target mode false true 0.) 0. "zero stays uncapped"
 
-                    Expect.equal
-                        (state, columns, rows, cw, ch)
-                        (value.State, value.Columns, value.Rows, 10, 20)
-                        "complete scene and cell pixel dimensions"
-
-                    Expect.equal scrims value.Scrims "clipped scrims reach the raster encoder"
-
-                    let invalidScrim =
-                        { value.Scrims.Head with
-                            Columns = value.Columns }
-
-                    Expect.throwsT<InvalidDataException>
-                        (fun () -> WorkerProtocol.encodeRequest { value with Scrims = [ invalidScrim ] } |> ignore)
-                        "scrims must fit the request grid"
-
-                    Expect.throwsT<InvalidDataException>
-                        (fun () -> WorkerProtocol.decodeRequest (Array.append bytes [| 0uy |]) |> ignore)
-                        "trailing data"
-
-                    Expect.throwsT<InvalidDataException>
-                        (fun () -> WorkerProtocol.encodeRequest { value with Columns = Int32.MaxValue } |> ignore)
-                        "grid admission"
-
-                    let invalid =
-                        WorkerProtocol.encodeRequest
-                            { value with
-                                State = { value.State with Time = Double.NaN } }
-
-                    Expect.throwsT<InvalidDataException>
-                        (fun () -> WorkerProtocol.decodeRequest invalid |> ignore)
-                        "nonfinite time"
-                testCase "raster scrims use the cell bounds at the encoded pixel size"
-                <| fun () ->
-                    let samples = Array.create (6 * 4 * 2) 0xFF5A82D2u
-
-                    let scrim =
-                        { Column = 1
-                          Row = 1
-                          Columns = 1
-                          Rows = 1
-                          Tint = struct (10uy, 30uy, 50uy)
-                          Amount = 0.5 }
-
-                    WorkerProcess.tintGraphics 3 2 [ scrim ] 6 4 samples
-
-                    for y in 0..3 do
-                        for x in 0..5 do
-                            let i = (y * 6 + x) * 2
-
-                            let expected =
-                                if x >= 2 && x < 4 && y >= 2 then
-                                    0xFF46506Eu
-                                else
-                                    0xFF5A82D2u
-
-                            Expect.equal samples[i] expected "only covered color is blended"
-                            Expect.equal samples[i + 1] 0xFF5A82D2u "picking data is preserved"
-                testCase "graphics reuse keys on post-scrim RGB and gives each frame its own payload"
-                <| fun () ->
-                    let graphics = WorkerProcess.GraphicsEncoder()
-                    let mutable encodes = 0
-
-                    let encode _ _ (samples: uint32 array) =
-                        encodes <- encodes + 1
-                        let payload = ArrayPool<byte>.Shared.Rent 1
-                        payload[0] <- byte samples[0]
-                        struct (payload, 1)
-
-                    let scrim amount =
-                        { Column = 0
-                          Row = 0
-                          Columns = 1
-                          Rows = 1
-                          Tint = struct (65uy, 66uy, 67uy)
-                          Amount = amount }
-
-                    let frame format width height word pick scrims =
-                        let samples =
-                            Array.init (width * height * 2) (fun i -> if i % 2 = 0 then word else pick)
-
-                        let struct (bytes, length) =
-                            graphics.Encode 1 1 scrims format encode width height samples
-
-                        let result = new CellFrame(1, 1, graphicsFormat = format)
-                        result.SetGraphicsUtf8(bytes, length)
-                        result.Buffer[3] <- samples[1]
-                        result
-
-                    let kitty, sixel = GraphicsFormat.KittyPng, GraphicsFormat.SixelDcs
-                    use first = frame kitty 2 1 0xFF000000u 12u [ scrim 1. ]
-                    use same = frame kitty 2 1 0x18010203u 37u [ scrim 1. ]
-                    Expect.equal encodes 1 "identical post-scrim RGB reuses the encoding despite different sources"
-                    Expect.equal same.Words[3] 37u "the latest picking data is retained"
-
-                    let buffer (value: CellFrame) =
-                        match value.TryGetGraphicsUtf8() with
-                        | ValueSome(struct (bytes, _)) -> bytes
-                        | ValueNone -> failtest "expected a graphics payload"
-
-                    Expect.isFalse (obj.ReferenceEquals(buffer first, buffer same)) "each frame owns a separate rent"
-                    (first :> IDisposable).Dispose()
-                    use changed = frame kitty 2 1 0xFF000043u 13u [ scrim 0. ]
-                    Expect.equal changed.GraphicsPayload (Some "C") "new scrims update reused lookup tables"
-                    Expect.equal same.GraphicsPayload (Some "A") "disposing the first frame leaves its successor intact"
-                    Expect.equal encodes 2 "changed RGB encodes again"
-
-                    (same :> IDisposable).Dispose()
-                    use reused = frame kitty 2 1 0x00000043u 0u []
-                    Expect.equal reused.GraphicsPayload (Some "C") "post-scrim cache outlives every owning frame"
-                    Expect.equal encodes 2 "different scrim lists can produce identical RGB"
-                    use resized = frame kitty 1 2 0x00000043u 0u []
-                    Expect.equal encodes 3 "equal pixel counts with different dimensions miss the cache"
-                    use switched = frame sixel 1 2 0x00000043u 0u []
-                    Expect.equal encodes 4 "changing formats misses the cache"
-                    use sixelAgain = frame sixel 1 2 0x00000043u 0u []
-                    Expect.equal sixelAgain.GraphicsPayload switched.GraphicsPayload "Sixel also reuses the payload"
-                    Expect.equal encodes 4 "identical Sixel body is encoded once"
-
-                    let samples = [| 0x00000043u; 0u; 0x00000044u; 0u |]
-                    let reuse = graphics.Encode 1 1 [ scrim 0. ] sixel encode 1 2
-
-                    let render () =
-                        let struct (bytes, _) = reuse samples
-                        ArrayPool<byte>.Shared.Return bytes
-
-                    render ()
-                    Expect.equal encodes 5 "a difference in the last pixel misses the cache"
-
-                    let before = GC.GetAllocatedBytesForCurrentThread()
-
-                    for _ = 1 to 32 do
-                        render ()
-
-                    let allocated = GC.GetAllocatedBytesForCurrentThread() - before
-                    Expect.isLessThan allocated (32L * 512L) "the warmed cache allocates less than one table per frame"
-
-                testCase "presence decoding rejects invalid choices and transition parameters"
-                <| fun () ->
-                    let rejects value =
-                        Expect.throwsT<InvalidDataException>
-                            (fun () -> WorkerProtocol.decodeRequest value |> ignore)
-                            "invalid presence rejected at the worker boundary"
-
-                    for start, weight in
-                        [ Double.NaN, 0.f
-                          Double.PositiveInfinity, 0.f
-                          0., Single.NaN
-                          0., Single.NegativeInfinity
-                          0., -0.01f
-                          0., 1.01f ] do
-                        WorkerProtocol.encodeRequest
+                    testCase "scene messages round trip and reject excess or nonfinite data"
+                    <| fun () ->
+                        let value =
                             { request with
+                                CellPixelWidth = 10
+                                CellPixelHeight = 20
+                                Scrims =
+                                    [
+                                        {
+                                            Column = 2
+                                            Row = 1
+                                            Columns = 6
+                                            Rows = 1
+                                            Tint = struct (10uy, 15uy, 21uy)
+                                            Amount = 0.76
+                                        }
+                                    ]
                                 State =
                                     { Scene.initial with
-                                        PresenceStart = start
-                                        PresenceFrom = weight } }
-                        |> rejects
+                                        Action = Galatea.Avatar.Action.Dance
+                                        Presence = AvatarPresence.Sleeping
+                                        PresenceStart = -10.
+                                        PresenceFrom = 0.4f
+                                        Expression = Expression.Shy
+                                        Gaze = Vector2(0.2f, 0.5f)
+                                        Mode = AvatarRenderMode.Sixel
+                                    }
+                            }
 
-                    let invalid = WorkerProtocol.encodeRequest request
-                    BinaryPrimitives.WriteInt32LittleEndian(invalid.AsSpan(82, 4), 2)
-                    rejects invalid
-                testCase "packed frames require a visible single-column glyph in every cell"
-                <| fun () ->
-                    let bytes = Array.zeroCreate<byte> (WorkerProtocol.dimensions 2 1)
-                    BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0, 4), 0x1d11eu)
-                    BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20, 4), 0x28ffu)
-                    use valid = WorkerProtocol.decodeFrame 2 1 bytes
-                    Expect.equal valid.Words[0] 0x1d11eu "supplementary scalar preserved"
-                    Expect.equal valid.Words[5] 0x28ffu "Braille scalar preserved"
+                        let bytes = WorkerProtocol.encodeRequest value
+                        let state, columns, rows, cw, ch, scrims = WorkerProtocol.decodeRequest bytes
 
-                    for scalar in [ 0x1bu; 0x301u; 0xd800u; 0x1f600u; 0x110000u; UInt32.MaxValue ] do
-                        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20, 4), scalar)
+                        Expect.equal
+                            (state, columns, rows, cw, ch)
+                            (value.State, value.Columns, value.Rows, 10, 20)
+                            "complete scene and cell pixel dimensions"
 
-                        Expect.throwsT<InvalidDataException>
-                            (fun () -> use _frame = WorkerProtocol.decodeFrame 2 1 bytes in ())
-                            "invalid glyph in the second cell is rejected"
-                testCase "graphics frames reject invalid PNG signatures and unsafe terminal framing"
-                <| fun () ->
-                    let rejects kind (payload: byte array) =
-                        let cellBytes = WorkerProtocol.dimensions 1 1
-                        let body = Array.zeroCreate<byte> (cellBytes + 4 + payload.Length)
-                        BinaryPrimitives.WriteUInt32LittleEndian(body.AsSpan(0, 4), uint32 ' ')
-                        BinaryPrimitives.WriteInt32LittleEndian(body.AsSpan(cellBytes, 4), payload.Length)
-                        payload.CopyTo(body, cellBytes + 4)
+                        Expect.equal scrims value.Scrims "clipped scrims reach the raster encoder"
+
+                        let invalidScrim =
+                            { value.Scrims.Head with
+                                Columns = value.Columns
+                            }
 
                         Expect.throwsT<InvalidDataException>
-                            (fun () ->
-                                use _frame = WorkerProtocol.decodeFrameWithKind kind 1 1 (ReadOnlyMemory body) in ())
-                            "the malformed payload is rejected during decoding"
+                            (fun () -> WorkerProtocol.encodeRequest { value with Scrims = [ invalidScrim ] } |> ignore)
+                            "scrims must fit the request grid"
 
-                    rejects WorkerProtocol.graphicsFrame "bm90IGEgcG5n"B
-                    rejects WorkerProtocol.graphicsFrame "iVBORw0KGgoA\u001b\\AA"B
-                    rejects WorkerProtocol.sixelFrame "\u001bP0;1;0q\"\u001b\\"B
+                        Expect.throwsT<InvalidDataException>
+                            (fun () -> WorkerProtocol.decodeRequest (Array.append bytes [| 0uy |]) |> ignore)
+                            "trailing data"
 
-                    for control in [ 0x1buy; 0x9buy; 0x9cuy ] do
-                        let payload = "\u001bP0;1;0q\"1;1;1;1?\u001b\\"B |> Array.copy
-                        payload[payload.Length - 3] <- control
-                        rejects WorkerProtocol.sixelFrame payload
+                        Expect.throwsT<InvalidDataException>
+                            (fun () -> WorkerProtocol.encodeRequest { value with Columns = Int32.MaxValue } |> ignore)
+                            "grid admission"
 
-                testCaseTask "message length is checked before body allocation"
-                <| fun () ->
-                    task {
-                        use stream =
-                            new MemoryStream([| WorkerProtocol.frame; 255uy; 255uy; 255uy; 127uy |])
+                        let invalid =
+                            WorkerProtocol.encodeRequest
+                                { value with
+                                    State = { value.State with Time = Double.NaN }
+                                }
 
-                        do!
+                        Expect.throwsT<InvalidDataException>
+                            (fun () -> WorkerProtocol.decodeRequest invalid |> ignore)
+                            "nonfinite time"
+                    testCase "raster scrims use the cell bounds at the encoded pixel size"
+                    <| fun () ->
+                        let samples = Array.create (6 * 4 * 2) 0xFF5A82D2u
 
-                            Galatea.TestSupport.throwsTask<InvalidDataException>
+                        let scrim =
+                            {
+                                Column = 1
+                                Row = 1
+                                Columns = 1
+                                Rows = 1
+                                Tint = struct (10uy, 30uy, 50uy)
+                                Amount = 0.5
+                            }
 
+                        WorkerProcess.tintGraphics 3 2 [ scrim ] 6 4 samples
+
+                        for y in 0..3 do
+                            for x in 0..5 do
+                                let i = (y * 6 + x) * 2
+
+                                let expected =
+                                    if x >= 2 && x < 4 && y >= 2 then
+                                        0xFF46506Eu
+                                    else
+                                        0xFF5A82D2u
+
+                                Expect.equal samples[i] expected "only covered color is blended"
+                                Expect.equal samples[i + 1] 0xFF5A82D2u "picking data is preserved"
+                    testCase "graphics reuse keys on post-scrim RGB and gives each frame its own payload"
+                    <| fun () ->
+                        let graphics = WorkerProcess.GraphicsEncoder()
+                        let mutable encodes = 0
+
+                        let encode _ _ (samples: uint32 array) =
+                            encodes <- encodes + 1
+                            let payload = ArrayPool<byte>.Shared.Rent 1
+                            payload[0] <- byte samples[0]
+                            struct (payload, 1)
+
+                        let scrim amount =
+                            {
+                                Column = 0
+                                Row = 0
+                                Columns = 1
+                                Rows = 1
+                                Tint = struct (65uy, 66uy, 67uy)
+                                Amount = amount
+                            }
+
+                        let frame format width height word pick scrims =
+                            let samples =
+                                Array.init (width * height * 2) (fun i -> if i % 2 = 0 then word else pick)
+
+                            let struct (bytes, length) =
+                                graphics.Encode 1 1 scrims format encode width height samples
+
+                            let result = new CellFrame(1, 1, graphicsFormat = format)
+                            result.SetGraphicsUtf8(bytes, length)
+                            result.Buffer[3] <- samples[1]
+                            result
+
+                        let kitty, sixel = GraphicsFormat.KittyPng, GraphicsFormat.SixelDcs
+                        use first = frame kitty 2 1 0xFF000000u 12u [ scrim 1. ]
+                        use same = frame kitty 2 1 0x18010203u 37u [ scrim 1. ]
+                        Expect.equal encodes 1 "identical post-scrim RGB reuses the encoding despite different sources"
+                        Expect.equal same.Words[3] 37u "the latest picking data is retained"
+
+                        let buffer (value: CellFrame) =
+                            match value.TryGetGraphicsUtf8() with
+                            | ValueSome(struct (bytes, _)) -> bytes
+                            | ValueNone -> failtest "expected a graphics payload"
+
+                        Expect.isFalse
+                            (obj.ReferenceEquals(buffer first, buffer same))
+                            "each frame owns a separate rent"
+
+                        (first :> IDisposable).Dispose()
+                        use changed = frame kitty 2 1 0xFF000043u 13u [ scrim 0. ]
+                        Expect.equal changed.GraphicsPayload (Some "C") "new scrims update reused lookup tables"
+
+                        Expect.equal
+                            same.GraphicsPayload
+                            (Some "A")
+                            "disposing the first frame leaves its successor intact"
+
+                        Expect.equal encodes 2 "changed RGB encodes again"
+
+                        (same :> IDisposable).Dispose()
+                        use reused = frame kitty 2 1 0x00000043u 0u []
+                        Expect.equal reused.GraphicsPayload (Some "C") "post-scrim cache outlives every owning frame"
+                        Expect.equal encodes 2 "different scrim lists can produce identical RGB"
+                        use resized = frame kitty 1 2 0x00000043u 0u []
+                        Expect.equal encodes 3 "equal pixel counts with different dimensions miss the cache"
+                        use switched = frame sixel 1 2 0x00000043u 0u []
+                        Expect.equal encodes 4 "changing formats misses the cache"
+                        use sixelAgain = frame sixel 1 2 0x00000043u 0u []
+                        Expect.equal sixelAgain.GraphicsPayload switched.GraphicsPayload "Sixel also reuses the payload"
+                        Expect.equal encodes 4 "identical Sixel body is encoded once"
+
+                        let samples = [| 0x00000043u; 0u; 0x00000044u; 0u |]
+                        let reuse = graphics.Encode 1 1 [ scrim 0. ] sixel encode 1 2
+
+                        let render () =
+                            let struct (bytes, _) = reuse samples
+                            ArrayPool<byte>.Shared.Return bytes
+
+                        render ()
+                        Expect.equal encodes 5 "a difference in the last pixel misses the cache"
+
+                        let before = GC.GetAllocatedBytesForCurrentThread()
+
+                        for _ = 1 to 32 do
+                            render ()
+
+                        let allocated = GC.GetAllocatedBytesForCurrentThread() - before
+
+                        Expect.isLessThan
+                            allocated
+                            (32L * 512L)
+                            "the warmed cache allocates less than one table per frame"
+
+                    testCase "presence decoding rejects invalid choices and transition parameters"
+                    <| fun () ->
+                        let rejects value =
+                            Expect.throwsT<InvalidDataException>
+                                (fun () -> WorkerProtocol.decodeRequest value |> ignore)
+                                "invalid presence rejected at the worker boundary"
+
+                        for start, weight in
+                            [
+                                Double.NaN, 0.f
+                                Double.PositiveInfinity, 0.f
+                                0., Single.NaN
+                                0., Single.NegativeInfinity
+                                0., -0.01f
+                                0., 1.01f
+                            ] do
+                            WorkerProtocol.encodeRequest
+                                { request with
+                                    State =
+                                        { Scene.initial with
+                                            PresenceStart = start
+                                            PresenceFrom = weight
+                                        }
+                                }
+                            |> rejects
+
+                        let invalid = WorkerProtocol.encodeRequest request
+                        BinaryPrimitives.WriteInt32LittleEndian(invalid.AsSpan(82, 4), 2)
+                        rejects invalid
+                    testCase "packed frames require a visible single-column glyph in every cell"
+                    <| fun () ->
+                        let bytes = Array.zeroCreate<byte>(WorkerProtocol.dimensions 2 1)
+                        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0, 4), 0x1d11eu)
+                        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20, 4), 0x28ffu)
+                        use valid = WorkerProtocol.decodeFrame 2 1 bytes
+                        Expect.equal valid.Words[0] 0x1d11eu "supplementary scalar preserved"
+                        Expect.equal valid.Words[5] 0x28ffu "Braille scalar preserved"
+
+                        for scalar in [ 0x1bu; 0x301u; 0xd800u; 0x1f600u; 0x110000u; UInt32.MaxValue ] do
+                            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20, 4), scalar)
+
+                            Expect.throwsT<InvalidDataException>
+                                (fun () -> use _frame = WorkerProtocol.decodeFrame 2 1 bytes in ())
+                                "invalid glyph in the second cell is rejected"
+                    testCase "graphics frames reject invalid PNG signatures and unsafe terminal framing"
+                    <| fun () ->
+                        let rejects kind (payload: byte array) =
+                            let cellBytes = WorkerProtocol.dimensions 1 1
+                            let body = Array.zeroCreate<byte>(cellBytes + 4 + payload.Length)
+                            BinaryPrimitives.WriteUInt32LittleEndian(body.AsSpan(0, 4), uint32 ' ')
+                            BinaryPrimitives.WriteInt32LittleEndian(body.AsSpan(cellBytes, 4), payload.Length)
+                            payload.CopyTo(body, cellBytes + 4)
+
+                            Expect.throwsT<InvalidDataException>
                                 (fun () ->
-                                    task {
-                                        let! _ = WorkerProtocol.read stream 80 CancellationToken.None (fun _ _ -> ())
-                                        return ()
-                                    })
+                                    use _frame = WorkerProtocol.decodeFrameWithKind kind 1 1 (ReadOnlyMemory body) in
+                                    ())
+                                "the malformed payload is rejected during decoding"
 
-                                "oversized body"
-                    } ]
-          testList
-              "integration"
-              [ testCaseTask "creation is lazy and successful frames preserve metadata and ownership"
-                <| fun () ->
-                    task {
-                        do!
-                            temporary (fun root ->
-                                task {
-                                    let marker = Path.Combine(root, "worker")
+                        rejects WorkerProtocol.graphicsFrame "bm90IGEgcG5n"B
+                        rejects WorkerProtocol.graphicsFrame "iVBORw0KGgoA\u001b\\AA"B
+                        rejects WorkerProtocol.sixelFrame "\u001bP0;1;0q\"\u001b\\"B
 
-                                    use renderer =
-                                        new WorkerRenderer(
-                                            options,
-                                            launch = launch "normal" marker,
-                                            deadlines = deadlines
-                                        )
+                        for control in [ 0x1buy; 0x9buy; 0x9cuy ] do
+                            let payload = "\u001bP0;1;0q\"1;1;1;1?\u001b\\"B |> Array.copy
+                            payload[payload.Length - 3] <- control
+                            rejects WorkerProtocol.sixelFrame payload
 
-                                    Expect.isFalse (File.Exists marker) "construction starts no child"
-                                    use! frame = renderer.Render(request, CancellationToken.None)
-                                    let! pid = workerPid marker
-                                    Expect.equal frame.Buffer[0] 0x2580u "packed cell copied"
-                                    Expect.equal renderer.Description "Process fixture" "child metadata"
-                                    Expect.isTrue renderer.IsSoftware "software adapter survives the worker handshake"
-
-                                    Expect.notEqual
-                                        (renderer.Pan(60, 13, 1, 0, Scene.initial)).Pan
-                                        Vector3.Zero
-                                        "camera metadata is usable"
-
-                                    (renderer :> IDisposable).Dispose()
-                                    do! waitFor "graceful worker exit" (fun () -> exited pid)
-                                    return Expect.equal frame.Buffer[0] 0x2580u "selected frame outlives the worker"
-                                })
-
-                    }
-                testCaseTask "disposing during launch prevents the worker from starting"
-                <| fun () ->
-                    temporary (fun root ->
+                    testCaseTask "message length is checked before body allocation"
+                    <| fun () ->
                         task {
-                            let marker = Path.Combine(root, "worker")
-
-                            let started =
-                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                            let continueLaunch =
-                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                            use renderer =
-                                new WorkerRenderer(
-                                    options,
-                                    launch =
-                                        (fun pipe ->
-                                            started.TrySetResult() |> ignore
-
-                                            continueLaunch.Task
-                                                .WaitAsync(TimeSpan.FromSeconds 5.)
-                                                .GetAwaiter()
-                                                .GetResult()
-
-                                            launch "normal" marker pipe),
-                                    deadlines = deadlines
-                                )
-
-                            let running = Task.Run(Func<Task>(fun () -> renderOnce renderer))
-
-                            try
-                                do! started.Task.WaitAsync(TimeSpan.FromSeconds 3.)
-                                (renderer :> IDisposable).Dispose()
-                            finally
-                                continueLaunch.TrySetResult() |> ignore
+                            use stream =
+                                new MemoryStream([| WorkerProtocol.frame; 255uy; 255uy; 255uy; 127uy |])
 
                             do!
-                                Galatea.TestSupport.throwsTask<ObjectDisposedException>
-                                    (fun () -> task { do! running.WaitAsync(TimeSpan.FromSeconds 3.) })
-                                    "disposal wins startup"
 
-                            Expect.isFalse (File.Exists marker) "no child starts after disposal"
-                        })
+                                Galatea.TestSupport.throwsTask<InvalidDataException>
 
-                testCaseTask "startup and render hangs time out and release the worker"
-                <| fun () ->
-                    task {
-                        for mode in [ "startup"; "render" ] do
+                                    (fun () ->
+                                        task {
+                                            let! _ =
+                                                WorkerProtocol.read stream 80 CancellationToken.None (fun _ _ -> ())
+
+                                            return ()
+                                        })
+
+                                    "oversized body"
+                        }
+                ]
+            testList
+                "integration"
+                [
+                    testCaseTask "creation is lazy and successful frames preserve metadata and ownership"
+                    <| fun () ->
+                        task {
                             do!
                                 temporary (fun root ->
                                     task {
@@ -589,264 +566,360 @@ let tests =
                                         use renderer =
                                             new WorkerRenderer(
                                                 options,
-                                                launch = launch mode marker,
-                                                deadlines =
-                                                    if mode = "startup" then
-                                                        startupHang
-                                                    else
-                                                        { deadlines with
-                                                            Frame = TimeSpan.FromSeconds 1. }
-                                            )
-
-                                        use limit = new CancellationTokenSource(watchdog)
-                                        let running = renderOnce renderer
-                                        let! pid = workerInPhase marker (Some mode)
-
-                                        do!
-                                            Galatea.TestSupport.throwsTask<TimeoutException>
-                                                (fun () -> task { do! running.WaitAsync(limit.Token) })
-                                                mode
-
-                                        (renderer :> IDisposable).Dispose()
-                                        return! waitFor "timed-out worker exit" (fun () -> exited pid)
-                                    })
-
-                    }
-                testCaseTask "cancellation interrupts initialization and rendering"
-                <| fun () ->
-                    task {
-                        for mode in [ "startup"; "render" ] do
-                            do!
-                                temporary (fun root ->
-                                    task {
-                                        let marker = Path.Combine(root, "worker")
-                                        use renderer = new WorkerRenderer(options, launch = launch mode marker)
-                                        use cancellation = new CancellationTokenSource()
-                                        let running = renderer.Render(request, cancellation.Token)
-
-                                        let! pid = workerInPhase marker (Some mode)
-                                        cancellation.Cancel()
-
-                                        do!
-                                            (Galatea.TestSupport.throwsTask<OperationCanceledException>
-                                                (fun () ->
-                                                    task {
-                                                        let! awaited3 = running.WaitAsync(TimeSpan.FromSeconds 3.)
-                                                        use _frame = awaited3
-                                                        return ()
-                                                    })
-                                                "cancellation")
-
-                                        (renderer :> IDisposable).Dispose()
-                                        return! waitFor "cancelled worker exit" (fun () -> exited pid)
-                                    })
-
-                    }
-                testCaseTask "hung GPU destruction cannot block client disposal"
-                <| fun () ->
-                    task {
-                        do!
-                            temporary (fun root ->
-                                task {
-                                    let marker = Path.Combine(root, "worker")
-
-                                    use renderer =
-                                        new WorkerRenderer(
-                                            options,
-                                            launch = launch "shutdown" marker,
-                                            deadlines = deadlines
-                                        )
-
-                                    use! _frame = renderer.Render(request, CancellationToken.None)
-                                    let! pid = workerPid marker
-                                    let elapsed = Stopwatch.StartNew()
-                                    (renderer :> IDisposable).Dispose()
-                                    Expect.isLessThan elapsed.Elapsed watchdog "bounded cleanup"
-                                    return! waitFor "worker forced exit" (fun () -> exited pid)
-                                })
-
-                    }
-                testCaseTask "failed GPU destruction is reported after worker exit"
-                <| fun () ->
-                    task {
-                        do!
-                            temporary (fun root ->
-                                task {
-                                    let marker = Path.Combine(root, "worker")
-
-                                    use renderer =
-                                        new WorkerRenderer(
-                                            options,
-                                            launch = launch "shutdown-error" marker,
-                                            deadlines = deadlines
-                                        )
-
-                                    use! _frame = renderer.Render(request, CancellationToken.None)
-                                    let! pid = workerPid marker
-
-                                    Expect.throwsT<IOException>
-                                        (fun () -> (renderer :> IDisposable).Dispose())
-                                        "failed child cleanup must not be treated as success"
-
-                                    return! waitFor "failed cleanup worker exit" (fun () -> exited pid)
-                                })
-
-                    }
-                testCaseTask "crashes and mismatched frame dimensions fail before presentation"
-                <| fun () ->
-                    task {
-                        for mode in [ "crash"; "invalid" ] do
-                            do!
-                                temporary (fun root ->
-                                    task {
-                                        let marker = Path.Combine(root, "worker")
-
-                                        use renderer =
-                                            new WorkerRenderer(
-                                                options,
-                                                launch = launch mode marker,
+                                                launch = launch "normal" marker,
                                                 deadlines = deadlines
                                             )
 
-                                        do! Galatea.TestSupport.throwsTask<exn> (fun () -> renderOnce renderer) mode
-
+                                        Expect.isFalse (File.Exists marker) "construction starts no child"
+                                        use! frame = renderer.Render(request, CancellationToken.None)
                                         let! pid = workerPid marker
+                                        Expect.equal frame.Buffer[0] 0x2580u "packed cell copied"
+                                        Expect.equal renderer.Description "Process fixture" "child metadata"
+
+                                        Expect.isTrue
+                                            renderer.IsSoftware
+                                            "software adapter survives the worker handshake"
+
+                                        Expect.notEqual
+                                            (renderer.Pan(60, 13, 1, 0, Scene.initial)).Pan
+                                            Vector3.Zero
+                                            "camera metadata is usable"
+
                                         (renderer :> IDisposable).Dispose()
-                                        return! waitFor "failed worker exit" (fun () -> exited pid)
+                                        do! waitFor "graceful worker exit" (fun () -> exited pid)
+
+                                        return
+                                            Expect.equal frame.Buffer[0] 0x2580u "selected frame outlives the worker"
                                     })
 
-                    }
-                testCaseTask "worker exits after abrupt parent loss during GPU initialization"
-                <| fun () ->
-                    task {
-                        do!
-                            temporary (fun root ->
-                                task {
-                                    let marker = Path.Combine(root, "worker")
-                                    use parent = new Process(StartInfo = startInfo [ "--avatar-test-parent"; marker ])
-                                    Expect.isTrue (parent.Start()) "parent starts"
+                        }
+                    testCaseTask "disposing during launch prevents the worker from starting"
+                    <| fun () ->
+                        temporary (fun root ->
+                            task {
+                                let marker = Path.Combine(root, "worker")
 
-                                    return!
-                                        (Galatea.TestSupport.withAsyncCleanup
-                                            (fun () ->
-                                                task {
-                                                    let! ready =
-                                                        parent.StandardOutput
-                                                            .ReadLineAsync()
-                                                            .WaitAsync(TimeSpan.FromSeconds 5.)
+                                let started =
+                                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                                                    Expect.equal ready "ready" "parent holds a live worker"
-                                                    let! pid = workerPid marker
-                                                    parent.StandardInput.WriteLine "exit"
-                                                    parent.StandardInput.Flush()
+                                let continueLaunch =
+                                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                                                    do! parent.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds 5.)
+                                use renderer =
+                                    new WorkerRenderer(
+                                        options,
+                                        launch =
+                                            (fun pipe ->
+                                                started.TrySetResult() |> ignore
 
+                                                continueLaunch.Task
+                                                    .WaitAsync(TimeSpan.FromSeconds 5.)
+                                                    .GetAwaiter()
+                                                    .GetResult()
 
-                                                    return! waitFor "orphan worker exit" (fun () -> exited pid)
+                                                launch "normal" marker pipe),
+                                        deadlines = deadlines
+                                    )
 
-                                                })
-                                            (fun () ->
-                                                task {
-                                                    if not parent.HasExited then
-                                                        parent.StandardInput.Close()
+                                let running = Task.Run(Func<Task>(fun () -> renderOnce renderer))
 
-                                                        return!
+                                try
+                                    do! started.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+                                    (renderer :> IDisposable).Dispose()
+                                finally
+                                    continueLaunch.TrySetResult() |> ignore
+
+                                do!
+                                    Galatea.TestSupport.throwsTask<ObjectDisposedException>
+                                        (fun () -> task { do! running.WaitAsync(TimeSpan.FromSeconds 3.) })
+                                        "disposal wins startup"
+
+                                Expect.isFalse (File.Exists marker) "no child starts after disposal"
+                            })
+
+                    testCaseTask "startup and render hangs time out and release the worker"
+                    <| fun () ->
+                        task {
+                            for mode in [ "startup"; "render" ] do
+                                do!
+                                    temporary (fun root ->
+                                        task {
+                                            let marker = Path.Combine(root, "worker")
+
+                                            use renderer =
+                                                new WorkerRenderer(
+                                                    options,
+                                                    launch = launch mode marker,
+                                                    deadlines =
+                                                        if mode = "startup" then
+                                                            startupHang
+                                                        else
+                                                            { deadlines with
+                                                                Frame = TimeSpan.FromSeconds 1.
+                                                            }
+                                                )
+
+                                            use limit = new CancellationTokenSource(watchdog)
+                                            let running = renderOnce renderer
+                                            let! pid = workerInPhase marker (Some mode)
+
+                                            do!
+                                                Galatea.TestSupport.throwsTask<TimeoutException>
+                                                    (fun () -> task { do! running.WaitAsync(limit.Token) })
+                                                    mode
+
+                                            (renderer :> IDisposable).Dispose()
+                                            return! waitFor "timed-out worker exit" (fun () -> exited pid)
+                                        })
+
+                        }
+                    testCaseTask "cancellation interrupts initialization and rendering"
+                    <| fun () ->
+                        task {
+                            for mode in [ "startup"; "render" ] do
+                                do!
+                                    temporary (fun root ->
+                                        task {
+                                            let marker = Path.Combine(root, "worker")
+                                            use renderer = new WorkerRenderer(options, launch = launch mode marker)
+                                            use cancellation = new CancellationTokenSource()
+                                            let running = renderer.Render(request, cancellation.Token)
+
+                                            let! pid = workerInPhase marker (Some mode)
+                                            cancellation.Cancel()
+
+                                            do!
+                                                (Galatea.TestSupport.throwsTask<OperationCanceledException>
+                                                    (fun () ->
+                                                        task {
+                                                            let! awaited3 = running.WaitAsync(TimeSpan.FromSeconds 3.)
+                                                            use _frame = awaited3
+                                                            return ()
+                                                        })
+                                                    "cancellation")
+
+                                            (renderer :> IDisposable).Dispose()
+                                            return! waitFor "cancelled worker exit" (fun () -> exited pid)
+                                        })
+
+                        }
+                    testCaseTask "hung GPU destruction cannot block client disposal"
+                    <| fun () ->
+                        task {
+                            do!
+                                temporary (fun root ->
+                                    task {
+                                        let marker = Path.Combine(root, "worker")
+
+                                        use renderer =
+                                            new WorkerRenderer(
+                                                options,
+                                                launch = launch "shutdown" marker,
+                                                deadlines = deadlines
+                                            )
+
+                                        use! _frame = renderer.Render(request, CancellationToken.None)
+                                        let! pid = workerPid marker
+                                        let elapsed = Stopwatch.StartNew()
+                                        (renderer :> IDisposable).Dispose()
+                                        Expect.isLessThan elapsed.Elapsed watchdog "bounded cleanup"
+                                        return! waitFor "worker forced exit" (fun () -> exited pid)
+                                    })
+
+                        }
+                    testCaseTask "failed GPU destruction is reported after worker exit"
+                    <| fun () ->
+                        task {
+                            do!
+                                temporary (fun root ->
+                                    task {
+                                        let marker = Path.Combine(root, "worker")
+
+                                        use renderer =
+                                            new WorkerRenderer(
+                                                options,
+                                                launch = launch "shutdown-error" marker,
+                                                deadlines = deadlines
+                                            )
+
+                                        use! _frame = renderer.Render(request, CancellationToken.None)
+                                        let! pid = workerPid marker
+
+                                        Expect.throwsT<IOException>
+                                            (fun () -> (renderer :> IDisposable).Dispose())
+                                            "failed child cleanup must not be treated as success"
+
+                                        return! waitFor "failed cleanup worker exit" (fun () -> exited pid)
+                                    })
+
+                        }
+                    testCaseTask "crashes and mismatched frame dimensions fail before presentation"
+                    <| fun () ->
+                        task {
+                            for mode in [ "crash"; "invalid" ] do
+                                do!
+                                    temporary (fun root ->
+                                        task {
+                                            let marker = Path.Combine(root, "worker")
+
+                                            use renderer =
+                                                new WorkerRenderer(
+                                                    options,
+                                                    launch = launch mode marker,
+                                                    deadlines = deadlines
+                                                )
+
+                                            do!
+                                                Galatea.TestSupport.throwsTask<exn>
+                                                    (fun () -> renderOnce renderer)
+                                                    mode
+
+                                            let! pid = workerPid marker
+                                            (renderer :> IDisposable).Dispose()
+                                            return! waitFor "failed worker exit" (fun () -> exited pid)
+                                        })
+
+                        }
+                    testCaseTask "worker exits after abrupt parent loss during GPU initialization"
+                    <| fun () ->
+                        task {
+                            do!
+                                temporary (fun root ->
+                                    task {
+                                        let marker = Path.Combine(root, "worker")
+
+                                        use parent =
+                                            new Process(StartInfo = startInfo [ "--avatar-test-parent"; marker ])
+
+                                        Expect.isTrue (parent.Start()) "parent starts"
+
+                                        return!
+                                            (Galatea.TestSupport.withAsyncCleanup
+                                                (fun () ->
+                                                    task {
+                                                        let! ready =
+                                                            parent.StandardOutput
+                                                                .ReadLineAsync()
+                                                                .WaitAsync(TimeSpan.FromSeconds 5.)
+
+                                                        Expect.equal ready "ready" "parent holds a live worker"
+                                                        let! pid = workerPid marker
+                                                        parent.StandardInput.WriteLine "exit"
+                                                        parent.StandardInput.Flush()
+
+                                                        do!
                                                             parent
                                                                 .WaitForExitAsync()
                                                                 .WaitAsync(TimeSpan.FromSeconds 5.)
 
-                                                }))
-                                })
 
-                    }
-                testCaseTask "a stuck initializer leaves conversation input and shutdown responsive"
-                <| fun () ->
-                    task {
-                        do!
-                            temporary (fun root ->
-                                task {
-                                    let marker = Path.Combine(root, "worker")
-                                    let path = Path.Combine(root, "tui.json")
+                                                        return! waitFor "orphan worker exit" (fun () -> exited pid)
 
-                                    ClientPresentationFixture.writePreferences
-                                        path
-                                        { ClientPreferences.defaults with
-                                            avatar = Some options }
-                                    |> Result.defaultWith failtest
+                                                    })
+                                                (fun () ->
+                                                    task {
+                                                        if not parent.HasExited then
+                                                            parent.StandardInput.Close()
 
-                                    let device = TestTerminalDevice(100, 45)
-                                    use peer = new ClientConnectionFixture()
-                                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                                                            return!
+                                                                parent
+                                                                    .WaitForExitAsync()
+                                                                    .WaitAsync(TimeSpan.FromSeconds 5.)
 
-                                    let factory config invalidate =
-                                        let renderer =
-                                            new WorkerRenderer(
-                                                config,
-                                                launch = launch "startup" marker,
-                                                deadlines = startupHang
-                                            )
+                                                    }))
+                                    })
 
-                                        new AvatarView(config, adapter renderer, invalidate)
+                        }
+                    testCaseTask "a stuck initializer leaves conversation input and shutdown responsive"
+                    <| fun () ->
+                        task {
+                            do!
+                                temporary (fun root ->
+                                    task {
+                                        let marker = Path.Combine(root, "worker")
+                                        let path = Path.Combine(root, "tui.json")
 
-                                    let running =
-                                        TerminalClient.runWithAvatar
-                                            factory
-                                            device
-                                            ignore
-                                            (fun _ -> Ok())
-                                            (Some path)
-                                            root
-                                            "main"
-                                            peer.Connection
-                                            cancellation.Token
+                                        ClientPresentationFixture.writePreferences
+                                            path
+                                            { ClientPreferences.defaults with
+                                                avatar = Some options
+                                            }
+                                        |> Result.defaultWith failtest
 
-                                    do!
-                                        (Galatea.TestSupport.withAsyncCleanup
-                                            (fun () ->
-                                                task {
-                                                    do!
-                                                        waitFor "conversation available" (fun () ->
-                                                            device.Contains "❯ ")
+                                        let device = TestTerminalDevice(100, 45)
+                                        use peer = new ClientConnectionFixture()
+                                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
-                                                    let! _ = workerInPhase marker (Some "startup")
-                                                    device.Push "retained draft"
+                                        let factory config invalidate =
+                                            let renderer =
+                                                new WorkerRenderer(
+                                                    config,
+                                                    launch = launch "startup" marker,
+                                                    deadlines = startupHang
+                                                )
 
-                                                    do!
-                                                        waitFor "input during GPU initialization" (fun () ->
-                                                            device.Contains "retained draft")
+                                            new AvatarView(config, adapter renderer, invalidate)
 
+                                        let running =
+                                            TerminalClient.runWithAvatar
+                                                factory
+                                                device
+                                                ignore
+                                                (fun _ -> Ok())
+                                                (Some path)
+                                                root
+                                                "main"
+                                                peer.Connection
+                                                cancellation.Token
 
-                                                    do!
-                                                        waitFor "avatar timeout notice" (fun () ->
-                                                            device.Contains "Avatar disabled")
+                                        do!
+                                            (Galatea.TestSupport.withAsyncCleanup
+                                                (fun () ->
+                                                    task {
+                                                        do!
+                                                            waitFor "conversation available" (fun () ->
+                                                                device.Contains "❯ ")
 
+                                                        let! _ = workerInPhase marker (Some "startup")
+                                                        device.Push "retained draft"
 
-                                                    do!
-                                                        peer.Notify(
-                                                            Notification.Delta(
-                                                                "main",
-                                                                Some "after-worker",
-                                                                false,
-                                                                "Conversation still works"
-                                                            ),
-                                                            cancellation.Token
-                                                        )
+                                                        do!
+                                                            waitFor "input during GPU initialization" (fun () ->
+                                                                device.Contains "retained draft")
 
 
-                                                    return!
-                                                        waitFor "stream after timeout" (fun () ->
-                                                            device.Contains "Conversation still works")
+                                                        do!
+                                                            waitFor "avatar timeout notice" (fun () ->
+                                                                device.Contains "Avatar disabled")
 
-                                                })
-                                            (fun () ->
-                                                task {
-                                                    cancellation.Cancel()
-                                                    return! running.WaitAsync(TimeSpan.FromSeconds 5.)
-                                                }))
 
-                                    let! pid = workerPid marker
-                                    return! waitFor "UI worker exit" (fun () -> exited pid)
-                                })
+                                                        do!
+                                                            peer.Notify(
+                                                                Notification.Delta(
+                                                                    "main",
+                                                                    Some "after-worker",
+                                                                    false,
+                                                                    "Conversation still works"
+                                                                ),
+                                                                cancellation.Token
+                                                            )
 
-                    } ] ]
+
+                                                        return!
+                                                            waitFor "stream after timeout" (fun () ->
+                                                                device.Contains "Conversation still works")
+
+                                                    })
+                                                (fun () ->
+                                                    task {
+                                                        cancellation.Cancel()
+                                                        return! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                                    }))
+
+                                        let! pid = workerPid marker
+                                        return! waitFor "UI worker exit" (fun () -> exited pid)
+                                    })
+
+                        }
+                ]
+        ]

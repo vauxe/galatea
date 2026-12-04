@@ -17,16 +17,20 @@ open Expecto
 open ChatGptOAuth
 
 let private registration (expires: DateTimeOffset) : Registration =
-    { clientId = "oaiapp_test"
-      subject = "subject"
-      email = Some "person@example.test"
-      tokens =
-        Some
-            { accessToken = "access"
-              refreshToken = Some "refresh"
-              idToken = "id"
-              expiresAt = DateTimeOffset.FromUnixTimeSeconds(expires.ToUnixTimeSeconds())
-              scopes = [ permission ] } }
+    {
+        clientId = "oaiapp_test"
+        subject = "subject"
+        email = Some "person@example.test"
+        tokens =
+            Some
+                {
+                    accessToken = "access"
+                    refreshToken = Some "refresh"
+                    idToken = "id"
+                    expiresAt = DateTimeOffset.FromUnixTimeSeconds(expires.ToUnixTimeSeconds())
+                    scopes = [ permission ]
+                }
+    }
 
 let private withFileAsync action =
     task {
@@ -74,23 +78,31 @@ let private keys (rsa: RSA) =
     let key = rsa.ExportParameters false
 
     JsonSerializer.Serialize
-        {| keys =
-            [| {| kty = "RSA"
-                  kid = "test"
-                  alg = "RS256"
-                  n = base64 (nonNull key.Modulus)
-                  e = base64 (nonNull key.Exponent) |} |] |}
+        {|
+            keys =
+                [|
+                    {|
+                        kty = "RSA"
+                        kid = "test"
+                        alg = "RS256"
+                        n = base64 (nonNull key.Modulus)
+                        e = base64 (nonNull key.Exponent)
+                    |}
+                |]
+        |}
     |> objectOf
 
 let private claims now =
     JsonSerializer.Serialize
-        {| iss = issuer
-           sub = "subject"
-           aud = [| "oaiapp_test" |]
-           nonce = "nonce"
-           email = "person@example.test"
-           iat = now
-           exp = now + 3600L |}
+        {|
+            iss = issuer
+            sub = "subject"
+            aud = [| "oaiapp_test" |]
+            nonce = "nonce"
+            email = "person@example.test"
+            iat = now
+            exp = now + 3600L
+        |}
     |> System.Text.Json.Nodes.JsonNode.Parse
     |> nonNull
 
@@ -106,445 +118,317 @@ let private sign (rsa: RSA) (body: string) =
 let private unitTests =
     testList
         "ChatGPT authentication"
-        [ testList
-              "unit"
-              [ testCaseTask "OAuth transport failures distinguish unsent and uncertain rotating grants"
-                <| fun () ->
-                    task {
-                        for sent in [ false; true ] do
+        [
+            testList
+                "unit"
+                [
+                    testCaseTask "OAuth transport failures distinguish unsent and uncertain rotating grants"
+                    <| fun () ->
+                        task {
+                            for sent in [ false; true ] do
+                                use handler =
+                                    { new HttpMessageHandler() with
+                                        override _.SendAsync(request, _) =
+                                            task {
+                                                if sent && not (isNull request.Content) then
+                                                    do! (request.Content |> nonNull).CopyToAsync(Stream.Null)
+
+                                                return
+                                                    raise (
+                                                        Net.Sockets.SocketException(
+                                                            int Net.Sockets.SocketError.ConnectionReset
+                                                        )
+                                                    )
+                                            }
+                                    }
+
+                                use client = new HttpClient(handler)
+
+                                let! outcome =
+                                    ChatGptOAuth.grantUsing client [ "refresh_token", "secret" ] CancellationToken.None
+
+                                match sent, outcome with
+                                | false, ChatGptOAuth.NotSent _
+                                | true, ChatGptOAuth.Uncertain _ -> ()
+                                | _ -> failtestf "Unexpected grant classification: %A" outcome
+
+                                let! discovery =
+                                    ChatGptOAuth.getJsonUsing
+                                        client
+                                        []
+                                        None
+                                        "https://example.test/keys"
+                                        CancellationToken.None
+
+                                Expect.isError discovery "discovery transport failure is a Result"
+                        }
+
+                    testCaseTask "OAuth response read failures leave a rotating grant uncertain"
+                    <| fun () ->
+                        task {
                             use handler =
                                 { new HttpMessageHandler() with
                                     override _.SendAsync(request, _) =
                                         task {
-                                            if sent && not (isNull request.Content) then
-                                                do! (request.Content |> nonNull).CopyToAsync(Stream.Null)
+                                            do! (request.Content |> nonNull).CopyToAsync(Stream.Null)
 
-                                            return
-                                                raise (
-                                                    Net.Sockets.SocketException(
-                                                        int Net.Sockets.SocketError.ConnectionReset
-                                                    )
-                                                )
-                                        } }
+                                            let content =
+                                                { new HttpContent() with
+                                                    override _.SerializeToStreamAsync(_, _) =
+                                                        Task.FromException(IOException "read failed")
+
+                                                    override _.TryComputeLength(length) =
+                                                        length <- 0L
+                                                        false
+                                                }
+
+                                            return new HttpResponseMessage(HttpStatusCode.OK, Content = content)
+                                        }
+                                }
 
                             use client = new HttpClient(handler)
 
                             let! outcome =
                                 ChatGptOAuth.grantUsing client [ "refresh_token", "secret" ] CancellationToken.None
 
-                            match sent, outcome with
-                            | false, ChatGptOAuth.NotSent _
-                            | true, ChatGptOAuth.Uncertain _ -> ()
-                            | _ -> failtestf "Unexpected grant classification: %A" outcome
+                            match outcome with
+                            | ChatGptOAuth.Uncertain error ->
+                                Expect.isFalse (error.message.Contains "secret") "no credential disclosure"
+                            | other -> failtestf "Expected uncertain grant, got %A" other
+                        }
 
-                            let! discovery =
-                                ChatGptOAuth.getJsonUsing
-                                    client
-                                    []
-                                    None
-                                    "https://example.test/keys"
-                                    CancellationToken.None
+                    testCaseTask "unsafe ChatGPT lock files return an authorization refusal"
+                    <| fun () ->
+                        withFileAsync (fun path ->
+                            task {
+                                ChatGptCredentials.write path (registration (DateTimeOffset.UtcNow.AddHours 1.))
 
-                            Expect.isError discovery "discovery transport failure is a Result"
-                    }
+                                let source =
+                                    createSourceWith (fun _ _ _ -> failtest "no refresh") path |> Option.get
 
-                testCaseTask "OAuth response read failures leave a rotating grant uncertain"
-                <| fun () ->
-                    task {
-                        use handler =
-                            { new HttpMessageHandler() with
-                                override _.SendAsync(request, _) =
-                                    task {
-                                        do! (request.Content |> nonNull).CopyToAsync(Stream.Null)
+                                File.CreateSymbolicLink(path + ".lock", path) |> ignore
+                                let! result = source.authorize CancellationToken.None
+                                Expect.isError result "credential boundary failure is returned"
+                            })
 
-                                        let content =
-                                            { new HttpContent() with
-                                                override _.SerializeToStreamAsync(_, _) =
-                                                    Task.FromException(IOException "read failed")
+                    testCase "command validation returns refusals before authentication starts"
+                    <| fun () ->
+                        Expect.equal
+                            (AuthCommands.run "unknown" None)
+                            (Error "Unknown authentication action. Run galatea auth --help for available commands.")
+                            "unknown action is an expected input error"
 
-                                                override _.TryComputeLength(length) =
-                                                    length <- 0L
-                                                    false }
+                        Expect.equal
+                            (AuthCommands.run "status" (Some "relative-auth.json"))
+                            (Error "Authentication file must be absolute.")
+                            "a relative registration path cannot start authentication"
+                    testCase "dynamic registration uses fresh PKCE, consent scopes and the issued callback client"
+                    <| fun () ->
+                        let first = attempt "http://127.0.0.1:1455/auth/callback" None
+                        let second = attempt first.redirectUri None
+                        Expect.notEqual first.state second.state "fresh state"
+                        Expect.notEqual first.nonce second.nonce "fresh nonce"
+                        Expect.notEqual first.verifier second.verifier "fresh verifier"
+                        let url = authorizationUrl "urn:uuid:test" false first |> Uri.UnescapeDataString
+                        Expect.stringContains url "client_id=dynamic_agent_client" "registration entrypoint"
+                        Expect.stringContains url "agent_name_hint=Galatea" "own identity"
+                        Expect.stringContains url ("scope=" + scopes) "explicit plan grant"
 
-                                        return new HttpResponseMessage(HttpStatusCode.OK, Content = content)
-                                    } }
+                        Expect.stringContains
+                            url
+                            ("code_challenge=" + (SHA256.HashData(Utf8.encode first.verifier) |> base64))
+                            "PKCE S256"
 
-                        use client = new HttpClient(handler)
+                        let client, code =
+                            callback first ("?state=" + first.state + "&code=code&client_id=oaiapp_issued")
+                            |> valid
 
-                        let! outcome =
-                            ChatGptOAuth.grantUsing client [ "refresh_token", "secret" ] CancellationToken.None
+                        Expect.equal (client, code) ("oaiapp_issued", "code") "issued client is used for code exchange"
 
-                        match outcome with
-                        | ChatGptOAuth.Uncertain error ->
-                            Expect.isFalse (error.message.Contains "secret") "no credential disclosure"
-                        | other -> failtestf "Expected uncertain grant, got %A" other
-                    }
+                        for query in
+                            [
+                                "?state=wrong&code=code&client_id=oaiapp_issued"
+                                "?state=" + first.state + "&code=code"
+                                "?state="
+                                + first.state
+                                + "&state="
+                                + first.state
+                                + "&code=code&client_id=oaiapp_x"
+                            ] do
+                            Expect.isError (callback first query) "invalid callback"
 
-                testCaseTask "unsafe ChatGPT lock files return an authorization refusal"
-                <| fun () ->
-                    withFileAsync (fun path ->
+                        let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
+                        let returning = attempt first.redirectUri (Some saved)
+
+                        let returningUrl =
+                            authorizationUrl "urn:uuid:test" false returning |> Uri.UnescapeDataString
+
+                        Expect.stringContains returningUrl "client_id=oaiapp_test" "reuse registration"
+                        Expect.isFalse (returningUrl.Contains "agent_name_hint") "name only on registration"
+                        Expect.stringContains returningUrl "id_token_hint=id" "hint follows selected account"
+
+                        Expect.equal
+                            (callback returning ("?state=" + returning.state + "&code=code") |> valid |> fst)
+                            saved.clientId
+                            "callback may omit saved client"
+
+                        Expect.isError
+                            (callback returning ("?state=" + returning.state + "&code=code&client_id=other"))
+                            "callback cannot switch registration"
+
+                        Expect.equal
+                            (callback first ("?state=" + first.state + "&error=access_denied"))
+                            (Error ConsentDenied)
+                            "denial stops verified attempt"
+                    testCaseTask "OIDC validates signature, issuer, audience, lifetime, nonce and subject"
+                    <| fun () ->
                         task {
-                            ChatGptCredentials.write path (registration (DateTimeOffset.UtcNow.AddHours 1.))
+                            use rsa = RSA.Create 2048
+                            let jwks = keys rsa
+                            let now = DateTimeOffset.UtcNow
+                            let seconds = now.ToUnixTimeSeconds()
+                            let original = claims seconds
 
-                            let source =
-                                createSourceWith (fun _ _ _ -> failtest "no refresh") path |> Option.get
+                            let verify body =
+                                verifyIdentity jwks "oaiapp_test" (Some "nonce") now (sign rsa body)
 
-                            File.CreateSymbolicLink(path + ".lock", path) |> ignore
-                            let! result = source.authorize CancellationToken.None
-                            Expect.isError result "credential boundary failure is returned"
-                        })
+                            let! verified = verify (original.ToJsonString())
+                            Expect.equal (valid verified).subject "subject" "verified identity"
 
-                testCase "command validation returns refusals before authentication starts"
-                <| fun () ->
-                    Expect.equal
-                        (AuthCommands.run "unknown" None)
-                        (Error "Unknown authentication action. Run galatea auth --help for available commands.")
-                        "unknown action is an expected input error"
+                            for field, value in
+                                [
+                                    "iss", "\"https://other.test\""
+                                    "aud", "[\"other\"]"
+                                    "aud", "[false]"
+                                    "aud", "[\"oaiapp_test\",\"other\"]"
+                                    "aud", "\"oaiapp_test/\""
+                                    "azp", "\"other\""
+                                    "exp", string (seconds - 5L)
+                                    "exp", "\"not a timestamp\""
+                                    "iat", string (seconds + 6L)
+                                    "nbf", string (seconds + 6L)
+                                    "nonce", "\"other\""
+                                    "sub", "\"\""
+                                ] do
+                                let altered = original.DeepClone()
+                                altered[field] <- System.Text.Json.Nodes.JsonNode.Parse value
+                                let! invalid = verify (altered.ToJsonString())
+                                Expect.isError invalid ("invalid " + field)
 
-                    Expect.equal
-                        (AuthCommands.run "status" (Some "relative-auth.json"))
-                        (Error "Authentication file must be absolute.")
-                        "a relative registration path cannot start authentication"
-                testCase "dynamic registration uses fresh PKCE, consent scopes and the issued callback client"
-                <| fun () ->
-                    let first = attempt "http://127.0.0.1:1455/auth/callback" None
-                    let second = attempt first.redirectUri None
-                    Expect.notEqual first.state second.state "fresh state"
-                    Expect.notEqual first.nonce second.nonce "fresh nonce"
-                    Expect.notEqual first.verifier second.verifier "fresh verifier"
-                    let url = authorizationUrl "urn:uuid:test" false first |> Uri.UnescapeDataString
-                    Expect.stringContains url "client_id=dynamic_agent_client" "registration entrypoint"
-                    Expect.stringContains url "agent_name_hint=Galatea" "own identity"
-                    Expect.stringContains url ("scope=" + scopes) "explicit plan grant"
+                            use other = RSA.Create 2048
+                            let body = original.ToJsonString()
+                            let! wrongSignature = verifyIdentity jwks "oaiapp_test" None now (sign other body)
+                            Expect.isError wrongSignature "wrong signing key"
 
-                    Expect.stringContains
-                        url
-                        ("code_challenge=" + (SHA256.HashData(Utf8.encode first.verifier) |> base64))
-                        "PKCE S256"
+                            let! duplicated = verify (body.Replace("\"sub\":", "\"sub\":\"duplicate\",\"sub\":"))
+                            Expect.isError duplicated "duplicate claim"
 
-                    let client, code =
-                        callback first ("?state=" + first.state + "&code=code&client_id=oaiapp_issued")
-                        |> valid
+                            let! unsigned =
+                                verifyIdentity
+                                    jwks
+                                    "oaiapp_test"
+                                    None
+                                    now
+                                    ("eyJhbGciOiJub25lIn0." + base64 (Utf8.encode body) + ".")
 
-                    Expect.equal (client, code) ("oaiapp_issued", "code") "issued client is used for code exchange"
+                            Expect.isError unsigned "unsigned token"
+                        }
+                    testCaseTask "OIDC accepts ES256 and rejects ambiguous or ineligible signing keys"
+                    <| fun () ->
+                        task {
+                            use ec = ECDsa.Create ECCurve.NamedCurves.nistP256
+                            let point = ec.ExportParameters(false).Q
 
-                    for query in
-                        [ "?state=wrong&code=code&client_id=oaiapp_issued"
-                          "?state=" + first.state + "&code=code"
-                          "?state="
-                          + first.state
-                          + "&state="
-                          + first.state
-                          + "&code=code&client_id=oaiapp_x" ] do
-                        Expect.isError (callback first query) "invalid callback"
+                            let key =
+                                {|
+                                    kty = "EC"
+                                    kid = "ec"
+                                    alg = "ES256"
+                                    ``use`` = "sig"
+                                    crv = "P-256"
+                                    x = base64 (nonNull point.X)
+                                    y = base64 (nonNull point.Y)
+                                |}
 
-                    let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-                    let returning = attempt first.redirectUri (Some saved)
+                            let keySet values =
+                                JsonSerializer.Serialize {| keys = values |} |> objectOf
 
-                    let returningUrl =
-                        authorizationUrl "urn:uuid:test" false returning |> Uri.UnescapeDataString
+                            let now = DateTimeOffset.UtcNow
 
-                    Expect.stringContains returningUrl "client_id=oaiapp_test" "reuse registration"
-                    Expect.isFalse (returningUrl.Contains "agent_name_hint") "name only on registration"
-                    Expect.stringContains returningUrl "id_token_hint=id" "hint follows selected account"
+                            let payload =
+                                claims (now.ToUnixTimeSeconds()) |> _.ToJsonString() |> Utf8.encode |> base64
 
-                    Expect.equal
-                        (callback returning ("?state=" + returning.state + "&code=code") |> valid |> fst)
-                        saved.clientId
-                        "callback may omit saved client"
+                            let verify jwks header =
+                                let input = base64 (Utf8.encode header) + "." + payload
+                                let signature = ec.SignData(Utf8.encode input, HashAlgorithmName.SHA256)
+                                verifyIdentity jwks "oaiapp_test" (Some "nonce") now (input + "." + base64 signature)
 
-                    Expect.isError
-                        (callback returning ("?state=" + returning.state + "&code=code&client_id=other"))
-                        "callback cannot switch registration"
+                            let header = """{"alg":"ES256","kid":"ec"}"""
+                            let! verified = verify (keySet [ key ]) header
+                            Expect.isOk verified "P-256 verifies an ES256 signature"
+                            let! ambiguous = verify (keySet [ key; key ]) header
+                            Expect.isError ambiguous "duplicate key IDs are ambiguous"
+                            let! critical = verify (keySet [ key ]) """{"alg":"ES256","kid":"ec","crit":null}"""
+                            Expect.isError critical "any crit member is unsupported"
+                            let! misuse = verify (keySet [ {| key with ``use`` = "enc" |} ]) header
+                            Expect.isError misuse "an encryption key cannot sign"
+                            let! mismatch = verify (keySet [ {| key with alg = "ES384" |} ]) header
+                            Expect.isError mismatch "the key algorithm must match the token"
+                            let! malformed = verify (objectOf """{"keys":[false]}""") header
+                            Expect.isError malformed "malformed JWKS returns a refusal"
 
-                    Expect.equal
-                        (callback first ("?state=" + first.state + "&error=access_denied"))
-                        (Error ConsentDenied)
-                        "denial stops verified attempt"
-                testCaseTask "OIDC validates signature, issuer, audience, lifetime, nonce and subject"
-                <| fun () ->
-                    task {
-                        use rsa = RSA.Create 2048
-                        let jwks = keys rsa
-                        let now = DateTimeOffset.UtcNow
-                        let seconds = now.ToUnixTimeSeconds()
-                        let original = claims seconds
+                            use small = RSA.Create 1024
 
-                        let verify body =
-                            verifyIdentity jwks "oaiapp_test" (Some "nonce") now (sign rsa body)
+                            let! weak =
+                                verifyIdentity
+                                    (keys small)
+                                    "oaiapp_test"
+                                    None
+                                    now
+                                    (sign small ((claims (now.ToUnixTimeSeconds())).ToJsonString()))
 
-                        let! verified = verify (original.ToJsonString())
-                        Expect.equal (valid verified).subject "subject" "verified identity"
+                            Expect.isError weak "RSA keys must be at least 2,048 bits"
+                        }
+                    testCaseTask "missing plan consent retains identity but cannot authorize inference"
+                    <| fun () ->
+                        task {
+                            do!
+                                withFileAsync (fun path ->
+                                    task {
+                                        let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
 
-                        for field, value in
-                            [ "iss", "\"https://other.test\""
-                              "aud", "[\"other\"]"
-                              "aud", "[false]"
-                              "aud", "[\"oaiapp_test\",\"other\"]"
-                              "aud", "\"oaiapp_test/\""
-                              "azp", "\"other\""
-                              "exp", string (seconds - 5L)
-                              "exp", "\"not a timestamp\""
-                              "iat", string (seconds + 6L)
-                              "nbf", string (seconds + 6L)
-                              "nonce", "\"other\""
-                              "sub", "\"\"" ] do
-                            let altered = original.DeepClone()
-                            altered[field] <- System.Text.Json.Nodes.JsonNode.Parse value
-                            let! invalid = verify (altered.ToJsonString())
-                            Expect.isError invalid ("invalid " + field)
-
-                        use other = RSA.Create 2048
-                        let body = original.ToJsonString()
-                        let! wrongSignature = verifyIdentity jwks "oaiapp_test" None now (sign other body)
-                        Expect.isError wrongSignature "wrong signing key"
-
-                        let! duplicated = verify (body.Replace("\"sub\":", "\"sub\":\"duplicate\",\"sub\":"))
-                        Expect.isError duplicated "duplicate claim"
-
-                        let! unsigned =
-                            verifyIdentity
-                                jwks
-                                "oaiapp_test"
-                                None
-                                now
-                                ("eyJhbGciOiJub25lIn0." + base64 (Utf8.encode body) + ".")
-
-                        Expect.isError unsigned "unsigned token"
-                    }
-                testCaseTask "OIDC accepts ES256 and rejects ambiguous or ineligible signing keys"
-                <| fun () ->
-                    task {
-                        use ec = ECDsa.Create ECCurve.NamedCurves.nistP256
-                        let point = ec.ExportParameters(false).Q
-
-                        let key =
-                            {| kty = "EC"
-                               kid = "ec"
-                               alg = "ES256"
-                               ``use`` = "sig"
-                               crv = "P-256"
-                               x = base64 (nonNull point.X)
-                               y = base64 (nonNull point.Y) |}
-
-                        let keySet values =
-                            JsonSerializer.Serialize {| keys = values |} |> objectOf
-
-                        let now = DateTimeOffset.UtcNow
-
-                        let payload =
-                            claims (now.ToUnixTimeSeconds()) |> _.ToJsonString() |> Utf8.encode |> base64
-
-                        let verify jwks header =
-                            let input = base64 (Utf8.encode header) + "." + payload
-                            let signature = ec.SignData(Utf8.encode input, HashAlgorithmName.SHA256)
-                            verifyIdentity jwks "oaiapp_test" (Some "nonce") now (input + "." + base64 signature)
-
-                        let header = """{"alg":"ES256","kid":"ec"}"""
-                        let! verified = verify (keySet [ key ]) header
-                        Expect.isOk verified "P-256 verifies an ES256 signature"
-                        let! ambiguous = verify (keySet [ key; key ]) header
-                        Expect.isError ambiguous "duplicate key IDs are ambiguous"
-                        let! critical = verify (keySet [ key ]) """{"alg":"ES256","kid":"ec","crit":null}"""
-                        Expect.isError critical "any crit member is unsupported"
-                        let! misuse = verify (keySet [ {| key with ``use`` = "enc" |} ]) header
-                        Expect.isError misuse "an encryption key cannot sign"
-                        let! mismatch = verify (keySet [ {| key with alg = "ES384" |} ]) header
-                        Expect.isError mismatch "the key algorithm must match the token"
-                        let! malformed = verify (objectOf """{"keys":[false]}""") header
-                        Expect.isError malformed "malformed JWKS returns a refusal"
-
-                        use small = RSA.Create 1024
-
-                        let! weak =
-                            verifyIdentity
-                                (keys small)
-                                "oaiapp_test"
-                                None
-                                now
-                                (sign small ((claims (now.ToUnixTimeSeconds())).ToJsonString()))
-
-                        Expect.isError weak "RSA keys must be at least 2,048 bits"
-                    }
-                testCaseTask "missing plan consent retains identity but cannot authorize inference"
-                <| fun () ->
-                    task {
-                        do!
-                            withFileAsync (fun path ->
-                                task {
-                                    let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-
-                                    ChatGptCredentials.write
-                                        path
-                                        { saved with
-                                            tokens =
-                                                saved.tokens
-                                                |> Option.map (fun token -> { token with scopes = [ "openid" ] }) }
-
-                                    let source =
-                                        createSourceWith (fun _ _ _ -> failtest "must not refresh") path |> Option.get
-
-                                    do!
-                                        rejectionAsync (fun () ->
-                                            task {
-                                                let! _ = authorize source CancellationToken.None
-                                                return ()
-                                            })
-
-
-                                    return
-                                        Expect.equal
-                                            (ChatGptCredentials.read path |> Option.get).subject
-                                            saved.subject
-                                            "identity retained"
-                                })
-
-                    }
-                testCaseTask "model discovery stops waiting while the rotating refresh still holds the lock and saves"
-                <| fun () ->
-                    task {
-                        do!
-                            withFileAsync (fun path ->
-                                task {
-                                    ChatGptCredentials.write path (registration (DateTimeOffset.UtcNow.AddMinutes -1.))
-                                    use cancellation = new CancellationTokenSource()
-
-                                    let entered =
-                                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                                    let release =
-                                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                                    let mutable count = 0
-
-                                    let refresh _ current (_: CancellationToken) =
-                                        task {
-                                            Interlocked.Increment(&count) |> ignore
-                                            entered.SetResult()
-                                            do! release.Task.WaitAsync(TimeSpan.FromSeconds 5.)
-
-                                            return
-                                                ChatGptAuth.Refreshed
-                                                    { current with
-                                                        accessToken = "replacement"
-                                                        refreshToken = Some "rotated"
-                                                        expiresAt = DateTimeOffset.UtcNow.AddHours 1. }
-                                        }
-
-                                    let lifetime = ChatGptAuth.AuthorizationLifetime()
-
-                                    let create () =
-                                        ChatGptAuth.createTrackedSourceWith lifetime refresh path
-                                        |> orRaise
-                                        |> Option.get
-
-                                    let one = create ()
-                                    let two = create ()
-
-                                    let first =
-                                        ChatGptLogin.queryModelsWith
-                                            (fun _ _ _ _ -> failtest "cancelled discovery never sends GET")
-                                            one
-                                            cancellation.Token
-
-                                    let! awaited1 =
-                                        Galatea.TestSupport.TestWait.ForTask(entered.Task, TimeSpan.FromSeconds 5.)
-
-                                    awaited1 |> fun result -> Expect.isTrue result "refresh entered"
-                                    cancellation.Cancel()
-                                    let draining = lifetime.Drain()
-                                    let second = authorize two CancellationToken.None
-
-                                    try
-                                        do!
-                                            Galatea.TestSupport.throwsTask<OperationCanceledException>
-                                                (fun () ->
-                                                    task {
-                                                        let! _ = first.WaitAsync(TimeSpan.FromSeconds 2.)
-                                                        return ()
-                                                    })
-                                                "discovery cancels before refresh is released"
-
-                                        Expect.isTrue (File.Exists(path + ".refreshing")) "refresh still in progress"
-                                        Expect.isFalse second.IsCompleted "a second caller still waits for the lock"
-
-                                        Expect.isFalse
-                                            draining.IsCompleted
-                                            "Host shutdown still waits for the transaction"
-                                    finally
-                                        release.SetResult()
-
-                                    let! authorization = second.WaitAsync(TimeSpan.FromSeconds 5.)
-                                    do! draining.WaitAsync(TimeSpan.FromSeconds 5.)
-                                    Expect.equal count 1 "one rotating exchange"
-
-                                    Expect.equal
-                                        authorization
-                                        [ "Authorization", "Bearer replacement" ]
-                                        "replacement shared without private headers"
-
-                                    let persisted = ChatGptCredentials.read path |> Option.get
-
-                                    Expect.equal
-                                        persisted.tokens.Value.refreshToken
-                                        (Some "rotated")
-                                        "rotation durable"
-
-                                    return
-                                        Expect.isFalse
-                                            (File.Exists(path + ".refreshing"))
-                                            "journal cleared after persistence"
-                                })
-
-                    }
-                testCaseTask "invalid refresh clears tokens but preserves the registered account"
-                <| fun () ->
-                    task {
-                        do!
-                            withFileAsync (fun path ->
-                                task {
-                                    let saved = registration (DateTimeOffset.UtcNow.AddMinutes -1.)
-                                    ChatGptCredentials.write path saved
-
-                                    let source =
-                                        createSourceWith
-                                            (fun _ _ _ ->
-                                                Task.FromResult(
-                                                    ChatGptAuth.Rejected(
-                                                        { kind = Galatea.Agent.ProviderErrorKind.Authentication
-                                                          message = "refused"
-                                                          started = false
-                                                          retryAfter = None },
-                                                        Some "invalid_grant"
-                                                    )
-                                                ))
+                                        ChatGptCredentials.write
                                             path
-                                        |> Option.get
+                                            { saved with
+                                                tokens =
+                                                    saved.tokens
+                                                    |> Option.map (fun token -> { token with scopes = [ "openid" ] })
+                                            }
 
-                                    do!
-                                        rejectionAsync (fun () ->
-                                            task {
-                                                let! _ = authorize source CancellationToken.None
-                                                return ()
-                                            })
+                                        let source =
+                                            createSourceWith (fun _ _ _ -> failtest "must not refresh") path
+                                            |> Option.get
 
-                                    let retained = ChatGptCredentials.read path |> Option.get
-                                    Expect.isNone retained.tokens "unusable tokens removed"
-                                    return Expect.equal retained.clientId saved.clientId "registration survives"
-                                })
+                                        do!
+                                            rejectionAsync (fun () ->
+                                                task {
+                                                    let! _ = authorize source CancellationToken.None
+                                                    return ()
+                                                })
 
-                    }
-                testCaseTask "uncertain HTTP refresh statuses preserve the rotating-token safety marker"
-                <| fun () ->
-                    task {
-                        for status in
-                            [ HttpStatusCode.RequestTimeout
-                              HttpStatusCode.TooManyRequests
-                              HttpStatusCode.InternalServerError
-                              HttpStatusCode.ServiceUnavailable
-                              HttpStatusCode.BadRequest
-                              HttpStatusCode.Unauthorized
-                              HttpStatusCode.Forbidden ] do
+
+                                        return
+                                            Expect.equal
+                                                (ChatGptCredentials.read path |> Option.get).subject
+                                                saved.subject
+                                                "identity retained"
+                                    })
+
+                        }
+                    testCaseTask
+                        "model discovery stops waiting while the rotating refresh still holds the lock and saves"
+                    <| fun () ->
+                        task {
                             do!
                                 withFileAsync (fun path ->
                                     task {
@@ -552,398 +436,601 @@ let private unitTests =
                                             path
                                             (registration (DateTimeOffset.UtcNow.AddMinutes -1.))
 
-                                        use handler =
-                                            { new HttpMessageHandler() with
-                                                override _.SendAsync(request, _) =
-                                                    task {
-                                                        do! (request.Content |> nonNull).CopyToAsync(Stream.Null)
+                                        use cancellation = new CancellationTokenSource()
 
-                                                        return
-                                                            new HttpResponseMessage(
-                                                                status,
-                                                                Content =
-                                                                    new StringContent("{\"error\":\"invalid_grant\"}")
-                                                            )
-                                                    } }
+                                        let entered =
+                                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                                        use client = new HttpClient(handler)
-                                        let mutable attempts = 0
+                                        let release =
+                                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                                        let refresh _ _ token =
+                                        let mutable count = 0
+
+                                        let refresh _ current (_: CancellationToken) =
                                             task {
-                                                attempts <- attempts + 1
+                                                Interlocked.Increment(&count) |> ignore
+                                                entered.SetResult()
+                                                do! release.Task.WaitAsync(TimeSpan.FromSeconds 5.)
 
-                                                match!
-                                                    ChatGptOAuth.grantUsing client [ "refresh_token", "secret" ] token
-                                                with
-                                                | ChatGptOAuth.Uncertain error ->
-                                                    return ChatGptAuth.Uncertain(error, None)
-                                                | ChatGptOAuth.Rejected(error, code) ->
-                                                    return ChatGptAuth.Rejected(error, code)
-                                                | other -> return failtestf "Unexpected grant: %A" other
+                                                return
+                                                    ChatGptAuth.Refreshed
+                                                        { current with
+                                                            accessToken = "replacement"
+                                                            refreshToken = Some "rotated"
+                                                            expiresAt = DateTimeOffset.UtcNow.AddHours 1.
+                                                        }
                                             }
 
-                                        let source = createSourceWith refresh path |> Option.get
-                                        let! authorization = source.authorize CancellationToken.None
-                                        Expect.isError authorization "failed refresh returns an error"
+                                        let lifetime = ChatGptAuth.AuthorizationLifetime()
 
-                                        let uncertain =
-                                            status = HttpStatusCode.RequestTimeout
-                                            || status = HttpStatusCode.TooManyRequests
-                                            || int status >= 500
+                                        let create () =
+                                            ChatGptAuth.createTrackedSourceWith lifetime refresh path
+                                            |> orRaise
+                                            |> Option.get
 
-                                        Expect.equal
-                                            (File.Exists(path + ".refreshing"))
-                                            uncertain
-                                            "only uncertain grants retain the safety fence"
+                                        let one = create ()
+                                        let two = create ()
 
-                                        if uncertain then
-                                            let! second = source.authorize CancellationToken.None
-                                            Expect.isError second "a possibly consumed refresh token cannot be reused"
-                                            Expect.equal attempts 1 "safety marker prevents a second grant"
-                                    })
-                    }
+                                        let first =
+                                            ChatGptLogin.queryModelsWith
+                                                (fun _ _ _ _ -> failtest "cancelled discovery never sends GET")
+                                                one
+                                                cancellation.Token
 
-                testCaseTask "temporary refresh refusal preserves credentials and allows an explicit retry"
-                <| fun () ->
-                    task {
-                        do!
-                            withFileAsync (fun path ->
-                                task {
-                                    let saved = registration (DateTimeOffset.UtcNow.AddMinutes -1.)
-                                    ChatGptCredentials.write path saved
+                                        let! awaited1 =
+                                            Galatea.TestSupport.TestWait.ForTask(entered.Task, TimeSpan.FromSeconds 5.)
 
-                                    let source =
-                                        createSourceWith
-                                            (fun _ _ _ ->
-                                                Task.FromResult(
-                                                    ChatGptAuth.Rejected(
-                                                        { kind = Galatea.Agent.ProviderErrorKind.Unavailable
-                                                          message = "unavailable"
-                                                          started = false
-                                                          retryAfter = None },
-                                                        None
-                                                    )
-                                                ))
-                                            path
-                                        |> Option.get
+                                        awaited1 |> fun result -> Expect.isTrue result "refresh entered"
+                                        cancellation.Cancel()
+                                        let draining = lifetime.Drain()
+                                        let second = authorize two CancellationToken.None
 
-                                    try
-                                        let! awaited6 = authorize source CancellationToken.None |> run
-                                        awaited6 |> ignore
-                                        failtest "Expected temporary refresh failure"
-                                    with ProviderErrors.Failure(error, _) ->
-                                        Expect.equal
-                                            error.kind
-                                            Galatea.Agent.ProviderErrorKind.Unavailable
-                                            "temporary errors do not become authentication failures"
-
-                                        Expect.isFalse error.started "inference was not submitted"
-
-                                    Expect.equal (ChatGptCredentials.read path) (Some saved) "credentials retained"
-
-                                    return
-                                        Expect.isFalse
-                                            (File.Exists(path + ".refreshing"))
-                                            "explicit refusal did not rotate"
-                                })
-
-                    }
-                testCaseTask "uncertain refresh cannot reuse a possibly consumed refresh token"
-                <| fun () ->
-                    task {
-                        do!
-                            withFileAsync (fun path ->
-                                task {
-                                    ChatGptCredentials.write path (registration (DateTimeOffset.UtcNow.AddMinutes -1.))
-                                    let mutable count = 0
-
-                                    let source =
-                                        createSourceWith
-                                            (fun _ _ _ ->
-                                                count <- count + 1
-
-                                                Task.FromException<ChatGptAuth.RefreshResult>(
-                                                    IOException "interrupted"
-                                                ))
-                                            path
-                                        |> Option.get
-
-                                    do!
-                                        rejectionAsync (fun () ->
-                                            task {
-                                                let! _ = authorize source CancellationToken.None
-                                                return ()
-                                            })
-
-
-                                    do!
-                                        rejectionAsync (fun () ->
-                                            task {
-                                                let! _ = authorize source CancellationToken.None
-                                                return ()
-                                            })
-
-                                    Expect.equal count 1 "uncertain rotation is fenced"
-
-                                    return
-                                        Expect.isSome
-                                            (ChatGptCredentials.read path |> Option.bind _.tokens)
-                                            "credentials preserved for recovery"
-                                })
-
-                    }
-                testCaseTask "refresh that fails before sending clears the marker and permits a retry"
-                <| fun () ->
-                    task {
-                        do!
-                            withFileAsync (fun path ->
-                                task {
-                                    let saved = registration (DateTimeOffset.UtcNow.AddMinutes -1.)
-                                    ChatGptCredentials.write path saved
-                                    let mutable count = 0
-
-                                    let source =
-                                        createSourceWith
-                                            (fun _ _ _ ->
-                                                count <- count + 1
-
-                                                Task.FromResult(
-                                                    ChatGptAuth.NotSent(
-                                                        ProviderErrors.notSentError (
-                                                            Net.Http.HttpRequestException "name resolution failed"
-                                                        )
-                                                    )
-                                                ))
-                                            path
-                                        |> Option.get
-
-                                    for _ in 1..2 do
                                         try
-                                            let! awaited = authorize source CancellationToken.None |> run
-                                            awaited |> ignore
-                                            failtest "Expected refresh transport failure"
+                                            do!
+                                                Galatea.TestSupport.throwsTask<OperationCanceledException>
+                                                    (fun () ->
+                                                        task {
+                                                            let! _ = first.WaitAsync(TimeSpan.FromSeconds 2.)
+                                                            return ()
+                                                        })
+                                                    "discovery cancels before refresh is released"
+
+                                            Expect.isTrue
+                                                (File.Exists(path + ".refreshing"))
+                                                "refresh still in progress"
+
+                                            Expect.isFalse
+                                                second.IsCompleted
+                                                "a second caller still waits for the lock"
+
+                                            Expect.isFalse
+                                                draining.IsCompleted
+                                                "Host shutdown still waits for the transaction"
+                                        finally
+                                            release.SetResult()
+
+                                        let! authorization = second.WaitAsync(TimeSpan.FromSeconds 5.)
+                                        do! draining.WaitAsync(TimeSpan.FromSeconds 5.)
+                                        Expect.equal count 1 "one rotating exchange"
+
+                                        Expect.equal
+                                            authorization
+                                            [ "Authorization", "Bearer replacement" ]
+                                            "replacement shared without private headers"
+
+                                        let persisted = ChatGptCredentials.read path |> Option.get
+
+                                        Expect.equal
+                                            persisted.tokens.Value.refreshToken
+                                            (Some "rotated")
+                                            "rotation durable"
+
+                                        return
+                                            Expect.isFalse
+                                                (File.Exists(path + ".refreshing"))
+                                                "journal cleared after persistence"
+                                    })
+
+                        }
+                    testCaseTask "invalid refresh clears tokens but preserves the registered account"
+                    <| fun () ->
+                        task {
+                            do!
+                                withFileAsync (fun path ->
+                                    task {
+                                        let saved = registration (DateTimeOffset.UtcNow.AddMinutes -1.)
+                                        ChatGptCredentials.write path saved
+
+                                        let source =
+                                            createSourceWith
+                                                (fun _ _ _ ->
+                                                    Task.FromResult(
+                                                        ChatGptAuth.Rejected(
+                                                            {
+                                                                kind = Galatea.Agent.ProviderErrorKind.Authentication
+                                                                message = "refused"
+                                                                started = false
+                                                                retryAfter = None
+                                                            },
+                                                            Some "invalid_grant"
+                                                        )
+                                                    ))
+                                                path
+                                            |> Option.get
+
+                                        do!
+                                            rejectionAsync (fun () ->
+                                                task {
+                                                    let! _ = authorize source CancellationToken.None
+                                                    return ()
+                                                })
+
+                                        let retained = ChatGptCredentials.read path |> Option.get
+                                        Expect.isNone retained.tokens "unusable tokens removed"
+                                        return Expect.equal retained.clientId saved.clientId "registration survives"
+                                    })
+
+                        }
+                    testCaseTask "uncertain HTTP refresh statuses preserve the rotating-token safety marker"
+                    <| fun () ->
+                        task {
+                            for status in
+                                [
+                                    HttpStatusCode.RequestTimeout
+                                    HttpStatusCode.TooManyRequests
+                                    HttpStatusCode.InternalServerError
+                                    HttpStatusCode.ServiceUnavailable
+                                    HttpStatusCode.BadRequest
+                                    HttpStatusCode.Unauthorized
+                                    HttpStatusCode.Forbidden
+                                ] do
+                                do!
+                                    withFileAsync (fun path ->
+                                        task {
+                                            ChatGptCredentials.write
+                                                path
+                                                (registration (DateTimeOffset.UtcNow.AddMinutes -1.))
+
+                                            use handler =
+                                                { new HttpMessageHandler() with
+                                                    override _.SendAsync(request, _) =
+                                                        task {
+                                                            do! (request.Content |> nonNull).CopyToAsync(Stream.Null)
+
+                                                            return
+                                                                new HttpResponseMessage(
+                                                                    status,
+                                                                    Content =
+                                                                        new StringContent(
+                                                                            "{\"error\":\"invalid_grant\"}"
+                                                                        )
+                                                                )
+                                                        }
+                                                }
+
+                                            use client = new HttpClient(handler)
+                                            let mutable attempts = 0
+
+                                            let refresh _ _ token =
+                                                task {
+                                                    attempts <- attempts + 1
+
+                                                    match!
+                                                        ChatGptOAuth.grantUsing
+                                                            client
+                                                            [ "refresh_token", "secret" ]
+                                                            token
+                                                    with
+                                                    | ChatGptOAuth.Uncertain error ->
+                                                        return ChatGptAuth.Uncertain(error, None)
+                                                    | ChatGptOAuth.Rejected(error, code) ->
+                                                        return ChatGptAuth.Rejected(error, code)
+                                                    | other -> return failtestf "Unexpected grant: %A" other
+                                                }
+
+                                            let source = createSourceWith refresh path |> Option.get
+                                            let! authorization = source.authorize CancellationToken.None
+                                            Expect.isError authorization "failed refresh returns an error"
+
+                                            let uncertain =
+                                                status = HttpStatusCode.RequestTimeout
+                                                || status = HttpStatusCode.TooManyRequests
+                                                || int status >= 500
+
+                                            Expect.equal
+                                                (File.Exists(path + ".refreshing"))
+                                                uncertain
+                                                "only uncertain grants retain the safety fence"
+
+                                            if uncertain then
+                                                let! second = source.authorize CancellationToken.None
+
+                                                Expect.isError
+                                                    second
+                                                    "a possibly consumed refresh token cannot be reused"
+
+                                                Expect.equal attempts 1 "safety marker prevents a second grant"
+                                        })
+                        }
+
+                    testCaseTask "temporary refresh refusal preserves credentials and allows an explicit retry"
+                    <| fun () ->
+                        task {
+                            do!
+                                withFileAsync (fun path ->
+                                    task {
+                                        let saved = registration (DateTimeOffset.UtcNow.AddMinutes -1.)
+                                        ChatGptCredentials.write path saved
+
+                                        let source =
+                                            createSourceWith
+                                                (fun _ _ _ ->
+                                                    Task.FromResult(
+                                                        ChatGptAuth.Rejected(
+                                                            {
+                                                                kind = Galatea.Agent.ProviderErrorKind.Unavailable
+                                                                message = "unavailable"
+                                                                started = false
+                                                                retryAfter = None
+                                                            },
+                                                            None
+                                                        )
+                                                    ))
+                                                path
+                                            |> Option.get
+
+                                        try
+                                            let! awaited6 = authorize source CancellationToken.None |> run
+                                            awaited6 |> ignore
+                                            failtest "Expected temporary refresh failure"
                                         with ProviderErrors.Failure(error, _) ->
                                             Expect.equal
                                                 error.kind
                                                 Galatea.Agent.ProviderErrorKind.Unavailable
-                                                "transport failure"
+                                                "temporary errors do not become authentication failures"
 
-                                            Expect.isFalse error.started "inference not submitted"
+                                            Expect.isFalse error.started "inference was not submitted"
 
-                                        Expect.isFalse (File.Exists(path + ".refreshing")) "no uncertain grant"
-
-                                    Expect.equal count 2 "the unsent grant can be retried"
-
-                                    return
                                         Expect.equal (ChatGptCredentials.read path) (Some saved) "credentials retained"
-                                })
-                    }
-                testCaseTask "a token grant cancelled before sending reports that it was not sent"
-                <| fun () ->
-                    task {
-                        use cancelled = new CancellationTokenSource()
-                        cancelled.Cancel()
 
-                        match! grant [ "grant_type", "refresh_token"; "refresh_token", "secret" ] cancelled.Token with
-                        | NotSent error when not error.started -> ()
-                        | other -> failtestf "Expected an unsent grant, got %A" other
-                    }
-                testCaseTask "running source cannot silently adopt a different account"
-                <| fun () ->
-                    task {
-                        do!
-                            withFileAsync (fun path ->
-                                task {
-                                    let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-                                    ChatGptCredentials.write path saved
-
-                                    let source =
-                                        createSourceWith (fun _ _ _ -> failtest "no refresh") path |> Option.get
-
-                                    ChatGptCredentials.write path { saved with subject = "other" }
-
-                                    return!
-                                        rejectionAsync (fun () ->
-                                            task {
-                                                let! _ = authorize source CancellationToken.None
-                                                return ()
-                                            })
-
-                                })
-
-                    }
-                testCaseTask "credential format rejects Codex files and protects Unix permissions"
-                <| fun () ->
-                    task {
-                        do!
-                            withFileAsync (fun path ->
-                                task {
-                                    let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-                                    ChatGptCredentials.write path saved
-
-                                    Expect.equal
-                                        (ChatGptCredentials.read path).Value.clientId
-                                        saved.clientId
-                                        "round trip"
-
-                                    Expect.equal
-                                        (File.GetUnixFileMode path)
-                                        (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
-                                        "owner-only file"
-
-                                    ChatGptCredentials.writeText path """{"auth_mode":"chatgpt","tokens":{}}"""
-                                    return rejection (fun () -> ChatGptCredentials.read path |> ignore)
-                                })
-
-                    }
-                testCaseTask "verified callback survives a failed browser reply and incomplete requests are ignored"
-                <| fun () ->
-                    task {
-                        let attempt = attempt "http://127.0.0.1:1455/auth/callback" None
-
-                        let request =
-                            "GET /auth/callback?state="
-                            + attempt.state
-                            + "&code=code&client_id=oaiapp_test HTTP/1.1\r\nHost: 127.0.0.1:1455\r\n\r\n"
-
-                        let receive maxRead text ct =
-                            task {
-                                use stream =
-                                    { new MemoryStream(Utf8.encode text) with
-                                        override this.ReadAsync(buffer: Memory<byte>, cancellation: CancellationToken) =
-                                            base.ReadAsync(buffer.Slice(0, min maxRead buffer.Length), cancellation)
-
-                                        override _.WriteAsync(_: ReadOnlyMemory<byte>, _: CancellationToken) =
-                                            ValueTask.FromException(IOException "browser disconnected") }
-
-                                return!
-                                    ChatGptLogin.receiveCallback
-                                        attempt
-                                        "127.0.0.1:1455"
-                                        "/continue/test"
-                                        "https://auth.openai.com"
-                                        stream
-                                        ct
-                                    |> run
-
-                            }
-
-                        let! awaited17 = receive (request.Length - 1) request CancellationToken.None
-
-                        Expect.equal
-                            (awaited17)
-                            (Some(Ok("oaiapp_test", "code")))
-                            "a split header terminator is recognized and accepted code survives reply failure"
-
-                        let! awaited18 = receive Int32.MaxValue (request.TrimEnd()) CancellationToken.None
-                        Expect.isNone (awaited18) "EOF before complete headers is ignored"
-
-                        let padding = request.Substring(0, request.Length - 2) + "X-Padding: "
-                        let fill = String('a', 16 * 1024 - padding.Length - 4)
-                        let exact = padding + fill + "\r\n\r\n"
-                        let! limit = receive Int32.MaxValue (exact + "extra bytes") CancellationToken.None
-                        Expect.equal limit (Some(Ok("oaiapp_test", "code"))) "accepts headers ending at 16 KiB"
-
-                        let! tooLarge = receive Int32.MaxValue (padding + fill + "a\r\n\r\n") CancellationToken.None
-                        Expect.isNone tooLarge "rejects headers ending beyond 16 KiB"
-
-                        use canceled = new CancellationTokenSource()
-                        canceled.Cancel()
-
-                        do!
-                            (Galatea.TestSupport.throwsTask<OperationCanceledException>
-                                (fun () ->
-                                    task {
-                                        let! _ = receive Int32.MaxValue request canceled.Token
-                                        return ()
+                                        return
+                                            Expect.isFalse
+                                                (File.Exists(path + ".refreshing"))
+                                                "explicit refusal did not rotate"
                                     })
-                                "caller cancellation still stops login")
-                    }
-                testCase "OAuth refusals share provider diagnostics and retry delays"
-                <| fun () ->
-                    use response = new HttpResponseMessage(HttpStatusCode.TooManyRequests)
-                    response.Headers.Add("x-request-id", "oauth_request")
-                    response.Headers.Add("Retry-After", "5")
-                    response.Headers.Add("retry-after-ms", "1250")
 
-                    let error, code = ProviderErrors.oauthError response "slow_down"
-                    Expect.equal code (Some "slow_down") "OAuth code"
-                    Expect.equal error.kind Galatea.Agent.ProviderErrorKind.RateLimit "rate limit"
-                    Expect.equal error.retryAfter (Some(TimeSpan.FromMilliseconds 1250.)) "milliseconds take precedence"
-                    Expect.stringContains error.message "request_id=oauth_request" "header request ID"
-                    Expect.stringContains error.message "code=slow_down" "safe native code"
-                    Expect.isFalse error.started "grant was refused"
+                        }
+                    testCaseTask "uncertain refresh cannot reuse a possibly consumed refresh token"
+                    <| fun () ->
+                        task {
+                            do!
+                                withFileAsync (fun path ->
+                                    task {
+                                        ChatGptCredentials.write
+                                            path
+                                            (registration (DateTimeOffset.UtcNow.AddMinutes -1.))
 
-                testCaseTask "sign-out clears tokens after revocation failure and prevents new inference"
-                <| fun () ->
-                    task {
-                        do!
-                            withFileAsync (fun path ->
-                                task {
-                                    let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-                                    ChatGptCredentials.write path saved
+                                        let mutable count = 0
 
-                                    let source =
-                                        createSourceWith (fun _ _ _ -> failtest "must not refresh after sign-out") path
-                                        |> Option.get
+                                        let source =
+                                            createSourceWith
+                                                (fun _ _ _ ->
+                                                    count <- count + 1
 
-                                    let mutable revocations = 0
+                                                    Task.FromException<ChatGptAuth.RefreshResult>(
+                                                        IOException "interrupted"
+                                                    ))
+                                                path
+                                            |> Option.get
 
-                                    let revoke registration refresh _ =
-                                        revocations <- revocations + 1
-                                        Expect.equal registration.clientId saved.clientId "revoke selected client"
+                                        do!
+                                            rejectionAsync (fun () ->
+                                                task {
+                                                    let! _ = authorize source CancellationToken.None
+                                                    return ()
+                                                })
+
+
+                                        do!
+                                            rejectionAsync (fun () ->
+                                                task {
+                                                    let! _ = authorize source CancellationToken.None
+                                                    return ()
+                                                })
+
+                                        Expect.equal count 1 "uncertain rotation is fenced"
+
+                                        return
+                                            Expect.isSome
+                                                (ChatGptCredentials.read path |> Option.bind _.tokens)
+                                                "credentials preserved for recovery"
+                                    })
+
+                        }
+                    testCaseTask "refresh that fails before sending clears the marker and permits a retry"
+                    <| fun () ->
+                        task {
+                            do!
+                                withFileAsync (fun path ->
+                                    task {
+                                        let saved = registration (DateTimeOffset.UtcNow.AddMinutes -1.)
+                                        ChatGptCredentials.write path saved
+                                        let mutable count = 0
+
+                                        let source =
+                                            createSourceWith
+                                                (fun _ _ _ ->
+                                                    count <- count + 1
+
+                                                    Task.FromResult(
+                                                        ChatGptAuth.NotSent(
+                                                            ProviderErrors.notSentError (
+                                                                Net.Http.HttpRequestException "name resolution failed"
+                                                            )
+                                                        )
+                                                    ))
+                                                path
+                                            |> Option.get
+
+                                        for _ in 1..2 do
+                                            try
+                                                let! awaited = authorize source CancellationToken.None |> run
+                                                awaited |> ignore
+                                                failtest "Expected refresh transport failure"
+                                            with ProviderErrors.Failure(error, _) ->
+                                                Expect.equal
+                                                    error.kind
+                                                    Galatea.Agent.ProviderErrorKind.Unavailable
+                                                    "transport failure"
+
+                                                Expect.isFalse error.started "inference not submitted"
+
+                                            Expect.isFalse (File.Exists(path + ".refreshing")) "no uncertain grant"
+
+                                        Expect.equal count 2 "the unsent grant can be retried"
+
+                                        return
+                                            Expect.equal
+                                                (ChatGptCredentials.read path)
+                                                (Some saved)
+                                                "credentials retained"
+                                    })
+                        }
+                    testCaseTask "a token grant cancelled before sending reports that it was not sent"
+                    <| fun () ->
+                        task {
+                            use cancelled = new CancellationTokenSource()
+                            cancelled.Cancel()
+
+                            match!
+                                grant [ "grant_type", "refresh_token"; "refresh_token", "secret" ] cancelled.Token
+                            with
+                            | NotSent error when not error.started -> ()
+                            | other -> failtestf "Expected an unsent grant, got %A" other
+                        }
+                    testCaseTask "running source cannot silently adopt a different account"
+                    <| fun () ->
+                        task {
+                            do!
+                                withFileAsync (fun path ->
+                                    task {
+                                        let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
+                                        ChatGptCredentials.write path saved
+
+                                        let source =
+                                            createSourceWith (fun _ _ _ -> failtest "no refresh") path |> Option.get
+
+                                        ChatGptCredentials.write path { saved with subject = "other" }
+
+                                        return!
+                                            rejectionAsync (fun () ->
+                                                task {
+                                                    let! _ = authorize source CancellationToken.None
+                                                    return ()
+                                                })
+
+                                    })
+
+                        }
+                    testCaseTask "credential format rejects Codex files and protects Unix permissions"
+                    <| fun () ->
+                        task {
+                            do!
+                                withFileAsync (fun path ->
+                                    task {
+                                        let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
+                                        ChatGptCredentials.write path saved
 
                                         Expect.equal
-                                            refresh
-                                            saved.tokens.Value.refreshToken.Value
-                                            "revoke renewable session"
+                                            (ChatGptCredentials.read path).Value.clientId
+                                            saved.clientId
+                                            "round trip"
 
-                                        Task.FromException<bool>(IOException "offline")
+                                        Expect.equal
+                                            (File.GetUnixFileMode path)
+                                            (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                                            "owner-only file"
 
-                                    let! confirmed = ChatGptLogin.logoutWith revoke path CancellationToken.None |> run
-                                    Expect.isFalse confirmed "remote revocation was not confirmed"
-                                    Expect.equal revocations 1 "attempt before clearing local tokens"
-                                    let retained = ChatGptCredentials.read path |> Option.get
-                                    Expect.isNone retained.tokens "local tokens removed"
+                                        ChatGptCredentials.writeText path """{"auth_mode":"chatgpt","tokens":{}}"""
+                                        return rejection (fun () -> ChatGptCredentials.read path |> ignore)
+                                    })
 
-                                    Expect.equal
-                                        retained.clientId
-                                        saved.clientId
-                                        "registration retained for reauthorization"
+                        }
+                    testCaseTask "verified callback survives a failed browser reply and incomplete requests are ignored"
+                    <| fun () ->
+                        task {
+                            let attempt = attempt "http://127.0.0.1:1455/auth/callback" None
+
+                            let request =
+                                "GET /auth/callback?state="
+                                + attempt.state
+                                + "&code=code&client_id=oaiapp_test HTTP/1.1\r\nHost: 127.0.0.1:1455\r\n\r\n"
+
+                            let receive maxRead text ct =
+                                task {
+                                    use stream =
+                                        { new MemoryStream(Utf8.encode text) with
+                                            override this.ReadAsync
+                                                (buffer: Memory<byte>, cancellation: CancellationToken)
+                                                =
+                                                base.ReadAsync(buffer.Slice(0, min maxRead buffer.Length), cancellation)
+
+                                            override _.WriteAsync(_: ReadOnlyMemory<byte>, _: CancellationToken) =
+                                                ValueTask.FromException(IOException "browser disconnected")
+                                        }
 
                                     return!
-                                        rejectionAsync (fun () ->
-                                            task {
-                                                let! _ = authorize source CancellationToken.None
-                                                return ()
-                                            })
+                                        ChatGptLogin.receiveCallback
+                                            attempt
+                                            "127.0.0.1:1455"
+                                            "/continue/test"
+                                            "https://auth.openai.com"
+                                            stream
+                                            ct
+                                        |> run
 
-                                })
+                                }
 
-                    }
-                testCase "subscription configuration rejects private and custom endpoints"
-                <| fun () ->
-                    let parse endpoint =
-                        JsonSerializer.Serialize
-                            {| providers =
-                                Map.ofList
-                                    [ "plan",
-                                      {| kind = "chatgpt"
-                                         base_url = endpoint |} ]
-                               model = {| provider = "plan"; model = "test" |} |}
-                        |> Config.parse
+                            let! awaited17 = receive (request.Length - 1) request CancellationToken.None
 
-                    for endpoint in
-                        [ "https://chatgpt.com/backend-api/codex"
-                          "https://other.test/v1"
-                          "http://api.openai.com/v1" ] do
-                        match parse endpoint with
-                        | Error detail -> Expect.stringContains detail "must be https://api.openai.com/v1" endpoint
-                        | Ok _ -> failtestf "Accepted subscription endpoint %s" endpoint
+                            Expect.equal
+                                (awaited17)
+                                (Some(Ok("oaiapp_test", "code")))
+                                "a split header terminator is recognized and accepted code survives reply failure"
 
-                    let official = parse " https://API.OPENAI.COM:443/v1/ " |> valid
-                    Expect.equal official.model.Value.baseUrl "https://api.openai.com/v1" "official endpoint accepted" ] ]
+                            let! awaited18 = receive Int32.MaxValue (request.TrimEnd()) CancellationToken.None
+                            Expect.isNone (awaited18) "EOF before complete headers is ignored"
+
+                            let padding = request.Substring(0, request.Length - 2) + "X-Padding: "
+                            let fill = String('a', 16 * 1024 - padding.Length - 4)
+                            let exact = padding + fill + "\r\n\r\n"
+                            let! limit = receive Int32.MaxValue (exact + "extra bytes") CancellationToken.None
+                            Expect.equal limit (Some(Ok("oaiapp_test", "code"))) "accepts headers ending at 16 KiB"
+
+                            let! tooLarge =
+                                receive Int32.MaxValue (padding + fill + "a\r\n\r\n") CancellationToken.None
+
+                            Expect.isNone tooLarge "rejects headers ending beyond 16 KiB"
+
+                            use canceled = new CancellationTokenSource()
+                            canceled.Cancel()
+
+                            do!
+                                (Galatea.TestSupport.throwsTask<OperationCanceledException>
+                                    (fun () ->
+                                        task {
+                                            let! _ = receive Int32.MaxValue request canceled.Token
+                                            return ()
+                                        })
+                                    "caller cancellation still stops login")
+                        }
+                    testCase "OAuth refusals share provider diagnostics and retry delays"
+                    <| fun () ->
+                        use response = new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+                        response.Headers.Add("x-request-id", "oauth_request")
+                        response.Headers.Add("Retry-After", "5")
+                        response.Headers.Add("retry-after-ms", "1250")
+
+                        let error, code = ProviderErrors.oauthError response "slow_down"
+                        Expect.equal code (Some "slow_down") "OAuth code"
+                        Expect.equal error.kind Galatea.Agent.ProviderErrorKind.RateLimit "rate limit"
+
+                        Expect.equal
+                            error.retryAfter
+                            (Some(TimeSpan.FromMilliseconds 1250.))
+                            "milliseconds take precedence"
+
+                        Expect.stringContains error.message "request_id=oauth_request" "header request ID"
+                        Expect.stringContains error.message "code=slow_down" "safe native code"
+                        Expect.isFalse error.started "grant was refused"
+
+                    testCaseTask "sign-out clears tokens after revocation failure and prevents new inference"
+                    <| fun () ->
+                        task {
+                            do!
+                                withFileAsync (fun path ->
+                                    task {
+                                        let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
+                                        ChatGptCredentials.write path saved
+
+                                        let source =
+                                            createSourceWith
+                                                (fun _ _ _ -> failtest "must not refresh after sign-out")
+                                                path
+                                            |> Option.get
+
+                                        let mutable revocations = 0
+
+                                        let revoke registration refresh _ =
+                                            revocations <- revocations + 1
+                                            Expect.equal registration.clientId saved.clientId "revoke selected client"
+
+                                            Expect.equal
+                                                refresh
+                                                saved.tokens.Value.refreshToken.Value
+                                                "revoke renewable session"
+
+                                            Task.FromException<bool>(IOException "offline")
+
+                                        let! confirmed =
+                                            ChatGptLogin.logoutWith revoke path CancellationToken.None |> run
+
+                                        Expect.isFalse confirmed "remote revocation was not confirmed"
+                                        Expect.equal revocations 1 "attempt before clearing local tokens"
+                                        let retained = ChatGptCredentials.read path |> Option.get
+                                        Expect.isNone retained.tokens "local tokens removed"
+
+                                        Expect.equal
+                                            retained.clientId
+                                            saved.clientId
+                                            "registration retained for reauthorization"
+
+                                        return!
+                                            rejectionAsync (fun () ->
+                                                task {
+                                                    let! _ = authorize source CancellationToken.None
+                                                    return ()
+                                                })
+
+                                    })
+
+                        }
+                    testCase "subscription configuration rejects private and custom endpoints"
+                    <| fun () ->
+                        let parse endpoint =
+                            JsonSerializer.Serialize
+                                {|
+                                    providers =
+                                        Map.ofList
+                                            [
+                                                "plan",
+                                                {|
+                                                    kind = "chatgpt"
+                                                    base_url = endpoint
+                                                |}
+                                            ]
+                                    model = {| provider = "plan"; model = "test" |}
+                                |}
+                            |> Config.parse
+
+                        for endpoint in
+                            [
+                                "https://chatgpt.com/backend-api/codex"
+                                "https://other.test/v1"
+                                "http://api.openai.com/v1"
+                            ] do
+                            match parse endpoint with
+                            | Error detail -> Expect.stringContains detail "must be https://api.openai.com/v1" endpoint
+                            | Ok _ -> failtestf "Accepted subscription endpoint %s" endpoint
+
+                        let official = parse " https://API.OPENAI.COM:443/v1/ " |> valid
+
+                        Expect.equal
+                            official.model.Value.baseUrl
+                            "https://api.openai.com/v1"
+                            "official endpoint accepted"
+                ]
+        ]
 
 let private browserLogin validIdentity idleConnection =
     task {
@@ -963,102 +1050,119 @@ let private browserLogin validIdentity idleConnection =
                     let mutable acceptIdentity = validIdentity
 
                     let services: ChatGptLogin.Services =
-                        { hostId = fun _ -> Task.FromResult "urn:uuid:fixture"
-                          signingKeys = fun _ -> Task.FromResult(Ok(keys rsa))
-                          openBrowser =
-                            fun localUrl ->
-                                Expect.isTrue
-                                    (localUrl.StartsWith("http://127.0.0.1:", StringComparison.Ordinal))
-                                    "browser handoff is local"
+                        {
+                            hostId = fun _ -> Task.FromResult "urn:uuid:fixture"
+                            signingKeys = fun _ -> Task.FromResult(Ok(keys rsa))
+                            openBrowser =
+                                fun localUrl ->
+                                    Expect.isTrue
+                                        (localUrl.StartsWith("http://127.0.0.1:", StringComparison.Ordinal))
+                                        "browser handoff is local"
 
-                                Expect.isFalse (localUrl.Contains "id_token") "no credentials in displayed URL"
+                                    Expect.isFalse (localUrl.Contains "id_token") "no credentials in displayed URL"
 
-                                browserWork <-
-                                    task {
-                                        if idleConnection then
-                                            let local = Uri localUrl
-                                            use idle = new System.Net.Sockets.TcpClient()
-                                            do! idle.ConnectAsync(local.Host, local.Port, deadline.Token)
-                                            let buffer = Array.zeroCreate<byte> 1
-                                            let! count = idle.GetStream().ReadAsync(buffer.AsMemory(), deadline.Token)
-                                            Expect.equal count 0 "idle connection is closed without aborting login"
+                                    browserWork <-
+                                        task {
+                                            if idleConnection then
+                                                let local = Uri localUrl
+                                                use idle = new System.Net.Sockets.TcpClient()
+                                                do! idle.ConnectAsync(local.Host, local.Port, deadline.Token)
+                                                let buffer = Array.zeroCreate<byte> 1
 
-                                        use! response = http.GetAsync(localUrl, deadline.Token)
-                                        Expect.equal (int response.StatusCode) 302 "local handoff redirects to issuer"
-                                        let location = response.Headers.Location |> nonNull
-                                        Expect.equal location.Host "auth.openai.com" "trusted issuer"
+                                                let! count =
+                                                    idle.GetStream().ReadAsync(buffer.AsMemory(), deadline.Token)
 
-                                        parameters <-
-                                            location.Query.TrimStart('?').Split('&')
-                                            |> Array.map (fun pair ->
-                                                let values = pair.Split('=', 2) in
-                                                values[0], Uri.UnescapeDataString values[1])
-                                            |> Map.ofArray
+                                                Expect.equal count 0 "idle connection is closed without aborting login"
 
-                                        let callbackUrl = parameters["redirect_uri"]
+                                            use! response = http.GetAsync(localUrl, deadline.Token)
 
-                                        use! invalid =
-                                            http.GetAsync(
-                                                callbackUrl + "?state=wrong&code=never-redeem&client_id=oaiapp_test",
-                                                deadline.Token
+                                            Expect.equal
+                                                (int response.StatusCode)
+                                                302
+                                                "local handoff redirects to issuer"
+
+                                            let location = response.Headers.Location |> nonNull
+                                            Expect.equal location.Host "auth.openai.com" "trusted issuer"
+
+                                            parameters <-
+                                                location.Query.TrimStart('?').Split('&')
+                                                |> Array.map (fun pair ->
+                                                    let values = pair.Split('=', 2) in
+                                                    values[0], Uri.UnescapeDataString values[1])
+                                                |> Map.ofArray
+
+                                            let callbackUrl = parameters["redirect_uri"]
+
+                                            use! invalid =
+                                                http.GetAsync(
+                                                    callbackUrl
+                                                    + "?state=wrong&code=never-redeem&client_id=oaiapp_test",
+                                                    deadline.Token
+                                                )
+
+                                            Expect.equal
+                                                (int invalid.StatusCode)
+                                                400
+                                                "wrong state rejected without stopping listener"
+
+                                            use! completed =
+                                                http.GetAsync(
+                                                    callbackUrl
+                                                    + "?state="
+                                                    + parameters["state"]
+                                                    + "&code=fixture-code&client_id=oaiapp_test",
+                                                    deadline.Token
+                                                )
+
+                                            Expect.equal (int completed.StatusCode) 200 "verified callback accepted"
+                                        }
+                            grant =
+                                fun fields _ ->
+                                    exchanges <- exchanges + 1
+                                    let fields = Map.ofList fields
+
+                                    Expect.equal
+                                        fields["client_id"]
+                                        "oaiapp_test"
+                                        "issued client, never dynamic entrypoint"
+
+                                    Expect.equal fields["code"] "fixture-code" "unverified code was not exchanged"
+
+                                    Expect.equal
+                                        fields["redirect_uri"]
+                                        parameters["redirect_uri"]
+                                        "exact redirect reused"
+
+                                    Expect.equal
+                                        (SHA256.HashData(Utf8.encode fields["code_verifier"]) |> base64)
+                                        parameters["code_challenge"]
+                                        "verifier belongs to this attempt"
+
+                                    let identity = claims (DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+
+                                    identity["nonce"] <-
+                                        System.Text.Json.Nodes.JsonValue.Create(
+                                            if acceptIdentity then parameters["nonce"] else "wrong"
+                                        )
+
+                                    let token = sign rsa (identity.ToJsonString())
+
+                                    Task.FromResult(
+                                        Granted(
+                                            objectOf (
+                                                JsonSerializer.Serialize
+                                                    {|
+                                                        access_token = "new-access"
+                                                        refresh_token = "new-refresh"
+                                                        id_token = token
+                                                        token_type = "Bearer"
+                                                        expires_in = 3600
+                                                        scope = scopes
+                                                    |}
                                             )
-
-                                        Expect.equal
-                                            (int invalid.StatusCode)
-                                            400
-                                            "wrong state rejected without stopping listener"
-
-                                        use! completed =
-                                            http.GetAsync(
-                                                callbackUrl
-                                                + "?state="
-                                                + parameters["state"]
-                                                + "&code=fixture-code&client_id=oaiapp_test",
-                                                deadline.Token
-                                            )
-
-                                        Expect.equal (int completed.StatusCode) 200 "verified callback accepted"
-                                    }
-                          grant =
-                            fun fields _ ->
-                                exchanges <- exchanges + 1
-                                let fields = Map.ofList fields
-
-                                Expect.equal
-                                    fields["client_id"]
-                                    "oaiapp_test"
-                                    "issued client, never dynamic entrypoint"
-
-                                Expect.equal fields["code"] "fixture-code" "unverified code was not exchanged"
-                                Expect.equal fields["redirect_uri"] parameters["redirect_uri"] "exact redirect reused"
-
-                                Expect.equal
-                                    (SHA256.HashData(Utf8.encode fields["code_verifier"]) |> base64)
-                                    parameters["code_challenge"]
-                                    "verifier belongs to this attempt"
-
-                                let identity = claims (DateTimeOffset.UtcNow.ToUnixTimeSeconds())
-
-                                identity["nonce"] <-
-                                    System.Text.Json.Nodes.JsonValue.Create(
-                                        if acceptIdentity then parameters["nonce"] else "wrong"
-                                    )
-
-                                let token = sign rsa (identity.ToJsonString())
-
-                                Task.FromResult(
-                                    Granted(
-                                        objectOf (
-                                            JsonSerializer.Serialize
-                                                {| access_token = "new-access"
-                                                   refresh_token = "new-refresh"
-                                                   id_token = token
-                                                   token_type = "Bearer"
-                                                   expires_in = 3600
-                                                   scope = scopes |}
                                         )
                                     )
-                                ) }
+                        }
 
                     let login = ChatGptLogin.loginWith services path false deadline.Token
 
@@ -1105,342 +1209,370 @@ let private browserLogin validIdentity idleConnection =
 let private discoveryTests =
     testList
         "ChatGPT local status and model discovery/unit"
-        [ testCaseTask "local status covers registration, permission, expiry, refresh and invalid files"
-          <| fun () ->
-              withFileAsync (fun path ->
-                  task {
-                      let now = DateTimeOffset.UtcNow
+        [
+            testCaseTask "local status covers registration, permission, expiry, refresh and invalid files"
+            <| fun () ->
+                withFileAsync (fun path ->
+                    task {
+                        let now = DateTimeOffset.UtcNow
 
-                      let saved =
-                          { registration (now.AddHours 1.) with
-                              email = Some "person\n@example.test" }
+                        let saved =
+                            { registration (now.AddHours 1.) with
+                                email = Some "person\n@example.test"
+                            }
 
-                      let current () = ChatGptCredentials.localStatus now path
+                        let current () = ChatGptCredentials.localStatus now path
 
-                      let check state =
-                          Expect.equal (current ()).state state "local state"
+                        let check state =
+                            Expect.equal (current ()).state state "local state"
 
-                      check ChatGptCredentials.LocalState.Unregistered
+                        check ChatGptCredentials.LocalState.Unregistered
 
-                      ChatGptCredentials.write path { saved with tokens = None }
-                      check ChatGptCredentials.LocalState.SignedOut
-                      let tokens = saved.tokens.Value
+                        ChatGptCredentials.write path { saved with tokens = None }
+                        check ChatGptCredentials.LocalState.SignedOut
+                        let tokens = saved.tokens.Value
 
-                      ChatGptCredentials.write
-                          path
-                          { saved with
-                              tokens = Some { tokens with scopes = [] } }
+                        ChatGptCredentials.write
+                            path
+                            { saved with
+                                tokens = Some { tokens with scopes = [] }
+                            }
 
-                      check ChatGptCredentials.LocalState.ConsentRequired
+                        check ChatGptCredentials.LocalState.ConsentRequired
 
-                      let expired =
-                          { tokens with
-                              expiresAt = now.AddHours(-1.) }
+                        let expired =
+                            { tokens with
+                                expiresAt = now.AddHours(-1.)
+                            }
 
-                      ChatGptCredentials.write path { saved with tokens = Some expired }
-                      check ChatGptCredentials.LocalState.Refreshable
+                        ChatGptCredentials.write path { saved with tokens = Some expired }
+                        check ChatGptCredentials.LocalState.Refreshable
 
-                      ChatGptCredentials.write
-                          path
-                          { saved with
-                              tokens = Some { expired with refreshToken = None } }
+                        ChatGptCredentials.write
+                            path
+                            { saved with
+                                tokens = Some { expired with refreshToken = None }
+                            }
 
-                      check ChatGptCredentials.LocalState.Expired
-                      ChatGptCredentials.write path saved
-                      check ChatGptCredentials.LocalState.Ready
-                      Expect.equal (current ()).email (Some "person@example.test") "control characters stripped"
+                        check ChatGptCredentials.LocalState.Expired
+                        ChatGptCredentials.write path saved
+                        check ChatGptCredentials.LocalState.Ready
+                        Expect.equal (current ()).email (Some "person@example.test") "control characters stripped"
 
-                      use! _held = ChatGptCredentials.acquire path CancellationToken.None
-                      ChatGptCredentials.writeText (path + ".refreshing") "pending"
-                      check ChatGptCredentials.LocalState.RefreshPending
-                      File.Delete(path + ".refreshing")
-                      File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.GroupRead)
-                      check ChatGptCredentials.LocalState.Invalid
-                      File.Delete path
-                      File.CreateSymbolicLink(path, "missing") |> ignore
-                      check ChatGptCredentials.LocalState.Invalid
-                  })
+                        use! _held = ChatGptCredentials.acquire path CancellationToken.None
+                        ChatGptCredentials.writeText (path + ".refreshing") "pending"
+                        check ChatGptCredentials.LocalState.RefreshPending
+                        File.Delete(path + ".refreshing")
+                        File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.GroupRead)
+                        check ChatGptCredentials.LocalState.Invalid
+                        File.Delete path
+                        File.CreateSymbolicLink(path, "missing") |> ignore
+                        check ChatGptCredentials.LocalState.Invalid
+                    })
 
-          testCaseTask "discovered ChatGPT windows follow the registration, exact slug and provider revision"
-          <| fun () ->
-              withFileAsync (fun path ->
-                  task {
-                      let directory = Path.GetDirectoryName path |> nonNull
-                      let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-                      ChatGptCredentials.write path saved
+            testCaseTask "discovered ChatGPT windows follow the registration, exact slug and provider revision"
+            <| fun () ->
+                withFileAsync (fun path ->
+                    task {
+                        let directory = Path.GetDirectoryName path |> nonNull
+                        let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
+                        ChatGptCredentials.write path saved
 
-                      let config =
-                          """{"providers":{"sub":{"kind":"chatgpt","auth_file":PATH}},"model":{"provider":"sub","model":"gpt-6.1-terra"}}"""
-                              .Replace("PATH", HostJson.serialize path)
+                        let config =
+                            """{"providers":{"sub":{"kind":"chatgpt","auth_file":PATH}},"model":{"provider":"sub","model":"gpt-6.1-terra"}}"""
+                                .Replace("PATH", HostJson.serialize path)
 
-                      let file = Config.configurationPath directory
-                      File.WriteAllText(file, config)
-                      let startup = Config.parse config |> valid
-                      let state = ClientSettings.State(directory, startup)
-                      let provider = startup.providers["sub"]
-                      let learn = state.BeginModelDiscovery provider
+                        let file = Config.configurationPath directory
+                        File.WriteAllText(file, config)
+                        let startup = Config.parse config |> valid
+                        let state = ClientSettings.State(directory, startup)
+                        let provider = startup.providers["sub"]
+                        let learn = state.BeginModelDiscovery provider
 
-                      let identity =
-                          ClientSettings.DiscoveryIdentity.ChatGpt(saved.clientId, saved.subject)
+                        let identity =
+                            ClientSettings.DiscoveryIdentity.ChatGpt(saved.clientId, saved.subject)
 
-                      let model =
-                          { slug = "gpt-6.1-terra"
-                            display_name = "Terra"
-                            reasoning_levels = None
-                            default_reasoning_level = None
-                            context_window = Some 780000L }
+                        let model =
+                            {
+                                slug = "gpt-6.1-terra"
+                                display_name = "Terra"
+                                reasoning_levels = None
+                                default_reasoning_level = None
+                                context_window = Some 780000L
+                            }
 
-                      let window () =
-                          (state.Get None |> valid).saved.Value.context_window
+                        let window () =
+                            (state.Get None |> valid).saved.Value.context_window
 
-                      Expect.equal (window ()) 500000L "offline product limit"
-                      learn identity [ model ] |> ignore
-                      Expect.equal (window ()) 780000L "advertised total wins"
-                      Expect.isNone (state.LookupWindow provider "GPT-6.1-TERRA") "exact slug required"
+                        Expect.equal (window ()) 500000L "offline product limit"
+                        learn identity [ model ] |> ignore
+                        Expect.equal (window ()) 780000L "advertised total wins"
+                        Expect.isNone (state.LookupWindow provider "GPT-6.1-TERRA") "exact slug required"
 
-                      ChatGptCredentials.write
-                          path
-                          { saved with
-                              subject = "second-account" }
+                        ChatGptCredentials.write
+                            path
+                            { saved with
+                                subject = "second-account"
+                            }
 
-                      Expect.equal (window ()) 500000L "replacement account has no cached window"
-                      ChatGptCredentials.write path saved
-                      File.WriteAllText(file, config.Replace("sub", "renamed"))
-                      state.Reload() |> valid |> ignore
-                      learn identity [ model ] |> ignore
+                        Expect.equal (window ()) 500000L "replacement account has no cached window"
+                        ChatGptCredentials.write path saved
+                        File.WriteAllText(file, config.Replace("sub", "renamed"))
+                        state.Reload() |> valid |> ignore
+                        learn identity [ model ] |> ignore
 
-                      Expect.equal
-                          (window ())
-                          500000L
-                          "an outstanding discovery cannot repopulate after a provider edit"
-                  })
+                        Expect.equal
+                            (window ())
+                            500000L
+                            "an outstanding discovery cannot repopulate after a provider edit"
+                    })
 
-          testCaseTask "default ChatGPT readiness exposes status without registration secrets"
-          <| fun () ->
-              withFileAsync (fun path ->
-                  task {
-                      let directory = Path.GetDirectoryName path |> nonNull
-                      let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
+            testCaseTask "default ChatGPT readiness exposes status without registration secrets"
+            <| fun () ->
+                withFileAsync (fun path ->
+                    task {
+                        let directory = Path.GetDirectoryName path |> nonNull
+                        let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
 
-                      let tokens =
-                          { saved.tokens.Value with
-                              accessToken = "token-sentinel"
-                              refreshToken = Some "refresh-sentinel"
-                              idToken = "id-sentinel" }
+                        let tokens =
+                            { saved.tokens.Value with
+                                accessToken = "token-sentinel"
+                                refreshToken = Some "refresh-sentinel"
+                                idToken = "id-sentinel"
+                            }
 
-                      ChatGptCredentials.write
-                          (AgentDirectory.chatGptAuthPath directory)
-                          { saved with tokens = Some tokens }
+                        ChatGptCredentials.write
+                            (AgentDirectory.chatGptAuthPath directory)
+                            { saved with tokens = Some tokens }
 
-                      File.WriteAllText(Config.configurationPath directory, "{}")
-                      let configuration = Config.load directory |> valid
-                      let state = ClientSettings.State(directory, configuration)
-                      let view = state.Get None |> valid
-                      Expect.isTrue view.default_chatgpt.Value.can_query "default ready without provider configuration"
-                      let raw = Galatea.Protocol.HostJson.serialize view
+                        File.WriteAllText(Config.configurationPath directory, "{}")
+                        let configuration = Config.load directory |> valid
+                        let state = ClientSettings.State(directory, configuration)
+                        let view = state.Get None |> valid
 
-                      for secret in
-                          [ "token-sentinel"
-                            "refresh-sentinel"
-                            "id-sentinel"
-                            "client_id"
-                            saved.clientId
-                            "\"subject\"" ] do
-                          Expect.isFalse (raw.Contains secret) "secret excluded from settings wire"
-                  })
+                        Expect.isTrue
+                            view.default_chatgpt.Value.can_query
+                            "default ready without provider configuration"
 
-          testCaseTask "model query shares pinned accounts and preserves visible service order"
-          <| fun () ->
-              withFileAsync (fun path ->
-                  task {
-                      let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-                      let sources = RegistrationSources ChatGptAuth.createSource
-                      Expect.isError (sources.Get "/") "a registration path must name a file"
-                      Expect.isError (sources.Get path) "no registration before first login"
+                        let raw = Galatea.Protocol.HostJson.serialize view
 
-                      ChatGptCredentials.write
-                          path
-                          { saved with
-                              tokens = Some { saved.tokens.Value with scopes = [] } }
+                        for secret in
+                            [
+                                "token-sentinel"
+                                "refresh-sentinel"
+                                "id-sentinel"
+                                "client_id"
+                                saved.clientId
+                                "\"subject\""
+                            ] do
+                            Expect.isFalse (raw.Contains secret) "secret excluded from settings wire"
+                    })
 
-                      let _, source = sources.Get path |> valid
+            testCaseTask "model query shares pinned accounts and preserves visible service order"
+            <| fun () ->
+                withFileAsync (fun path ->
+                    task {
+                        let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
+                        let sources = RegistrationSources ChatGptAuth.createSource
+                        Expect.isError (sources.Get "/") "a registration path must name a file"
+                        Expect.isError (sources.Get path) "no registration before first login"
 
-                      let get headers _ url _ =
-                          Expect.equal url (resource + "/models") "canonical model URL"
-                          Expect.contains headers ("Authorization", "Bearer access") "authorized GET"
+                        ChatGptCredentials.write
+                            path
+                            { saved with
+                                tokens = Some { saved.tokens.Value with scopes = [] }
+                            }
 
-                          Task.FromResult(
-                              Ok(
-                                  objectOf
-                                      """{"models":[{"slug":"z","display_name":"Zed","visibility":"list"},{"slug":"hidden","visibility":"hidden"},{"slug":"a","display_name":"A","visibility":"list"}]}"""
-                              )
-                          )
+                        let _, source = sources.Get path |> valid
 
-                      let query () =
-                          ChatGptLogin.queryModelsWith get source CancellationToken.None
+                        let get headers _ url _ =
+                            Expect.equal url (resource + "/models") "canonical model URL"
+                            Expect.contains headers ("Authorization", "Bearer access") "authorized GET"
 
-                      let! refused = query ()
-                      Expect.isError refused "plan scope required"
-                      ChatGptCredentials.write path saved
-                      let! granted = query ()
+                            Task.FromResult(
+                                Ok(
+                                    objectOf
+                                        """{"models":[{"slug":"z","display_name":"Zed","visibility":"list"},{"slug":"hidden","visibility":"hidden"},{"slug":"a","display_name":"A","visibility":"list"}]}"""
+                                )
+                            )
 
-                      Expect.equal
-                          (granted |> Result.map (List.map (fun model -> model.slug, model.display_name)))
-                          (Ok [ "z", "Zed"; "a", "A" ])
-                          "consent usable in same host"
+                        let query () =
+                            ChatGptLogin.queryModelsWith get source CancellationToken.None
 
-                      ChatGptCredentials.write path { saved with subject = "other" }
+                        let! refused = query ()
+                        Expect.isError refused "plan scope required"
+                        ChatGptCredentials.write path saved
+                        let! granted = query ()
 
-                      match! query () with
-                      | Error(error, _) ->
-                          Expect.stringContains error.message "/stop-host" "pinned account requires restart"
-                      | Ok value -> failtestf "Changed credentials used: %A" value
-                  })
+                        Expect.equal
+                            (granted |> Result.map (List.map (fun model -> model.slug, model.display_name)))
+                            (Ok [ "z", "Zed"; "a", "A" ])
+                            "consent usable in same host"
 
-          testCaseTask "registration source refuses a configured parent symlink retargeted to another account"
-          <| fun () ->
-              withFileAsync (fun path ->
-                  task {
-                      let directory = Path.GetDirectoryName path |> nonNull
-                      let first = Path.Combine(directory, "first")
-                      let second = Path.Combine(directory, "second")
-                      let alias = Path.Combine(directory, "selected")
-                      let registrationPath home = Path.Combine(home, "auth.json")
-                      let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-                      ChatGptCredentials.write (registrationPath first) saved
+                        ChatGptCredentials.write path { saved with subject = "other" }
 
-                      ChatGptCredentials.write
-                          (registrationPath second)
-                          { saved with
-                              subject = "second-account" }
+                        match! query () with
+                        | Error(error, _) ->
+                            Expect.stringContains error.message "/stop-host" "pinned account requires restart"
+                        | Ok value -> failtestf "Changed credentials used: %A" value
+                    })
 
-                      Directory.CreateSymbolicLink(alias, first) |> ignore
+            testCaseTask "registration source refuses a configured parent symlink retargeted to another account"
+            <| fun () ->
+                withFileAsync (fun path ->
+                    task {
+                        let directory = Path.GetDirectoryName path |> nonNull
+                        let first = Path.Combine(directory, "first")
+                        let second = Path.Combine(directory, "second")
+                        let alias = Path.Combine(directory, "selected")
+                        let registrationPath home = Path.Combine(home, "auth.json")
+                        let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
+                        ChatGptCredentials.write (registrationPath first) saved
 
-                      let sources = RegistrationSources ChatGptAuth.createSource
-                      let pinned, source = sources.Get(registrationPath alias) |> valid
-                      Expect.equal pinned (registrationPath first) "initial target"
-                      Expect.equal source.subject saved.subject "initial account"
+                        ChatGptCredentials.write
+                            (registrationPath second)
+                            { saved with
+                                subject = "second-account"
+                            }
 
-                      Expect.equal
-                          (sources.Get(registrationPath first) |> valid |> snd).subject
-                          saved.subject
-                          "canonical alias shares the source"
+                        Directory.CreateSymbolicLink(alias, first) |> ignore
 
-                      Directory.Delete alias
-                      Directory.CreateSymbolicLink(alias, second) |> ignore
+                        let sources = RegistrationSources ChatGptAuth.createSource
+                        let pinned, source = sources.Get(registrationPath alias) |> valid
+                        Expect.equal pinned (registrationPath first) "initial target"
+                        Expect.equal source.subject saved.subject "initial account"
 
-                      match sources.Get(registrationPath alias) with
-                      | Error error ->
-                          Expect.stringContains error.message "/stop-host" "requires restart to adopt the new target"
-                          Expect.isFalse error.started "refuses before sending credentials"
-                      | Ok(_, source) -> failtestf "Retargeted registration adopted %s" source.subject
+                        Expect.equal
+                            (sources.Get(registrationPath first) |> valid |> snd).subject
+                            saved.subject
+                            "canonical alias shares the source"
 
-                      let _, fresh =
-                          RegistrationSources(ChatGptAuth.createSource).Get(registrationPath alias)
-                          |> valid
+                        Directory.Delete alias
+                        Directory.CreateSymbolicLink(alias, second) |> ignore
 
-                      Expect.equal fresh.subject "second-account" "a new host can select the new target"
-                  })
+                        match sources.Get(registrationPath alias) with
+                        | Error error ->
+                            Expect.stringContains error.message "/stop-host" "requires restart to adopt the new target"
+                            Expect.isFalse error.started "refuses before sending credentials"
+                        | Ok(_, source) -> failtestf "Retargeted registration adopted %s" source.subject
 
-          testCaseTask "model discovery rejects HTTP redirection without leaking the response body"
-          <| fun () ->
-              task {
-                  let mutable sent = 0
+                        let _, fresh =
+                            RegistrationSources(ChatGptAuth.createSource).Get(registrationPath alias)
+                            |> valid
 
-                  use client =
-                      new HttpClient(
-                          { new HttpMessageHandler() with
-                              override _.SendAsync(request, _) =
-                                  sent <- sent + 1
-                                  Expect.equal request.Method HttpMethod.Get "non-inference endpoint"
-                                  let response = new HttpResponseMessage(HttpStatusCode.TemporaryRedirect)
-                                  response.Headers.Location <- Uri("https://other.invalid/models")
-                                  response.Content <- new StringContent("credential-sentinel")
-                                  Task.FromResult response }
-                      )
+                        Expect.equal fresh.subject "second-account" "a new host can select the new target"
+                    })
 
-                  let source: ChatGptAuth.Source =
-                      { clientId = "fixture"
-                        subject = "fixture"
-                        authorize = fun _ -> Task.FromResult(Ok [ "Authorization", "Bearer credential-sentinel" ]) }
+            testCaseTask "model discovery rejects HTTP redirection without leaking the response body"
+            <| fun () ->
+                task {
+                    let mutable sent = 0
 
-                  match! ChatGptLogin.queryModelsWith (getJsonUsing client) source CancellationToken.None with
-                  | Ok value -> failtestf "Redirect became model listing: %A" value
-                  | Error(error, _) ->
-                      Expect.isFalse (error.message.Contains "credential-sentinel") "response body omitted"
+                    use client =
+                        new HttpClient(
+                            { new HttpMessageHandler() with
+                                override _.SendAsync(request, _) =
+                                    sent <- sent + 1
+                                    Expect.equal request.Method HttpMethod.Get "non-inference endpoint"
+                                    let response = new HttpResponseMessage(HttpStatusCode.TemporaryRedirect)
+                                    response.Headers.Location <- Uri("https://other.invalid/models")
+                                    response.Content <- new StringContent("credential-sentinel")
+                                    Task.FromResult response
+                            }
+                        )
 
-                  Expect.equal sent 1 "a redirect is a refusal"
-              }
+                    let source: ChatGptAuth.Source =
+                        {
+                            clientId = "fixture"
+                            subject = "fixture"
+                            authorize = fun _ -> Task.FromResult(Ok [ "Authorization", "Bearer credential-sentinel" ])
+                        }
 
-          testCaseTask "post-login defaults require an interactive confirmation and leave login saved on every failure"
-          <| fun () ->
-              task {
-                  for interactive, query, inputs, expectedCalls, notice in
-                      [ false, Ok [ "x", "X" ], [], 0, "interactive"
-                        true, Error "redirect refused", [], 1, "redirect refused"
-                        true, Ok [], [], 1, "no visible"
-                        true, Ok [ "x", "X" ], [ "" ], 1, "skipped"
-                        true, Ok [ "x", "X" ], [ "1"; "n" ], 1, "skipped"
-                        true, Ok [ "x", "X" ], [ "1"; "y" ], 2, "conflict" ] do
-                      let input = Collections.Generic.Queue<string>(inputs)
-                      let mutable calls = 0
+                    match! ChatGptLogin.queryModelsWith (getJsonUsing client) source CancellationToken.None with
+                    | Ok value -> failtestf "Redirect became model listing: %A" value
+                    | Error(error, _) ->
+                        Expect.isFalse (error.message.Contains "credential-sentinel") "response body omitted"
 
-                      let! text =
-                          AuthCommands.chooseModel
-                              interactive
-                              (fun () -> Some(input.Dequeue()))
-                              ignore
-                              (fun _ ->
-                                  calls <- calls + 1
-                                  Task.FromResult query)
-                              (fun model _ ->
-                                  calls <- calls + 1
-                                  Expect.equal model "x" "confirmed model only"
-                                  Task.FromResult(Error "conflict"))
-                              CancellationToken.None
+                    Expect.equal sent 1 "a redirect is a refusal"
+                }
 
-                      Expect.stringContains text "Login saved" "auth survives"
-                      Expect.stringContains text notice "actionable outcome"
-                      Expect.equal calls expectedCalls "once and only confirmed settings update"
-              }
+            testCaseTask
+                "post-login defaults require an interactive confirmation and leave login saved on every failure"
+            <| fun () ->
+                task {
+                    for interactive, query, inputs, expectedCalls, notice in
+                        [
+                            false, Ok [ "x", "X" ], [], 0, "interactive"
+                            true, Error "redirect refused", [], 1, "redirect refused"
+                            true, Ok [], [], 1, "no visible"
+                            true, Ok [ "x", "X" ], [ "" ], 1, "skipped"
+                            true, Ok [ "x", "X" ], [ "1"; "n" ], 1, "skipped"
+                            true, Ok [ "x", "X" ], [ "1"; "y" ], 2, "conflict"
+                        ] do
+                        let input = Collections.Generic.Queue<string>(inputs)
+                        let mutable calls = 0
 
-          testCaseTask "post-login atomic settings update preserves sections and refuses a stale version"
-          <| fun () ->
-              withFileAsync (fun path ->
-                  task {
-                      let directory = Path.GetDirectoryName path |> nonNull
-                      let configPath = Config.configurationPath directory
+                        let! text =
+                            AuthCommands.chooseModel
+                                interactive
+                                (fun () -> Some(input.Dequeue()))
+                                ignore
+                                (fun _ ->
+                                    calls <- calls + 1
+                                    Task.FromResult query)
+                                (fun model _ ->
+                                    calls <- calls + 1
+                                    Expect.equal model "x" "confirmed model only"
+                                    Task.FromResult(Error "conflict"))
+                                CancellationToken.None
 
-                      let raw =
-                          """{"providers":{"chatgpt":{"kind":"openai","key_env":"TEST_KEY"}},"shell":{"pass_env":["TEST_PASS"]},"permissions":{"mode":"ask"}}"""
+                        Expect.stringContains text "Login saved" "auth survives"
+                        Expect.stringContains text notice "actionable outcome"
+                        Expect.equal calls expectedCalls "once and only confirmed settings update"
+                }
 
-                      File.WriteAllText(configPath, raw)
-                      let before = Config.read directory |> valid
+            testCaseTask "post-login atomic settings update preserves sections and refuses a stale version"
+            <| fun () ->
+                withFileAsync (fun path ->
+                    task {
+                        let directory = Path.GetDirectoryName path |> nonNull
+                        let configPath = Config.configurationPath directory
 
-                      let apply slug baseline =
-                          AuthCommands.configureModel directory path slug (Some baseline) CancellationToken.None
+                        let raw =
+                            """{"providers":{"chatgpt":{"kind":"openai","key_env":"TEST_KEY"}},"shell":{"pass_env":["TEST_PASS"]},"permissions":{"mode":"ask"}}"""
 
-                      let! saved = apply "first" before
-                      Expect.isOk saved "save without starting a host"
-                      let config, version = Config.read directory |> valid
-                      Expect.equal config.document.shell (fst before).document.shell "shell preserved"
+                        File.WriteAllText(configPath, raw)
+                        let before = Config.read directory |> valid
 
-                      Expect.equal
-                          config.document.permissions
-                          (fst before).document.permissions
-                          "permissions preserved"
+                        let apply slug baseline =
+                            AuthCommands.configureModel directory path slug (Some baseline) CancellationToken.None
 
-                      Expect.equal config.model.Value.provider "chatgpt-2" "occupied provider name preserved"
-                      Expect.equal config.model.Value.model "first" "selected model"
-                      Expect.isFalse (File.Exists(Path.Combine(directory, "host.sock"))) "offline write opens no host"
-                      let! conflict = apply "stale" before
-                      Expect.isError conflict "stale config rejected"
-                      let! updated = apply "second" (config, version)
-                      Expect.isOk updated "fresh settings update"
-                      let latest = Config.load directory |> valid
-                      Expect.equal latest.model.Value.provider "chatgpt-2" "same registration provider reused"
-                      Expect.equal latest.providers.Count 2 "no duplicate ChatGPT provider"
-                  }) ]
+                        let! saved = apply "first" before
+                        Expect.isOk saved "save without starting a host"
+                        let config, version = Config.read directory |> valid
+                        Expect.equal config.document.shell (fst before).document.shell "shell preserved"
+
+                        Expect.equal
+                            config.document.permissions
+                            (fst before).document.permissions
+                            "permissions preserved"
+
+                        Expect.equal config.model.Value.provider "chatgpt-2" "occupied provider name preserved"
+                        Expect.equal config.model.Value.model "first" "selected model"
+
+                        Expect.isFalse
+                            (File.Exists(Path.Combine(directory, "host.sock")))
+                            "offline write opens no host"
+
+                        let! conflict = apply "stale" before
+                        Expect.isError conflict "stale config rejected"
+                        let! updated = apply "second" (config, version)
+                        Expect.isOk updated "fresh settings update"
+                        let latest = Config.load directory |> valid
+                        Expect.equal latest.model.Value.provider "chatgpt-2" "same registration provider reused"
+                        Expect.equal latest.providers.Count 2 "no duplicate ChatGPT provider"
+                    })
+        ]
 
 let private runningHostSettings () =
     withFileAsync (fun path ->
@@ -1510,17 +1642,21 @@ let private runningHostSettings () =
 let tests =
     testList
         "subscription"
-        [ unitTests
-          discoveryTests
-          testList
-              "integration"
-              [ testCaseTask
-                    "post-login settings update reaches the running Host and rejects a stale expected version"
-                    runningHostSettings
-                testCaseTask
-                    "SIWC loopback login exchanges the verified code and saves the verified identity"
-                    (fun () -> task { return! browserLogin true false })
-                testCaseTask "SIWC login cannot save credentials when the returned nonce does not match" (fun () ->
-                    task { return! browserLogin false false })
-                testCaseTask "SIWC loopback login survives an idle connection timeout" (fun () ->
-                    task { return! browserLogin true true }) ] ]
+        [
+            unitTests
+            discoveryTests
+            testList
+                "integration"
+                [
+                    testCaseTask
+                        "post-login settings update reaches the running Host and rejects a stale expected version"
+                        runningHostSettings
+                    testCaseTask
+                        "SIWC loopback login exchanges the verified code and saves the verified identity"
+                        (fun () -> task { return! browserLogin true false })
+                    testCaseTask "SIWC login cannot save credentials when the returned nonce does not match" (fun () ->
+                        task { return! browserLogin false false })
+                    testCaseTask "SIWC loopback login survives an idle connection timeout" (fun () ->
+                        task { return! browserLogin true true })
+                ]
+        ]

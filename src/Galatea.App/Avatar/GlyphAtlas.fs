@@ -26,9 +26,11 @@ module GlyphAtlas =
     let Magic = 0x414C5447u // GTLA, little endian
 
     type Glyph =
-        { Codepoint: int
-          Imported: bool
-          Coverage: byte array }
+        {
+            Codepoint: int
+            Imported: bool
+            Coverage: byte array
+        }
 
     let isIndependentScalar (cp: int) =
         Rune.IsValid cp
@@ -89,9 +91,11 @@ module GlyphAtlas =
             validateGlyph previous cp coverage
             previous <- cp
 
-            { Codepoint = cp
-              Imported = origin = 1u
-              Coverage = coverage })
+            {
+                Codepoint = cp
+                Imported = origin = 1u
+                Coverage = coverage
+            })
 
     let encode (glyphs: Glyph array) =
         if glyphs.Length = 0 || glyphs.Length > MaximumGlyphs then
@@ -126,6 +130,6 @@ module GlyphAtlas =
         if stream.Length > int64 MaximumBytes then
             invalid ()
 
-        let bytes = Array.zeroCreate<byte> (int stream.Length)
+        let bytes = Array.zeroCreate<byte>(int stream.Length)
         stream.ReadExactly bytes
         decode bytes

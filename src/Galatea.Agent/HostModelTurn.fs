@@ -6,25 +6,27 @@ open System.Threading
 open System.Threading.Tasks
 
 type internal HostModelTurnPorts =
-    { store: Store
-      config: HostConfig
-      runtime: HostRuntime
-      isOpen: SessionId -> bool
-      append: SessionId -> MessageBody -> StoredMessage option
-      captureRequest: Session -> Map<string, ToolAdapter> -> ContextView * bool * (Message list -> ModelRequest)
-      freezeInstructions: Session -> ModelRequest -> unit
-      contextView: SessionId -> ContextView
-      frozenInstructions: Session -> string option
-      compact:
-          Session
-              -> string option
-              -> ModelRequest option
-              -> Message list
-              -> Microcompaction option
-              -> CancellationToken
-              -> Task<bool>
-      attachTools:
-          Map<string, ToolAdapter> -> SessionId -> AssistantTurn -> StoredMessage -> CancellationToken -> Task<bool> }
+    {
+        store: Store
+        config: HostConfig
+        runtime: HostRuntime
+        isOpen: SessionId -> bool
+        append: SessionId -> MessageBody -> StoredMessage option
+        captureRequest: Session -> Map<string, ToolAdapter> -> ContextView * bool * (Message list -> ModelRequest)
+        freezeInstructions: Session -> ModelRequest -> unit
+        contextView: SessionId -> ContextView
+        frozenInstructions: Session -> string option
+        compact:
+            Session
+                -> string option
+                -> ModelRequest option
+                -> Message list
+                -> Microcompaction option
+                -> CancellationToken
+                -> Task<bool>
+        attachTools:
+            Map<string, ToolAdapter> -> SessionId -> AssistantTurn -> StoredMessage -> CancellationToken -> Task<bool>
+    }
 
 module internal HostModelTurn =
     let private maxStopHookBlocks = 3
@@ -98,16 +100,16 @@ module internal HostModelTurn =
                             match candidate with
                             | Some _ ->
                                 { request with
-                                    messages = Context.applyMicrocompact candidate path }
+                                    messages = Context.applyMicrocompact candidate path
+                                }
                             | None -> request
 
                         let fits =
                             let input = Context.estimate None candidateRequest
 
                             not (Context.needsCompaction window reserved input)
-                            && decimal input + decimal reserved < decimal window
-                                                                  * decimal Context.microcompactTargetPercent
-                                                                  / 100M
+                            && decimal input + decimal reserved <
+                                decimal window * decimal Context.microcompactTargetPercent / 100M
 
                         match candidate with
                         | Some next when fits ->
@@ -124,7 +126,9 @@ module internal HostModelTurn =
                             return if pinned then Some(after, candidateRequest) else None
                         | _ ->
                             let plan = Option.orElse view.Compaction candidate
-                            let! compacted = ports.compact current None None candidateRequest.messages plan cancellation
+
+                            let! compacted =
+                                ports.compact current None None candidateRequest.messages plan cancellation
 
                             return
                                 if compacted then
@@ -148,8 +152,10 @@ module internal HostModelTurn =
                     ports.runtime.Run(fun () ->
                         match ports.runtime.GroupTurns.TryGetValue current.id with
                         | true,
-                          { wake = wake
-                            post = GroupTurnPost.Unposted } ->
+                          {
+                              wake = wake
+                              post = GroupTurnPost.Unposted
+                          } ->
                             ports.store.GroupWakeHandle wake.inputId
                             |> Option.map (fun handle -> Event.GroupDelta(wake.groupId, current.id, handle, text))
                         | _ -> None)
@@ -221,7 +227,8 @@ module internal HostModelTurn =
                                     | true, active ->
                                         ports.runtime.GroupTurns[current.id] <-
                                             { active with
-                                                finalReply = Some(assistant.message.id, Loop.textOf turn.parts) }
+                                                finalReply = Some(assistant.message.id, Loop.textOf turn.parts)
+                                            }
                                     | _ -> ())
 
                             return more

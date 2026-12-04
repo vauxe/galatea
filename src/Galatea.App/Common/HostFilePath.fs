@@ -82,23 +82,13 @@ module internal HostFilePath =
         && status.mode &&& 0o111us <> 0us
         && access (path, 1) = 0
 
-    /// The absolute form of `path`, or the reason it has none.
-    let fullPathFrom (baseDirectory: string) (path: string) =
-        try
-            Ok(Path.GetFullPath(path, baseDirectory))
-        with
-        | :? ArgumentException as failure -> Error failure.Message
-        | :? NotSupportedException as failure -> Error failure.Message
-        | :? PathTooLongException as failure -> Error failure.Message
+    let fullPathFrom = Galatea.HostPaths.fullPathFrom
+    let fullPath = Galatea.HostPaths.fullPath
 
-    let fullPath (path: string) =
-        fullPathFrom (Directory.GetCurrentDirectory()) path
-
-    let internal samePath left right =
-        String.Equals(left, right, Galatea.HostPaths.comparison)
+    let internal samePath left right = Galatea.HostPaths.samePath left right
 
     let internal within parent candidate =
-        Galatea.HostPaths.within Galatea.HostPaths.comparison parent candidate
+        Galatea.HostPaths.within parent candidate
 
     let internal isLink (path: string) =
         try
@@ -115,25 +105,4 @@ module internal HostFilePath =
             | "" -> false
             | parent -> containsLink parent)
 
-    /// Resolves links in every existing component and keeps the unresolved suffix of a new path.
-    let resolveRealPath path =
-        let rec resolve remaining (path: string) =
-            match Path.GetDirectoryName path with
-            | null -> Ok(path, remaining)
-            | parent ->
-                resolve remaining parent
-                |> Result.bind (fun (parent, remaining) ->
-                    let candidate = Path.Combine(parent, Path.GetFileName path |> nonNull)
-
-                    match FileInfo(candidate).LinkTarget with
-                    | null -> Ok(candidate, remaining)
-                    | target when remaining > 0 -> fullPathFrom parent target |> Result.bind (resolve (remaining - 1))
-                    | _ -> Error $"Too many symbolic links while resolving %s{path}.")
-
-        try
-            fullPath path
-            |> Result.bind (Path.TrimEndingDirectorySeparator >> resolve 40)
-            |> Result.map fst
-        with
-        | :? IOException
-        | :? UnauthorizedAccessException as failure -> Error failure.Message
+    let resolveRealPath = Galatea.HostPaths.resolveRealPath

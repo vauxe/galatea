@@ -31,9 +31,11 @@ type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?em
         |> Option.orElseWith (fun () ->
             shellCommand
             |> Option.map (fun command ->
-                { id = "shell-start"
-                  name = "shell"
-                  arguments = JsonSerializer.Serialize {| command = command |} }))
+                {
+                    id = "shell-start"
+                    name = "shell"
+                    arguments = JsonSerializer.Serialize {| command = command |}
+                }))
 
     let respond (context: HttpListenerContext) =
         task {
@@ -84,35 +86,57 @@ type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?em
             let output, deltas =
                 match firstCall with
                 | Some call when Interlocked.CompareExchange(&callSent, 1, 0) = 0 ->
-                    [| JsonSerializer.SerializeToElement
-                           {| ``type`` = "function_call"
-                              call_id = call.id
-                              name = call.name
-                              arguments = call.arguments |} |],
+                    [|
+                        JsonSerializer.SerializeToElement
+                            {|
+                                ``type`` = "function_call"
+                                call_id = call.id
+                                name = call.name
+                                arguments = call.arguments
+                            |}
+                    |],
                     []
                 | _ ->
                     let reply = "Mock reply: " + lastUser
 
-                    [| JsonSerializer.SerializeToElement
-                           {| ``type`` = "message"
-                              role = "assistant"
-                              content =
-                               [| {| ``type`` = "output_text"
-                                     text = reply |} |] |} |],
-                    [ if defaultArg emitDeltas true then
-                          JsonSerializer.Serialize
-                              {| ``type`` = "response.output_text.delta"
-                                 delta = reply |} ]
+                    [|
+                        JsonSerializer.SerializeToElement
+                            {|
+                                ``type`` = "message"
+                                role = "assistant"
+                                content =
+                                    [|
+                                        {|
+                                            ``type`` = "output_text"
+                                            text = reply
+                                        |}
+                                    |]
+                            |}
+                    |],
+                    [
+                        if defaultArg emitDeltas true then
+                            JsonSerializer.Serialize
+                                {|
+                                    ``type`` = "response.output_text.delta"
+                                    delta = reply
+                                |}
+                    ]
 
             let completed =
                 JsonSerializer.Serialize
-                    {| ``type`` = "response.completed"
-                       response =
-                        {| status = "completed"
-                           output = output
-                           usage =
-                            {| input_tokens = 10
-                               output_tokens = 10 |} |} |}
+                    {|
+                        ``type`` = "response.completed"
+                        response =
+                            {|
+                                status = "completed"
+                                output = output
+                                usage =
+                                    {|
+                                        input_tokens = 10
+                                        output_tokens = 10
+                                    |}
+                            |}
+                    |}
 
             let bytes =
                 deltas @ [ completed ]
@@ -155,15 +179,21 @@ type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?em
 
     member _.Providers =
         Map.ofList
-            [ "mock",
-              {| kind = "openai"
-                 key_env = "GALATEA_FIXTURE_KEY"
-                 base_url = endpoint |} ]
+            [
+                "mock",
+                {|
+                    kind = "openai"
+                    key_env = "GALATEA_FIXTURE_KEY"
+                    base_url = endpoint
+                |}
+            ]
 
     member _.ModelConfig =
-        {| provider = "mock"
-           model = "mock-model"
-           max_tokens = 1024 |}
+        {|
+            provider = "mock"
+            model = "mock-model"
+            max_tokens = 1024
+        |}
 
     member this.Configure directory =
         Directory.CreateDirectory directory |> ignore
@@ -171,8 +201,10 @@ type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?em
         File.WriteAllText(
             Path.Combine(directory, "config.json"),
             JsonSerializer.Serialize
-                {| providers = this.Providers
-                   model = this.ModelConfig |}
+                {|
+                    providers = this.Providers
+                    model = this.ModelConfig
+                |}
         )
 
     interface IAsyncDisposable with

@@ -71,9 +71,11 @@ module ClientProtocol =
                 | Some id ->
                     Ok(
                         Notification.Problem
-                            { id = Some id
-                              session = None
-                              code = ProblemCode.InvalidRequest
-                              text = text }
+                            {
+                                id = Some id
+                                session = None
+                                code = ProblemCode.InvalidRequest
+                                text = text
+                            }
                     )
                 | None -> Error text)

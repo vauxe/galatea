@@ -59,8 +59,10 @@ module internal PanelFocus =
     let private candidates state (panel: ClientPanel) =
         localKeys state panel
         |> List.map (fun local ->
-            { scope = panel.keyScope
-              local = local })
+            {
+                scope = panel.keyScope
+                local = local
+            })
 
     let initial state panel =
         candidates state panel |> List.tryHead |> Option.map FocusResolver.key

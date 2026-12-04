@@ -14,7 +14,7 @@ module internal UnifiedDiff =
         | Removed of string
         | Added of string
 
-    let private nextLine (text: string) start ending =
+    let private nextLine (text: string) (start: int) ending =
         let newline = text.IndexOf('\n', start, ending - start)
         if newline < 0 then ending else newline + 1
 

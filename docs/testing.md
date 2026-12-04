@@ -19,6 +19,10 @@ Test projects live under `tests/` and are discovered from `galatea.slnx`. Every 
 - **Property tests**: Use bounded FsCheck properties via Expecto for core invariants, preserving shrinking and replay diagnostics. Keep concrete interruption and recovery scenarios as example tests.
 - **Fixtures and prerequisites**: Use `tests/GitFixture.fs` to isolate Git environment and config without mutating the parent process. Shared virtual terminals and Unix PTY helpers live in `tests/TerminalSupport`. Linux shell integration tests require `bubblewrap` with PID and network namespace support. App and terminal integration tests use `curl`, live Unix listeners, loopback binding, and in-repo F# subprocess probes to exercise shell isolation and PTYs.
 
+### Frozen compatibility fixtures
+
+Agent integration tests read a compressed SQLite v1 store and compare newly written JSON and Group receipts with its rows. App unit tests pin IPC request digests, prepared image pixels, ICC conversion, and the complete little-endian Companion cell frame. Keep the original fixtures and expected values when changing codecs or renderers. Add separate vectors for new formats.
+
 ### Reproduce CI checks locally
 
 From the repository root, run the CI lint, unit, integration, and end-to-end checks with locked restore.
@@ -27,10 +31,10 @@ From the repository root, run the CI lint, unit, integration, and end-to-end che
 CI=true dotnet run --project tools/Build -- --target check
 ```
 
-After the build, run the terminal lifecycle tests with one thread-pool worker to expose async ordering races.
+Run the terminal lifecycle tests with one thread-pool worker to expose async ordering races. Both filtered terminal targets require a nonempty JUnit report with at least one executed case. Pass multiple targets in one invocation to share restore and build, as macOS CI does with `--target unit terminal-device`.
 
 ```sh
-DOTNET_PROCESSOR_COUNT=1 DOTNET_ThreadPool_ForceMinWorkerThreads=1 DOTNET_ThreadPool_ForceMaxWorkerThreads=1 timeout 30s dotnet tests/Galatea.Terminal.Tests/bin/Debug/net10.0/Galatea.Terminal.Tests.dll --filter 'Galatea.Terminal.ui app.integration.lifecycle'
+dotnet run --project tools/Build -- --target terminal-lifecycle
 ```
 
 Set `DOTNET_PROCESSOR_COUNT=1` or `DOTNET_PROCESSOR_COUNT=2` when running integration suites locally to help catch timing races before pushing to CI.

@@ -20,7 +20,9 @@ module ClientEditors =
         { state with
             interaction =
                 { state.interaction with
-                    editors = state.interaction.editors.Add(key, value) } }
+                    editors = state.interaction.editors.Add(key, value)
+                }
+        }
 
     let setText key value state =
         let current = editor key value state
@@ -62,7 +64,11 @@ module ClientPanelUpdate =
                             { terminal with
                                 View =
                                     { terminal.View with
-                                        Lists = terminal.View.Lists.Remove key } } } }
+                                        Lists = terminal.View.Lists.Remove key
+                                    }
+                            }
+                    }
+            }
         | Some panel,
           (PanelAction.SetField(FormField.CustomModel, _) | PanelAction.SetFieldText(FormField.CustomModel, _)) ->
             { next with
@@ -70,10 +76,14 @@ module ClientPanelUpdate =
                     { next.interaction with
                         focusIntent =
                             FocusIntent.Return(
-                                { key = Some(panel.keyScope.key (PanelKeys.entry panel.name FormField.CustomModel))
-                                  region = FocusRegion.Panel },
+                                {
+                                    key = Some(panel.keyScope.key (PanelKeys.entry panel.name FormField.CustomModel))
+                                    region = FocusRegion.Panel
+                                },
                                 false
-                            ) } }
+                            )
+                    }
+            }
         | Some panel, PanelAction.ClearSelectedField when
             state.panel |> Option.exists (fun panel -> panel.settingField.IsSome)
             ->
@@ -82,8 +92,12 @@ module ClientPanelUpdate =
                     { next.interaction with
                         focusIntent =
                             FocusIntent.Return(
-                                { key = Some(panel.listViewKey "")
-                                  region = FocusRegion.Panel },
+                                {
+                                    key = Some(panel.listViewKey "")
+                                    region = FocusRegion.Panel
+                                },
                                 false
-                            ) } }
+                            )
+                    }
+            }
         | _ -> next

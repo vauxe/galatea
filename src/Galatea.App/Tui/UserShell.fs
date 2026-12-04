@@ -15,17 +15,19 @@ module ShellOutput =
         else "stdout:\n" + stdout + "\nstderr:\n" + stderr
 
 type ShellResult =
-    { command: string
-      directory: string
-      stdout: string
-      stderr: string
-      exitCode: int option
-      interrupted: bool
-      truncated: bool
-      captured: bool
-      screenOmitted: bool
-      partial: bool
-      problem: string option }
+    {
+        command: string
+        directory: string
+        stdout: string
+        stderr: string
+        exitCode: int option
+        interrupted: bool
+        truncated: bool
+        captured: bool
+        screenOmitted: bool
+        partial: bool
+        problem: string option
+    }
 
     member this.output = ShellOutput.format this.stdout this.stderr
 
@@ -216,11 +218,13 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
                     io.Cancel()
 
                     for work in
-                        [ outReading :> Task
-                          errReading :> Task
-                          preview :> Task
-                          ticking :> Task
-                          exiting :> Task ] do
+                        [
+                            outReading :> Task
+                            errReading :> Task
+                            preview :> Task
+                            ticking :> Task
+                            exiting :> Task
+                        ] do
                         try
                             do! work
                         with
@@ -238,17 +242,19 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
             | error -> problem <- Some error.Message
 
             return
-                { command = command
-                  directory = directory
-                  stdout = stdout.Complete()
-                  stderr = stderr.Complete()
-                  exitCode = exitCode
-                  interrupted = cancellation.IsCancellationRequested || stopping.IsCancellationRequested
-                  truncated = stdout.Truncated || stderr.Truncated
-                  captured = started
-                  screenOmitted = stdout.ScreenOmitted || stderr.ScreenOmitted
-                  partial = stdout.Partial || stderr.Partial || (started && problem.IsSome)
-                  problem = problem }
+                {
+                    command = command
+                    directory = directory
+                    stdout = stdout.Complete()
+                    stderr = stderr.Complete()
+                    exitCode = exitCode
+                    interrupted = cancellation.IsCancellationRequested || stopping.IsCancellationRequested
+                    truncated = stdout.Truncated || stderr.Truncated
+                    captured = started
+                    screenOmitted = stdout.ScreenOmitted || stderr.ScreenOmitted
+                    partial = stdout.Partial || stderr.Partial || (started && problem.IsSome)
+                    problem = problem
+                }
         }
 
     interface IDisposable with

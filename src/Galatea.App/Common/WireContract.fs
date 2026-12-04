@@ -32,51 +32,63 @@ type WirePatch<'T> = 'T option option
 
 module internal WireContract =
     type ValueCodec =
-        { target: Type
-          isContract: bool
-          optional: OptionCodec option }
+        {
+            target: Type
+            isContract: bool
+            optional: OptionCodec option
+        }
 
     and OptionCodec =
-        { inner: ValueCodec
-          some: (obj | null) array -> obj | null
-          read: obj -> (obj | null) array }
+        {
+            inner: ValueCodec
+            some: (obj | null) array -> obj | null
+            read: obj -> (obj | null) array
+        }
 
     type Field =
-        { name: string
-          target: Type
-          fallback: string option
-          defaultValue: JsonElement option
-          nullable: bool
-          omitDefault: bool
-          objectEntries: bool
-          codec: ValueCodec
-          patch: OptionCodec option
-          flattened: Contract option
-          entries: ObjectEntries option }
+        {
+            name: string
+            target: Type
+            fallback: string option
+            defaultValue: JsonElement option
+            nullable: bool
+            omitDefault: bool
+            objectEntries: bool
+            codec: ValueCodec
+            patch: OptionCodec option
+            flattened: Contract option
+            entries: ObjectEntries option
+        }
 
     and Case =
-        { name: string
-          fields: Field array
-          allowed: HashSet<string>
-          discriminators: string array
-          flattened: Contract array
-          read: obj -> (obj | null) array
-          make: (obj | null) array -> obj }
+        {
+            name: string
+            fields: Field array
+            allowed: HashSet<string>
+            discriminators: string array
+            flattened: Contract array
+            read: obj -> (obj | null) array
+            make: (obj | null) array -> obj
+        }
 
     and Contract =
-        { tag: string
-          cases: Case array
-          byName: Dictionary<string, Case>
-          allAllowed: HashSet<string>
-          tagReader: obj -> int
-          tagChoices: string
-          ambiguous: string }
+        {
+            tag: string
+            cases: Case array
+            byName: Dictionary<string, Case>
+            allAllowed: HashSet<string>
+            tagReader: obj -> int
+            tagChoices: string
+            ambiguous: string
+        }
 
     and ObjectEntries =
-        { item: Contract
-          byName: Dictionary<string, Case>
-          empty: obj | null
-          cons: (obj | null) array -> obj | null }
+        {
+            item: Contract
+            byName: Dictionary<string, Case>
+            empty: obj | null
+            cons: (obj | null) array -> obj | null
+        }
 
     let private genericIs (target: Type) definition =
         target.IsGenericType && target.GetGenericTypeDefinition() = definition
@@ -89,18 +101,22 @@ module internal WireContract =
         target.IsDefined(typeof<WireContractAttribute>, false)
 
     let rec private valueCodec target =
-        { target = target
-          isContract = applies target
-          optional =
-            if genericIs target typedefof<option<_>> then
-                let some = FSharpType.GetUnionCases(target, flags)[1]
+        {
+            target = target
+            isContract = applies target
+            optional =
+                if genericIs target typedefof<option<_>> then
+                    let some = FSharpType.GetUnionCases(target, flags)[1]
 
-                Some
-                    { inner = valueCodec (inner target)
-                      some = FSharpValue.PreComputeUnionConstructor(some, flags)
-                      read = FSharpValue.PreComputeUnionReader(some, flags) }
-            else
-                None }
+                    Some
+                        {
+                            inner = valueCodec (inner target)
+                            some = FSharpValue.PreComputeUnionConstructor(some, flags)
+                            read = FSharpValue.PreComputeUnionReader(some, flags)
+                        }
+                else
+                    None
+        }
 
     let rec describe (target: Type) =
         contracts.GetOrAdd(target, fun target -> lazy (buildContract target)).Value
@@ -133,24 +149,28 @@ module internal WireContract =
 
             allowed.UnionWith discriminators
 
-            { name = name
-              fields = fields
-              allowed = allowed
-              discriminators = discriminators
-              flattened = fields |> Array.choose _.flattened
-              read = read
-              make = make }
+            {
+                name = name
+                fields = fields
+                allowed = allowed
+                discriminators = discriminators
+                flattened = fields |> Array.choose _.flattened
+                read = read
+                make = make
+            }
 
         let isRecord = FSharpType.IsRecord(target, flags)
 
         let cases =
             if isRecord then
-                [| makeCase
-                       ""
-                       None
-                       (FSharpType.GetRecordFields(target, flags))
-                       (FSharpValue.PreComputeRecordReader(target, flags))
-                       (FSharpValue.PreComputeRecordConstructor(target, flags)) |]
+                [|
+                    makeCase
+                        ""
+                        None
+                        (FSharpType.GetRecordFields(target, flags))
+                        (FSharpValue.PreComputeRecordReader(target, flags))
+                        (FSharpValue.PreComputeRecordConstructor(target, flags))
+                |]
             else
                 FSharpType.GetUnionCases(target, flags)
                 |> Array.map (fun case ->
@@ -181,19 +201,21 @@ module internal WireContract =
             for nested in case.flattened do
                 allAllowed.UnionWith nested.allAllowed
 
-        { tag = attribute.Tag
-          cases = cases
-          byName = byName
-          allAllowed = allAllowed
-          tagReader =
-            if isRecord then
-                fun _ -> 0
-            else
-                FSharpValue.PreComputeUnionTagReader(target, flags)
-          tagChoices = cases |> Array.map _.name |> String.concat ", "
-          ambiguous =
-            let names = cases |> Array.collect _.discriminators |> Array.distinct
-            "$ requires exactly one of " + String.concat " and " names + "." }
+        {
+            tag = attribute.Tag
+            cases = cases
+            byName = byName
+            allAllowed = allAllowed
+            tagReader =
+                if isRecord then
+                    fun _ -> 0
+                else
+                    FSharpValue.PreComputeUnionTagReader(target, flags)
+            tagChoices = cases |> Array.map _.name |> String.concat ", "
+            ambiguous =
+                let names = cases |> Array.collect _.discriminators |> Array.distinct
+                "$ requires exactly one of " + String.concat " and " names + "."
+        }
 
     and private field target (specification: string) : Field =
         let parts = specification.Split('=', 2)
@@ -221,28 +243,32 @@ module internal WireContract =
                 let cases = FSharpType.GetUnionCases(target, flags)
 
                 Some
-                    { item = item
-                      byName = byName
-                      empty = FSharpValue.PreComputeUnionConstructor (cases[0], flags) [||]
-                      cons = FSharpValue.PreComputeUnionConstructor(cases[1], flags) }
+                    {
+                        item = item
+                        byName = byName
+                        empty = FSharpValue.PreComputeUnionConstructor (cases[0], flags) [||]
+                        cons = FSharpValue.PreComputeUnionConstructor(cases[1], flags)
+                    }
             else
                 None
 
-        { name = bareName
-          target = target
-          fallback = fallback
-          defaultValue =
-            fallback
-            |> Option.map (fun raw ->
-                use document = JsonDocument.Parse raw
-                document.RootElement.Clone())
-          nullable = name.EndsWith('?') || patch.IsSome
-          omitDefault = specification.EndsWith('!')
-          objectEntries = entries.IsSome
-          codec = codec
-          patch = patch
-          flattened = if bareName = "" then Some(describe target) else None
-          entries = entries }
+        {
+            name = bareName
+            target = target
+            fallback = fallback
+            defaultValue =
+                fallback
+                |> Option.map (fun raw ->
+                    use document = JsonDocument.Parse raw
+                    document.RootElement.Clone())
+            nullable = name.EndsWith('?') || patch.IsSome
+            omitDefault = specification.EndsWith('!')
+            objectEntries = entries.IsSome
+            codec = codec
+            patch = patch
+            flattened = if bareName = "" then Some(describe target) else None
+            entries = entries
+        }
 
     type Properties = Dictionary<string, JsonElement>
 
@@ -506,10 +532,12 @@ module internal WireContract =
                 fun options ->
                     StrictJson.Decoder(
                         options,
-                        { tag = tag
-                          caseName = caseName
-                          isContract = applies
-                          decodeContract = fun target root -> decode (this.Decoder options) target root }
+                        {
+                            tag = tag
+                            caseName = caseName
+                            isContract = applies
+                            decodeContract = fun target root -> decode (this.Decoder options) target root
+                        }
                     )
             )
 

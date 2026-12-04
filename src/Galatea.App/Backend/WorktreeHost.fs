@@ -24,7 +24,7 @@ module internal WorktreeHost =
             let path =
                 match Option.ofObj parent with
                 | Some directory when not (isNull directory.Parent) ->
-                    Path.Combine(directory.FullName, nonNull (Path.GetFileName data) + "-worktrees")
+                    Path.Combine(directory.FullName, Path.GetFileName data + "-worktrees")
                 | _ ->
                     let hash =
                         Encoding.UTF8.GetBytes data |> SHA256.HashData |> Convert.ToHexStringLower
@@ -107,15 +107,17 @@ module internal WorktreeHost =
             index |> Option.iter (fun path -> info.Environment["GIT_INDEX_FILE"] <- path)
 
             for setting in
-                [ "core.hooksPath=/dev/null"
-                  "core.fsmonitor=false"
-                  "core.sshCommand=/usr/bin/false"
-                  "protocol.ext.allow=never"
-                  "core.pager=cat"
-                  "diff.external="
-                  "filter.lfs.clean="
-                  "filter.lfs.smudge="
-                  "filter.lfs.process=" ] do
+                [
+                    "core.hooksPath=/dev/null"
+                    "core.fsmonitor=false"
+                    "core.sshCommand=/usr/bin/false"
+                    "protocol.ext.allow=never"
+                    "core.pager=cat"
+                    "diff.external="
+                    "filter.lfs.clean="
+                    "filter.lfs.smudge="
+                    "filter.lfs.process="
+                ] do
                 info.ArgumentList.Add "-c"
                 info.ArgumentList.Add setting
 
@@ -181,12 +183,14 @@ module internal WorktreeHost =
                     true
                     None
                     None
-                    [ "config"
-                      "--includes"
-                      "--null"
-                      "--name-only"
-                      "--get-regexp"
-                      @"^filter\..*\.(clean|smudge|process)$" ]
+                    [
+                        "config"
+                        "--includes"
+                        "--null"
+                        "--name-only"
+                        "--get-regexp"
+                        @"^filter\..*\.(clean|smudge|process)$"
+                    ]
                     ct
 
             match keys with
@@ -199,9 +203,11 @@ module internal WorktreeHost =
                     return Error "Git filter name cannot be overridden safely."
                 else
                     let settings =
-                        [ for key in keys do
-                              yield key + "="
-                              yield key.Substring(0, key.LastIndexOf('.') + 1) + "required=false" ]
+                        [
+                            for key in keys do
+                                yield key + "="
+                                yield key.Substring(0, key.LastIndexOf('.') + 1) + "required=false"
+                        ]
 
                     let overrides =
                         settings |> List.distinct |> List.collect (fun setting -> [ "-c"; setting ])
@@ -248,7 +254,8 @@ module internal WorktreeHost =
 
     let private verifyCheckoutRepo (wt: WorktreeRef) path ct =
         task {
-            let! common = git path [ "rev-parse"; "--path-format=absolute"; "--git-common-dir" ] ct
+            let! common =
+                git path [ "rev-parse"; "--path-format=absolute"; "--git-common-dir" ] ct
 
             let expected =
                 if Directory.Exists wt.repoRoot then
@@ -337,10 +344,12 @@ module internal WorktreeHost =
                             let id = Guid.NewGuid().ToString("N")
 
                             let wt =
-                                { id = id
-                                  path = Path.Combine(folder, id)
-                                  repoRoot = commonDir
-                                  baseCommit = commit }
+                                {
+                                    id = id
+                                    path = Path.Combine(folder, id)
+                                    repoRoot = commonDir
+                                    baseCommit = commit
+                                }
 
                             do!
                                 check
@@ -427,12 +436,14 @@ module internal WorktreeHost =
                                 git
                                     target
                                     (overrides
-                                     @ [ "-c"
+                                     @ [
+                                         "-c"
                                          "core.autocrlf=false"
                                          "-c"
                                          "apply.ignoreWhitespace=no"
                                          "apply"
-                                         "--whitespace=nowarn" ]
+                                         "--whitespace=nowarn"
+                                     ]
                                      @ options
                                      @ [ patch ])
                                     cancellation
@@ -462,15 +473,17 @@ module internal WorktreeHost =
                 filteredGitOutput path (Some index) output ([ "-c"; "core.autocrlf=false" ] @ args) ct
 
             let diff options =
-                [ "-c"
-                  "diff.noprefix=false"
-                  "-c"
-                  "diff.mnemonicPrefix=false"
-                  "diff"
-                  "--ignore-submodules=none"
-                  "--no-ext-diff"
-                  "--no-textconv"
-                  "--no-color" ]
+                [
+                    "-c"
+                    "diff.noprefix=false"
+                    "-c"
+                    "diff.mnemonicPrefix=false"
+                    "diff"
+                    "--ignore-submodules=none"
+                    "--no-ext-diff"
+                    "--no-textconv"
+                    "--no-color"
+                ]
                 @ options
                 @ [ "--cached"; wt.baseCommit; "--" ]
 
@@ -574,7 +587,8 @@ module internal WorktreeHost =
                 match! verifyCheckoutRepo wt path ct with
                 | Error reason -> return Error reason
                 | Ok() ->
-                    let! common = git target [ "rev-parse"; "--path-format=absolute"; "--git-common-dir" ] ct
+                    let! common =
+                        git target [ "rev-parse"; "--path-format=absolute"; "--git-common-dir" ] ct
 
                     match common |> Result.bind HostFilePath.resolveRealPath with
                     | Error reason -> return Error reason
@@ -632,8 +646,10 @@ module internal WorktreeHost =
                                         String.concat "\n" changes
 
                                 return
-                                    { diffSummary = Some(UnicodeText.prefixUtf8Bytes 16384L summary)
-                                      clean = false }
+                                    {
+                                        diffSummary = Some(UnicodeText.prefixUtf8Bytes 16384L summary)
+                                        clean = false
+                                    }
                         }
         }
 
@@ -676,12 +692,14 @@ module internal WorktreeHost =
                     let! commit =
                         git
                             wt.repoRoot
-                            [ "--git-dir"
-                              wt.repoRoot
-                              "rev-parse"
-                              "--verify"
-                              "--end-of-options"
-                              revision + "^{commit}" ]
+                            [
+                                "--git-dir"
+                                wt.repoRoot
+                                "rev-parse"
+                                "--verify"
+                                "--end-of-options"
+                                revision + "^{commit}"
+                            ]
                             ct
 
                     match commit with
@@ -689,7 +707,9 @@ module internal WorktreeHost =
                     | Ok commit when commit = wt.baseCommit -> return WorktreeStatus.Missing, Some 0
                     | Ok commit ->
                         let! merged = containedInSource wt.repoRoot commit ct
-                        let! count = git wt.repoRoot [ "rev-list"; "--count"; wt.baseCommit + ".." + commit ] ct
+
+                        let! count =
+                            git wt.repoRoot [ "rev-list"; "--count"; wt.baseCommit + ".." + commit ] ct
 
                         let ahead =
                             count
@@ -829,66 +849,70 @@ module internal WorktreeHost =
     let reconcileStartup data (store: Store) =
         root data |> Result.defaultWith invalidOp |> ignore
 
-        [ for wt in
-              store.ListWorktrees()
-              |> List.filter (fun wt -> wt.state <> WorktreeState.Reclaimed) do
-              match ownedPath data wt.reference with
-              | Error reason ->
-                  if wt.state = WorktreeState.Active || wt.state = WorktreeState.Creating then
-                      store.SealWorktree(wt.id, None, DateTimeOffset.UtcNow)
-                      |> Result.defaultWith invalidOp
+        [
+            for wt in
+                store.ListWorktrees()
+                |> List.filter (fun wt -> wt.state <> WorktreeState.Reclaimed) do
+                match ownedPath data wt.reference with
+                | Error reason ->
+                    if wt.state = WorktreeState.Active || wt.state = WorktreeState.Creating then
+                        store.SealWorktree(wt.id, None, DateTimeOffset.UtcNow)
+                        |> Result.defaultWith invalidOp
 
-                      yield "Sealed worktree outside this host's managed root: " + wt.path + ". " + reason
-                  else
-                      yield reason + " " + wt.path
-              | Ok path when wt.state = WorktreeState.Creating && wt.ownerSession.IsNone ->
-                  match reconcileCreating store wt.id path with
-                  | Ok notice -> yield! Option.toList notice
-                  | Error reason -> yield "Could not reconcile managed worktree " + path + ": " + reason
-              | Ok path when
-                  (wt.state = WorktreeState.Active && wt.ownerSession.IsNone)
-                  || (wt.state = WorktreeState.Sealed
-                      && wt.diffSummary.IsNone
-                      && Directory.Exists path)
-                  ->
-                  let settled =
-                      result {
-                          if wt.state = WorktreeState.Active then
-                              do! store.SealWorktree(wt.id, None, DateTimeOffset.UtcNow)
+                        yield "Sealed worktree outside this host's managed root: " + wt.path + ". " + reason
+                    else
+                        yield reason + " " + wt.path
+                | Ok path when wt.state = WorktreeState.Creating && wt.ownerSession.IsNone ->
+                    match reconcileCreating store wt.id path with
+                    | Ok notice -> yield! Option.toList notice
+                    | Error reason -> yield "Could not reconcile managed worktree " + path + ": " + reason
+                | Ok path when
+                    (wt.state = WorktreeState.Active && wt.ownerSession.IsNone)
+                    || (wt.state = WorktreeState.Sealed
+                        && wt.diffSummary.IsNone
+                        && Directory.Exists path)
+                    ->
+                    let settled =
+                        result {
+                            if wt.state = WorktreeState.Active then
+                                do! store.SealWorktree(wt.id, None, DateTimeOffset.UtcNow)
 
-                          let! seal = (sealWorktree data wt.reference CancellationToken.None).GetAwaiter().GetResult()
-                          do! store.SealWorktree(wt.id, seal.diffSummary, DateTimeOffset.UtcNow)
+                            let! seal =
+                                (sealWorktree data wt.reference CancellationToken.None).GetAwaiter().GetResult()
 
-                          if seal.clean then
-                              let! reclaim = store.TryBeginAutoReclaimWorktree(wt.id, DateTimeOffset.UtcNow)
+                            do! store.SealWorktree(wt.id, seal.diffSummary, DateTimeOffset.UtcNow)
 
-                              if reclaim then
-                                  do!
-                                      (reclaimWorktree data wt.reference CancellationToken.None)
-                                          .GetAwaiter()
-                                          .GetResult()
+                            if seal.clean then
+                                let! reclaim = store.TryBeginAutoReclaimWorktree(wt.id, DateTimeOffset.UtcNow)
 
-                                  do! store.MarkWorktreeReclaimed(wt.id, DateTimeOffset.UtcNow)
+                                if reclaim then
+                                    do!
+                                        (reclaimWorktree data wt.reference CancellationToken.None)
+                                            .GetAwaiter()
+                                            .GetResult()
 
-                          return seal
-                      }
+                                    do! store.MarkWorktreeReclaimed(wt.id, DateTimeOffset.UtcNow)
 
-                  match settled with
-                  | Error reason -> yield "Could not reconcile managed worktree " + path + ": " + reason
-                  | Ok seal when wt.ownerSession.IsNone && not seal.clean ->
-                      yield "Preserved unclaimed worktree for inspection: " + path
-                  | _ -> ()
-              | Ok path when
-                  wt.ownerSession.IsNone
-                  || wt.state = WorktreeState.Creating
-                  || wt.state = WorktreeState.ReclaimPending
-                  ->
-                  yield "Preserved managed worktree requiring inspection: " + path
-              | Ok path when Directory.Exists path ->
-                  match
-                      (filteredGit path [ "status"; "--porcelain" ] CancellationToken.None).GetAwaiter().GetResult()
-                  with
-                  | Ok "" -> ()
-                  | Ok _ -> yield "Preserved dirty managed worktree: " + path
-                  | Error reason -> yield "Could not inspect managed worktree " + path + ": " + reason
-              | Ok path -> yield "Managed worktree directory is missing: " + path ]
+                            return seal
+                        }
+
+                    match settled with
+                    | Error reason -> yield "Could not reconcile managed worktree " + path + ": " + reason
+                    | Ok seal when wt.ownerSession.IsNone && not seal.clean ->
+                        yield "Preserved unclaimed worktree for inspection: " + path
+                    | _ -> ()
+                | Ok path when
+                    wt.ownerSession.IsNone
+                    || wt.state = WorktreeState.Creating
+                    || wt.state = WorktreeState.ReclaimPending
+                    ->
+                    yield "Preserved managed worktree requiring inspection: " + path
+                | Ok path when Directory.Exists path ->
+                    match
+                        (filteredGit path [ "status"; "--porcelain" ] CancellationToken.None).GetAwaiter().GetResult()
+                    with
+                    | Ok "" -> ()
+                    | Ok _ -> yield "Preserved dirty managed worktree: " + path
+                    | Error reason -> yield "Could not inspect managed worktree " + path + ": " + reason
+                | Ok path -> yield "Managed worktree directory is missing: " + path
+        ]

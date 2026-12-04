@@ -10,29 +10,33 @@ open Galatea.App.Common.ResultWorkflow
 
 [<WireContract("")>]
 type SessionSetup =
-    { workdir: string option
-      provider: string option
-      model: string option
-      reasoning_effort: WirePatch<string>
-      instructions: string option
-      profile: string option
-      raw_prompt: bool option
-      tools: string list option
-      permission_mode: SessionPermissionMode option
-      max_budget: int64 option }
+    {
+        workdir: string option
+        provider: string option
+        model: string option
+        reasoning_effort: WirePatch<string>
+        instructions: string option
+        profile: string option
+        raw_prompt: bool option
+        tools: string list option
+        permission_mode: SessionPermissionMode option
+        max_budget: int64 option
+    }
 
 module SessionSetup =
     let empty =
-        { workdir = None
-          provider = None
-          model = None
-          reasoning_effort = None
-          instructions = None
-          profile = None
-          raw_prompt = None
-          tools = None
-          permission_mode = None
-          max_budget = None }
+        {
+            workdir = None
+            provider = None
+            model = None
+            reasoning_effort = None
+            instructions = None
+            profile = None
+            raw_prompt = None
+            tools = None
+            permission_mode = None
+            max_budget = None
+        }
 
     let internal validateDetails instructions profile tools =
         result {
@@ -56,16 +60,18 @@ type MessageTarget =
 
 [<WireContract("")>]
 type Message =
-    { id: string
-      text: string
-      [<WireField("attachments=[]")>]
-      attachments: string list
-      [<WireField("context_only=false")>]
-      context_only: bool
-      require_idle: bool option
-      idle_overrides: IdleOverrides option
-      [<WireField("")>]
-      target: MessageTarget }
+    {
+        id: string
+        text: string
+        [<WireField("attachments=[]")>]
+        attachments: string list
+        [<WireField("context_only=false")>]
+        context_only: bool
+        require_idle: bool option
+        idle_overrides: IdleOverrides option
+        [<WireField("")>]
+        target: MessageTarget
+    }
 
 module Message =
     let selector message =
@@ -170,10 +176,12 @@ type ProblemCode =
             |> ResultWorkflow.ofOption "is not a known problem code."
 
 type ProtocolProblem =
-    { id: string option
-      session: string option
-      code: ProblemCode
-      text: string }
+    {
+        id: string option
+        session: string option
+        code: ProblemCode
+        text: string
+    }
 
 [<RequireQualifiedAccess>]
 type Notification =
@@ -307,7 +315,10 @@ module Protocol =
                 return request
             | Request.Btw(_, session, question) ->
                 let! _ = RequestChecks.identity "$.session_id" session
-                let! _ = RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes question
+
+                let! _ =
+                    RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes question
+
                 return request
             | Request.Sessions(id, query) ->
                 let! query = SessionsQuery.validate query
@@ -348,10 +359,12 @@ module Protocol =
 
     let private problem id text =
         Error
-            { id = id
-              session = None
-              code = ProblemCode.InvalidRequest
-              text = text }
+            {
+                id = id
+                session = None
+                code = ProblemCode.InvalidRequest
+                text = text
+            }
 
     /// Reads `id` first, so that every later failure names the request it belongs to.
     let private decodeRoot (root: JsonElement) =

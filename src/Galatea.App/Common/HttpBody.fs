@@ -176,9 +176,9 @@ module HttpBody =
     let private readEvents maxEventChars maxBytes (onData: string -> bool) (read: Memory<byte> -> ValueTask<int>) =
         task {
             let decoder = Utf8.decoder ()
-            let bytes = Array.zeroCreate<byte> (min maxBytes 8192)
-            let chars = Array.zeroCreate<char> (Utf8.maxCharCount bytes.Length)
-            let mutable line = Array.zeroCreate<char> (min maxEventChars 256)
+            let bytes = Array.zeroCreate<byte>(min maxBytes 8192)
+            let chars = Array.zeroCreate<char>(Utf8.maxCharCount bytes.Length)
+            let mutable line = Array.zeroCreate<char>(min maxEventChars 256)
             let mutable lineLength = 0
             let data = StringBuilder()
             let mutable afterCr = false

@@ -5,6 +5,7 @@ open System.IO
 open System.Threading
 open System.Collections.Generic
 open Microsoft.Data.Sqlite
+open Galatea.UnixFileStatus
 open StoreSchema
 open StoreSql
 open StoreSessions
@@ -13,25 +14,31 @@ open StoreTasks
 open StoreRecovery
 
 type internal AttachedObservation =
-    { head: MessageId option
-      firstUserId: MessageId option
-      todos: TodoItem list option }
+    {
+        head: MessageId option
+        firstUserId: MessageId option
+        todos: TodoItem list option
+    }
 
 type internal SessionObservationMetadata =
-    { session: Session
-      lastActivityAt: DateTimeOffset
-      unfinishedTasks: TaskRecord list
-      todos: TodoItem list option
-      indexedPreview: MessageId option
-      queuedPreview: MessageId option
-      queuedIds: MessageId list }
+    {
+        session: Session
+        lastActivityAt: DateTimeOffset
+        unfinishedTasks: TaskRecord list
+        todos: TodoItem list option
+        indexedPreview: MessageId option
+        queuedPreview: MessageId option
+        queuedIds: MessageId list
+    }
 
 type internal SessionObservationMessages =
-    { attachedPreview: MessageId option
-      preview: (MessageId * Part list option) option
-      extendsCachedHead: bool
-      suffix: Message list
-      queued: Message list }
+    {
+        attachedPreview: MessageId option
+        preview: (MessageId * Part list option) option
+        extendsCachedHead: bool
+        suffix: Message list
+        queued: Message list
+    }
 
 /// Shared persistent storage for Sessions, messages, and tasks.
 type Store
@@ -41,7 +48,7 @@ type Store
         writeConnection: SqliteConnection,
         readConnection: SqliteConnection,
         observationConnection: SqliteConnection,
-        shared: FileStream
+        held: Microsoft.Win32.SafeHandles.SafeFileHandle
     ) =
     let writeGate = obj ()
     let readGate = obj ()
@@ -80,6 +87,184 @@ type Store
             connection.Dispose()
             reraise ()
 
+    static let isEmptyDatabase transaction =
+        let found =
+            query transaction "PRAGMA user_version" [] (fun row -> row.GetInt64 0)
+            |> List.exactlyOne
+
+        if found = 0L then
+            if
+                not
+                    (query transaction "SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1" [] ignore)
+                        .IsEmpty
+            then
+                raise (InvalidDataException "Unversioned database contains user objects. No data was changed.")
+
+            true
+        elif found = schemaVersion then
+            false
+        else
+            raise (
+                InvalidDataException
+                    $"Store schema version %d{found} does not match this build (%d{schemaVersion}). No data was changed."
+            )
+
+    static let tableColumns transaction =
+        query
+            transaction
+            """SELECT t.name, t.type, t.strict, c.name, c.type, c.pk, c."notnull"
+               FROM pragma_table_list t JOIN pragma_table_xinfo(t.name) c
+               WHERE t.schema='main' AND t.name NOT GLOB 'sqlite_*' AND t.type IN ('table','virtual')"""
+            []
+            (fun row ->
+                row.GetString 0,
+                row.GetString 1,
+                row.GetInt32 2,
+                row.GetString 3,
+                row.GetString 4,
+                row.GetInt32 5,
+                row.GetInt32 6)
+        |> Set.ofList
+
+    static let schemaObjects transaction =
+        // Automatic UNIQUE and primary-key indexes have no DDL in sqlite_schema.
+        query
+            transaction
+            """SELECT lower(name), type, sql FROM sqlite_schema WHERE type <> 'index' AND sql IS NOT NULL
+               UNION ALL
+               SELECT lower(s.name), 'index',
+                      json_array(s.sql, json_group_array(json_array(x.name, x.coll, x.desc) ORDER BY x.seqno))
+               FROM sqlite_schema s JOIN pragma_index_xinfo(s.name) x
+               WHERE s.type='index' AND x.key=1 GROUP BY s.name"""
+            []
+            (fun row -> row.GetString 0, (row.GetString 1, row.GetString 2))
+        |> List.groupBy fst
+        |> List.map (fun (name, rows) -> name, List.map snd rows)
+        |> Map.ofList
+
+    static let foreignKeys transaction =
+        query
+            transaction
+            """SELECT t.name, f."table", f.on_delete,
+                      json_group_array(json_array(f."from", f."to") ORDER BY f.seq)
+               FROM pragma_table_list t JOIN pragma_foreign_key_list(t.name) f
+               WHERE t.schema='main' AND t.type='table' GROUP BY t.name, f.id"""
+            []
+            (fun row -> row.GetString 0, row.GetString 1, row.GetString 2, row.GetString 3)
+        |> Set.ofList
+
+    static let requiredSchema =
+        lazy
+            (use reference = new SqliteConnection("Data Source=:memory:;Pooling=False")
+             reference.Open()
+             use tx = reference.BeginTransaction()
+             execute tx schema [] |> ignore
+             let baseline = schemaObjects tx
+             execute tx foreignKeyIndexes [] |> ignore
+
+             let indexes =
+                 schemaObjects tx
+                 |> Map.toList
+                 |> List.choose (function
+                     | name, [ ("index", sql) ] -> Some(name, sql, baseline.ContainsKey name)
+                     | _ -> None)
+
+             tableColumns tx, indexes, foreignKeys tx)
+
+    static let validateExisting transaction =
+        let requiredColumns, indexes, requiredForeignKeys = requiredSchema.Value
+        let objects = schemaObjects transaction
+
+        for name, sql, required in indexes do
+            match objects.TryFind name with
+            | Some [ ("index", definition) ] when definition = sql -> ()
+            | None when not required -> ()
+            | _ -> raise (InvalidDataException $"Missing or incompatible v1 index '{name}'.")
+
+        if not (Set.isSubset requiredColumns (tableColumns transaction)) then
+            raise (InvalidDataException "The database is missing a required v1 table or column definition.")
+
+        if foreignKeys transaction <> requiredForeignKeys then
+            raise (InvalidDataException "The database has incompatible v1 foreign key definitions.")
+
+        if
+            query transaction "PRAGMA integrity_check(1)" [] (fun r -> r.GetString 0)
+            <> [ "ok" ]
+        then
+            raise (InvalidDataException "The store failed SQLite integrity validation.")
+
+        if not (query transaction "SELECT 1 FROM pragma_foreign_key_check LIMIT 1" [] ignore).IsEmpty then
+            raise (InvalidDataException "The store contains an invalid foreign key.")
+
+        // Earlier version 1 stores could persist nested children and child Group members.
+        let incompatible =
+            query
+                transaction
+                """SELECT 1 FROM sessions WHERE parent_id IS NULL AND (root_id <> id OR origin_turn_id IS NOT NULL)
+                   UNION ALL
+                   SELECT 1 FROM sessions c WHERE c.parent_id IS NOT NULL
+                   AND (c.root_id <> c.parent_id
+                        OR NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id=c.parent_id AND p.parent_id IS NULL))
+                   UNION ALL
+                   SELECT 1 FROM group_members m WHERE NOT EXISTS
+                       (SELECT 1 FROM sessions s WHERE s.id=m.session_id AND s.parent_id IS NULL)
+                   LIMIT 1"""
+                []
+                ignore
+
+        if not incompatible.IsEmpty then
+            raise (InvalidDataException "This store contains invalid Root Session lineage or Group membership.")
+
+    static let inspectDatabase source mode action =
+        use connection =
+            new SqliteConnection(
+                SqliteConnectionStringBuilder(DataSource = source, Mode = mode, Pooling = false).ToString()
+            )
+
+        connection.Open()
+        use tx = connection.BeginTransaction(deferred = true)
+        action tx
+
+    static let preflight directory allowEmpty =
+        let database = Path.Combine(directory, "galatea.sqlite")
+        let immutable = Uri(Path.GetFullPath database).AbsoluteUri + "?immutable=1"
+
+        let validate tx =
+            if isEmptyDatabase tx then
+                if not allowEmpty then
+                    raise (InvalidDataException "An empty database is not a Galatea backup.")
+            else
+                validateExisting tx
+
+        let wal = File.Exists(database + "-wal")
+        let journal = File.Exists(database + "-journal")
+
+        if not (wal || journal) then
+            inspectDatabase immutable SqliteOpenMode.ReadOnly validate
+        elif
+            not journal
+            && File.Exists(database + "-shm")
+            && inspectDatabase immutable SqliteOpenMode.ReadOnly (fun tx ->
+                query tx "PRAGMA user_version" [] (fun row -> row.GetInt64 0) = [ schemaVersion ])
+        then
+            // A live v1 writer owns the WAL. Read its committed snapshot under SQLite locks.
+            inspectDatabase database SqliteOpenMode.ReadOnly validate
+        else
+            // Even mode=ro may create shared memory or need journal recovery. Keep those writes private.
+            let temporary = Directory.CreateTempSubdirectory("galatea-preflight-")
+
+            try
+                let copy = Path.Combine(temporary.FullName, "galatea.sqlite")
+                File.Copy(database, copy)
+
+                for suffix in [ "-wal"; "-journal" ] do
+                    if File.Exists(database + suffix) then
+                        File.Copy(database + suffix, copy + suffix)
+
+                inspectDatabase copy SqliteOpenMode.ReadWrite validate
+            finally
+                temporary.Delete true
+
     let transact gate (connection: SqliteConnection) deferred (body: SqliteTransaction -> 'T) =
         lock gate (fun () ->
             use transaction = connection.BeginTransaction(deferred = deferred)
@@ -92,6 +277,16 @@ type Store
 
     let write body =
         transact writeGate writeConnection false body
+
+    let writeResult (body: SqliteTransaction -> Result<'T, string>) =
+        lock writeGate (fun () ->
+            use transaction = writeConnection.BeginTransaction(deferred = false)
+            let result = body transaction
+
+            if Result.isOk result then
+                transaction.Commit()
+
+            result)
 
     let hasQueuedIn transaction (SessionId id) requiringStep =
         query
@@ -154,19 +349,7 @@ type Store
 
     member internal _.ReadTransaction action = read action
 
-    member internal _.WriteTransaction(action: SqliteTransaction -> Result<'T, string>) =
-        lock writeGate (fun () ->
-            use tx = writeConnection.BeginTransaction(deferred = false)
-
-            try
-                let result = action tx
-
-                if Result.isOk result then
-                    tx.Commit()
-
-                result
-            with :? SqliteException as error when error.SqliteErrorCode = 19 ->
-                Error error.Message)
+    member internal _.WriteTransaction action = writeResult action
 
     member _.GetWorktree(id: string) =
         read (fun tx -> StoreWorktrees.get tx id)
@@ -248,10 +431,10 @@ type Store
             | _ -> StoreWorktrees.register tx wt None now)
 
     member _.ActivateWorktree(id, now) =
-        write (fun tx -> StoreWorktrees.change tx id WorktreeState.Creating WorktreeState.Active None now)
+        writeResult (fun tx -> StoreWorktrees.change tx id WorktreeState.Creating WorktreeState.Active None now)
 
     member _.SealWorktree(id, diffSummary, now) =
-        write (fun tx ->
+        writeResult (fun tx ->
             match StoreWorktrees.get tx id with
             | Some row when
                 row.state <> WorktreeState.ReclaimPending
@@ -261,7 +444,7 @@ type Store
             | _ -> Error "The worktree is unavailable for sealing.")
 
     member _.TryBeginAutoReclaimWorktree(id, now) =
-        write (fun tx ->
+        writeResult (fun tx ->
             match StoreWorktrees.get tx id with
             | Some row when
                 row.state = WorktreeState.Sealed
@@ -282,7 +465,7 @@ type Store
             | _ -> Error "A sealed managed worktree is required.")
 
     member internal _.BeginWorktreeReclaim(id, now, excludeSessions, borrowerError) =
-        write (fun tx ->
+        writeResult (fun tx ->
             match StoreWorktrees.get tx id with
             | None -> Error "The worktree is unavailable."
             | Some row when row.state = WorktreeState.Reclaimed -> Error "The worktree has already been reclaimed."
@@ -301,14 +484,15 @@ type Store
         this.BeginWorktreeReclaim(id, now, Set.empty, borrowerError)
 
     member _.RestoreSealedWorktree(id: string, now: DateTimeOffset) =
-        write (fun tx ->
+        writeResult (fun tx ->
             match StoreWorktrees.get tx id with
             | Some row ->
                 StoreWorktrees.change tx id WorktreeState.ReclaimPending WorktreeState.Sealed row.diffSummary now
             | None -> Error "The worktree is unavailable.")
 
     member _.MarkWorktreeReclaimed(id, now) =
-        write (fun tx -> StoreWorktrees.change tx id WorktreeState.ReclaimPending WorktreeState.Reclaimed None now)
+        writeResult (fun tx ->
+            StoreWorktrees.change tx id WorktreeState.ReclaimPending WorktreeState.Reclaimed None now)
 
     member _.OpenWorktreeBorrowerCount(id) =
         read (fun tx -> StoreWorktrees.openWorktreeBorrowerCount tx id)
@@ -317,7 +501,7 @@ type Store
         read (fun tx -> StoreWorktrees.hasOpenWorktreeBorrowers tx id (defaultArg excludeSessions Set.empty))
 
     member _.MarkUnclaimedWorktreeForReclaim(id, now) =
-        write (fun tx ->
+        writeResult (fun tx ->
             match StoreWorktrees.get tx id with
             | Some wt when
                 wt.ownerSession.IsNone
@@ -332,7 +516,9 @@ type Store
             execute
                 tx
                 "DELETE FROM worktrees WHERE id=@id AND owner_session_id IS NULL AND state='reclaim_pending'"
-                [ "@id", box id ] = 1)
+                [ "@id", box id ]
+                =
+                1)
 
     member internal _.ActiveHistoryQueries = Volatile.Read(&activeHistoryQueries)
 
@@ -395,36 +581,41 @@ type Store
 
     member _.SessionDirectory(SessionId id) = Path.Combine(directory, "sessions", id)
 
-    /// Opens a store directory, creating it and its schema when absent.
-    /// Every host holds a shared lock; exclusive maintenance takes it exclusively.
-    static member Open(directory: string) =
-        Galatea.HostPaths.hasDatabase directory |> ignore
-        Directory.CreateDirectory directory |> ignore
-        Directory.CreateDirectory(Path.Combine(directory, "sessions")) |> ignore
+    /// Checks a copied database without initializing or upgrading it.
+    static member Validate(directory: string) = preflight directory false
 
-        let shared =
-            new FileStream(
-                Path.Combine(directory, "store.lock"),
-                FileMode.OpenOrCreate,
-                FileAccess.Read,
-                FileShare.ReadWrite
-            )
+    /// Opens a store directory, creating it and its schema when absent.
+    /// The store holds its directory lock until disposal.
+    static member Open(directory: string) =
+        if Galatea.HostPaths.hasDatabase directory then
+            preflight directory true
+
+        Directory.CreateDirectory directory |> ignore
+
+        let lockPath = Path.Combine(Path.GetFullPath directory, "store.lock")
+
+        let held = openStoreLock lockPath StoreLockMode.Shared false
 
         let writeConnection = connect directory SqliteOpenMode.ReadWriteCreate
 
         try
             writeConnection.Open()
 
-            let checkVersion found =
-                if found <> 0L && found <> schemaVersion then
-                    raise (
-                        InvalidDataException
-                            $"Store schema version %d{found} does not match this build (%d{schemaVersion}). No data was changed."
-                    )
+            do
+                use transaction = writeConnection.BeginTransaction(deferred = false)
 
-            use version = writeConnection.CreateCommand()
-            version.CommandText <- "PRAGMA user_version;"
-            checkVersion (version.ExecuteScalar() :?> int64)
+                let empty = isEmptyDatabase transaction
+
+                if empty then
+                    execute transaction (schema + $"PRAGMA user_version = %d{schemaVersion};") []
+                    |> ignore
+
+                execute transaction foreignKeyIndexes [] |> ignore
+
+                if not empty then
+                    validateExisting transaction
+
+                transaction.Commit()
 
             use pragmas = writeConnection.CreateCommand()
 
@@ -432,40 +623,7 @@ type Store
                 "PRAGMA busy_timeout = 10000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;"
 
             pragmas.ExecuteNonQuery() |> ignore
-
-            do
-                use transaction = writeConnection.BeginTransaction(deferred = false)
-                version.Transaction <- transaction
-                let found = version.ExecuteScalar() :?> int64
-                checkVersion found
-
-                if found = 0L then
-                    use create = writeConnection.CreateCommand()
-                    create.Transaction <- transaction
-                    create.CommandText <- schema + $"PRAGMA user_version = %d{schemaVersion};"
-                    create.ExecuteNonQuery() |> ignore
-                else
-                    // Earlier version 1 stores could persist nested children and child Group members.
-                    let incompatible =
-                        query
-                            transaction
-                            """SELECT 1 FROM sessions c WHERE c.parent_id IS NOT NULL
-                               AND (c.root_id <> c.parent_id
-                                    OR NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id=c.parent_id AND p.parent_id IS NULL))
-                               UNION ALL
-                               SELECT 1 FROM group_members m WHERE NOT EXISTS
-                                   (SELECT 1 FROM sessions s WHERE s.id=m.session_id AND s.parent_id IS NULL)
-                               LIMIT 1"""
-                            []
-                            ignore
-
-                    if not incompatible.IsEmpty then
-                        raise (
-                            InvalidDataException
-                                "This store contains a child or Group member without a valid Root Session."
-                        )
-
-                transaction.Commit()
+            Directory.CreateDirectory(Path.Combine(directory, "sessions")) |> ignore
 
             let readConnection = openReader directory
 
@@ -473,7 +631,7 @@ type Store
                 let observationConnection = openReader directory
 
                 try
-                    new Store(directory, writeConnection, readConnection, observationConnection, shared)
+                    new Store(directory, writeConnection, readConnection, observationConnection, held)
                 with _ ->
                     observationConnection.Dispose()
                     reraise ()
@@ -484,7 +642,7 @@ type Store
             try
                 writeConnection.Dispose()
             finally
-                shared.Dispose()
+                held.Dispose()
 
             reraise ()
 
@@ -565,17 +723,17 @@ type Store
         =
 
         this.WithForkTransaction (childId, "The child Session directory already exists.") (fun tx copyFork ->
-            let mountAllowed =
+            let mountAllowed owner =
                 match authorizeMount, settings.workspace with
                 | Some check, Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) ->
-                    StoreWorktrees.get tx wt.id |> Option.exists (check (sessionIn tx parent).Value)
+                    StoreWorktrees.get tx wt.id |> Option.exists (check owner)
                 | _ -> true
 
-            if not mountAllowed then
-                Error "The requested worktree is unavailable."
-            elif not (isOnBranch tx parent None true origin) then
-                Error "The calling turn is no longer active."
-            else
+            match sessionIn tx parent with
+            | None -> Error "The parent Session does not exist."
+            | Some owner when not (mountAllowed owner) -> Error "The requested worktree is unavailable."
+            | Some _ when not (isOnBranch tx parent None true origin) -> Error "The calling turn is no longer active."
+            | Some _ ->
                 createSession
                     tx
                     settings
@@ -617,7 +775,9 @@ type Store
                     if current.root = current.id then
                         current
                     else
-                        (sessionIn transaction current.root).Value
+                        sessionIn transaction current.root
+                        |> Option.defaultWith (fun () ->
+                            raise (InvalidDataException "Missing charging Root Session."))
 
                 current, root))
 
@@ -654,17 +814,20 @@ type Store
 
                 let next =
                     { changed with
-                        settings = sessionSettings current.parent changed.settings }
+                        settings = sessionSettings current.parent changed.settings
+                    }
 
                 execute
                     transaction
                     "UPDATE sessions SET title = @title, settings = @settings, spent = @spent, budget = @budget, closed = @closed WHERE id = @id;"
-                    [ "@title", optional next.title
-                      "@settings", box (Json.write next.settings)
-                      "@spent", box (Json.write next.spent)
-                      "@budget", optional next.budget
-                      "@closed", box (if next.closed then 1L else 0L)
-                      "@id", box id ]
+                    [
+                        "@title", optional next.title
+                        "@settings", box (Json.write next.settings)
+                        "@spent", box (Json.write next.spent)
+                        "@budget", optional next.budget
+                        "@closed", box (if next.closed then 1L else 0L)
+                        "@id", box id
+                    ]
                 |> ignore
 
                 Some next)
@@ -677,7 +840,7 @@ type Store
                     """SELECT id, spent FROM sessions
                        WHERE id = @id OR id = (SELECT root_id FROM sessions WHERE id = @id);"""
                     [ "@id", box id ]
-                    (fun reader -> reader.GetString 0, Json.read<Usage> (reader.GetString 1))
+                    (fun reader -> reader.GetString 0, Json.read<Usage>(reader.GetString 1))
 
             for target, spent in targets do
                 execute
@@ -687,7 +850,7 @@ type Store
                 |> ignore)
 
     member internal _.Bind(SessionId id as session, change: Settings -> Settings) =
-        write (fun transaction ->
+        writeResult (fun transaction ->
             match sessionIn transaction session with
             | None -> Error "The Session does not exist."
             | Some current when current.closed -> Error "The Session is closed."
@@ -766,10 +929,12 @@ type Store
                 setTaskState transaction id (TaskState.Done taskOutcome) now
 
             let bodies =
-                [ for call, reply in replies do
-                      MessageBody.Result(call, reply), None, now
-                  for reason in Option.toList notice do
-                      MessageBody.Notice reason, None, now ]
+                [
+                    for call, reply in replies do
+                        MessageBody.Result(call, reply), None, now
+                    for reason in Option.toList notice do
+                        MessageBody.Notice reason, None, now
+                ]
 
             groupYield
             |> Option.iter (fun (wake, seq: int64) -> GroupRows.completeWake transaction wake seq)
@@ -821,7 +986,7 @@ type Store
 
     /// Stores input for the next step boundary and returns its receipt.
     member _.Queue(session, body: MessageBody, now: DateTimeOffset, ?client: ClientRequest) =
-        write (fun transaction ->
+        writeResult (fun transaction ->
             match client with
             | None -> Ok(queueMessage transaction session 1L None None body now)
             | Some request ->
@@ -832,10 +997,13 @@ type Store
                     let (SessionId id) = session
 
                     let full =
-                        query transaction """SELECT count(*) FROM
+                        query
+                            transaction
+                            """SELECT count(*) FROM
                                (SELECT 1 FROM messages WHERE session_id = @session AND queued = 1
-                                AND client_id IS NOT NULL LIMIT 64);""" [ "@session", box id ] (fun reader ->
-                            reader.GetInt64 0 = 64L)
+                                AND client_id IS NOT NULL LIMIT 64);"""
+                            [ "@session", box id ]
+                            (fun reader -> reader.GetInt64 0 = 64L)
                         |> List.exactlyOne
 
                     if full then
@@ -844,7 +1012,7 @@ type Store
                         Ok(queueMessage transaction session 1L client None body now))
 
     member internal _.QueueWhenIdle(SessionId id as session, body, now, client: ClientRequest, binding, budget, busy) =
-        write (fun transaction ->
+        writeResult (fun transaction ->
             match byClientId transaction session client.id with
             | Some(existing, digest) when digest = Some client.digest -> Ok(existing, None)
             | Some _ -> Error "This request ID was already used for different content."
@@ -870,9 +1038,11 @@ type Store
                             execute
                                 transaction
                                 "UPDATE sessions SET settings = @settings, budget = COALESCE(@budget, budget) WHERE id = @id;"
-                                [ "@settings", box (Json.write next)
-                                  "@budget", optional budget
-                                  "@id", box id ]
+                                [
+                                    "@settings", box (Json.write next)
+                                    "@budget", optional budget
+                                    "@id", box id
+                                ]
                             |> ignore
 
                         let stored =
@@ -910,9 +1080,13 @@ type Store
 
     member internal _.HasObservedMessages(SessionId id) =
         read (fun transaction ->
-            query transaction """SELECT EXISTS(
+            query
+                transaction
+                """SELECT EXISTS(
                     SELECT 1 FROM messages WHERE session_id = @session AND kind NOT IN ('summary', 'notice')
-                );""" [ "@session", box id ] (fun reader -> reader.GetBoolean 0)
+                );"""
+                [ "@session", box id ]
+                (fun reader -> reader.GetBoolean 0)
             |> List.exactlyOne)
 
     /// Reads at most limit original attached rows, newest first, including ancestors behind a Summary.
@@ -965,7 +1139,7 @@ type Store
                                      AND b.kind = 'result' AND json_extract(m.body, @resultCall) = @call
                                    ORDER BY b.depth DESC LIMIT 1;""")
                             ([ "@call", box call; "@resultCall", box StorePath.resultCallId ] @ parameters)
-                            (fun reader -> Json.read<MessageBody> (reader.GetString 0))
+                            (fun reader -> Json.read<MessageBody>(reader.GetString 0))
                         |> List.tryPick (function
                             | MessageBody.Result(_, TaskReply.Finished outcome) -> Some outcome
                             | MessageBody.Result(_, TaskReply.Started(TaskId task, _)) ->
@@ -973,7 +1147,7 @@ type Store
                                     transaction
                                     "SELECT state FROM tasks WHERE id = @task AND session_id = @session AND done = 1;"
                                     [ "@task", box task; "@session", box sid ]
-                                    (fun reader -> Json.read<TaskState> (reader.GetString 0))
+                                    (fun reader -> Json.read<TaskState>(reader.GetString 0))
                                 |> List.tryPick (function
                                     | TaskState.Done outcome -> Some outcome
                                     | _ -> None)
@@ -1080,16 +1254,18 @@ type Store
                             (fun reader -> text reader 0 |> Option.map MessageId)
                         |> List.exactlyOne
 
-                { session = session
-                  lastActivityAt = lastActivity
-                  unfinishedTasks = unfinishedTasksIn transaction sessionId
-                  todos =
-                    match sameHead with
-                    | Some entry -> entry.todos
-                    | None -> todosAtIn transaction session.head
-                  indexedPreview = indexedPreview
-                  queuedPreview = queuedPreview
-                  queuedIds = queuedIdsIn transaction sessionId }))
+                {
+                    session = session
+                    lastActivityAt = lastActivity
+                    unfinishedTasks = unfinishedTasksIn transaction sessionId
+                    todos =
+                        match sameHead with
+                        | Some entry -> entry.todos
+                        | None -> todosAtIn transaction session.head
+                    indexedPreview = indexedPreview
+                    queuedPreview = queuedPreview
+                    queuedIds = queuedIdsIn transaction sessionId
+                }))
 
     /// Follow the captured head and message IDs on a reader independent of scheduling reads.
     member internal _.ReadObservationMessages
@@ -1136,11 +1312,13 @@ type Store
 
                 preview
                 |> Option.map (fun parts ->
-                    { attachedPreview = attachedPreview
-                      preview = parts
-                      extendsCachedHead = extendsCachedHead
-                      suffix = suffix
-                      queued = queued }))
+                    {
+                        attachedPreview = attachedPreview
+                        preview = parts
+                        extendsCachedHead = extendsCachedHead
+                        suffix = suffix
+                        queued = queued
+                    }))
 
     member _.ObserveSummaries(?includeClosed: bool) =
         read (fun transaction ->
@@ -1227,8 +1405,10 @@ type Store
                             CASE WHEN b.kind = 'assistant' THEN json_extract(m.body, @assistantUsage) END
                        FROM branch b CROSS JOIN messages m ON m.id = b.id
                        WHERE b.kind IN ('summary', 'assistant') ORDER BY b.depth DESC;""")
-                ([ "@assistantModel", box StorePath.assistantModel
-                   "@assistantUsage", box StorePath.assistantUsage ]
+                ([
+                    "@assistantModel", box StorePath.assistantModel
+                    "@assistantUsage", box StorePath.assistantUsage
+                 ]
                  @ branchParameters current.id current.head true false)
                 (fun row ->
                     if row.GetString 0 = "summary" then
@@ -1237,7 +1417,7 @@ type Store
                         CacheAuditEntry.Assistant(
                             MessageId(row.GetString 1),
                             row.GetString 2,
-                            Json.read<Usage> (row.GetString 3)
+                            Json.read<Usage>(row.GetString 3)
                         ))
 
         transaction.Commit()
@@ -1399,4 +1579,4 @@ type Store
                             finally
                                 lock writeGate writeConnection.Dispose
                         finally
-                            shared.Dispose())
+                            held.Dispose())

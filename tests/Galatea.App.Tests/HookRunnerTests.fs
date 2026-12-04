@@ -13,14 +13,18 @@ open Galatea.App.Tools
 let private session = SessionId "session"
 
 let private call =
-    { id = "call"
-      name = "edit"
-      arguments = """{"path":"file.txt"}""" }
+    {
+        id = "call"
+        name = "edit"
+        arguments = """{"path":"file.txt"}"""
+    }
 
 let private write command timeout =
-    { matcher = None
-      command = command
-      timeoutMs = timeout }
+    {
+        matcher = None
+        command = command
+        timeoutMs = timeout
+    }
 
 let private integration name test =
     testCaseTask name (fun () ->
@@ -34,308 +38,369 @@ let private integration name test =
 let tests =
     testList
         "hook runner"
-        [ testList
-              "unit"
-              [ testCase "hook matchers support absent, exact, union, and wildcard patterns"
-                <| fun () ->
-                    Expect.isTrue (HookMatcher.matches None "read") "absent matches all"
-                    Expect.isTrue (HookMatcher.matches (Some "shell") "shell") "exact match"
-                    Expect.isFalse (HookMatcher.matches (Some "shell") "shell_other") "anchored match"
-                    Expect.isTrue (HookMatcher.matches (Some " edit | write ") "write") "trimmed union"
-                    Expect.isTrue (HookMatcher.matches (Some "mcp_*") "mcp_search") "glob"
-                    Expect.isFalse (HookMatcher.matches (Some "mcp_*") "Mcp_search") "case sensitive"
+        [
+            testList
+                "unit"
+                [
+                    testCase "hook matchers support absent, exact, union, and wildcard patterns"
+                    <| fun () ->
+                        Expect.isTrue (HookMatcher.matches None "read") "absent matches all"
+                        Expect.isTrue (HookMatcher.matches (Some "shell") "shell") "exact match"
+                        Expect.isFalse (HookMatcher.matches (Some "shell") "shell_other") "anchored match"
+                        Expect.isTrue (HookMatcher.matches (Some " edit | write ") "write") "trimmed union"
+                        Expect.isTrue (HookMatcher.matches (Some "mcp_*") "mcp_search") "glob"
+                        Expect.isFalse (HookMatcher.matches (Some "mcp_*") "Mcp_search") "case sensitive"
 
-                testCase "payload contains event-specific fields and preserves structured input"
-                <| fun () ->
-                    let inspect event name action =
-                        use document = JsonDocument.Parse(HookRunner.payload event)
-                        let root = document.RootElement
-                        let value (key: string) = root.GetProperty(key).GetString()
-                        Expect.equal (value "event") name "event key"
-                        Expect.equal (value "session_id") "session" "session key"
-                        Expect.equal (value "workdir") "/work" "directory"
-                        action root
+                    testCase "payload contains event-specific fields and preserves structured input"
+                    <| fun () ->
+                        let inspect event name action =
+                            use document = JsonDocument.Parse(HookRunner.payload event)
+                            let root = document.RootElement
+                            let value (key: string) = root.GetProperty(key).GetString()
+                            Expect.equal (value "event") name "event key"
+                            Expect.equal (value "session_id") "session" "session key"
+                            Expect.equal (value "workdir") "/work" "directory"
+                            action root
 
-                    inspect (HookEvent.PreToolUse(session, Some "/work", call)) "pre_tool_use" (fun root ->
-                        Expect.equal (root.GetProperty("tool_name").GetString()) "edit" "tool name"
+                        inspect (HookEvent.PreToolUse(session, Some "/work", call)) "pre_tool_use" (fun root ->
+                            Expect.equal (root.GetProperty("tool_name").GetString()) "edit" "tool name"
+
+                            Expect.equal
+                                (root.GetProperty("tool_input").GetProperty("path").GetString())
+                                "file.txt"
+                                "JSON input carries its type")
+
+                        inspect
+                            (HookEvent.PostToolUse(session, Some "/work", call, Outcome.Failed "error"))
+                            "post_tool_use"
+                            (fun root ->
+                                let outcome = root.GetProperty("outcome")
+                                Expect.equal (outcome.GetProperty("kind").GetString()) "failed" "outcome kind"
+                                Expect.equal (outcome.GetProperty("text").GetString()) "error" "failure text")
+
+                        inspect (HookEvent.Stop(session, Some "/work", "done")) "stop" (fun root ->
+                            Expect.equal (root.GetProperty("assistant_text").GetString()) "done" "assistant text")
+
+                    testCase "hook exit status determines whether feedback blocks"
+                    <| fun () ->
+                        Expect.equal
+                            (HookRunner.decide 0 " feedback \n")
+                            (HookOutcome.Continue(Some "feedback"))
+                            "success uses trimmed output"
+
+                        Expect.equal (HookRunner.decide 0 " ") (HookOutcome.Continue None) "blank success"
+                        Expect.equal (HookRunner.decide 2 " reason ") (HookOutcome.Block "reason") "block reason"
+                        Expect.equal (HookRunner.decide 2 "") (HookOutcome.Block "Blocked by hook.") "default reason"
 
                         Expect.equal
-                            (root.GetProperty("tool_input").GetProperty("path").GetString())
-                            "file.txt"
-                            "JSON input carries its type")
+                            (HookRunner.decide 3 "error")
+                            (HookOutcome.Continue None)
+                            "other exits are nonblocking"
 
-                    inspect
-                        (HookEvent.PostToolUse(session, Some "/work", call, Outcome.Failed "error"))
-                        "post_tool_use"
-                        (fun root ->
-                            let outcome = root.GetProperty("outcome")
-                            Expect.equal (outcome.GetProperty("kind").GetString()) "failed" "outcome kind"
-                            Expect.equal (outcome.GetProperty("text").GetString()) "error" "failure text")
+                    testCase "a pre-cancelled hook chain returns caller cancellation"
+                    <| fun () ->
+                        use cancellation = new CancellationTokenSource()
+                        cancellation.Cancel()
 
-                    inspect (HookEvent.Stop(session, Some "/work", "done")) "stop" (fun root ->
-                        Expect.equal (root.GetProperty("assistant_text").GetString()) "done" "assistant text")
+                        let runner =
+                            HookRunner.create
+                                { HooksConfiguration.empty with
+                                    stop = [ write "exit 0" 5_000 ]
+                                }
 
-                testCase "hook exit status determines whether feedback blocks"
-                <| fun () ->
-                    Expect.equal
-                        (HookRunner.decide 0 " feedback \n")
-                        (HookOutcome.Continue(Some "feedback"))
-                        "success uses trimmed output"
+                        let running =
+                            runner (HookEvent.Stop(session, Some "/unused", "answer")) cancellation.Token
 
-                    Expect.equal (HookRunner.decide 0 " ") (HookOutcome.Continue None) "blank success"
-                    Expect.equal (HookRunner.decide 2 " reason ") (HookOutcome.Block "reason") "block reason"
-                    Expect.equal (HookRunner.decide 2 "") (HookOutcome.Block "Blocked by hook.") "default reason"
-                    Expect.equal (HookRunner.decide 3 "error") (HookOutcome.Continue None) "other exits are nonblocking"
-
-                testCase "a pre-cancelled hook chain returns caller cancellation"
-                <| fun () ->
-                    use cancellation = new CancellationTokenSource()
-                    cancellation.Cancel()
-
-                    let runner =
-                        HookRunner.create
-                            { HooksConfiguration.empty with
-                                stop = [ write "exit 0" 5_000 ] }
-
-                    let running =
-                        runner (HookEvent.Stop(session, Some "/unused", "answer")) cancellation.Token
-
-                    Expect.isTrue running.IsCanceled "caller cancellation is preserved" ]
-          testList
-              "integration"
-              [ integration
-                    "POSIX hooks receive JSON up to EOF and combine successful feedback in config order"
-                    (fun directory ->
-                        task {
-                            let scripts =
-                                [ { write "exit 2" 5_000 with
-                                      matcher = Some "ignored" }
-                                  write "cat" 5_000
-                                  write "printf working > hook-workdir; printf feedback" 5_000 ]
-
-                            let runner =
-                                HookRunner.create
-                                    { HooksConfiguration.empty with
-                                        preToolUse = scripts }
-
-                            let event = HookEvent.PreToolUse(session, Some directory, call)
-                            let! result = runner event CancellationToken.None
-
-                            Expect.equal
-                                result
-                                (HookOutcome.Continue(Some(HookRunner.payload event + "\nfeedback")))
-                                "stdin closes and output is ordered"
-
-                            Expect.equal
-                                (File.ReadAllText(Path.Combine(directory, "hook-workdir")))
-                                "working"
-                                "the command runs in the Session working directory"
-                        })
-                integration "hook output truncation never splits a UTF-8 scalar" (fun directory ->
-                    task {
-                        for scalar in [ "é"; "中"; "😀" ] do
-                            for retained in 1 .. System.Text.Encoding.UTF8.GetByteCount scalar - 1 do
-                                let prefix = String('a', 65_536 - retained)
-                                let file = Path.Combine(directory, "output")
-                                File.WriteAllText(file, prefix + scalar + "tail")
+                        Expect.isTrue running.IsCanceled "caller cancellation is preserved"
+                ]
+            testList
+                "integration"
+                [
+                    integration
+                        "POSIX hooks receive JSON up to EOF and combine successful feedback in config order"
+                        (fun directory ->
+                            task {
+                                let scripts =
+                                    [
+                                        { write "exit 2" 5_000 with
+                                            matcher = Some "ignored"
+                                        }
+                                        write "cat" 5_000
+                                        write "printf working > hook-workdir; printf feedback" 5_000
+                                    ]
 
                                 let runner =
                                     HookRunner.create
                                         { HooksConfiguration.empty with
-                                            stop = [ write "cat output" 5_000 ] }
+                                            preToolUse = scripts
+                                        }
 
-                                let! result =
-                                    runner (HookEvent.Stop(session, Some directory, "answer")) CancellationToken.None
+                                let event = HookEvent.PreToolUse(session, Some directory, call)
+                                let! result = runner event CancellationToken.None
 
                                 Expect.equal
                                     result
-                                    (HookOutcome.Continue(Some prefix))
-                                    "only complete UTF-8 is retained"
-                    })
-                integration "the adapter decorator blocks execution and attaches post-tool feedback" (fun directory ->
-                    task {
-                        let mutable executions = 0
+                                    (HookOutcome.Continue(Some(HookRunner.payload event + "\nfeedback")))
+                                    "stdin closes and output is ordered"
 
-                        let context: ToolContext =
-                            { isChild = false
-                              session = session
-                              turn = MessageId "turn"
-                              settings =
-                                { providerProfile = None
-                                  instructions = None
-                                  model = ""
-                                  effort = None
-                                  workspace =
-                                    Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
-                                  profile = None
-                                  rawPrompt = false
-                                  tools = Set.empty
-                                  mode = PermissionMode.Auto }
-                              directory = Some directory
-                              sessionDirectory = directory
-                              worktreeReads = fun () -> Ok(None, [])
-                              reviewedPath = None
-                              commitObservation = fun commit -> commit ()
-                              yieldTurn = ignore
-                              write = ignore
-                              save = fun _ _ -> failtest "the fixture does not save files" }
+                                Expect.equal
+                                    (File.ReadAllText(Path.Combine(directory, "hook-workdir")))
+                                    "working"
+                                    "the command runs in the Session working directory"
+                            })
+                    integration "hook output truncation never splits a UTF-8 scalar" (fun directory ->
+                        task {
+                            for scalar in [ "é"; "中"; "😀" ] do
+                                for retained in 1 .. System.Text.Encoding.UTF8.GetByteCount scalar - 1 do
+                                    let prefix = String('a', 65_536 - retained)
+                                    let file = Path.Combine(directory, "output")
+                                    File.WriteAllText(file, prefix + scalar + "tail")
 
-                        let adapter: ToolAdapter =
-                            { spec =
-                                { name = call.name
-                                  description = ""
-                                  schema = "{}" }
-                              source = ToolSource.Local "fixture"
-                              kind = ToolKind.Edit
-                              inlineWait = fun _ -> TimeSpan.Zero
-                              target = fun _ _ -> Ok Target.Nothing
-                              run =
-                                fun _ _ _ ->
-                                    executions <- executions + 1
-                                    Task.FromResult(ToolResult.ofOutcome (Outcome.Returned [ Part.Text "edited" ])) }
+                                    let runner =
+                                        HookRunner.create
+                                            { HooksConfiguration.empty with
+                                                stop = [ write "cat output" 5_000 ]
+                                            }
 
-                        let config =
-                            { HooksConfiguration.empty with
-                                preToolUse = [ write "printf blocked; exit 2" 5_000 ]
-                                postToolUse = [ write "printf verified" 5_000 ] }
+                                    let! result =
+                                        runner
+                                            (HookEvent.Stop(session, Some directory, "answer"))
+                                            CancellationToken.None
 
-                        let! blocked =
-                            (HookRunner.decorate config adapter).run context call.arguments CancellationToken.None
+                                    Expect.equal
+                                        result
+                                        (HookOutcome.Continue(Some prefix))
+                                        "only complete UTF-8 is retained"
+                        })
+                    integration
+                        "the adapter decorator blocks execution and attaches post-tool feedback"
+                        (fun directory ->
+                            task {
+                                let mutable executions = 0
 
-                        Expect.equal blocked.outcome (Outcome.Denied "blocked") "pre-tool denial"
-                        Expect.equal executions 0 "the underlying tool did not run"
+                                let context: ToolContext =
+                                    {
+                                        isChild = false
+                                        session = session
+                                        turn = MessageId "turn"
+                                        settings =
+                                            {
+                                                providerProfile = None
+                                                instructions = None
+                                                model = ""
+                                                effort = None
+                                                workspace =
+                                                    Galatea.Agent.Workspace.Dir(
+                                                        directory,
+                                                        Galatea.Agent.WorkspaceAccess.ReadWrite
+                                                    )
+                                                profile = None
+                                                rawPrompt = false
+                                                tools = Set.empty
+                                                mode = PermissionMode.Auto
+                                            }
+                                        directory = Some directory
+                                        sessionDirectory = directory
+                                        worktreeReads = fun () -> Ok(None, [])
+                                        reviewedPath = None
+                                        commitObservation = fun commit -> commit ()
+                                        yieldTurn = ignore
+                                        write = ignore
+                                        save = fun _ _ -> failtest "the fixture does not save files"
+                                    }
 
-                        let allowed = HookRunner.decorate { config with preToolUse = [] } adapter
-                        let! finished = allowed.run context call.arguments CancellationToken.None
+                                let adapter: ToolAdapter =
+                                    {
+                                        spec =
+                                            {
+                                                name = call.name
+                                                description = ""
+                                                schema = "{}"
+                                            }
+                                        source = ToolSource.Local "fixture"
+                                        kind = ToolKind.Edit
+                                        inlineWait = fun _ -> TimeSpan.Zero
+                                        target = fun _ _ -> Ok Target.Nothing
+                                        run =
+                                            fun _ _ _ ->
+                                                executions <- executions + 1
 
-                        Expect.equal
-                            finished.outcome
-                            (Outcome.Returned [ Part.Text "edited"; Part.Text "\n[Hook feedback]\nverified" ])
-                            "post-tool feedback"
+                                                Task.FromResult(
+                                                    ToolResult.ofOutcome (Outcome.Returned [ Part.Text "edited" ])
+                                                )
+                                    }
 
-                        Expect.equal executions 1 "the underlying tool ran once"
-                    })
-                integration "exit two blocks remaining hooks and other errors continue" (fun directory ->
-                    task {
-                        let scripts =
-                            [ write "exit 3" 5_000
-                              write "printf 'blocked'; exit 2" 5_000
-                              write "touch ran-after-block" 5_000 ]
+                                let config =
+                                    { HooksConfiguration.empty with
+                                        preToolUse = [ write "printf blocked; exit 2" 5_000 ]
+                                        postToolUse = [ write "printf verified" 5_000 ]
+                                    }
 
-                        let runner =
-                            HookRunner.create
-                                { HooksConfiguration.empty with
-                                    stop = scripts }
+                                let! blocked =
+                                    (HookRunner.decorate config adapter).run
+                                        context
+                                        call.arguments
+                                        CancellationToken.None
 
-                        let! result = runner (HookEvent.Stop(session, Some directory, "answer")) CancellationToken.None
-                        Expect.equal result (HookOutcome.Block "blocked") "exit 2 blocks"
+                                Expect.equal blocked.outcome (Outcome.Denied "blocked") "pre-tool denial"
+                                Expect.equal executions 0 "the underlying tool did not run"
 
-                        Expect.isFalse
-                            (File.Exists(Path.Combine(directory, "ran-after-block")))
-                            "remaining hook never starts"
-                    })
-                integration "timeout stops the owned process tree and later hooks still run" (fun directory ->
-                    task {
-                        let marker = Path.Combine(directory, "descendant")
+                                let allowed = HookRunner.decorate { config with preToolUse = [] } adapter
+                                let! finished = allowed.run context call.arguments CancellationToken.None
 
-                        let scripts =
-                            [ write
-                                  "sleep 60 & printf '%s' \"$!\" > descendant.tmp; mv descendant.tmp descendant; wait"
-                                  150
-                              write "printf 'after timeout'" 5_000 ]
+                                Expect.equal
+                                    finished.outcome
+                                    (Outcome.Returned [ Part.Text "edited"; Part.Text "\n[Hook feedback]\nverified" ])
+                                    "post-tool feedback"
 
-                        let first =
-                            TaskCompletionSource<unit -> unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+                                Expect.equal executions 1 "the underlying tool ran once"
+                            })
+                    integration "exit two blocks remaining hooks and other errors continue" (fun directory ->
+                        task {
+                            let scripts =
+                                [
+                                    write "exit 3" 5_000
+                                    write "printf 'blocked'; exit 2" 5_000
+                                    write "touch ran-after-block" 5_000
+                                ]
 
-                        let armTimeout (ms: int) (source: CancellationTokenSource) =
-                            if ms = 150 then
-                                first.SetResult(fun () -> source.CancelAfter ms)
-                            else
-                                source.CancelAfter ms
+                            let runner =
+                                HookRunner.create
+                                    { HooksConfiguration.empty with
+                                        stop = scripts
+                                    }
 
-                        use watchdog = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                            let! result =
+                                runner (HookEvent.Stop(session, Some directory, "answer")) CancellationToken.None
 
-                        let running =
-                            HookRunner.createWithTimeout
-                                armTimeout
-                                { HooksConfiguration.empty with
-                                    stop = scripts }
-                                (HookEvent.Stop(session, Some directory, "answer"))
-                                watchdog.Token
+                            Expect.equal result (HookOutcome.Block "blocked") "exit 2 blocks"
 
-                        do!
-                            Galatea.TestSupport.withAsyncCleanup
-                                (fun () ->
-                                    task {
-                                        let! startTimeout = first.Task.WaitAsync watchdog.Token
+                            Expect.isFalse
+                                (File.Exists(Path.Combine(directory, "ran-after-block")))
+                                "remaining hook never starts"
+                        })
+                    integration "timeout stops the owned process tree and later hooks still run" (fun directory ->
+                        task {
+                            let marker = Path.Combine(directory, "descendant")
 
-                                        do!
-                                            Fixtures.eventually 10. "descendant publishes its PID" (fun () ->
-                                                File.Exists marker)
+                            let scripts =
+                                [
+                                    write
+                                        "sleep 60 & printf '%s' \"$!\" > descendant.tmp; mv descendant.tmp descendant; wait"
+                                        150
+                                    write "printf 'after timeout'" 5_000
+                                ]
 
-                                        let pid = Int32.Parse(File.ReadAllText marker)
-                                        startTimeout ()
-                                        let! result = running
+                            let first =
+                                TaskCompletionSource<unit -> unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                                        Expect.equal
-                                            result
-                                            (HookOutcome.Continue(Some "after timeout"))
-                                            "timeout is nonblocking"
+                            let armTimeout (ms: int) (source: CancellationTokenSource) =
+                                if ms = 150 then
+                                    first.SetResult(fun () -> source.CancelAfter ms)
+                                else
+                                    source.CancelAfter ms
 
-                                        do!
-                                            Fixtures.eventually 5. "descendant was stopped" (fun () ->
-                                                try
-                                                    use child = Process.GetProcessById pid
-                                                    child.HasExited
-                                                with :? ArgumentException ->
-                                                    true)
-                                    })
-                                (fun () ->
-                                    task {
-                                        watchdog.Cancel()
+                            use watchdog = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
-                                        try
-                                            let! _ = running
-                                            return ()
-                                        with :? OperationCanceledException when watchdog.IsCancellationRequested ->
-                                            return ()
-                                    })
-                    })
-                integration "caller cancellation interrupts the running hook and stops the hook chain" (fun directory ->
-                    task {
-                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                            let running =
+                                HookRunner.createWithTimeout
+                                    armTimeout
+                                    { HooksConfiguration.empty with
+                                        stop = scripts
+                                    }
+                                    (HookEvent.Stop(session, Some directory, "answer"))
+                                    watchdog.Token
 
-                        let runner =
-                            HookRunner.create
-                                { HooksConfiguration.empty with
-                                    stop = [ write "touch started; sleep 30" 10_000; write "touch ran-later" 5_000 ] }
+                            do!
+                                Galatea.TestSupport.withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            let! startTimeout = first.Task.WaitAsync watchdog.Token
 
-                        let running =
-                            runner (HookEvent.Stop(session, Some directory, "answer")) cancellation.Token
+                                            do!
+                                                Fixtures.eventually 10. "descendant publishes its PID" (fun () ->
+                                                    File.Exists marker)
 
-                        while not (File.Exists(Path.Combine(directory, "started"))) do
-                            do! Task.Delay(10, cancellation.Token)
+                                            let pid = Int32.Parse(File.ReadAllText marker)
+                                            startTimeout ()
+                                            let! result = running
 
-                        cancellation.Cancel()
+                                            Expect.equal
+                                                result
+                                                (HookOutcome.Continue(Some "after timeout"))
+                                                "timeout is nonblocking"
 
-                        try
-                            let! _ = running
-                            failtest "caller cancellation was lost"
-                        with :? OperationCanceledException ->
-                            Expect.isFalse (File.Exists(Path.Combine(directory, "ran-later"))) "no later hook runs"
-                    })
-                integration "POSIX hook capture keeps at most 64 KiB and drains the pipe" (fun directory ->
-                    task {
-                        let runner =
-                            HookRunner.create
-                                { HooksConfiguration.empty with
-                                    stop =
-                                        [ write "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\000' x" 5_000 ] }
+                                            do!
+                                                Fixtures.eventually 5. "descendant was stopped" (fun () ->
+                                                    try
+                                                        use child = Process.GetProcessById pid
+                                                        child.HasExited
+                                                    with :? ArgumentException ->
+                                                        true)
+                                        })
+                                    (fun () ->
+                                        task {
+                                            watchdog.Cancel()
 
-                        let! result = runner (HookEvent.Stop(session, Some directory, "answer")) CancellationToken.None
+                                            try
+                                                let! _ = running
+                                                return ()
+                                            with :? OperationCanceledException when watchdog.IsCancellationRequested ->
+                                                return ()
+                                        })
+                        })
+                    integration
+                        "caller cancellation interrupts the running hook and stops the hook chain"
+                        (fun directory ->
+                            task {
+                                use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
 
-                        Expect.equal
-                            result
-                            (HookOutcome.Continue(Some(String('x', 65_536))))
-                            "overlong output retains a bounded prefix"
-                    }) ] ]
+                                let runner =
+                                    HookRunner.create
+                                        { HooksConfiguration.empty with
+                                            stop =
+                                                [
+                                                    write "touch started; sleep 30" 10_000
+                                                    write "touch ran-later" 5_000
+                                                ]
+                                        }
+
+                                let running =
+                                    runner (HookEvent.Stop(session, Some directory, "answer")) cancellation.Token
+
+                                while not (File.Exists(Path.Combine(directory, "started"))) do
+                                    do! Task.Delay(10, cancellation.Token)
+
+                                cancellation.Cancel()
+
+                                try
+                                    let! _ = running
+                                    failtest "caller cancellation was lost"
+                                with :? OperationCanceledException ->
+                                    Expect.isFalse
+                                        (File.Exists(Path.Combine(directory, "ran-later")))
+                                        "no later hook runs"
+                            })
+                    integration "POSIX hook capture keeps at most 64 KiB and drains the pipe" (fun directory ->
+                        task {
+                            let runner =
+                                HookRunner.create
+                                    { HooksConfiguration.empty with
+                                        stop =
+                                            [
+                                                write
+                                                    "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\000' x"
+                                                    5_000
+                                            ]
+                                    }
+
+                            let! result =
+                                runner (HookEvent.Stop(session, Some directory, "answer")) CancellationToken.None
+
+                            Expect.equal
+                                result
+                                (HookOutcome.Continue(Some(String('x', 65_536))))
+                                "overlong output retains a bounded prefix"
+                        })
+                ]
+        ]

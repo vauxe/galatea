@@ -13,9 +13,11 @@ open Galatea.App.Common
 open Galatea.TestSupport
 
 type internal TimerArm =
-    { due: TimeSpan
-      expire: unit -> bool
-      wake: unit -> unit }
+    {
+        due: TimeSpan
+        expire: unit -> bool
+        wake: unit -> unit
+    }
 
 type internal DeadlineClock() as this =
     inherit TimeProvider()
@@ -59,9 +61,11 @@ type internal DeadlineClock() as this =
                         false
 
                 timers.Writer.TryWrite
-                    { due = due
-                      expire = expire
-                      wake = wake }
+                    {
+                        due = due
+                        expire = expire
+                        wake = wake
+                    }
                 |> ignore
 
         let dispose () =
@@ -84,7 +88,8 @@ type internal DeadlineClock() as this =
           interface IAsyncDisposable with
               member _.DisposeAsync() =
                   dispose ()
-                  ValueTask() }
+                  ValueTask()
+        }
 
 let private chunkStream (read: CancellationToken -> Task<byte array>) =
     { new MemoryStream() with
@@ -95,7 +100,8 @@ let private chunkStream (read: CancellationToken -> Task<byte array>) =
                     chunk.AsMemory().CopyTo buffer
                     return chunk.Length
                 }
-            ) }
+            )
+    }
 
 let private readChunks eventChars totalBytes (chunks: byte array seq) onData =
     task {
@@ -114,195 +120,208 @@ let private wait = TimeSpan.FromSeconds 5.
 let tests =
     testList
         "http body/unit"
-        [ testCaseTask "BOM, split UTF-8, mixed newlines and multiple data fields"
-          <| fun () ->
-              task {
-                  let raw =
-                      Encoding.UTF8.GetBytes "\uFEFF:keepalive\r\ndata: 界😀\r\ndata:  spaced\r\rdata: tail\n\ndata:last"
+        [
+            testCaseTask "BOM, split UTF-8, mixed newlines and multiple data fields"
+            <| fun () ->
+                task {
+                    let raw =
+                        Encoding.UTF8.GetBytes
+                            "\uFEFF:keepalive\r\ndata: 界😀\r\ndata:  spaced\r\rdata: tail\n\ndata:last"
 
-                  let events = ResizeArray<string>()
+                    let events = ResizeArray<string>()
 
-                  do!
-                      readChunks 128 raw.Length (Array.map (fun b -> [| b |]) raw) (fun payload ->
-                          events.Add payload
-                          true)
+                    do!
+                        readChunks 128 raw.Length (Array.map (fun b -> [| b |]) raw) (fun payload ->
+                            events.Add payload
+                            true)
 
-                  Expect.sequenceEqual
-                      events
-                      [ "界😀\n spaced"; "tail" ]
-                      "only complete events are delivered across read boundaries"
-              }
+                    Expect.sequenceEqual
+                        events
+                        [ "界😀\n spaced"; "tail" ]
+                        "only complete events are delivered across read boundaries"
+                }
 
-          testCaseTask "event character and total byte limits reject overflow"
-          <| fun () ->
-              task {
-                  let line = Encoding.UTF8.GetBytes "data: 界\n"
-                  let endEvent = Encoding.UTF8.GetBytes "\n"
-                  let chunks = [ line; endEvent ]
-                  let size = line.Length + endEvent.Length
-                  let keep _ = true
+            testCaseTask "event character and total byte limits reject overflow"
+            <| fun () ->
+                task {
+                    let line = Encoding.UTF8.GetBytes "data: 界\n"
+                    let endEvent = Encoding.UTF8.GetBytes "\n"
+                    let chunks = [ line; endEvent ]
+                    let size = line.Length + endEvent.Length
+                    let keep _ = true
 
-                  do! readChunks 7 size chunks keep
-                  do! throwsTask<InvalidDataException> (fun () -> readChunks 6 size chunks keep) "line character limit"
+                    do! readChunks 7 size chunks keep
 
-                  do!
-                      throwsTask<InvalidDataException>
-                          (fun () -> readChunks 7 (size - 1) chunks keep)
-                          "stream byte limit"
+                    do!
+                        throwsTask<InvalidDataException>
+                            (fun () -> readChunks 6 size chunks keep)
+                            "line character limit"
 
-                  let multi = [ Encoding.UTF8.GetBytes "data: a\ndata: b\n\n" ]
-                  do! readChunks 9 128 multi keep
-                  do! throwsTask<InvalidDataException> (fun () -> readChunks 8 128 multi keep) "cumulative event limit"
-              }
+                    do!
+                        throwsTask<InvalidDataException>
+                            (fun () -> readChunks 7 (size - 1) chunks keep)
+                            "stream byte limit"
 
-          testCaseTask "EOF rejects an incomplete UTF-8 sequence"
-          <| fun () ->
-              throwsTask<InvalidDataException>
-                  (fun () -> readChunks 32 32 [ Encoding.UTF8.GetBytes "data: "; [| 0xe7uy; 0x95uy |] ] (fun _ -> true))
-                  "flush validates pending UTF-8 bytes"
+                    let multi = [ Encoding.UTF8.GetBytes "data: a\ndata: b\n\n" ]
+                    do! readChunks 9 128 multi keep
 
-          testCaseTask "terminal callback disposes the stream without attempting another read"
-          <| fun () ->
-              task {
-                  let mutable reads = 0
+                    do!
+                        throwsTask<InvalidDataException>
+                            (fun () -> readChunks 8 128 multi keep)
+                            "cumulative event limit"
+                }
 
-                  use stream =
-                      chunkStream (fun _ ->
-                          reads <- reads + 1
-                          Expect.equal reads 1 "one read"
-                          Task.FromResult(Encoding.UTF8.GetBytes "data:first\n\ndata:ignored\n\n"))
+            testCaseTask "EOF rejects an incomplete UTF-8 sequence"
+            <| fun () ->
+                throwsTask<InvalidDataException>
+                    (fun () ->
+                        readChunks 32 32 [ Encoding.UTF8.GetBytes "data: "; [| 0xe7uy; 0x95uy |] ] (fun _ -> true))
+                    "flush validates pending UTF-8 bytes"
 
-                  use content = new StreamContent(stream)
+            testCaseTask "terminal callback disposes the stream without attempting another read"
+            <| fun () ->
+                task {
+                    let mutable reads = 0
 
-                  let onData data =
-                      Expect.equal data "first" "only the first payload is delivered"
-                      false
+                    use stream =
+                        chunkStream (fun _ ->
+                            reads <- reads + 1
+                            Expect.equal reads 1 "one read"
+                            Task.FromResult(Encoding.UTF8.GetBytes "data:first\n\ndata:ignored\n\n"))
 
-                  do! HttpBody.readSseEvents 32 128 content onData CancellationToken.None
+                    use content = new StreamContent(stream)
 
-                  Expect.isFalse stream.CanRead "reader disposes the stream"
-              }
+                    let onData data =
+                        Expect.equal data "first" "only the first payload is delivered"
+                        false
 
-          testCaseTask "a queued wakeup cannot expire the next read and the pending read still times out"
-          <| fun () ->
-              task {
-                  let clock = DeadlineClock()
+                    do! HttpBody.readSseEvents 32 128 content onData CancellationToken.None
 
-                  let first =
-                      TaskCompletionSource<byte array>(TaskCreationOptions.RunContinuationsAsynchronously)
+                    Expect.isFalse stream.CanRead "reader disposes the stream"
+                }
 
-                  let second =
-                      TaskCompletionSource<byte array>(TaskCreationOptions.RunContinuationsAsynchronously)
+            testCaseTask "a queued wakeup cannot expire the next read and the pending read still times out"
+            <| fun () ->
+                task {
+                    let clock = DeadlineClock()
 
-                  let reads = Queue<Task<byte array>>([ first.Task; second.Task ])
+                    let first =
+                        TaskCompletionSource<byte array>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                  use caller = new CancellationTokenSource()
-                  use stream = chunkStream (fun token -> reads.Dequeue().WaitAsync token)
-                  use content = new StreamContent(stream)
+                    let second =
+                        TaskCompletionSource<byte array>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                  let running =
-                      HttpBody.readSseEventsWith (Some(timeout, clock)) 32 128 content (fun _ -> true) caller.Token
+                    let reads = Queue<Task<byte array>>([ first.Task; second.Task ])
 
-                  let! _ = clock.Next() // Stream acquisition.
-                  let! old = clock.Next()
-                  clock.Advance(TimeSpan.FromSeconds 8.)
-                  first.SetResult(Encoding.UTF8.GetBytes ":heartbeat\n\n")
-                  let! current = clock.Next()
+                    use caller = new CancellationTokenSource()
+                    use stream = chunkStream (fun token -> reads.Dequeue().WaitAsync token)
+                    use content = new StreamContent(stream)
 
-                  Expect.equal current.due timeout "the next read has a full inactivity interval"
-                  Expect.isFalse (old.expire ()) "completed read disarmed"
-                  clock.Advance(TimeSpan.FromSeconds 2.)
-                  old.wake ()
-                  let! rearmed = clock.Next()
-                  Expect.equal rearmed.due (TimeSpan.FromSeconds 8.) "the next read keeps its deadline"
-                  Expect.isFalse running.IsCompleted "old wakeup leaves the current read pending"
-                  Expect.equal clock.Created 2 "one acquisition timer and one reusable read timer"
-                  Expect.isTrue (rearmed.expire ()) "the current read reaches its deadline"
+                    let running =
+                        HttpBody.readSseEventsWith (Some(timeout, clock)) 32 128 content (fun _ -> true) caller.Token
 
-                  try
-                      do! running.WaitAsync wait
-                      failtest "Expected the HTTP inactivity deadline to expire"
-                  with :? TimeoutException as failure ->
-                      Expect.equal failure.Message "The HTTP operation exceeded its deadline." "body read timed out"
+                    let! _ = clock.Next() // Stream acquisition.
+                    let! old = clock.Next()
+                    clock.Advance(TimeSpan.FromSeconds 8.)
+                    first.SetResult(Encoding.UTF8.GetBytes ":heartbeat\n\n")
+                    let! current = clock.Next()
 
-                  Expect.isFalse caller.IsCancellationRequested "inactivity leaves the caller token alone"
-              }
+                    Expect.equal current.due timeout "the next read has a full inactivity interval"
+                    Expect.isFalse (old.expire ()) "completed read disarmed"
+                    clock.Advance(TimeSpan.FromSeconds 2.)
+                    old.wake ()
+                    let! rearmed = clock.Next()
+                    Expect.equal rearmed.due (TimeSpan.FromSeconds 8.) "the next read keeps its deadline"
+                    Expect.isFalse running.IsCompleted "old wakeup leaves the current read pending"
+                    Expect.equal clock.Created 2 "one acquisition timer and one reusable read timer"
+                    Expect.isTrue (rearmed.expire ()) "the current read reaches its deadline"
 
-          testCaseTask "completion at the read deadline either preserves the next read or times out"
-          <| fun () ->
-              task {
-                  for expiryFirst in [ false; true ] do
-                      let clock = DeadlineClock()
+                    try
+                        do! running.WaitAsync wait
+                        failtest "Expected the HTTP inactivity deadline to expire"
+                    with :? TimeoutException as failure ->
+                        Expect.equal failure.Message "The HTTP operation exceeded its deadline." "body read timed out"
 
-                      let first =
-                          TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+                    Expect.isFalse caller.IsCancellationRequested "inactivity leaves the caller token alone"
+                }
 
-                      let mutable reads = 0
+            testCaseTask "completion at the read deadline either preserves the next read or times out"
+            <| fun () ->
+                task {
+                    for expiryFirst in [ false; true ] do
+                        let clock = DeadlineClock()
 
-                      use stream =
-                          { new MemoryStream() with
-                              override _.ReadAsync(buffer: Memory<byte>, token: CancellationToken) =
-                                  reads <- reads + 1
+                        let first =
+                            TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                                  if reads = 1 then
-                                      buffer.Span[0] <- byte 'x'
-                                      ValueTask<int>(first.Task)
-                                  else
-                                      Expect.isFalse token.IsCancellationRequested "the next read has a live token"
-                                      ValueTask<int>(0) }
+                        let mutable reads = 0
 
-                      use content = new StreamContent(stream)
+                        use stream =
+                            { new MemoryStream() with
+                                override _.ReadAsync(buffer: Memory<byte>, token: CancellationToken) =
+                                    reads <- reads + 1
 
-                      let running =
-                          HttpBody.readUtf8With (Some(timeout, clock)) 128 content CancellationToken.None
+                                    if reads = 1 then
+                                        buffer.Span[0] <- byte 'x'
+                                        ValueTask<int>(first.Task)
+                                    else
+                                        Expect.isFalse token.IsCancellationRequested "the next read has a live token"
+                                        ValueTask<int>(0)
+                            }
 
-                      let! _ = clock.Next() // Stream acquisition.
-                      let! read = clock.Next()
+                        use content = new StreamContent(stream)
 
-                      clock.Advance timeout
+                        let running =
+                            HttpBody.readUtf8With (Some(timeout, clock)) 128 content CancellationToken.None
 
-                      if expiryFirst then
-                          read.wake ()
-                          first.SetResult 1
+                        let! _ = clock.Next() // Stream acquisition.
+                        let! read = clock.Next()
 
-                          try
-                              let! _ = running.WaitAsync wait
-                              failtest "Expected expiry to win even when the stream returned a chunk"
-                          with :? TimeoutException as failure ->
-                              Expect.equal failure.Message "The HTTP operation exceeded its deadline." "read timeout"
+                        clock.Advance timeout
 
-                          Expect.equal reads 1 "an expired read cannot start another read"
-                      else
-                          first.SetResult 1
-                          read.wake ()
+                        if expiryFirst then
+                            read.wake ()
+                            first.SetResult 1
 
-                          let! result = running.WaitAsync wait
-                          Expect.equal result "x" "a completed read keeps its chunk"
-                          Expect.equal reads 2 "the next read reaches EOF"
-              }
+                            try
+                                let! _ = running.WaitAsync wait
+                                failtest "Expected expiry to win even when the stream returned a chunk"
+                            with :? TimeoutException as failure ->
+                                Expect.equal failure.Message "The HTTP operation exceeded its deadline." "read timeout"
 
-          testCaseTask "caller cancellation reports the original token"
-          <| fun () ->
-              task {
-                  let clock = DeadlineClock()
-                  use caller = new CancellationTokenSource()
-                  let pending = TaskCompletionSource<byte array>()
+                            Expect.equal reads 1 "an expired read cannot start another read"
+                        else
+                            first.SetResult 1
+                            read.wake ()
 
-                  use stream = chunkStream (fun token -> pending.Task.WaitAsync token)
-                  use content = new StreamContent(stream)
+                            let! result = running.WaitAsync wait
+                            Expect.equal result "x" "a completed read keeps its chunk"
+                            Expect.equal reads 2 "the next read reaches EOF"
+                }
 
-                  let running =
-                      HttpBody.readSseEventsWith (Some(timeout, clock)) 32 128 content (fun _ -> true) caller.Token
+            testCaseTask "caller cancellation reports the original token"
+            <| fun () ->
+                task {
+                    let clock = DeadlineClock()
+                    use caller = new CancellationTokenSource()
+                    let pending = TaskCompletionSource<byte array>()
 
-                  let! _ = clock.Next()
-                  let! read = clock.Next()
-                  caller.Cancel()
+                    use stream = chunkStream (fun token -> pending.Task.WaitAsync token)
+                    use content = new StreamContent(stream)
 
-                  try
-                      do! running.WaitAsync wait
-                      failtest "Expected caller cancellation"
-                  with :? OperationCanceledException as failure ->
-                      Expect.equal failure.CancellationToken caller.Token "caller token"
+                    let running =
+                        HttpBody.readSseEventsWith (Some(timeout, clock)) 32 128 content (fun _ -> true) caller.Token
 
-                  Expect.isFalse (read.expire ()) "cancelled read disarmed"
-              } ]
+                    let! _ = clock.Next()
+                    let! read = clock.Next()
+                    caller.Cancel()
+
+                    try
+                        do! running.WaitAsync wait
+                        failtest "Expected caller cancellation"
+                    with :? OperationCanceledException as failure ->
+                        Expect.equal failure.CancellationToken caller.Token "caller token"
+
+                    Expect.isFalse (read.expire ()) "cancelled read disarmed"
+                }
+        ]

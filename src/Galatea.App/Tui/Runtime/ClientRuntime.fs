@@ -119,7 +119,8 @@ module internal ClientRuntime =
 
         let mutable state =
             { ClientState.create workdir selector with
-                setupAutoOpen = defaultArg autoSetup false }
+                setupAutoOpen = defaultArg autoSetup false
+            }
 
         let shells = Dictionary<string, UserShell>()
         let shellTasks = ResizeArray<Task>()
@@ -489,10 +490,12 @@ module internal ClientRuntime =
                     post (
                         ClientEvent.Received(
                             Notification.Problem
-                                { id = Some(Request.id request)
-                                  session = None
-                                  code = ProblemCode.Unavailable
-                                  text = "Client send queue is full or closed; request was not sent." }
+                                {
+                                    id = Some(Request.id request)
+                                    session = None
+                                    code = ProblemCode.Unavailable
+                                    text = "Client send queue is full or closed; request was not sent."
+                                }
                         )
                     )
             | ClientEffect.Copy(target, text) -> copyWithConfirmation target None text ignore
@@ -750,16 +753,18 @@ module internal ClientRuntime =
                 applyTheme framePalette
 
                 let inputs: TerminalClientView.FrameInputs =
-                    { columns = columns
-                      lines = lines
-                      palette = framePalette
-                      terminalLink = terminalLink
-                      pulse = pulseTick
-                      dispatch = act
+                    {
+                        columns = columns
+                        lines = lines
+                        palette = framePalette
+                        terminalLink = terminalLink
+                        pulse = pulseTick
+                        dispatch = act
 
-                      nextCompanionDisplay = fun mode -> companionDisplays[mode]
-                      nextCompanionCharacter = nextCompanionCharacter
-                      renderAvatar = renderAvatar }
+                        nextCompanionDisplay = fun mode -> companionDisplays[mode]
+                        nextCompanionCharacter = nextCompanionCharacter
+                        renderAvatar = renderAvatar
+                    }
 
                 let prepared = render inputs state
                 preparedReaders <- prepared.readers
@@ -949,10 +954,12 @@ module internal ClientRuntime =
                     release shell.Stop
 
                 for running in
-                    [ yield receive
-                      yield! Option.toList shutdownTask
-                      yield! shellTasks
-                      yield! lock backgroundTasks backgroundTasks.ToArray ] do
+                    [
+                        yield receive
+                        yield! Option.toList shutdownTask
+                        yield! shellTasks
+                        yield! lock backgroundTasks backgroundTasks.ToArray
+                    ] do
                     do! join (fun () -> running)
 
                 do! join (fun () -> paths.Completion)

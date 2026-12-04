@@ -36,10 +36,12 @@ type internal AgentService
     let mutable presentation = Presentation.empty
 
     let catalog adapters =
-        [ for tool in adapters do
-              tool.spec.name, (tool.spec, tool.source.Label)
-          for spec in Host.BuiltInTools do
-              spec.name, (spec, "Galatea") ]
+        [
+            for tool in adapters do
+                tool.spec.name, (tool.spec, tool.source.Label)
+            for spec in Host.BuiltInTools do
+                spec.name, (spec, "Galatea")
+        ]
         |> Map.ofList
 
     let toolNames catalog = catalog |> Map.keys |> Set.ofSeq
@@ -53,10 +55,12 @@ type internal AgentService
 
     let draftAdapters (snapshot: ToolSnapshot) =
         let caps =
-            { isChild = false
-              mode = PermissionMode.Ask
-              workspace = Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
-              allowUnsandboxed = configuration.Current.permissions.allowUnsandboxed }
+            {
+                isChild = false
+                mode = PermissionMode.Ask
+                workspace = Workspace.Dir(directory, WorkspaceAccess.ReadWrite)
+                allowUnsandboxed = configuration.Current.permissions.allowUnsandboxed
+            }
 
         (snapshot.shell |> Option.map (fun shell -> shell caps) |> Option.toList)
         @ snapshot.adapters
@@ -79,10 +83,12 @@ type internal AgentService
         |> Option.map (fun observed ->
             let summary = observed.summary
 
-            { summary = summary
-              estimatedTokens = observed.estimatedTokens
-              state = Loop.sessionState summary.session summary.unfinishedTasks observed.stepping
-              stepping = observed.stepping })
+            {
+                summary = summary
+                estimatedTokens = observed.estimatedTokens
+                state = Loop.sessionState summary.session summary.unfinishedTasks observed.stepping
+                stepping = observed.stepping
+            })
 
     let fileLength id =
         let folder = store.SessionDirectory id
@@ -122,13 +128,15 @@ type internal AgentService
                     { request.settings with
                         providerProfile = Config.snapshotModel (Some classifier)
                         model = classifier.model
-                        effort = classifier.reasoningEffort }
+                        effort = classifier.reasoningEffort
+                    }
 
                 review { request with settings = binding } cancellation
             | Ok None when request.settings.providerProfile.IsSome ->
                 reviewWithoutThinking
                     { request with
-                        settings = { request.settings with effort = None } }
+                        settings = { request.settings with effort = None }
+                    }
                     cancellation
             | Ok None -> Task.FromResult(Error "No classifier model is configured for this Session.")
 
@@ -192,7 +200,8 @@ type internal AgentService
                         profile
                         |> Option.bind _.permission_mode
                         |> Option.map PermissionModes.toCore
-                        |> Option.defaultValue parent.mode }
+                        |> Option.defaultValue parent.mode
+                }
         }
 
     let worktreeNotices = WorktreeHost.reconcileStartup directory store
@@ -239,7 +248,8 @@ type internal AgentService
                             { settings with
                                 providerProfile = Config.snapshotModel (Some selected)
                                 model = selected.model
-                                effort = selected.reasoningEffort }
+                                effort = selected.reasoningEffort
+                            }
                     }
             canReadWorktree = canReadWorktree
             discardWorktree = WorktreeHost.discardUnclaimed directory store
@@ -276,20 +286,20 @@ type internal AgentService
                             |> List.filter (fun tree ->
                                 (tree.state = WorktreeState.Active || tree.state = WorktreeState.Sealed)
                                 && (canRead tree
-                                    || session.settings.workspace = Workspace.Worktree(
-                                        tree.reference,
-                                        WorkspaceAccess.ReadOnly
-                                    ))
+                                    || session.settings.workspace =
+                                        Workspace.Worktree(tree.reference, WorkspaceAccess.ReadOnly))
                                 && HostFilePath.within root tree.path)
                             |> traverse (fun tree -> WorktreeHost.ownedPath directory tree.reference)
 
                         return
-                            { worktreeRoot = Some root
-                              directory = workdir
-                              sessionDirectory = sessionDirectory
-                              readablePaths = readablePaths @ trees
-                              home = home
-                              protectedPaths = protectedPaths }
+                            {
+                                worktreeRoot = Some root
+                                directory = workdir
+                                sessionDirectory = sessionDirectory
+                                readablePaths = readablePaths @ trees
+                                home = home
+                                protectedPaths = protectedPaths
+                            }
                     }
             allowUnsandboxed = fun () -> configuration.Current.permissions.allowUnsandboxed
             rules = fun () -> configuration.Current.permissions.rules
@@ -299,7 +309,8 @@ type internal AgentService
             publish =
                 fun event ->
                     ready.Task.GetAwaiter().GetResult()
-                    this.OnEvent event }
+                    this.OnEvent event
+        }
 
     let agent =
         match shutdownDrainWait with
@@ -314,15 +325,19 @@ type internal AgentService
         |> Option.bind (fun current -> agent.SessionAdapters current |> List.tryFind (fun t -> t.spec.name = name))
         |> Option.bind (fun adapter ->
             adapter.target
-                { directory = directory
-                  sessionDirectory = store.SessionDirectory session }
+                {
+                    directory = directory
+                    sessionDirectory = store.SessionDirectory session
+                }
                 arguments
             |> Result.toOption
             |> Option.bind (fun target ->
                 Permissions.suggest
-                    { tool = name
-                      kind = adapter.kind
-                      target = target }))
+                    {
+                        tool = name
+                        kind = adapter.kind
+                        target = target
+                    }))
         |> Option.map (List.map Permissions.format)
 
     let disposeAgent () =
@@ -335,23 +350,25 @@ type internal AgentService
     let rootNames (_, _, names) = names
 
     let context: ProjectionContext =
-        { instance = instance
-          groupOf = agent.GroupOf
-          worktree = store.GetWorktree
-          // A display subject: the command or path exactly as the call wrote it.
-          subject = fun _ arguments -> CallArguments.displaySubject arguments
-          toolKind =
-            fun name ->
-                if name = "shell" then
-                    Some ToolKind.Shell
-                else
-                    (currentTools ()).adapters
-                    |> List.tryFind (fun t -> t.spec.name = name)
-                    |> Option.map _.kind
-          suggest = suggest
-          // Compaction runs when the request plus the reserved output reaches the window, so clients
-          // measure context against the input budget that remains.
-          contextWindow = fun session -> contextWindow session.settings - reservedOutput session.settings }
+        {
+            instance = instance
+            groupOf = agent.GroupOf
+            worktree = store.GetWorktree
+            // A display subject: the command or path exactly as the call wrote it.
+            subject = fun _ arguments -> CallArguments.displaySubject arguments
+            toolKind =
+                fun name ->
+                    if name = "shell" then
+                        Some ToolKind.Shell
+                    else
+                        (currentTools ()).adapters
+                        |> List.tryFind (fun t -> t.spec.name = name)
+                        |> Option.map _.kind
+            suggest = suggest
+            // Compaction runs when the request plus the reserved output reaches the window, so clients
+            // measure context against the input budget that remains.
+            contextWindow = fun session -> contextWindow session.settings - reservedOutput session.settings
+        }
 
     let groupSnapshot row =
         GroupProjection.snapshot
@@ -373,12 +390,14 @@ type internal AgentService
     let snapshotRows includeClosed =
         let summaries = store.ObserveSummaries(?includeClosed = includeClosed)
 
-        [ for summary in summaries do
-              let session = summary.session
-              let stepping = agent.IsStepping session.id
-              let state = Loop.sessionState session summary.unfinishedTasks stepping
-              let snapshot = BackendProjection.snapshotSummary context state stepping summary
-              yield session.id, Listing.row snapshot state summary ]
+        [
+            for summary in summaries do
+                let session = summary.session
+                let stepping = agent.IsStepping session.id
+                let state = Loop.sessionState session summary.unfinishedTasks stepping
+                let snapshot = BackendProjection.snapshotSummary context state stepping summary
+                yield session.id, Listing.row snapshot state summary
+        ]
         |> List.sortBy (fun (_, row) -> -row.lastActivity, row.snapshot.session)
 
     do
@@ -388,7 +407,8 @@ type internal AgentService
                     presented =
                         snapshotRows (Some false)
                         |> List.map (fun (id, row) -> id, (row.snapshot, row.lastActivity))
-                        |> Map.ofList }
+                        |> Map.ofList
+                }
         // boundary: Release the Host if its initial presentation cannot be read.
         with _ ->
             ready.TrySetCanceled() |> ignore
@@ -476,7 +496,9 @@ type internal AgentService
 
     member _.Compact(id, focus) =
         result {
-            let! focus = traverseOption (RequestChecks.boundedText "$.focus" ClientLimits.maxFocusUtf8Bytes) focus
+            let! focus =
+                traverseOption (RequestChecks.boundedText "$.focus" ClientLimits.maxFocusUtf8Bytes) focus
+
             return! agent.Compact(id, ?focus = focus)
         }
 
@@ -489,9 +511,11 @@ type internal AgentService
             match provider with
             | None ->
                 Some
-                    { kind = ProviderKind.ChatGpt
-                      baseUrl = ProviderKind.ChatGpt.defaultBaseUrl
-                      auth = ProviderAuth.ChatGptAuthFile(AgentDirectory.chatGptAuthPath directory) }
+                    {
+                        kind = ProviderKind.ChatGpt
+                        baseUrl = ProviderKind.ChatGpt.defaultBaseUrl
+                        auth = ProviderAuth.ChatGptAuthFile(AgentDirectory.chatGptAuthPath directory)
+                    }
             | Some name -> configuration.Current.providers.TryFind name
 
         match definition with
@@ -519,19 +543,21 @@ type internal AgentService
                 cancellation.ThrowIfCancellationRequested()
 
                 return
-                    { id = wt.id
-                      owner_session = wt.ownerSession |> Option.map BackendProjection.sessionText
-                      owner_title = owner wt |> Option.bind _.title
-                      repo_root = wt.repoRoot
-                      path = wt.path
-                      base_commit = wt.baseCommit
-                      state = BackendProjection.worktreeState wt.state
-                      status = status
-                      ahead_commits = ahead
-                      borrowers = agent.OpenWorktreeBorrowerCount wt.id
-                      diff_summary = wt.diffSummary
-                      created_at = wt.createdAt.ToUnixTimeMilliseconds()
-                      updated_at = wt.updatedAt.ToUnixTimeMilliseconds() }
+                    {
+                        id = wt.id
+                        owner_session = wt.ownerSession |> Option.map BackendProjection.sessionText
+                        owner_title = owner wt |> Option.bind _.title
+                        repo_root = wt.repoRoot
+                        path = wt.path
+                        base_commit = wt.baseCommit
+                        state = BackendProjection.worktreeState wt.state
+                        status = status
+                        ahead_commits = ahead
+                        borrowers = agent.OpenWorktreeBorrowerCount wt.id
+                        diff_summary = wt.diffSummary
+                        created_at = wt.createdAt.ToUnixTimeMilliseconds()
+                        updated_at = wt.updatedAt.ToUnixTimeMilliseconds()
+                    }
             }
 
         task {
@@ -564,7 +590,8 @@ type internal AgentService
 
                         let row =
                             { row with
-                                diff_summary = row.diff_summary |> Option.map (UnicodeText.prefixUtf8Bytes 512L) }
+                                diff_summary = row.diff_summary |> Option.map (UnicodeText.prefixUtf8Bytes 512L)
+                            }
 
                         bytes <- bytes + (HostJson.serializeToUtf8Bytes row).Length + 1
 
@@ -688,12 +715,14 @@ type internal AgentService
         }
 
     member _.Notices =
-        [ yield! worktreeNotices
-          if configuration.Current.model.IsNone then
-              SettingsSnapshot.noModelNotice
-          match services.liveTools with
-          | Some tools -> yield! tools.notices
-          | None -> yield! services.notices ]
+        [
+            yield! worktreeNotices
+            if configuration.Current.model.IsNone then
+                SettingsSnapshot.noModelNotice
+            match services.liveTools with
+            | Some tools -> yield! tools.notices
+            | None -> yield! services.notices
+        ]
 
     member _.CloseSession id = agent.Close id
 
@@ -747,7 +776,9 @@ type internal AgentService
 
             let prepared =
                 result {
-                    let! question = RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes question
+                    let! question =
+                        RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes question
+
                     let! _ = store.Session session |> ofOption "Session is unavailable."
                     return question
                 }
@@ -972,61 +1003,70 @@ type internal AgentService
             let length file =
                 BackendFiles.observedLength (Path.Combine(store.Directory, file))
 
-            let! sessionsBytes = BackendFiles.treeLength (Path.Combine(store.Directory, "sessions")) cancellation
+            let! sessionsBytes =
+                BackendFiles.treeLength (Path.Combine(store.Directory, "sessions")) cancellation
 
             let sessions =
-                [ for summary in store.ObserveSummaries(includeClosed = false) do
-                      let session = summary.session
-                      let id = BackendProjection.sessionText session.id
-                      let stepping = agent.IsStepping session.id
-                      let steps, failures = agent.SessionMetrics session.id
+                [
+                    for summary in store.ObserveSummaries(includeClosed = false) do
+                        let session = summary.session
+                        let id = BackendProjection.sessionText session.id
+                        let stepping = agent.IsStepping session.id
+                        let steps, failures = agent.SessionMetrics session.id
 
-                      let tasks =
-                          summary.unfinishedTasks
-                          |> List.map (fun task ->
-                              let state =
-                                  match task.state with
-                                  | (TaskState.Pending | TaskState.Approved) -> HostTaskState.Pending
-                                  | TaskState.Running -> HostTaskState.Running
-                                  | TaskState.WaitingForPermission _ -> HostTaskState.WaitingForPermission
-                                  | TaskState.WaitingForAnswer -> HostTaskState.WaitingForAnswer
-                                  | TaskState.Done _ -> invalidOp "Expected an unfinished task."
+                        let tasks =
+                            summary.unfinishedTasks
+                            |> List.map (fun task ->
+                                let state =
+                                    match task.state with
+                                    | (TaskState.Pending | TaskState.Approved) -> HostTaskState.Pending
+                                    | TaskState.Running -> HostTaskState.Running
+                                    | TaskState.WaitingForPermission _ -> HostTaskState.WaitingForPermission
+                                    | TaskState.WaitingForAnswer -> HostTaskState.WaitingForAnswer
+                                    | TaskState.Done _ -> invalidOp "Expected an unfinished task."
 
-                              { task_id = BackendProjection.taskText task.id
-                                name = task.name
-                                state = state
-                                elapsed_ms = task.startedAt |> Option.map elapsed })
+                                {
+                                    task_id = BackendProjection.taskText task.id
+                                    name = task.name
+                                    state = state
+                                    elapsed_ms = task.startedAt |> Option.map elapsed
+                                })
 
-                      yield
-                          { session = id
-                            selector = defaultArg session.selector id
-                            parent = session.parent |> Option.map BackendProjection.sessionText
-                            title = session.title
-                            workdir = defaultArg session.settings.directory ""
-                            model = session.settings.model
-                            state =
-                              Loop.sessionState session summary.unfinishedTasks stepping
-                              |> BackendProjection.runState
-                            stepping = stepping
-                            turn_steps = steps
-                            consecutive_tool_failures = failures
-                            tokens_charged = Usage.spent session.spent
-                            budget_limit = session.budget
-                            last_activity = summary.lastActivityAt.ToUnixTimeMilliseconds()
-                            tasks = tasks } ]
+                        yield
+                            {
+                                session = id
+                                selector = defaultArg session.selector id
+                                parent = session.parent |> Option.map BackendProjection.sessionText
+                                title = session.title
+                                workdir = defaultArg session.settings.directory ""
+                                model = session.settings.model
+                                state =
+                                    Loop.sessionState session summary.unfinishedTasks stepping
+                                    |> BackendProjection.runState
+                                stepping = stepping
+                                turn_steps = steps
+                                consecutive_tool_failures = failures
+                                tokens_charged = Usage.spent session.spent
+                                budget_limit = session.budget
+                                last_activity = summary.lastActivityAt.ToUnixTimeMilliseconds()
+                                tasks = tasks
+                            }
+                ]
 
             return
-                { instance = transport.Instance
-                  pid = Environment.ProcessId
-                  uptime_ms = elapsed started
-                  connected_clients = transport.Clients
-                  db_bytes = length "galatea.sqlite"
-                  wal_bytes = length "galatea.sqlite-wal"
-                  sessions_dir_bytes = sessionsBytes
-                  leaf_tasks_running = running
-                  leaf_tasks_pending = pending
-                  leaf_tasks_limit = limit
-                  sessions = sessions }
+                {
+                    instance = transport.Instance
+                    pid = Environment.ProcessId
+                    uptime_ms = elapsed started
+                    connected_clients = transport.Clients
+                    db_bytes = length "galatea.sqlite"
+                    wal_bytes = length "galatea.sqlite-wal"
+                    sessions_dir_bytes = sessionsBytes
+                    leaf_tasks_running = running
+                    leaf_tasks_pending = pending
+                    leaf_tasks_limit = limit
+                    sessions = sessions
+                }
         }
 
     member _.FileLength id = fileLength id

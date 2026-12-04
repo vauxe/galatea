@@ -18,7 +18,8 @@ module internal ClientNotifications =
                 sessionInstance = Some snapshot.instance
                 sessions = state.sessions.Add(snapshot.session, snapshot)
                 metadataRefresh = state.metadataRefresh |> List.filter ((<>) key)
-                feedback = ClientFeedback.resolve (operationOwner key ClientOperation.SessionMetadata) state.feedback }
+                feedback = ClientFeedback.resolve (operationOwner key ClientOperation.SessionMetadata) state.feedback
+            }
 
         let next =
             change
@@ -41,7 +42,8 @@ module internal ClientNotifications =
                                 v.desiredHistoryTarget
                             else
                                 None
-                        reveal = if v.session = Some snapshot.session then v.reveal else None }
+                        reveal = if v.session = Some snapshot.session then v.reveal else None
+                     }
                      |> ConversationState.bind (snapshot.session)
                      |> ConversationState.setup (DraftSetup.empty)
                      |> ConversationState.providerChoice (BindingChoice.Inherited snapshot.binding.provider)
@@ -54,7 +56,8 @@ module internal ClientNotifications =
                 match panel.state with
                 | PanelPage.Rename local when panel.owner = key ->
                     { panel with
-                        state = PanelPage.Rename(Dialogs.Rename.syncTitle (defaultArg snapshot.title "") local) }
+                        state = PanelPage.Rename(Dialogs.Rename.syncTitle (defaultArg snapshot.title "") local)
+                    }
                 | _ -> panel)
             next
 
@@ -77,7 +80,8 @@ module internal ClientNotifications =
                         historyRequest = None
                         desiredHistoryTarget = None
                         reveal = None
-                        expanded = Set.empty })
+                        expanded = Set.empty
+                    })
                 state
 
         let pending =
@@ -210,9 +214,12 @@ module internal ClientNotifications =
                     turnTimings =
                         next.turnTimings.Add(
                             snapshot.session,
-                            { startedMs = state.nowMs
-                              stepStartedMs = state.nowMs }
-                        ) }
+                            {
+                                startedMs = state.nowMs
+                                stepStartedMs = state.nowMs
+                            }
+                        )
+                }
             else
                 next
 
@@ -228,7 +235,9 @@ module internal ClientNotifications =
                             snapshot.session
                             (Option.map (fun timing ->
                                 { timing with
-                                    stepStartedMs = state.nowMs })) }
+                                    stepStartedMs = state.nowMs
+                                }))
+                }
             else
                 next
 
@@ -236,13 +245,15 @@ module internal ClientNotifications =
             match stateChangeFeedback with
             | Some feedback ->
                 { next with
-                    feedback = feedback next.feedback }
+                    feedback = feedback next.feedback
+                }
             | None -> next
 
         let next =
             if pathChanged then
                 { resetSessionHistory key next with
-                    records = next.records.Remove snapshot.session }
+                    records = next.records.Remove snapshot.session
+                }
             else
                 next
 
@@ -264,7 +275,9 @@ module internal ClientNotifications =
                                     { capabilities with
                                         status = CapabilityStatus.Unavailable
                                         cursor = None
-                                        notice = Some "Working directory changed." }) })
+                                        notice = Some "Working directory changed."
+                                    })
+                        })
                     next
             else
                 next
@@ -286,7 +299,8 @@ module internal ClientNotifications =
                             else
                                 pending)
                     else
-                        next.pending }
+                        next.pending
+            }
             |> fun current ->
                 // A head this client has not read means it has not loaded the conversation or missed records, as
                 // after reconnecting.
@@ -340,7 +354,8 @@ module internal ClientNotifications =
         let next =
             if live then
                 { next with
-                    liveSessions = next.liveSessions.Add snapshot.session }
+                    liveSessions = next.liveSessions.Add snapshot.session
+                }
             else
                 next
 
@@ -373,7 +388,8 @@ module internal ClientNotifications =
                     pending.target
                     (fun view ->
                         { view with
-                            shellInputs = view.shellInputs.Add(inputId, displayId) })
+                            shellInputs = view.shellInputs.Add(inputId, displayId)
+                        })
                     next
             | None -> next
 
@@ -395,14 +411,16 @@ module internal ClientNotifications =
                      |> ConversationState.bind (session)
                      |> ConversationState.setup (
                          { DraftSetup.empty with
-                             permissionMode = v.setup.permissionMode }
+                             permissionMode = v.setup.permissionMode
+                         }
                      )))
                 next
 
         let next =
             if wasDraft then
                 { next with
-                    feedback = ClientFeedback.resolve (localOwner pending.target ClientOperation.Rename) next.feedback }
+                    feedback = ClientFeedback.resolve (localOwner pending.target ClientOperation.Rename) next.feedback
+                }
             else
                 next
 
@@ -430,7 +448,8 @@ module internal ClientNotifications =
                 add
                     pending.target
                     { item inputId kind label message.text (ClientItemSource.Record sequence) ItemState.Complete with
-                        record = Some(RecordId.create input) }
+                        record = Some(RecordId.create input)
+                    }
                     next
 
         let waiting = next.conversations[pending.target].queued
@@ -447,7 +466,8 @@ module internal ClientNotifications =
                 (fun (current, effects) queued ->
                     let request =
                         { queued.message with
-                            target = MessageTarget.Session session }
+                            target = MessageTarget.Session session
+                        }
 
                     let updated, emitted =
                         sendBackground
@@ -485,19 +505,23 @@ module internal ClientNotifications =
 
                 let next =
                     { next with
-                        coveredPanels = next.coveredPanels |> List.filter (fst >> matches >> not) }
+                        coveredPanels = next.coveredPanels |> List.filter (fst >> matches >> not)
+                    }
                     |> PanelRouter.evictClosed
 
                 if next.selected = pending.target && active then
                     { next with
                         interaction =
                             { next.interaction with
-                                focusIntent = FocusIntent.Composer } }
+                                focusIntent = FocusIntent.Composer
+                            }
+                    }
                     |> PanelRouter.update (fun panel ->
                         match panel.state with
                         | PanelPage.Rewind local ->
                             { panel with
-                                state = PanelPage.Rewind { local with originScroll = None } }
+                                state = PanelPage.Rewind { local with originScroll = None }
+                            }
                         | _ -> panel)
                     |> PanelRouter.showConversation
                 else
@@ -507,7 +531,8 @@ module internal ClientNotifications =
         let next, effects = requestSessionMetadata false pending.target session next
 
         { next with
-            feedback = ClientFeedback.confirm "Conversation rewound." next.feedback },
+            feedback = ClientFeedback.confirm "Conversation rewound." next.feedback
+        },
         effects
 
     let private acceptedAnswer session question (pending: PendingRequest) (next: ClientSnapshot) =
@@ -528,7 +553,8 @@ module internal ClientNotifications =
             | RequestContext.GroupAnswer cid when desiredGroupSubscription next <> Some cid -> next
             | _ ->
                 { next with
-                    feedback = ClientFeedback.confirm "Answer recorded." next.feedback }
+                    feedback = ClientFeedback.confirm "Answer recorded." next.feedback
+                }
 
         match pending.context with
         | RequestContext.GroupAnswer cid -> ClientGroups.settleAnswer cid session question next, returnEffects
@@ -577,7 +603,8 @@ module internal ClientNotifications =
                     match binding, next.feedback.progress with
                     | { model = Some model }, Some { severity = NoticeSeverity.InProgress } ->
                         { next with
-                            feedback = ClientFeedback.confirm ("Session model: " + model + ".") next.feedback },
+                            feedback = ClientFeedback.confirm ("Session model: " + model + ".") next.feedback
+                        },
                         []
                     | _ -> next, []
                 | _ -> next, []
@@ -588,7 +615,8 @@ module internal ClientNotifications =
             | Request.Control(_, ControlRequest.Cancel _) -> next, []
             | _ ->
                 { next with
-                    feedback = ClientFeedback.progress "Sent · waiting for reply" next.feedback },
+                    feedback = ClientFeedback.progress "Sent · waiting for reply" next.feedback
+                },
                 []
 
     let private receivedProblem (problem: ProtocolProblem) (state: ClientSnapshot) =
@@ -597,7 +625,10 @@ module internal ClientNotifications =
 
         let owned =
             match pending, problem.id with
-            | Some { request = Request.Settings(_, SettingsRequest.Capabilities query) } as request, Some id ->
+            | Some {
+                       request = Request.Settings(_, SettingsRequest.Capabilities query)
+                   } as request,
+              Some id ->
                 request
                 |> Option.filter (fun pending -> (capabilityRequestView pending id query state).IsSome)
             | _ -> pending
@@ -609,7 +640,8 @@ module internal ClientNotifications =
                     let updated, outcome = HubActions.refuse problem pending panel
 
                     { ClientPanel.withRequest None updated with
-                        notice = Some(PanelNotice.Attention problem.text) },
+                        notice = Some(PanelNotice.Attention problem.text)
+                    },
                     outcome
 
                 PanelRouter.replyWithFocus pending id accept state
@@ -628,7 +660,8 @@ module internal ClientNotifications =
                 messageOrder =
                     problem.id
                     |> Option.map (fun id -> state.messageOrder |> List.filter ((<>) id))
-                    |> Option.defaultValue state.messageOrder }
+                    |> Option.defaultValue state.messageOrder
+            }
 
         match pending, problem.id with
         | Some request, Some _ when ClientReads.silentFailure request initialState -> next, []
@@ -642,10 +675,14 @@ module internal ClientNotifications =
                     next.setup
                     |> Option.map (fun wizard ->
                         { wizard with
-                            feedback = Some(SetupWizard.Problem notice) }) },
+                            feedback = Some(SetupWizard.Problem notice)
+                        })
+            },
             []
-        | Some { context = RequestContext.ChatDefaultSave section
-                 target = target },
+        | Some {
+                   context = RequestContext.ChatDefaultSave section
+                   target = target
+               },
           Some _ -> chatDefaultFailure section target problem.text next, []
         | Some request, Some problemId ->
             let applies =
@@ -662,7 +699,8 @@ module internal ClientNotifications =
                                 problemId
                                 (Some request.target)
                                 problem.text
-                                next.feedback }
+                                next.feedback
+                    }
                 else
                     next
 
@@ -700,8 +738,10 @@ module internal ClientNotifications =
 
                 let next =
                     (next,
-                     { message = message
-                       origin = request.messageOrigin }
+                     {
+                         message = message
+                         origin = request.messageOrigin
+                     }
                      :: waiting
                      |> List.rev)
                     ||> List.fold (fun current queued ->
@@ -722,30 +762,39 @@ module internal ClientNotifications =
                                     Some
                                         { view with
                                             status = CapabilityStatus.Failed
-                                            notice = Some problem.text } })
+                                            notice = Some problem.text
+                                        }
+                            })
                         next,
                     []
                 | None -> next, []
             | Request.ReadHistory(_,
-                                  { session = session
-                                    view = HistoryReadView.Conversation query }) when
+                                  {
+                                      session = session
+                                      view = HistoryReadView.Conversation query
+                                  }) when
                 request.operation = ClientOperation.History
                 && problem.code = ProblemCode.Refused
                 && (query.cursor.IsSome || query.after.IsSome)
                 && currentHistory request.target problemId request.request initialState
                 ->
                 { resetSessionHistory request.target next with
-                    records = next.records.Remove session }
+                    records = next.records.Remove session
+                }
                 |> requestHistory
                     false
                     request.target
                     None
                     { ConversationQuery.empty with
-                        pageSize = 32 }
+                        pageSize = 32
+                    }
             | _ when
                 request.operation = ClientOperation.History
                 && (match request.request with
-                    | Request.ReadHistory(_, { view = HistoryReadView.Conversation _ }) -> true
+                    | Request.ReadHistory(_,
+                                          {
+                                              view = HistoryReadView.Conversation _
+                                          }) -> true
                     | _ -> false)
                 ->
                 let next =
@@ -768,10 +817,11 @@ module internal ClientNotifications =
                 feedback =
                     ClientFeedback.report
                         owner
-                        (string<int64> (next.feedback.sequence + 1L))
+                        (string<int64>(next.feedback.sequence + 1L))
                         target
                         problem.text
-                        next.feedback },
+                        next.feedback
+            },
             []
         | _ -> next, []
 
@@ -781,11 +831,13 @@ module internal ClientNotifications =
         | Some pending ->
             let next =
                 { state with
-                    pending = state.pending.Remove id }
+                    pending = state.pending.Remove id
+                }
 
             let configured state =
                 { state with
-                    conversationDefaults = Some settings }
+                    conversationDefaults = Some settings
+                }
 
             let inheritDefaults state (view: ConversationState) =
                 if view.session.IsSome then
@@ -839,7 +891,8 @@ module internal ClientNotifications =
                             then
                                 ClientFeedback.attention ClientFeedback.unconfiguredModelHint next.feedback
                             else
-                                next.feedback },
+                                next.feedback
+                    },
                     []
             elif
                 (match pending.request with
@@ -888,7 +941,8 @@ module internal ClientNotifications =
                                     panel.request
                                     |> Option.filter (fun request ->
                                         request <> id && not (retired.ContainsKey request))
-                                notice = Some notice })
+                                notice = Some notice
+                            })
                         next
 
                 let configured = configured next
@@ -910,7 +964,8 @@ module internal ClientNotifications =
                                     panel.name = PanelKind.Settings || panel.name = PanelKind.SettingsDetail)
                                 ->
                                 feedback
-                            | PanelNotice.Info message -> ClientFeedback.confirm message feedback }
+                            | PanelNotice.Info message -> ClientFeedback.confirm message feedback
+                    }
 
                 match pending.context with
                 | RequestContext.DetailSettingsSave(DetailSaveDestination.ChatGptSignIn name) when
@@ -927,8 +982,10 @@ module internal ClientNotifications =
                             panel.owner = pending.target
                             ->
                             let list =
-                                { panel = PanelKind.SettingsDetail
-                                  slot = "" }
+                                {
+                                    panel = PanelKind.SettingsDetail
+                                    slot = ""
+                                }
 
                             PanelInteraction.update (PanelAction.SelectList(list, row)) panel
                         | _ -> panel
@@ -966,7 +1023,8 @@ module internal ClientNotifications =
                                     Some(
                                         PanelNotice.Attention
                                             "Provider settings changed. Review the current registration before signing in."
-                                    ) }
+                                    )
+                            }
                             |> DetailForms.seedValues fields
                         else
                             ClientPanel.withRequest None panel
@@ -991,7 +1049,8 @@ module internal ClientNotifications =
                         (fun panel ->
                             { ClientPanel.acceptSettings settings panel with
                                 request = None
-                                notice = None })
+                                notice = None
+                            })
                         next,
                     []
 
@@ -999,7 +1058,8 @@ module internal ClientNotifications =
         { state with
             records =
                 state.records
-                |> Map.change session (fun current -> Some(update (defaultArg current SessionRecords.empty))) }
+                |> Map.change session (fun current -> Some(update (defaultArg current SessionRecords.empty)))
+        }
 
     /// Removes the rows of messages that left the path, such as a branch a rewind abandoned while this client
     /// was away. A row belongs to the message its record names; a call key names its assistant message.
@@ -1080,7 +1140,8 @@ module internal ClientNotifications =
         | Some pending ->
             let next =
                 { state with
-                    pending = state.pending.Remove id }
+                    pending = state.pending.Remove id
+                }
 
             match reply with
             | HistoryReply.RequestPreview _ -> next, []
@@ -1092,7 +1153,8 @@ module internal ClientNotifications =
                         { panel with
                             request = None
                             notice = None
-                            state = PanelPage.Context(Some breakdown) })
+                            state = PanelPage.Context(Some breakdown)
+                        })
                     next,
                 []
             | HistoryReply.InputDraft draft ->
@@ -1104,8 +1166,10 @@ module internal ClientNotifications =
                 match pending.context, pending.request with
                 | RequestContext.PrepareRewind(editorVersion, text),
                   Request.ReadHistory(_,
-                                      { session = session
-                                        view = HistoryReadView.InputDraft input }) when
+                                      {
+                                          session = session
+                                          view = HistoryReadView.InputDraft input
+                                      }) when
                     (editorVersion, text) = version
                     && pending.current
                     && next.active = ActiveSurface.Session pending.target
@@ -1136,7 +1200,8 @@ module internal ClientNotifications =
                 | Some read -> ClientReads.textReceived pending id read slice next
                 | None ->
                     { next with
-                        feedback = requestFeedback pending id "Record response has no matching reader." next },
+                        feedback = requestFeedback pending id "Record response has no matching reader." next
+                    },
                     []
             | HistoryReply.Conversation _ when
                 pending.operation = ClientOperation.History
@@ -1162,15 +1227,21 @@ module internal ClientNotifications =
                     | _ -> next
 
                 let data: HistoryPage =
-                    { snapshot = records.snapshot
-                      entries =
-                        match session |> Option.bind next.records.TryFind with
-                        | Some known when pending.operation = ClientOperation.History -> SessionRecords.items known
-                        | _ -> RecordProjection.items records.messages records.tasks
-                      cursor = records.cursor }
+                    {
+                        snapshot = records.snapshot
+                        entries =
+                            match session |> Option.bind next.records.TryFind with
+                            | Some known when pending.operation = ClientOperation.History -> SessionRecords.items known
+                            | _ -> RecordProjection.items records.messages records.tasks
+                        cursor = records.cursor
+                    }
 
                 match pending.operation, pending.request with
-                | ClientOperation.History, Request.ReadHistory(_, { view = HistoryReadView.Conversation query }) ->
+                | ClientOperation.History,
+                  Request.ReadHistory(_,
+                                      {
+                                          view = HistoryReadView.Conversation query
+                                      }) ->
                     let next =
                         mergeEntries pending.target data.entries next
                         |> fun merged ->
@@ -1203,7 +1274,8 @@ module internal ClientNotifications =
                                         then
                                             data.snapshot |> Option.orElse view.historyThrough
                                         else
-                                            view.historyThrough })
+                                            view.historyThrough
+                                })
                             next
 
                     let next, effects = finishHistory pending.target id next
@@ -1221,7 +1293,8 @@ module internal ClientNotifications =
                         next, []
                 | ClientOperation.History, _ ->
                     { next with
-                        feedback = requestFeedback pending id "History response has no conversation request." next }
+                        feedback = requestFeedback pending id "History response has no conversation request." next
+                    }
                     |> finishHistory pending.target id
                 | _ ->
                     PanelRouter.reply
@@ -1233,11 +1306,13 @@ module internal ClientNotifications =
                                 { panel with
                                     state = PanelPage.Search { local with page = Some data }
                                     request = None
-                                    notice = None }
+                                    notice = None
+                                }
                             | _ ->
                                 { panel with
                                     request = None
-                                    notice = None })
+                                    notice = None
+                                })
                         next,
                     []
 
@@ -1247,7 +1322,8 @@ module internal ClientNotifications =
         | Some pending ->
             let next =
                 { state with
-                    pending = state.pending.Remove id }
+                    pending = state.pending.Remove id
+                }
 
             if pending.context = RequestContext.SessionMetadata then
                 if not pending.current then
@@ -1278,7 +1354,8 @@ module internal ClientNotifications =
                             let reason = "Chat details could not load. Refresh to try again."
 
                             { next with
-                                feedback = requestFeedback pending id reason next },
+                                feedback = requestFeedback pending id reason next
+                            },
                             []
                         | Some snapshot -> receivedSession false snapshot next
             else
@@ -1309,11 +1386,13 @@ module internal ClientNotifications =
                                             { editor with
                                                 candidatesLoaded = true
                                                 candidates = candidates
-                                                nextSession = data.cursor }
+                                                nextSession = data.cursor
+                                            }
                                     )
 
                                 request = None
-                                notice = None }
+                                notice = None
+                            }
                         | _ -> panel
 
                     PanelRouter.reply pending id apply next, []
@@ -1324,20 +1403,24 @@ module internal ClientNotifications =
                         (fun panel ->
                             { ClientPanel.updateSessions (HubModel.accept query data) panel with
                                 request = None
-                                notice = None })
+                                notice = None
+                            })
                         next,
                     []
                 | _ -> next, []
 
     let private receivedCapabilities id (data: CapabilityPage) (state: ClientSnapshot) =
         match state.pending.TryFind id with
-        | Some({ request = Request.Settings(_, SettingsRequest.Capabilities query) } as pending) ->
+        | Some({
+                   request = Request.Settings(_, SettingsRequest.Capabilities query)
+               } as pending) ->
             let next =
                 PanelRouter.complete
                     pending
                     id
                     { state with
-                        pending = state.pending.Remove id }
+                        pending = state.pending.Remove id
+                    }
 
             match capabilityRequestView pending id query state with
             | Some view ->
@@ -1354,7 +1437,8 @@ module internal ClientNotifications =
                         { view with
                             status = CapabilityStatus.Failed
                             cursor = None
-                            notice = Some reason },
+                            notice = Some reason
+                        },
                         requestFeedback pending id reason next
                     else
                         let baseline =
@@ -1374,7 +1458,8 @@ module internal ClientNotifications =
                             cursor = data.cursor
                             baseline = baseline
                             status = CapabilityStatus.Ready
-                            notice = None },
+                            notice = None
+                        },
                         ClientFeedback.confirm "Tools refreshed." next.feedback
 
                 let next =
@@ -1382,7 +1467,8 @@ module internal ClientNotifications =
                         pending.target
                         (fun conversation ->
                             { conversation with
-                                capabilities = Some updated })
+                                capabilities = Some updated
+                            })
                         { next with feedback = feedback }
 
                 match pending.context with
@@ -1401,10 +1487,12 @@ module internal ClientNotifications =
         | Some _ ->
             let next =
                 { state with
-                    pending = state.pending.Remove id }
+                    pending = state.pending.Remove id
+                }
 
             { next with
-                feedback = ClientFeedback.confirm "Session renamed." next.feedback },
+                feedback = ClientFeedback.confirm "Session renamed." next.feedback
+            },
             []
 
     let private receivedDelta session turn reasoning text (state: ClientSnapshot) =
@@ -1429,7 +1517,8 @@ module internal ClientNotifications =
                   ClientItemSource.Local
                   ItemState.Streaming with
                 textContent = textContent
-                turn = Some turn }
+                turn = Some turn
+            }
 
         if
             view.items.TryFind id
@@ -1450,7 +1539,8 @@ module internal ClientNotifications =
                     session
                     (fun records ->
                         { records with
-                            step = ModelStep.Inactive })
+                            step = ModelStep.Inactive
+                        })
                     state
 
             match problem with
@@ -1474,9 +1564,11 @@ module internal ClientNotifications =
                                                     sprintf
                                                         "✕ interrupted after %ds"
                                                         ((state.nowMs - timing.startedMs) / 1000L)
-                                                | None -> "✕ interrupted · " + reason }
+                                                | None -> "✕ interrupted · " + reason
+                                        }
                                     else
-                                        item) })
+                                        item)
+                        })
                     next
 
     let private receivedMessage (message: MessageSnapshot) (state: ClientSnapshot) =
@@ -1491,7 +1583,9 @@ module internal ClientNotifications =
                             message.session
                             (Option.map (fun timing ->
                                 { timing with
-                                    stepStartedMs = state.nowMs })) }
+                                    stepStartedMs = state.nowMs
+                                }))
+                }
             | _ -> state
 
         let next =
@@ -1506,7 +1600,8 @@ module internal ClientNotifications =
 
                 if settled.active = ActiveSurface.Session(keyFor message.session settled) then
                     { settled with
-                        feedback = ClientFeedback.confirm "Context compacted." settled.feedback }
+                        feedback = ClientFeedback.confirm "Context compacted." settled.feedback
+                    }
                 else
                     settled
             | MessageContent.Notice preview ->
@@ -1552,7 +1647,8 @@ module internal ClientNotifications =
                 session
                 (fun records ->
                     { records with
-                        step = ModelStep.Streaming after })
+                        step = ModelStep.Streaming after
+                    })
                 next,
             effects
 
@@ -1566,7 +1662,8 @@ module internal ClientNotifications =
                     id
                     answer
                     { state with
-                        pending = state.pending.Remove id },
+                        pending = state.pending.Remove id
+                    },
                 []
             | _ -> state, []
         | Notification.GroupPreset(id, reply) -> ClientManagementReplies.groupPresetReply id reply state
@@ -1582,13 +1679,15 @@ module internal ClientNotifications =
         | Notification.Subscribed _ -> state, []
         | Notification.Quitting _ ->
             { state with
-                feedback = ClientFeedback.progress "Shutting down…" state.feedback },
+                feedback = ClientFeedback.progress "Shutting down…" state.feedback
+            },
             []
         | Notification.Host host when state.sessionInstance |> Option.exists ((<>) host.instance) -> state, []
         | Notification.Host host ->
             { state with
                 host = Some host
-                sessionInstance = Some host.instance },
+                sessionInstance = Some host.instance
+            },
             []
         | Notification.Session snapshot ->
             let next, effects = receivedSession true snapshot state
@@ -1634,10 +1733,12 @@ module internal ClientNotifications =
             |> Tools.afterSessionChanged state
         | Notification.Problem problem ->
             match problem.id |> Option.bind state.pending.TryFind with
-            | Some { request = Request.Settings(id, SettingsRequest.AvailableModels provider) } ->
-                receiveAvailableModels id provider (Error problem.text) state
-            | Some { request = Request.Control(_, ControlRequest.Compact(session, _)) } ->
-                receivedProblem problem (settleCompaction session state)
+            | Some {
+                       request = Request.Settings(id, SettingsRequest.AvailableModels provider)
+                   } -> receiveAvailableModels id provider (Error problem.text) state
+            | Some {
+                       request = Request.Control(_, ControlRequest.Compact(session, _))
+                   } -> receivedProblem problem (settleCompaction session state)
             | _ ->
                 let next =
                     match problem.session with
@@ -1649,7 +1750,8 @@ module internal ClientNotifications =
         | Notification.StartupNotice(instance, index, text) ->
             { state with
                 feedback =
-                    ClientFeedback.report (FeedbackOwner.StartupNotice(instance, index)) text None text state.feedback },
+                    ClientFeedback.report (FeedbackOwner.StartupNotice(instance, index)) text None text state.feedback
+            },
             []
         | Notification.Settings(id, settings) -> receivedSettings id settings state
         | Notification.AvailableModels(id, reply) -> receiveAvailableModels id reply.provider (Ok reply.models) state

@@ -13,16 +13,18 @@ module internal Search =
 
         let entry =
             Ui.editor
-                { Editor = editor
-                  OnChange = edit
-                  Prompt = " ⌕ "
-                  PromptStyle = TerminalTheme.foreground context.palette.Accent
-                  ShowPlaceholderWhenFocused = false
-                  Placeholder = "Type to filter…"
-                  Wrap = false
-                  Multiline = false
-                  MinimumRows = 1
-                  MaximumRows = 1 }
+                {
+                    Editor = editor
+                    OnChange = edit
+                    Prompt = " ⌕ "
+                    PromptStyle = TerminalTheme.foreground context.palette.Accent
+                    ShowPlaceholderWhenFocused = false
+                    Placeholder = "Type to filter…"
+                    Wrap = false
+                    Multiline = false
+                    MinimumRows = 1
+                    MaximumRows = 1
+                }
             |> Ui.key (context.scope.key "query")
             |> Ui.bind (fun bindings ->
                 TerminalKeys.configureEditing
@@ -73,31 +75,33 @@ module internal Search =
                         (PanelWidgets.safeDisplay (result.label + " · ")).Length
 
                 let matches =
-                    [ while query.Length > 0 && start < label.Length do
-                          let found = label.IndexOf(query, start, StringComparison.OrdinalIgnoreCase)
+                    [
+                        while query.Length > 0 && start < label.Length do
+                            let found = label.IndexOf(query, start, StringComparison.OrdinalIgnoreCase)
 
-                          if found < 0 then
-                              start <- label.Length
-                          else
-                              let palette = context.palette
+                            if found < 0 then
+                                start <- label.Length
+                            else
+                                let palette = context.palette
 
-                              let background =
-                                  if local.selected = Some result.id || (local.selected.IsNone && row = 0) then
-                                      palette.FindMatchBackground
-                                  else
-                                      palette.FindHighlightBackground
+                                let background =
+                                    if local.selected = Some result.id || (local.selected.IsNone && row = 0) then
+                                        palette.FindMatchBackground
+                                    else
+                                        palette.FindHighlightBackground
 
-                              let highlight =
-                                  if background = Default then
-                                      ListRangeStyle.BackdropForeground palette.MatchHighlight
-                                  else
-                                      TerminalTheme.foreground palette.MatchHighlight
-                                      |> Style.withBackground background
-                                      |> ListRangeStyle.Styled
+                                let highlight =
+                                    if background = Default then
+                                        ListRangeStyle.BackdropForeground palette.MatchHighlight
+                                    else
+                                        TerminalTheme.foreground palette.MatchHighlight
+                                        |> Style.withBackground background
+                                        |> ListRangeStyle.Styled
 
-                              yield found, query.Length, highlight
+                                yield found, query.Length, highlight
 
-                              start <- found + query.Length ]
+                                start <- found + query.Length
+                    ]
 
                 if not matches.IsEmpty then
                     ranges.Add(row, matches)
@@ -109,41 +113,47 @@ module internal Search =
 
                 result.id, label, activate)
 
-        { surface = PanelSurface.Sheet
-          header = PanelHeader.Title("Search", "")
-          body =
-            [ yield
-                  Ui.horizontal
-                      [ Ui.styled (TerminalTheme.fieldLabel context.palette) "Find in conversation"
-                        |> Ui.fixedWidth labelWidth
-                        entry |> TerminalTheme.inputWell context.palette |> Ui.fillWidth
-                        ClientChrome.hintControl context.palette (context.scope.key "submit") "Search" submit ]
-                  |> Ui.fixedHeight 1
-              if loading then
-                  yield note "Searching conversation…"
-              elif entries.IsEmpty then
-                  if cursor.IsSome then
-                      yield note "Search incomplete. Continue to search older history."
-                  elif local.page.IsSome then
-                      yield note "No matching messages."
-                  else
-                      yield note "Type a keyword and press Enter to search."
+        {
+            surface = PanelSurface.Sheet
+            header = PanelHeader.Title("Search", "")
+            body =
+                [
+                    yield
+                        Ui.horizontal
+                            [
+                                Ui.styled (TerminalTheme.fieldLabel context.palette) "Find in conversation"
+                                |> Ui.fixedWidth labelWidth
+                                entry |> TerminalTheme.inputWell context.palette |> Ui.fillWidth
+                                ClientChrome.hintControl context.palette (context.scope.key "submit") "Search" submit
+                            ]
+                        |> Ui.fixedHeight 1
+                    if loading then
+                        yield note "Searching conversation…"
+                    elif entries.IsEmpty then
+                        if cursor.IsSome then
+                            yield note "Search incomplete. Continue to search older history."
+                        elif local.page.IsSome then
+                            yield note "No matching messages."
+                        else
+                            yield note "Type a keyword and press Enter to search."
 
-              if not entries.IsEmpty then
-                  yield
-                      PanelWidgets.listWithStyles
-                          (context.scope.key "results")
-                          (max 1 (context.height - 6))
-                          local.selected
-                          (SearchMsg.Select >> dispatch)
-                          (Map.ofSeq ranges)
-                          []
-                          results
-              for value in Option.toList cursor do
-                  yield
-                      PanelWidgets.button context.scope "more-results" "More results" (fun () ->
-                          dispatch (SearchMsg.Submit(Some value))) ]
-          pinnedActions = []
-          readers = Map.empty
-          hint = "↑↓ select · Enter open"
-          bindShortcuts = ignore }
+                    if not entries.IsEmpty then
+                        yield
+                            PanelWidgets.listWithStyles
+                                (context.scope.key "results")
+                                (max 1 (context.height - 6))
+                                local.selected
+                                (SearchMsg.Select >> dispatch)
+                                (Map.ofSeq ranges)
+                                []
+                                results
+                    for value in Option.toList cursor do
+                        yield
+                            PanelWidgets.button context.scope "more-results" "More results" (fun () ->
+                                dispatch (SearchMsg.Submit(Some value)))
+                ]
+            pinnedActions = []
+            readers = Map.empty
+            hint = "↑↓ select · Enter open"
+            bindShortcuts = ignore
+        }

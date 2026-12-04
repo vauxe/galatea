@@ -15,40 +15,44 @@ type GroupEditorSelection =
     | ExistingSessions
 
 type GroupEditorModel =
-    { fields: Map<GroupField, TextEditor>
-      mode: GroupEditorMode
-      selection: GroupEditorSelection option
-      drafts: int list
-      nextDraft: int
-      existing: string list
-      coordinatorChange: string option option
-      members: Map<string, GroupMemberEdit>
-      presets: string list option
-      selectedPreset: GroupPreset option
-      confirmPresetDelete: bool
-      profiles: string list option
-      candidatesLoaded: bool
-      candidates: SessionListEntry list
-      nextSession: string option
-      pendingDirectory: (PanelId * GroupField) option }
+    {
+        fields: Map<GroupField, TextEditor>
+        mode: GroupEditorMode
+        selection: GroupEditorSelection option
+        drafts: int list
+        nextDraft: int
+        existing: string list
+        coordinatorChange: string option option
+        members: Map<string, GroupMemberEdit>
+        presets: string list option
+        selectedPreset: GroupPreset option
+        confirmPresetDelete: bool
+        profiles: string list option
+        candidatesLoaded: bool
+        candidates: SessionListEntry list
+        nextSession: string option
+        pendingDirectory: (PanelId * GroupField) option
+    }
 
     static member Empty mode =
-        { fields = Map.empty
-          mode = mode
-          selection = None
-          drafts = []
-          nextDraft = 0
-          existing = []
-          coordinatorChange = None
-          members = Map.empty
-          presets = None
-          selectedPreset = None
-          confirmPresetDelete = false
-          profiles = None
-          candidatesLoaded = false
-          candidates = []
-          nextSession = None
-          pendingDirectory = None }
+        {
+            fields = Map.empty
+            mode = mode
+            selection = None
+            drafts = []
+            nextDraft = 0
+            existing = []
+            coordinatorChange = None
+            members = Map.empty
+            presets = None
+            selectedPreset = None
+            confirmPresetDelete = false
+            profiles = None
+            candidatesLoaded = false
+            candidates = []
+            nextSession = None
+            pendingDirectory = None
+        }
 
 [<RequireQualifiedAccess>]
 type GroupDetail =

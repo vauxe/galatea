@@ -36,22 +36,26 @@ module internal CompanionEncoder =
 
     [<Struct>]
     type private Source =
-        { Width: int
-          Height: int
-          RowBytes: int
-          Left: float
-          Top: float
-          CellWidth: float
-          CellHeight: float }
+        {
+            Width: int
+            Height: int
+            RowBytes: int
+            Left: float
+            Top: float
+            CellWidth: float
+            CellHeight: float
+        }
 
     [<Struct>]
     type private Footprint =
-        { Start: float
-          End: float
-          First: int
-          Last: int
-          Scale: float
-          Box: bool }
+        {
+            Start: float
+            End: float
+            First: int
+            Last: int
+            Scale: float
+            Box: bool
+        }
 
     let private footprint origin pitch index =
         let start = origin + float index * pitch
@@ -59,22 +63,26 @@ module internal CompanionEncoder =
         if pitch >= 1. then
             let finish = origin + float (index + 1) * pitch
 
-            { Start = start
-              End = finish
-              First = int (floor start)
-              Last = int (ceil finish) - 1
-              Scale = 1. / (finish - start)
-              Box = true }
+            {
+                Start = start
+                End = finish
+                First = int (floor start)
+                Last = int (ceil finish) - 1
+                Scale = 1. / (finish - start)
+                Box = true
+            }
         else
             let center = start + (pitch - 1.) * 0.5
             let first = int (floor center)
 
-            { Start = center
-              End = 0.
-              First = first
-              Last = first + 1
-              Scale = 1.
-              Box = false }
+            {
+                Start = center
+                End = 0.
+                First = first
+                Last = first + 1
+                Scale = 1.
+                Box = false
+            }
 
     let private weight (axis: Footprint) index =
         if axis.Box then
@@ -87,13 +95,15 @@ module internal CompanionEncoder =
 
     [<Struct>]
     type private Axis =
-        { Taps: Tap array
-          Weights: float array }
+        {
+            Taps: Tap array
+            Weights: float array
+        }
 
     let private axisTable extent origin pitch first count =
         // Adjacent box taps share boundaries, so only a boundary texel can be stored twice.
         let weights =
-            Array.zeroCreate<float> (if pitch >= 1. then extent + count else 2 * count)
+            Array.zeroCreate<float>(if pitch >= 1. then extent + count else 2 * count)
 
         let taps = Array.zeroCreate<Tap> count
         let mutable offset = 0
@@ -103,9 +113,11 @@ module internal CompanionEncoder =
             let lo, hi = max 0 tap.First, min (extent - 1) tap.Last
 
             taps[i] <-
-                { First = lo
-                  Last = hi
-                  Offset = offset }
+                {
+                    First = lo
+                    Last = hi
+                    Offset = offset
+                }
 
             for index = lo to hi do
                 weights[offset] <- weight tap index
@@ -260,10 +272,12 @@ module internal CompanionEncoder =
 
     [<Struct>]
     type private Shade =
-        { Lab: Vector3
-          Alpha: float32
-          MinLightness: float32
-          Feature: Feature }
+        {
+            Lab: Vector3
+            Alpha: float32
+            MinLightness: float32
+            Feature: Feature
+        }
 
     type private TapScratch() =
         member val Colors = Array.zeroCreate<Vector4> 16
@@ -289,10 +303,12 @@ module internal CompanionEncoder =
             if tap.W >= 0.25f then
                 minimum <- min minimum (linearToLab (rgb tap / tap.W)).X
 
-        { Lab = linearToLab (rgb mean / mean.W)
-          Alpha = mean.W
-          MinLightness = minimum
-          Feature = Feature.None }
+        {
+            Lab = linearToLab (rgb mean / mean.W)
+            Alpha = mean.W
+            MinLightness = minimum
+            Feature = Feature.None
+        }
 
     let private supportedInk (values: float32 array) limit index =
         (index % 4 <> 0 && values[index - 1] <= limit)
@@ -353,10 +369,12 @@ module internal CompanionEncoder =
             else
                 average, Feature.None
 
-        { Lab = linearToLab color
-          Alpha = mean.W
-          MinLightness = 0.f
-          Feature = feature }
+        {
+            Lab = linearToLab color
+            Alpha = mean.W
+            MinLightness = 0.f
+            Feature = feature
+        }
 
     let private linear555 =
         Array.init 32 (fun level -> srgbToLinear (float32 level / 31.f))
@@ -491,7 +509,7 @@ module internal CompanionEncoder =
         ramp
         =
         let size = 64
-        let lines = Array.init 5 (fun _ -> Array.zeroCreate<Shade> (size + 4))
+        let lines = Array.init 5 (fun _ -> Array.zeroCreate<Shade>(size + 4))
         let scratch = TapScratch()
         let pitchX, pitchY = source.CellWidth, source.CellHeight * 0.5
         let phaseX, phaseY = canvasPhase source.Left pitchX, canvasPhase source.Top pitchY
@@ -652,13 +670,15 @@ module internal CompanionEncoder =
     let private samplingSource (bitmap: SKBitmap) (placement: SKRect) cellWidth cellHeight =
         let width, height = float placement.Width, float placement.Height
 
-        { Width = bitmap.Width
-          Height = bitmap.Height
-          RowBytes = bitmap.RowBytes
-          Left = -float placement.Left * float bitmap.Width / width
-          Top = -float placement.Top * float bitmap.Height / height
-          CellWidth = float cellWidth * float bitmap.Width / width
-          CellHeight = float cellHeight * float bitmap.Height / height }
+        {
+            Width = bitmap.Width
+            Height = bitmap.Height
+            RowBytes = bitmap.RowBytes
+            Left = -float placement.Left * float bitmap.Width / width
+            Top = -float placement.Top * float bitmap.Height / height
+            CellWidth = float cellWidth * float bitmap.Width / width
+            CellHeight = float cellHeight * float bitmap.Height / height
+        }
 
     let private tapsPerCell mode =
         if mode = CellDisplay.Pixel then

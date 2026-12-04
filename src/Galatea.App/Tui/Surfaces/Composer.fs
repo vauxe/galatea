@@ -38,7 +38,9 @@ module Composer =
         { next with
             interaction =
                 { next.interaction with
-                    focusIntent = FocusIntent.ComposerMode } },
+                    focusIntent = FocusIntent.ComposerMode
+                }
+        },
         []
 
     let insertText part (state: ClientSnapshot) =
@@ -60,7 +62,8 @@ module Composer =
             match state.active with
             | ActiveSurface.Group _ ->
                 { state with
-                    feedback = localFeedback ClientOperation.GroupManagement "Available in a private session." state },
+                    feedback = localFeedback ClientOperation.GroupManagement "Available in a private session." state
+                },
                 []
             | ActiveSurface.Session _ -> setShellMode true state
         else
@@ -90,7 +93,9 @@ module Composer =
                 { next with
                     interaction =
                         { next.interaction with
-                            historyPositions = next.interaction.historyPositions.Add(key, (entries, index)) } },
+                            historyPositions = next.interaction.historyPositions.Add(key, (entries, index))
+                        }
+                },
                 []
 
     let runShell id command (state: ClientSnapshot) =
@@ -99,16 +104,19 @@ module Composer =
 
         if view.session.IsSome && (selectedSession state).IsNone then
             { state with
-                feedback = localFeedback ClientOperation.Shell ("Refresh chat details before running a command.") state },
+                feedback = localFeedback ClientOperation.Shell ("Refresh chat details before running a command.") state
+            },
             []
         elif String.IsNullOrEmpty view.workdir then
             { state with
-                feedback = localFeedback ClientOperation.Shell "This Session has no workspace." state },
+                feedback = localFeedback ClientOperation.Shell "This Session has no workspace." state
+            },
             []
         elif view.shellRunning.IsSome then
             { state with
                 feedback =
-                    localFeedback ClientOperation.Shell "A user command is already running in this conversation." state },
+                    localFeedback ClientOperation.Shell "A user command is already running in this conversation." state
+            },
             []
         elif String.IsNullOrWhiteSpace command then
             state, []
@@ -120,7 +128,8 @@ module Composer =
                         { v with
                             shellMode = true
                             shellRunning = Some id
-                            shellPending = false })
+                            shellPending = false
+                        })
                     state
                 |> add
                     state.selected
@@ -128,16 +137,20 @@ module Composer =
                      |> ClientItem.metadata (
                          Some
                              { ItemMetadata.empty with
-                                 shell = Some(ShellMetadata.Running command) }
+                                 shell = Some(ShellMetadata.Running command)
+                             }
                      ))
 
             change
                 state.selected
                 (fun view ->
                     { view with
-                        shellHistory = command :: (List.filter ((<>) command) view.shellHistory) })
+                        shellHistory = command :: (List.filter ((<>) command) view.shellHistory)
+                    })
                 next,
-            [ ClientEffect.RunShell(state.selected, id, view.workdir, command, view.shareShell) ]
+            [
+                ClientEffect.RunShell(state.selected, id, view.workdir, command, view.shareShell)
+            ]
 
     let private submitSessionComposer (state: ClientSnapshot) =
         let view = conversation state
@@ -187,36 +200,38 @@ module Composer =
         let hasText =
             not (System.String.IsNullOrWhiteSpace (ClientState.composerEditor state).Text)
 
-        [ if
-              columns >= 40
-              && ClientState.canSubmitInput state
-              && state.interaction.reference.IsNone
-              && not state.interaction.exiting
-          then
-              let sendable =
-                  if shell then
-                      hasText
-                      && view.shellRunning.IsNone
-                      && (view.session.IsNone || (ClientState.selectedSession state).IsSome)
-                  else
-                      (hasText || (state.activeGroup.IsNone && not view.attachments.IsEmpty))
-                      && (CommandRegistry.messageReason state).IsNone
+        [
+            if
+                columns >= 40
+                && ClientState.canSubmitInput state
+                && state.interaction.reference.IsNone
+                && not state.interaction.exiting
+            then
+                let sendable =
+                    if shell then
+                        hasText
+                        && view.shellRunning.IsNone
+                        && (view.session.IsNone || (ClientState.selectedSession state).IsSome)
+                    else
+                        (hasText || (state.activeGroup.IsNone && not view.attachments.IsEmpty))
+                        && (CommandRegistry.messageReason state).IsNone
 
-              if sendable then
-                  yield (if shell then "Run" else "Send"), ClientAction.ComposerEnter
+                if sendable then
+                    yield (if shell then "Run" else "Send"), ClientAction.ComposerEnter
 
-                  if state.activeGroup.IsSome && state.interaction.historySearch.IsNone then
-                      yield "Send note", ClientAction.PostGroupNote
+                    if state.activeGroup.IsSome && state.interaction.historySearch.IsNone then
+                        yield "Send note", ClientAction.PostGroupNote
 
-              if state.activeGroup.IsNone && ClientState.executionActive state then
-                  if shell && view.shellRunning.IsSome && not view.shellPending then
-                      yield "Stop", ClientAction.HandleInterrupt
-                  elif
-                      not shell
-                      && state.connected
-                      && not (ClientState.hasPendingCancel state.selected state)
-                  then
-                      yield "Stop", ClientAction.StopAgent ]
+                if state.activeGroup.IsNone && ClientState.executionActive state then
+                    if shell && view.shellRunning.IsSome && not view.shellPending then
+                        yield "Stop", ClientAction.HandleInterrupt
+                    elif
+                        not shell
+                        && state.connected
+                        && not (ClientState.hasPendingCancel state.selected state)
+                    then
+                        yield "Stop", ClientAction.StopAgent
+        ]
 
     let todos (state: ClientSnapshot) =
         match state.active with
@@ -273,7 +288,8 @@ module Composer =
             todoRows = todoRows
             shortcutRows = shortcutRows
             attachmentRows = attachmentRows
-            minimumRows = layout.minimumRows + attachmentRows }
+            minimumRows = layout.minimumRows + attachmentRows
+        }
 
     let starterPrompt = "What can you tell me about this workspace?"
 
@@ -305,7 +321,9 @@ module Composer =
         { state with
             interaction =
                 { state.interaction with
-                    todoExpanded = not state.interaction.todoExpanded } },
+                    todoExpanded = not state.interaction.todoExpanded
+                }
+        },
         []
 
     let route act finish actExitEmptyComposer event (state: ClientSnapshot) =
@@ -379,8 +397,10 @@ module Composer =
                 let editor = composerEditor state
 
                 state,
-                [ if editor.HasSelection then
-                      ClientEffect.Copy(state.active.target, editor.SelectedText) ]
+                [
+                    if editor.HasSelection then
+                        ClientEffect.Copy(state.active.target, editor.SelectedText)
+                ]
             )
         | ClientEvent.Act(ClientAction.PasteComposerText text) ->
             Some(
@@ -601,34 +621,36 @@ module Composer =
             bindAction bindings KeyActionId.ComposerSend (fun () -> dispatch ClientAction.ComposerEnter)
 
         Ui.editor
-            { Editor = editor
-              OnChange = setEditor
-              Prompt = prompt
-              PromptStyle =
-                TerminalTheme.foreground promptColor
-                |> Style.withAttributes (
-                    if ClientState.composerFocused snapshot then
-                        TextAttributes.Bold
+            {
+                Editor = editor
+                OnChange = setEditor
+                Prompt = prompt
+                PromptStyle =
+                    TerminalTheme.foreground promptColor
+                    |> Style.withAttributes (
+                        if ClientState.composerFocused snapshot then
+                            TextAttributes.Bold
+                        else
+                            TextAttributes.None
+                    )
+                ShowPlaceholderWhenFocused = searching
+                Placeholder =
+                    if searching then
+                        "Search history…"
+                    elif shell then
+                        "Enter a shell command"
+                    else if not snapshot.connected then
+                        "Offline · reconnect to send"
                     else
-                        TextAttributes.None
-                )
-              ShowPlaceholderWhenFocused = searching
-              Placeholder =
-                if searching then
-                    "Search history…"
-                elif shell then
-                    "Enter a shell command"
-                else if not snapshot.connected then
-                    "Offline · reconnect to send"
-                else
-                    match snapshot.activeGroup with
-                    | Some view ->
-                        ClientGroups.postReason snapshot view
-                        |> Option.defaultValue ("Message #" + OmniPalette.safe view.snapshot.title)
-                    | None -> "Message Galatea"
-              Wrap = true
-              Multiline = true
-              MinimumRows = 1
-              MaximumRows = 6 }
+                        match snapshot.activeGroup with
+                        | Some view ->
+                            ClientGroups.postReason snapshot view
+                            |> Option.defaultValue ("Message #" + OmniPalette.safe view.snapshot.title)
+                        | None -> "Message Galatea"
+                Wrap = true
+                Multiline = true
+                MinimumRows = 1
+                MaximumRows = 6
+            }
         |> Ui.composerKey ComposerControl.Editor
         |> Ui.bind configureComposer

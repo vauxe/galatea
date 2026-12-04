@@ -21,31 +21,36 @@ let apply action state = act action state |> fst
 
 let initial () =
     { ClientState.create "/project" "draft" with
-        conversationDefaults = Some SettingsFixtures.unconfigured }
+        conversationDefaults = Some SettingsFixtures.unconfigured
+    }
 
 let palette = TerminalTheme.createForBackground None
 
 let frame width height dispatch state =
     let bounds =
-        { X = 0
-          Y = 0
-          Width = width
-          Height = height }
+        {
+            X = 0
+            Y = 0
+            Width = width
+            Height = height
+        }
 
     let element =
         TerminalClientView.render
-            { columns = width
-              lines = height
-              palette = palette
-              pulse = 0
-              dispatch = dispatch
+            {
+                columns = width
+                lines = height
+                palette = palette
+                pulse = 0
+                dispatch = dispatch
 
 
 
-              terminalLink = None
-              nextCompanionDisplay = fun display -> display.Next
-              nextCompanionCharacter = None
-              renderAvatar = None }
+                terminalLink = None
+                nextCompanionDisplay = fun display -> display.Next
+                nextCompanionCharacter = None
+                renderAvatar = None
+            }
             state
 
     let arranged =
@@ -83,7 +88,8 @@ let configured (node: Arranged) =
             member _.FocusPrevious() = ()
             member _.FocusVertical _ = ()
             member _.FocusHorizontal _ = ()
-            member _.Focus _ = () }
+            member _.Focus _ = ()
+        }
 
     let bindings = Bindings(focus, node.Bounds)
     node.Element.Configure |> List.iter (fun configure -> configure bindings)

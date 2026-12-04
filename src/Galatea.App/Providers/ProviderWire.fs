@@ -41,13 +41,15 @@ module internal RequestModel =
         let eventBytes, totalBytes =
             bounds configuration.maxResponseBytes configuration.maxOutputTokens
 
-        { configuration = configuration
-          model = effectiveModel configuration settings
-          scope = scope
-          effort = settings.effort
-          suppressThinking = false
-          maxEventBytes = eventBytes
-          maxResponseBytes = totalBytes }
+        {
+            configuration = configuration
+            model = effectiveModel configuration settings
+            scope = scope
+            effort = settings.effort
+            suppressThinking = false
+            maxEventBytes = eventBytes
+            maxResponseBytes = totalBytes
+        }
 
     let visibleReasoning (model: RequestModel) =
         not model.suppressThinking
@@ -161,9 +163,11 @@ module internal Json =
     let element (value: JsonNode) = JsonSerializer.SerializeToElement value
 
 type internal ChatReplay =
-    { reasoning: string
-      messageExtra: JsonElement option
-      toolExtras: Map<string, JsonElement> }
+    {
+        reasoning: string
+        messageExtra: JsonElement option
+        toolExtras: Map<string, JsonElement>
+    }
 
 module internal ChatReplay =
     let signature (value: JsonElement) =
@@ -188,11 +192,13 @@ type internal NativeData =
     | ChatContent of ChatReplay
 
 type internal NativeEnvelope =
-    { kind: string
-      model: string
-      scope: string
-      dialect: string
-      data: NativeData }
+    {
+        kind: string
+        model: string
+        scope: string
+        dialect: string
+        data: NativeData
+    }
 
 module internal Native =
     let private rawArray (values: JsonElement list) : JsonNode =
@@ -211,23 +217,27 @@ module internal Native =
             | NativeData.ChatContent chat ->
                 "chat",
                 ProviderJson.text chat.reasoning,
-                [ match chat.messageExtra with
-                  | Some extra -> "extra_content", ProviderJson.valueNode extra
-                  | None -> ()
-                  if not chat.toolExtras.IsEmpty then
-                      "tool_extra_content",
-                      chat.toolExtras
-                      |> Map.toList
-                      |> List.map (fun (id, extra) -> id, ProviderJson.valueNode extra)
-                      |> fun fields -> ProviderJson.node fields :> JsonNode ]
+                [
+                    match chat.messageExtra with
+                    | Some extra -> "extra_content", ProviderJson.valueNode extra
+                    | None -> ()
+                    if not chat.toolExtras.IsEmpty then
+                        "tool_extra_content",
+                        chat.toolExtras
+                        |> Map.toList
+                        |> List.map (fun (id, extra) -> id, ProviderJson.valueNode extra)
+                        |> fun fields -> ProviderJson.node fields :> JsonNode
+                ]
 
         (ProviderJson.node
-            [ "kind", ProviderJson.text model.configuration.kind.key
-              "model", ProviderJson.text model.model
-              "dialect", ProviderJson.text dialect
-              "scope", ProviderJson.text model.scope
-              "data", content
-              yield! extras ])
+            [
+                "kind", ProviderJson.text model.configuration.kind.key
+                "model", ProviderJson.text model.model
+                "dialect", ProviderJson.text dialect
+                "scope", ProviderJson.text model.scope
+                "data", content
+                yield! extras
+            ])
             .ToJsonString()
 
     let private items (value: JsonElement) =
@@ -266,9 +276,11 @@ module internal Native =
                     StrictJson.text value
                     |> Option.map (fun reasoning ->
                         NativeData.ChatContent
-                            { reasoning = reasoning
-                              messageExtra = ChatReplay.extraContent root
-                              toolExtras = toolExtras })
+                            {
+                                reasoning = reasoning
+                                messageExtra = ChatReplay.extraContent root
+                                toolExtras = toolExtras
+                            })
                 | _ -> None
 
             match Json.peekText "kind" root, Json.peekText "model" root, Json.peekText "scope" root, dialect, data with
@@ -277,11 +289,13 @@ module internal Native =
                 && (scope |> Seq.forall (fun c -> Char.IsAsciiHexDigitLower c))
                 ->
                 Some
-                    { kind = kind
-                      model = model
-                      scope = scope
-                      dialect = dialect
-                      data = data }
+                    {
+                        kind = kind
+                        model = model
+                        scope = scope
+                        dialect = dialect
+                        data = data
+                    }
             | _ -> None
 
     /// The replay data when the turn came from the same provider kind and model.
@@ -446,7 +460,9 @@ module internal Blocks =
             | [] -> [ Block.Text Presentation.emptyResult ]
             | blocks -> blocks
         | TaskReply.Finished outcome ->
-            [ Block.Text(Presentation.outcome outcome |> Option.defaultValue Presentation.emptyResult) ]
+            [
+                Block.Text(Presentation.outcome outcome |> Option.defaultValue Presentation.emptyResult)
+            ]
 
     let isError =
         function
@@ -483,15 +499,19 @@ module internal Blocks =
 
 /// Tool calls accepted from one turn. Lists are kept newest first.
 type internal Calls =
-    { accepted: ToolCall list
-      ids: Set<string>
-      notes: string list }
+    {
+        accepted: ToolCall list
+        ids: Set<string>
+        notes: string list
+    }
 
 module internal Calls =
     let empty =
-        { accepted = []
-          ids = Set.empty
-          notes = [] }
+        {
+            accepted = []
+            ids = Set.empty
+            notes = []
+        }
 
     /// Tool arguments must be one JSON object. An empty argument string means no arguments.
     let arguments (raw: string) =
@@ -503,7 +523,8 @@ module internal Calls =
 
     let reject (reason: string) (calls: Calls) =
         { calls with
-            notes = $"[Galatea discarded an invalid tool call: %s{reason}]" :: calls.notes }
+            notes = $"[Galatea discarded an invalid tool call: %s{reason}]" :: calls.notes
+        }
 
     /// Accepts a call when its identity and arguments are valid and its identity is new in this turn.
     let add (id: string) (name: string) (rawArguments: string) (calls: Calls) =
@@ -519,12 +540,15 @@ module internal Calls =
             | Ok value ->
                 { calls with
                     accepted =
-                        ({ id = id
-                           name = name
-                           arguments = value }
+                        ({
+                            id = id
+                            name = name
+                            arguments = value
+                        }
                         : ToolCall)
                         :: calls.accepted
-                    ids = calls.ids.Add id },
+                    ids = calls.ids.Add id
+                },
                 true
 
     let toList calls = List.rev calls.accepted
@@ -547,17 +571,21 @@ type internal TurnContribution =
     | Ignored
 
 type internal TurnAccumulator =
-    { parts: string list
-      calls: Calls
-      summaries: string list
-      native: JsonElement list }
+    {
+        parts: string list
+        calls: Calls
+        summaries: string list
+        native: JsonElement list
+    }
 
 module internal TurnAccumulator =
     let empty =
-        { parts = []
-          calls = Calls.empty
-          summaries = []
-          native = [] }
+        {
+            parts = []
+            calls = Calls.empty
+            summaries = []
+            native = []
+        }
 
     let add (acc: TurnAccumulator) contribution =
         let keep item = Option.toList item @ acc.native
@@ -566,20 +594,24 @@ module internal TurnAccumulator =
         | TurnContribution.Text(texts, item) ->
             { acc with
                 parts = List.rev texts @ acc.parts
-                native = keep item }
+                native = keep item
+            }
         | TurnContribution.Call(id, name, arguments, item) ->
             let calls, accepted = Calls.add id name arguments acc.calls
 
             { acc with
                 calls = calls
-                native = if accepted then keep item else acc.native }
+                native = if accepted then keep item else acc.native
+            }
         | TurnContribution.Reasoning(summaries, item) ->
             { acc with
                 summaries = List.rev summaries @ acc.summaries
-                native = keep item }
+                native = keep item
+            }
         | TurnContribution.Rejected reason ->
             { acc with
-                calls = Calls.reject reason acc.calls }
+                calls = Calls.reject reason acc.calls
+            }
         | TurnContribution.Ignored -> acc
 
     let toTurnWithNative
@@ -590,22 +622,24 @@ module internal TurnAccumulator =
         stop
         (acc: TurnAccumulator)
         : AssistantTurn =
-        { model = model.model
-          parts = (List.rev acc.parts |> List.map Part.Text) @ Calls.notes acc.calls
-          calls = Calls.toList acc.calls
-          reasoning =
-            if RequestModel.visibleReasoning model then
-                Presentation.visibleReasoning (List.rev acc.summaries)
-                |> Option.orElseWith (fun () -> Presentation.visibleReasoning fallbackReasoning)
-            else
-                None
-          native =
-            if model.scope = "" then
-                None
-            else
-                native |> Option.map (Native.encode model)
-          usage = usage
-          stop = stop }
+        {
+            model = model.model
+            parts = (List.rev acc.parts |> List.map Part.Text) @ Calls.notes acc.calls
+            calls = Calls.toList acc.calls
+            reasoning =
+                if RequestModel.visibleReasoning model then
+                    Presentation.visibleReasoning (List.rev acc.summaries)
+                    |> Option.orElseWith (fun () -> Presentation.visibleReasoning fallbackReasoning)
+                else
+                    None
+            native =
+                if model.scope = "" then
+                    None
+                else
+                    native |> Option.map (Native.encode model)
+            usage = usage
+            stop = stop
+        }
 
     let toTurn model wrapNative fallbackReasoning usage stop (acc: TurnAccumulator) =
         let native =

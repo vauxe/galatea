@@ -35,14 +35,20 @@ let settings =
         provider_models = Map.ofList [ "openai", [ "echo"; "next" ] ]
         provider_readiness =
             Map.ofList
-                [ "openai",
-                  { credential_present = true
-                    status = "present" } ] }
+                [
+                    "openai",
+                    {
+                        credential_present = true
+                        status = "present"
+                    }
+                ]
+    }
 
 let initial () =
     let state =
         { ClientState.create "/project" "draft" with
-            conversationDefaults = Some settings }
+            conversationDefaults = Some settings
+        }
 
     ClientConversations.change "draft" (fun _ -> ClientState.draft state "/project") state
 
@@ -51,11 +57,13 @@ let config () =
     |> apply (ClientAction.OpenPanel PanelKind.Settings)
     |> PanelRouter.update (fun panel ->
         { ClientPanel.acceptSettings settings panel with
-            request = None })
+            request = None
+        })
 
 let withSession (snapshot: SessionSnapshot) =
     { ClientState.create "/project" snapshot.session with
-        conversationDefaults = Some settings }
+        conversationDefaults = Some settings
+    }
     |> receive (Notification.Session snapshot)
     |> fst
 
@@ -67,7 +75,8 @@ let openPicker state =
     |> apply ClientAction.OpenModelSettings
     |> PanelRouter.update (fun panel ->
         { ClientPanel.acceptSettings settings panel with
-            request = None })
+            request = None
+        })
 
 let detail target state =
     apply (ClientAction.Detail(DetailAction.Open target)) state
@@ -96,35 +105,41 @@ let defaultSave effects =
 let refuse id reason state =
     receive
         (Notification.Problem
-            { id = Some id
-              session = None
-              code = ProblemCode.Refused
-              text = reason })
+            {
+                id = Some id
+                session = None
+                code = ProblemCode.Refused
+                text = reason
+            })
         state
 
 let drawFrame palette width height dispatch state =
 
     let element =
         TerminalClientView.render
-            { columns = width
-              lines = height
-              palette = palette
-              pulse = 0
-              dispatch = dispatch
+            {
+                columns = width
+                lines = height
+                palette = palette
+                pulse = 0
+                dispatch = dispatch
 
 
 
-              terminalLink = None
-              nextCompanionDisplay = fun display -> display.Next
-              nextCompanionCharacter = None
-              renderAvatar = None }
+                terminalLink = None
+                nextCompanionDisplay = fun display -> display.Next
+                nextCompanionCharacter = None
+                renderAvatar = None
+            }
             state
 
     let bounds =
-        { X = 0
-          Y = 0
-          Width = width
-          Height = height }
+        {
+            X = 0
+            Y = 0
+            Width = width
+            Height = height
+        }
 
     let tree =
         UiLayout.arrange state.interaction.terminal.View state.interaction.terminal.FocusedKey element bounds bounds
@@ -169,7 +184,8 @@ let configure (node: Arranged) =
             member _.FocusPrevious() = ()
             member _.FocusVertical _ = ()
             member _.FocusHorizontal _ = ()
-            member _.Focus _ = () }
+            member _.Focus _ = ()
+        }
 
     let bindings = Bindings(focus, node.Bounds)
 
@@ -228,8 +244,10 @@ let select key state =
     apply
         (ClientAction.UpdatePanel(
             PanelAction.SelectList(
-                { panel = PanelKind.Settings
-                  slot = "settings-fields" },
+                {
+                    panel = PanelKind.Settings
+                    slot = "settings-fields"
+                },
                 key
             )
         ))

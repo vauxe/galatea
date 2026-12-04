@@ -19,7 +19,7 @@ module internal HelperProcess =
         | _ when assembly = "" -> invalidOp "Cannot locate a Galatea executable for single-file helper launch."
         | Some path when isDotnetMuxer path assembly -> path, [ assembly ]
         | _ ->
-            let sibling = Path.ChangeExtension(assembly, null) |> nonNull
+            let sibling = Path.ChangeExtension(assembly, null)
 
             let apphost =
                 if isEntryAssembly then

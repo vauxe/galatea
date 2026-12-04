@@ -64,8 +64,10 @@ type BindingChoice =
 
 /// Storage identity and optional display entry are separate coordinates.
 type HistoryTarget =
-    { record: RecordId
-      entry: string option }
+    {
+        record: RecordId
+        entry: string option
+    }
 
     static member recordOnly record = { record = record; entry = None }
     static member displayed record entry = { record = record; entry = Some entry }
@@ -76,22 +78,28 @@ type ExternalEditTarget =
     | Panel of scope: PanelId * field: FormField * origin: ActiveSurface
 
 type GroupReturn =
-    { groupId: string
-      bookmark: TranscriptBookmark }
+    {
+        groupId: string
+        bookmark: TranscriptBookmark
+    }
 
 type GroupStream =
-    { handle: string
-      text: ClientText
-      utf8Bytes: int64 }
+    {
+        handle: string
+        text: ClientText
+        utf8Bytes: int64
+    }
 
 type GroupView =
-    { order: GroupOrder
-      note: bool
-      snapshot: GroupSnapshot
-      messages: Map<int64, GroupMessage>
-      streams: Map<string, GroupStream>
-      syncedThrough: int64
-      historyRequest: string option }
+    {
+        order: GroupOrder
+        note: bool
+        snapshot: GroupSnapshot
+        messages: Map<int64, GroupMessage>
+        streams: Map<string, GroupStream>
+        syncedThrough: int64
+        historyRequest: string option
+    }
 
 [<RequireQualifiedAccess>]
 type PanelPage =
@@ -182,24 +190,28 @@ type PanelPage =
         | PanelPage.Alerts
         | PanelPage.Search _ ->
             { PanelMeta.standard with
-                transcriptOverlay = TranscriptOverlay.Cover }
+                transcriptOverlay = TranscriptOverlay.Cover
+            }
         | PanelPage.Close -> Dialogs.Close.meta
         | PanelPage.Leave -> Dialogs.Leave.meta
         | PanelPage.ProfileDetail { mode = ProfileDetail.ConfirmDelete _ } ->
             { PanelMeta.standard with
                 destructive = true
-                transcriptOverlay = TranscriptOverlay.Cover }
+                transcriptOverlay = TranscriptOverlay.Cover
+            }
         | PanelPage.Hub local ->
             { PanelMeta.standard with
                 destructive = local.confirmation.IsSome
-                transcriptOverlay = TranscriptOverlay.Cover }
+                transcriptOverlay = TranscriptOverlay.Cover
+            }
         | PanelPage.GroupEditor detail ->
             { PanelMeta.standard with
                 destructive =
                     match detail with
                     | GroupDetail.ConfirmDelete _ -> true
                     | _ -> false
-                transcriptOverlay = TranscriptOverlay.Cover }
+                transcriptOverlay = TranscriptOverlay.Cover
+            }
         | PanelPage.Settings _
         | PanelPage.SettingsDetail _
         | PanelPage.Profiles _
@@ -207,7 +219,8 @@ type PanelPage =
         | PanelPage.PathPicker _
         | PanelPage.Tools _ ->
             { PanelMeta.standard with
-                transcriptOverlay = TranscriptOverlay.Cover }
+                transcriptOverlay = TranscriptOverlay.Cover
+            }
         | _ -> PanelMeta.standard
 
 [<RequireQualifiedAccess>]
@@ -244,13 +257,15 @@ type PanelNotice =
 
 /// Navigation metadata is shared; each panel variant owns its accepted data.
 type ClientPanel =
-    { scope: PanelId
-      listSelections: Map<ListSelection, string>
-      view: UiViewState
-      owner: string
-      state: PanelPage
-      request: string option
-      notice: PanelNotice option }
+    {
+        scope: PanelId
+        listSelections: Map<ListSelection, string>
+        view: UiViewState
+        owner: string
+        state: PanelPage
+        request: string option
+        notice: PanelNotice option
+    }
 
     member this.name = this.state.kind
     member this.keyScope: PanelKeyScope = { id = this.scope }
@@ -328,39 +343,46 @@ type ClientPanel =
 
 module ClientPanel =
     let create scope owner state =
-        { scope = scope
-          listSelections = Map.empty
-          view = UiViewState.Empty
-          owner = owner
-          state = state
-          request = None
-          notice = None }
+        {
+            scope = scope
+            listSelections = Map.empty
+            view = UiViewState.Empty
+            owner = owner
+            state = state
+            request = None
+            notice = None
+        }
 
     let withRequest request panel =
         match panel.state with
         | PanelPage.Status status ->
             { panel with
-                state = PanelPage.Status { status with request = request } }
+                state = PanelPage.Status { status with request = request }
+            }
         | _ -> { panel with request = request }
 
     let updateSessions update panel =
         match panel.state with
         | PanelPage.Hub browser ->
             { panel with
-                state = PanelPage.Hub(update browser) }
+                state = PanelPage.Hub(update browser)
+            }
         | _ -> panel
 
     let withEditors editors panel =
         match panel.state with
         | PanelPage.Settings model ->
             { panel with
-                state = PanelPage.Settings { model with fields = editors } }
+                state = PanelPage.Settings { model with fields = editors }
+            }
         | PanelPage.SettingsDetail model ->
             { panel with
-                state = PanelPage.SettingsDetail { model with fields = editors } }
+                state = PanelPage.SettingsDetail { model with fields = editors }
+            }
         | PanelPage.ProfileDetail model ->
             { panel with
-                state = PanelPage.ProfileDetail { model with fields = editors } }
+                state = PanelPage.ProfileDetail { model with fields = editors }
+            }
         | _ -> panel
 
     let withEditor field editor panel =
@@ -371,33 +393,43 @@ module ClientPanel =
                     PanelPage.GroupEditor(
                         GroupDetail.Edit
                             { model with
-                                fields = model.fields.Add(field, editor) }
-                    ) }
+                                fields = model.fields.Add(field, editor)
+                            }
+                    )
+            }
         | PanelPage.Hub model, FormField.HubQuery ->
             { panel with
-                state = PanelPage.Hub { model with filter = editor } }
+                state = PanelPage.Hub { model with filter = editor }
+            }
         | PanelPage.ModelPicker model, FormField.ModelFilter ->
             { panel with
                 state =
                     PanelPage.ModelPicker
                         { model with
                             filter = editor
-                            customModel = None } }
+                            customModel = None
+                        }
+            }
         | PanelPage.Settings model, FormField.SettingsFilter ->
             { panel with
-                state = PanelPage.Settings { model with filter = editor } }
+                state = PanelPage.Settings { model with filter = editor }
+            }
         | PanelPage.Tools model, FormField.CapabilityQuery ->
             { panel with
-                state = PanelPage.Tools { model with filter = editor } }
+                state = PanelPage.Tools { model with filter = editor }
+            }
         | PanelPage.Profiles model, FormField.ProfileFilter ->
             { panel with
-                state = PanelPage.Profiles { model with filter = editor } }
+                state = PanelPage.Profiles { model with filter = editor }
+            }
         | PanelPage.PathPicker model, FormField.PathFilter ->
             { panel with
-                state = PanelPage.PathPicker { model with filter = editor } }
+                state = PanelPage.PathPicker { model with filter = editor }
+            }
         | PanelPage.BackdropDim _, FormField.BackdropDim ->
             { panel with
-                state = PanelPage.BackdropDim editor }
+                state = PanelPage.BackdropDim editor
+            }
         | PanelPage.ModelPicker model, FormField.CustomModel ->
             let provider = model.customModel |> Option.bind fst
 
@@ -405,7 +437,9 @@ module ClientPanel =
                 state =
                     PanelPage.ModelPicker
                         { model with
-                            customModel = Some(provider, editor) } }
+                            customModel = Some(provider, editor)
+                        }
+            }
         | _ -> withEditors (panel.editors.Add(field, editor)) panel
 
     let acceptSettings settings panel =
@@ -425,7 +459,8 @@ module ClientPanel =
                             settings = Some settings
                             customModel = None
                             effort = None
-                            selected = None }
+                            selected = None
+                        }
                     else
                         { model with settings = Some settings }
                 )
@@ -439,7 +474,8 @@ module ClientPanel =
         match panel.state with
         | PanelPage.ModelPicker model ->
             { panel with
-                state = PanelPage.ModelPicker { model with customModel = None } }
+                state = PanelPage.ModelPicker { model with customModel = None }
+            }
         | _ -> panel
 
     let setAvailableModels value panel =
@@ -467,13 +503,16 @@ module internal PanelInteraction =
             match panel.state, key.slot with
             | PanelPage.Settings local, "settings-fields" ->
                 { panel with
-                    state = PanelPage.Settings { local with selected = Some value } }
+                    state = PanelPage.Settings { local with selected = Some value }
+                }
             | PanelPage.Tools local, "capabilities" ->
                 { panel with
-                    state = PanelPage.Tools { local with selected = Some value } }
+                    state = PanelPage.Tools { local with selected = Some value }
+                }
             | PanelPage.Profiles local, "" ->
                 { panel with
-                    state = PanelPage.Profiles { local with selected = Some value } }
+                    state = PanelPage.Profiles { local with selected = Some value }
+                }
             | PanelPage.ModelPicker local, "" ->
                 { panel with
                     state =
@@ -482,18 +521,23 @@ module internal PanelInteraction =
                                 selected = Some value
                                 customModel =
                                     local.customModel
-                                    |> Option.filter (fun (provider, _) -> value = ModelPickerModel.customKey provider) } }
+                                    |> Option.filter (fun (provider, _) -> value = ModelPickerModel.customKey provider)
+                            }
+                }
             | PanelPage.PathPicker local, "" ->
                 { panel with
-                    state = PanelPage.PathPicker { local with selectedPath = Some value } }
+                    state = PanelPage.PathPicker { local with selectedPath = Some value }
+                }
             | PanelPage.ChoicePicker local, "" ->
                 let next, _ = ChoicePicker.update (ChoicePickerAction.Select value) local
 
                 { panel with
-                    state = PanelPage.ChoicePicker next }
+                    state = PanelPage.ChoicePicker next
+                }
             | _ ->
                 { panel with
-                    listSelections = panel.listSelections.Add(key, value) }
+                    listSelections = panel.listSelections.Add(key, value)
+                }
         | PanelAction.SetHubRow(Some row) ->
             panel
             |> ClientPanel.updateSessions (fun browser -> { browser with focusedRow = Some row })
@@ -507,19 +551,24 @@ module internal PanelInteraction =
                         if expanded.Contains id then
                             expanded.Remove id
                         else
-                            expanded.Add id })
+                            expanded.Add id
+                })
         | _ -> panel
 
 /// A projection of the pending protocol request, not separately stored state.
 type RecordRead =
-    { source: RetainedEntry
-      field: RecordField
-      offset: int64 }
+    {
+        source: RetainedEntry
+        field: RecordField
+        offset: int64
+    }
 
 type PendingCopy =
-    { target: string
-      source: RetainedEntry
-      field: CopyContent }
+    {
+        target: string
+        source: RetainedEntry
+        field: CopyContent
+    }
 
 [<RequireQualifiedAccess>]
 type MessageOrigin =
@@ -532,8 +581,10 @@ type MessageOrigin =
         | MessageOrigin.Composer -> None
 
 type QueuedMessage =
-    { message: Message
-      origin: MessageOrigin }
+    {
+        message: Message
+        origin: MessageOrigin
+    }
 
 [<RequireQualifiedAccess>]
 type RequestContext =
@@ -582,29 +633,40 @@ type PendingRequest =
 
     member this.recordRead =
         match this.request, this.context with
-        | Request.ReadHistory(_, { view = HistoryReadView.RecordText(record, field, range) }),
+        | Request.ReadHistory(_,
+                              {
+                                  view = HistoryReadView.RecordText(record, field, range)
+                              }),
           (RequestContext.RecordText entry | RequestContext.ConversationBody entry) ->
             Some
-                { source = { record = record; entry = entry }
-                  field = field
-                  offset = range.offset }
+                {
+                    source = { record = record; entry = entry }
+                    field = field
+                    offset = range.offset
+                }
         | _ -> None
 
 type PendingAttachment =
-    { id: string
-      path: string
-      label: string }
+    {
+        id: string
+        path: string
+        label: string
+    }
 
 type AttachmentRead =
-    { id: string
-      target: string
-      discard: bool }
+    {
+        id: string
+        target: string
+        discard: bool
+    }
 
 type RecoveredDraft =
-    { surface: ActiveSurface
-      editor: TextEditor
-      attachments: PendingAttachment list
-      admission: AdmissionState }
+    {
+        surface: ActiveSurface
+        editor: TextEditor
+        attachments: PendingAttachment list
+        admission: AdmissionState
+    }
 
 [<RequireQualifiedAccess>]
 type SubmittedPrompt =
@@ -628,44 +690,56 @@ type DraftToolBaseline =
     | TooLarge
 
 type CapabilityView =
-    { query: string
-      entries: CapabilityEntry list
-      cursor: string option
-      sessionId: string option
-      baseline: DraftToolBaseline
-      status: CapabilityStatus
-      notice: string option }
+    {
+        query: string
+        entries: CapabilityEntry list
+        cursor: string option
+        sessionId: string option
+        baseline: DraftToolBaseline
+        status: CapabilityStatus
+        notice: string option
+    }
 
 type DraftSetup =
-    { profile: string option
-      profilePermissionMode: SessionPermissionMode option
-      rawPrompt: bool option
-      instructions: string option
-      tools: string list option
-      permissionMode: SessionPermissionMode option }
+    {
+        profile: string option
+        profilePermissionMode: SessionPermissionMode option
+        rawPrompt: bool option
+        instructions: string option
+        tools: string list option
+        permissionMode: SessionPermissionMode option
+    }
 
 module DraftSetup =
     let empty =
-        { profile = None
-          profilePermissionMode = None
-          rawPrompt = None
-          instructions = None
-          tools = None
-          permissionMode = None }
+        {
+            profile = None
+            profilePermissionMode = None
+            rawPrompt = None
+            instructions = None
+            tools = None
+            permissionMode = None
+        }
 
 type ConversationOptions =
-    { provider: BindingChoice
-      model: BindingChoice
-      effort: BindingChoice }
+    {
+        provider: BindingChoice
+        model: BindingChoice
+        effort: BindingChoice
+    }
 
 type DraftConversation =
-    { setup: DraftSetup
-      options: ConversationOptions }
+    {
+        setup: DraftSetup
+        options: ConversationOptions
+    }
 
 type BoundConversation =
-    { session: string
-      options: ConversationOptions
-      permissionMode: SessionPermissionMode option }
+    {
+        session: string
+        options: ConversationOptions
+        permissionMode: SessionPermissionMode option
+    }
 
 [<RequireQualifiedAccess>]
 type Conversation =
@@ -674,29 +748,31 @@ type Conversation =
 
 /// Focus and reading state are client values, independent of rendered controls.
 type ConversationState =
-    { binding: Conversation
-      previousPermissionMode: SessionPermissionMode option
-      workdir: string
-      gitBranchCache: (string * string option * string option) option
-      gitBranchRequest: (string * string * string option) option
-      items: Map<string, ClientItem>
-      displayOrder: ImmutableList<string>
-      cursor: string option
-      historyLoaded: bool
-      historyThrough: int64 option
-      historyRequest: (string * HistoryTarget option) option
-      desiredHistoryTarget: HistoryTarget option
-      reveal: HistoryTarget option
-      expanded: Set<string>
-      shellMode: bool
-      shareShell: bool
-      shellRunning: string option
-      shellPending: bool
-      shellHistory: string list
-      shellInputs: Map<string, string>
-      queued: QueuedMessage list
-      attachments: PendingAttachment list
-      capabilities: CapabilityView option }
+    {
+        binding: Conversation
+        previousPermissionMode: SessionPermissionMode option
+        workdir: string
+        gitBranchCache: (string * string option * string option) option
+        gitBranchRequest: (string * string * string option) option
+        items: Map<string, ClientItem>
+        displayOrder: ImmutableList<string>
+        cursor: string option
+        historyLoaded: bool
+        historyThrough: int64 option
+        historyRequest: (string * HistoryTarget option) option
+        desiredHistoryTarget: HistoryTarget option
+        reveal: HistoryTarget option
+        expanded: Set<string>
+        shellMode: bool
+        shareShell: bool
+        shellRunning: string option
+        shellPending: bool
+        shellHistory: string list
+        shellInputs: Map<string, string>
+        queued: QueuedMessage list
+        attachments: PendingAttachment list
+        capabilities: CapabilityView option
+    }
 
     member this.session =
         match this.binding with
@@ -708,7 +784,8 @@ type ConversationState =
         | Conversation.Draft draft -> draft.setup
         | Conversation.Bound bound ->
             { DraftSetup.empty with
-                permissionMode = bound.permissionMode }
+                permissionMode = bound.permissionMode
+            }
 
     member this.options =
         match this.binding with
@@ -730,11 +807,14 @@ module ConversationState =
                 | Conversation.Draft draft ->
                     Conversation.Draft
                         { draft with
-                            options = change draft.options }
+                            options = change draft.options
+                        }
                 | Conversation.Bound bound ->
                     Conversation.Bound
                         { bound with
-                            options = change bound.options } }
+                            options = change bound.options
+                        }
+        }
 
     let providerChoice value =
         options (fun options -> { options with provider = value })
@@ -758,15 +838,20 @@ module ConversationState =
                 | Conversation.Bound bound ->
                     Conversation.Bound
                         { bound with
-                            permissionMode = value.permissionMode } }
+                            permissionMode = value.permissionMode
+                        }
+        }
 
     let unbind (view: ConversationState) =
         { view with
             capabilities = if view.session.IsNone then view.capabilities else None
             binding =
                 Conversation.Draft
-                    { setup = view.setup
-                      options = view.options } }
+                    {
+                        setup = view.setup
+                        options = view.options
+                    }
+        }
 
     let bind session (view: ConversationState) =
         { view with
@@ -777,9 +862,12 @@ module ConversationState =
                     None
             binding =
                 Conversation.Bound
-                    { session = session
-                      options = view.options
-                      permissionMode = view.setup.permissionMode } }
+                    {
+                        session = session
+                        options = view.options
+                        permissionMode = view.setup.permissionMode
+                    }
+        }
 
 /// Record revisions determine freshness; first presentation determines live order.
 module ConversationItems =
@@ -830,19 +918,22 @@ module ConversationItems =
 
         { view with
             items = items
-            displayOrder = order }
+            displayOrder = order
+        }
 
     let remove ids (view: ConversationState) =
         { view with
             items = view.items |> Map.filter (fun id _ -> not (Set.contains id ids))
-            displayOrder = view.displayOrder.RemoveAll(fun id -> Set.contains id ids) }
+            displayOrder = view.displayOrder.RemoveAll(fun id -> Set.contains id ids)
+        }
 
     /// Merge a whole page once; existing display slots never move.
     let mergeHistory items (view: ConversationState) =
         let updated = { view with items = items }
 
         { updated with
-            displayOrder = ordered updated |> Seq.map _.id |> ImmutableList.CreateRange }
+            displayOrder = ordered updated |> Seq.map _.id |> ImmutableList.CreateRange
+        }
 
     let rename oldId newId (view: ConversationState) =
         match view.items.TryFind oldId with
@@ -857,11 +948,14 @@ module ConversationItems =
                     view.displayOrder
                     |> Seq.map (fun id -> if id = oldId then newId else id)
                     |> Seq.distinct
-                    |> ImmutableList.CreateRange }
+                    |> ImmutableList.CreateRange
+            }
 
 type ClientFocus =
-    { key: string option
-      region: FocusRegion }
+    {
+        key: string option
+        region: FocusRegion
+    }
 
     member this.composerControl = this.key |> Option.bind ComposerControl.tryOfKey
 
@@ -877,24 +971,30 @@ type FocusIntent =
     | StageVisibility of hidden: bool
 
 type SearchReturn =
-    { target: string
-      bookmark: TranscriptBookmark
-      expanded: Set<string> }
+    {
+        target: string
+        bookmark: TranscriptBookmark
+        expanded: Set<string>
+    }
 
 type FocusReturn =
-    { surface: ClientFocus option
-      omni: ClientFocus option
-      shortcuts: ClientFocus option
-      avatarOverlay: ClientFocus option
-      search: SearchReturn option }
+    {
+        surface: ClientFocus option
+        omni: ClientFocus option
+        shortcuts: ClientFocus option
+        avatarOverlay: ClientFocus option
+        search: SearchReturn option
+    }
 
 module FocusReturns =
     let empty =
-        { surface = None
-          omni = None
-          shortcuts = None
-          avatarOverlay = None
-          search = None }
+        {
+            surface = None
+            omni = None
+            shortcuts = None
+            avatarOverlay = None
+            search = None
+        }
 
     let surface (returns: FocusReturn) = returns.surface
     let omni (returns: FocusReturn) = returns.omni
@@ -906,9 +1006,11 @@ module FocusReturns =
     let setSearch value (returns: FocusReturn) = { returns with search = value }
 
 type ClipboardPending =
-    { operation: string
-      target: string
-      selection: (ReaderKey * TranscriptState) option }
+    {
+        operation: string
+        target: string
+        selection: (ReaderKey * TranscriptState) option
+    }
 
 [<RequireQualifiedAccess>]
 type StagePreferenceEdit =
@@ -923,11 +1025,13 @@ type PreferenceSaveOrigin =
     | Stage
 
 type PreferencesPending =
-    { operation: string
-      target: string
-      preferences: ClientPreferences
-      origin: PreferenceSaveOrigin
-      queuedBackdropDim: (int * PanelId option) option }
+    {
+        operation: string
+        target: string
+        preferences: ClientPreferences
+        origin: PreferenceSaveOrigin
+        queuedBackdropDim: (int * PanelId option) option
+    }
 
     member this.backdropDim =
         this.queuedBackdropDim
@@ -1087,29 +1191,37 @@ type ClientAction =
     | QuitAgent
 
 type OmniPaletteState =
-    { editor: TextEditor
-      selectedAction: ClientAction option }
+    {
+        editor: TextEditor
+        selectedAction: ClientAction option
+    }
 
 module internal OmniPaletteState =
     let create () =
-        { editor = TextEditor()
-          selectedAction = None }
+        {
+            editor = TextEditor()
+            selectedAction = None
+        }
 
 type PromptSearchState =
-    { original: TextEditor
-      key: EditorKey
-      selected: string option }
+    {
+        original: TextEditor
+        key: EditorKey
+        selected: string option
+    }
 
 type ReferenceState =
-    { target: string
-      panelScope: PanelId option
-      focusReturn: ClientFocus option
-      start: int
-      workdir: string
-      queryId: string
-      query: string
-      paths: string list option
-      selected: string option }
+    {
+        target: string
+        panelScope: PanelId option
+        focusReturn: ClientFocus option
+        start: int
+        workdir: string
+        queryId: string
+        query: string
+        paths: string list option
+        selected: string option
+    }
 
 [<RequireQualifiedAccess>]
 type ComposerTray =
@@ -1120,22 +1232,24 @@ type ComposerTray =
     | Shortcuts of selected: int
 
 type TerminalInteractionState =
-    { backtrackPrimed: bool
-      clipboardPending: ClipboardPending option
-      frameCopyRetry: (string * string) option
-      attachmentRead: AttachmentRead option
-      terminal: UiInteractionState
-      editors: Map<EditorKey, TextEditor>
-      exiting: bool
-      avatar: AvatarInteraction option
-      omniPalette: OmniPaletteState option
-      composerTray: ComposerTray
-      todoExpanded: bool
-      slashDismissed: string option
-      readers: Map<ReaderKey, TranscriptState>
-      historyPositions: Map<EditorKey, string array * int>
-      focusReturns: FocusReturn
-      focusIntent: FocusIntent }
+    {
+        backtrackPrimed: bool
+        clipboardPending: ClipboardPending option
+        frameCopyRetry: (string * string) option
+        attachmentRead: AttachmentRead option
+        terminal: UiInteractionState
+        editors: Map<EditorKey, TextEditor>
+        exiting: bool
+        avatar: AvatarInteraction option
+        omniPalette: OmniPaletteState option
+        composerTray: ComposerTray
+        todoExpanded: bool
+        slashDismissed: string option
+        readers: Map<ReaderKey, TranscriptState>
+        historyPositions: Map<EditorKey, string array * int>
+        focusReturns: FocusReturn
+        focusIntent: FocusIntent
+    }
 
     member this.historySearch =
         match this.composerTray with
@@ -1162,37 +1276,45 @@ type TerminalInteractionState =
 
 module TerminalInteractionState =
     let empty =
-        { backtrackPrimed = false
-          clipboardPending = None
-          frameCopyRetry = None
-          attachmentRead = None
-          terminal = UiInteractionState.Empty
-          editors = Map.empty
-          exiting = false
-          avatar = None
-          omniPalette = None
-          composerTray = ComposerTray.None
-          todoExpanded = false
-          slashDismissed = None
-          readers = Map.empty
-          historyPositions = Map.empty
-          focusReturns = FocusReturns.empty
-          focusIntent = FocusIntent.Unchanged }
+        {
+            backtrackPrimed = false
+            clipboardPending = None
+            frameCopyRetry = None
+            attachmentRead = None
+            terminal = UiInteractionState.Empty
+            editors = Map.empty
+            exiting = false
+            avatar = None
+            omniPalette = None
+            composerTray = ComposerTray.None
+            todoExpanded = false
+            slashDismissed = None
+            readers = Map.empty
+            historyPositions = Map.empty
+            focusReturns = FocusReturns.empty
+            focusIntent = FocusIntent.Unchanged
+        }
 
 type TurnTiming =
-    { startedMs: int64
-      stepStartedMs: int64 }
+    {
+        startedMs: int64
+        stepStartedMs: int64
+    }
 
 type DirectorTurn =
-    { startedMs: int64
-      tools: Set<string>
-      failed: bool
-      answered: bool
-      boundaryKnown: bool }
+    {
+        startedMs: int64
+        tools: Set<string>
+        failed: bool
+        answered: bool
+        boundaryKnown: bool
+    }
 
 type DirectorCompaction =
-    { requestId: string
-      afterPosition: int64 option }
+    {
+        requestId: string
+        afterPosition: int64 option
+    }
 
 [<RequireQualifiedAccess>]
 type DirectorConnection =
@@ -1201,31 +1323,35 @@ type DirectorConnection =
     | AwaitingRefresh of previous: SessionSnapshot option * staleCalls: Set<string>
 
 type DirectorSignals =
-    { session: string option
-      connection: DirectorConnection
-      turn: DirectorTurn option
-      compaction: DirectorCompaction option
-      hasError: bool
-      streamingChunks: int
-      completedTurns: int
-      completedCompactions: int
-      lastTurnDurationSeconds: float
-      lastTurnToolCount: int
-      lastModelActivityMs: int64 option }
+    {
+        session: string option
+        connection: DirectorConnection
+        turn: DirectorTurn option
+        compaction: DirectorCompaction option
+        hasError: bool
+        streamingChunks: int
+        completedTurns: int
+        completedCompactions: int
+        lastTurnDurationSeconds: float
+        lastTurnToolCount: int
+        lastModelActivityMs: int64 option
+    }
 
 module DirectorSignals =
     let empty =
-        { session = None
-          connection = DirectorConnection.Initial
-          turn = None
-          compaction = None
-          hasError = false
-          streamingChunks = 0
-          completedTurns = 0
-          completedCompactions = 0
-          lastTurnDurationSeconds = 0.
-          lastTurnToolCount = 0
-          lastModelActivityMs = None }
+        {
+            session = None
+            connection = DirectorConnection.Initial
+            turn = None
+            compaction = None
+            hasError = false
+            streamingChunks = 0
+            completedTurns = 0
+            completedCompactions = 0
+            lastTurnDurationSeconds = 0.
+            lastTurnToolCount = 0
+            lastModelActivityMs = None
+        }
 
 type ClientSnapshot =
     {
@@ -1318,12 +1444,14 @@ type ClientSnapshot =
     member this.notice = this.feedback.notice
 
     member this.focusOrigin =
-        { key =
-            if this.interaction.terminal.FocusedKey = "" then
-                None
-            else
-                Some this.interaction.terminal.FocusedKey
-          region = FocusRegion.ofKey this.interaction.terminal.FocusedRegion }
+        {
+            key =
+                if this.interaction.terminal.FocusedKey = "" then
+                    None
+                else
+                    Some this.interaction.terminal.FocusedKey
+            region = FocusRegion.ofKey this.interaction.terminal.FocusedRegion
+        }
 
 [<RequireQualifiedAccess>]
 type ClientEvent =

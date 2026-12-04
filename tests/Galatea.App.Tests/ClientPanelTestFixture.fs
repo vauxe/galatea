@@ -19,7 +19,8 @@ let set field value =
 
 let initial () =
     { ClientState.create "/project" "root" with
-        connected = true }
+        connected = true
+    }
     |> ClientTransition.update 0L (ClientEvent.Received(Notification.Session(QueryResponseFixtures.snapshot "root")))
     |> fst
 
@@ -40,27 +41,30 @@ let panelState value state =
         (fun panel ->
             { panel with
                 state = value
-                request = None })
+                request = None
+            })
         state
 
 let render width height dispatch state =
     let palette = TerminalTheme.createForBackground None
 
     TerminalClientView.render
-        { columns = width
-          lines = height
-          palette = palette
-          pulse = 0
-          dispatch = dispatch
+        {
+            columns = width
+            lines = height
+            palette = palette
+            pulse = 0
+            dispatch = dispatch
 
 
 
-          terminalLink = None
-          nextCompanionDisplay = fun display -> display.Next
-          nextCompanionCharacter = None
-          renderAvatar =
-            state.interaction.avatar
-            |> Option.map (fun _ -> fun _ _ _ -> Some(Ui.empty |> Ui.fill, None)) }
+            terminalLink = None
+            nextCompanionDisplay = fun display -> display.Next
+            nextCompanionCharacter = None
+            renderAvatar =
+                state.interaction.avatar
+                |> Option.map (fun _ -> fun _ _ _ -> Some(Ui.empty |> Ui.fill, None))
+        }
         state
 
 let frame width height dispatch state =
@@ -68,10 +72,12 @@ let frame width height dispatch state =
     let element = render width height dispatch state
 
     let bounds =
-        { X = 0
-          Y = 0
-          Width = width
-          Height = height }
+        {
+            X = 0
+            Y = 0
+            Width = width
+            Height = height
+        }
 
     let tree =
         UiLayout.arrange state.interaction.terminal.View state.interaction.terminal.FocusedKey element bounds bounds
@@ -110,7 +116,8 @@ let configure (node: Arranged) =
             member _.FocusPrevious() = ()
             member _.FocusVertical _ = ()
             member _.FocusHorizontal _ = ()
-            member _.Focus _ = () }
+            member _.Focus _ = ()
+        }
 
     let bindings = Bindings(focus, node.Bounds)
 
@@ -187,7 +194,8 @@ let routeFocused key state =
                 updateInteraction (UiFocus.moveHorizontal delta targets)
 
             member _.Focus key =
-                updateInteraction (fun terminal -> { terminal with FocusedKey = key }) }
+                updateInteraction (fun terminal -> { terminal with FocusedKey = key })
+        }
 
     let chord = KeyChord.tryParse key |> Option.get
 
@@ -254,26 +262,30 @@ let clickAt column row tree state =
             member _.FocusPrevious() = ()
             member _.FocusVertical _ = ()
             member _.FocusHorizontal _ = ()
-            member _.Focus _ = () }
+            member _.Focus _ = ()
+        }
 
     let bindings = Bindings(focus, bounds)
 
     let interaction =
         { state.interaction.terminal with
-            View = UiPrepare.update state.interaction.terminal.View tree }
+            View = UiPrepare.update state.interaction.terminal.View tree
+        }
 
     UiDefaults.bind (fun () -> tree.Element) (fun () -> interaction) (fun () -> interaction.View) ignore node bindings
     node.Element.Configure |> List.iter (fun configure -> configure bindings)
 
     let args =
-        { Column = column
-          Row = row
-          LocalColumn = column - bounds.X
-          LocalRow = row - bounds.Y
-          Bounds = bounds
-          Button = Left
-          Modifiers = Modifiers.None
-          ClickCount = 1 }
+        {
+            Column = column
+            Row = row
+            LocalColumn = column - bounds.X
+            LocalRow = row - bounds.Y
+            Bounds = bounds
+            Button = Left
+            Modifiers = Modifiers.None
+            ClickCount = 1
+        }
 
     bindings.Click |> Option.iter (fun click -> click args)
     node.Element.Key
@@ -293,7 +305,8 @@ let root = QueryResponseFixtures.snapshot "root"
 let child =
     { QueryResponseFixtures.snapshot "child" with
         parent = Some "root"
-        root = "root" }
+        root = "root"
+    }
 
 let sessions () =
     initial ()
@@ -304,15 +317,20 @@ let sessions () =
                 page =
                     Some(
                         "",
-                        { entries =
-                            [ root; child ]
-                            |> List.map (fun snapshot ->
-                                { snapshot = snapshot
-                                  activity = ""
-                                  priority = 2L
-                                  last_activity = 1L })
-                          cursor = Some "older" }
-                    ) }
+                        {
+                            entries =
+                                [ root; child ]
+                                |> List.map (fun snapshot ->
+                                    {
+                                        snapshot = snapshot
+                                        activity = ""
+                                        priority = 2L
+                                        last_activity = 1L
+                                    })
+                            cursor = Some "older"
+                        }
+                    )
+            }
 
     )
 
@@ -324,18 +342,25 @@ let tools () =
         { view with
             capabilities =
                 Some
-                    { query = ""
-                      entries =
-                        [ { name = "read"
-                            description = "Read files"
-                            description_truncated = None
-                            source = "built-in"
-                            selected = true } ]
-                      cursor = Some "more"
-                      sessionId = Some "root"
-                      baseline = DraftToolBaseline.Pending
-                      status = CapabilityStatus.Ready
-                      notice = None } })
+                    {
+                        query = ""
+                        entries =
+                            [
+                                {
+                                    name = "read"
+                                    description = "Read files"
+                                    description_truncated = None
+                                    source = "built-in"
+                                    selected = true
+                                }
+                            ]
+                        cursor = Some "more"
+                        sessionId = Some "root"
+                        baseline = DraftToolBaseline.Pending
+                        status = CapabilityStatus.Ready
+                        notice = None
+                    }
+        })
 
 let profiles () =
     initial ()
@@ -343,26 +368,30 @@ let profiles () =
     |> panelState (PanelPage.Profiles(ProfilesModel.Create [ "reviewer" ]))
 
 let worker: GroupMember =
-    { session_id = "worker"
-      workspace = GroupWorkspace.DirRw
-      is_coordinator = false
-      worktree_id = None
-      pending_wakes = 0
-      turn_active = None
-      handle = "worker"
-      muted = false
-      state = Some SessionRunState.Idle
-      question = None }
+    {
+        session_id = "worker"
+        workspace = GroupWorkspace.DirRw
+        is_coordinator = false
+        worktree_id = None
+        pending_wakes = 0
+        turn_active = None
+        handle = "worker"
+        muted = false
+        state = Some SessionRunState.Idle
+        question = None
+    }
 
 let group: GroupSnapshot =
-    { group_id = "group"
-      title = "Review"
+    {
+        group_id = "group"
+        title = "Review"
 
-      archived = false
-      created_at = 0L
-      updated_at = 0L
-      latest_seq = 0L
-      members = [ worker ] }
+        archived = false
+        created_at = 0L
+        updated_at = 0L
+        latest_seq = 0L
+        members = [ worker ]
+    }
 
 let groupsWith snapshots =
     let state, effects = initial () |> act (ClientAction.OpenHubGroups)
@@ -411,13 +440,19 @@ let picker () =
             id,
             Ok(
                 PathPickerReadResult.Directory(
-                    { directory = "/project"
-                      entries =
-                        [ { path = "/project/src"
-                            name = "src"
-                            kind = PathEntryKind.Directory
-                            hidden = false } ]
-                      truncated = false },
+                    {
+                        directory = "/project"
+                        entries =
+                            [
+                                {
+                                    path = "/project/src"
+                                    name = "src"
+                                    kind = PathEntryKind.Directory
+                                    hidden = false
+                                }
+                            ]
+                        truncated = false
+                    },
                     None
                 )
             )
@@ -427,10 +462,12 @@ let picker () =
 
 let question () =
     let q =
-        { id = "approval"
-          kind = QuestionKind.Approval
-          text = "Allow the operation?"
-          options = [ "Approve once"; "Always allow"; "Deny" ] }
+        {
+            id = "approval"
+            kind = QuestionKind.Approval
+            text = "Allow the operation?"
+            options = [ "Approve once"; "Always allow"; "Deny" ]
+        }
 
     initial ()
     |> ClientTransition.update
@@ -439,7 +476,8 @@ let question () =
             Notification.Session
                 { root with
                     question = Some q
-                    state = SessionRunState.Waiting }
+                    state = SessionRunState.Waiting
+                }
         ))
     |> fst
 
@@ -455,10 +493,12 @@ let rewind () =
                    "Original prompt"
                    (ClientItemSource.Record 1L)
                    ItemState.Included with
-                record = Some(RecordId.create "prompt") }
+                record = Some(RecordId.create "prompt")
+             }
              |> ClientItem.metadata (
                  Some
                      { ItemMetadata.empty with
-                         starts_turn = Some true }
+                         starts_turn = Some true
+                     }
              ))
             { view with cursor = Some "older" })

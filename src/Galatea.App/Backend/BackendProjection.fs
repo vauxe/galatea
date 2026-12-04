@@ -13,9 +13,11 @@ open Galatea.App.Tools
 
 /// The full active chain with sequences and tasks, for operations such as forking.
 type internal SessionView =
-    { session: Session
-      chain: StoredMessage list
-      tasks: TaskRecord list }
+    {
+        session: Session
+        chain: StoredMessage list
+        tasks: TaskRecord list
+    }
 
 /// Where the full text of an item field lives.
 [<RequireQualifiedAccess>]
@@ -78,47 +80,55 @@ module internal BackendProjection =
         | Workspace.Worktree(_, WorkspaceAccess.ReadWrite) -> GroupWorkspace.Worktree
 
     let spend (usage: Usage) : ContextSpendSnapshot =
-        { input = usage.input
-          output = usage.output
-          cache_read = usage.cacheRead
-          cache_write = usage.cacheWrite }
+        {
+            input = usage.input
+            output = usage.output
+            cache_read = usage.cacheRead
+            cache_write = usage.cacheWrite
+        }
 
     let cacheAudit (summary: CacheAuditSummary) : CacheAuditSnapshot =
-        { recorded_turns = summary.recordedTurns
-          comparable_pairs = summary.comparablePairs
-          latest_hit_rate = summary.latestHitRate
-          overall_hit_rate = summary.overallHitRate
-          total_usage = spend summary.totalUsage
-          estimated_prior_input_shortfall = summary.estimatedShortfall
-          notable_shortfalls = summary.notableShortfalls }
+        {
+            recorded_turns = summary.recordedTurns
+            comparable_pairs = summary.comparablePairs
+            latest_hit_rate = summary.latestHitRate
+            overall_hit_rate = summary.overallHitRate
+            total_usage = spend summary.totalUsage
+            estimated_prior_input_shortfall = summary.estimatedShortfall
+            notable_shortfalls = summary.notableShortfalls
+        }
 
     let contextBreakdown (value: ContextBreakdown) : ContextBreakdownSnapshot =
-        { context_window = value.contextWindow
-          reserved_output = value.reservedOutput
-          usable_window = value.usableWindow
-          estimated_input = value.estimatedInput
-          anchored_to_reported = value.anchoredToReported
-          system_instructions_tokens = value.systemInstructionsTokens
-          builtin_tools_tokens = value.builtinToolsTokens
-          mcp_tools_tokens = value.mcpToolsTokens
-          user_tokens = value.userTokens
-          assistant_tokens = value.assistantTokens
-          tool_results_tokens = value.toolResultsTokens
-          summary_and_notices_tokens = value.summaryAndNoticesTokens
-          microcompacted_results = value.microcompactedResults
-          image_parts = value.imageParts
-          cache_audit =
-            if value.cacheAudit.totalUsage = Usage.zero then
-                None
-            else
-                Some(cacheAudit value.cacheAudit)
-          spent = spend value.spent
-          top_consumers =
-            value.topConsumers
-            |> List.map (fun consumer ->
-                { kind = consumer.kind
-                  label = UnicodeText.prefixUtf8Bytes 256L consumer.label
-                  estimated_tokens = consumer.estimatedTokens }) }
+        {
+            context_window = value.contextWindow
+            reserved_output = value.reservedOutput
+            usable_window = value.usableWindow
+            estimated_input = value.estimatedInput
+            anchored_to_reported = value.anchoredToReported
+            system_instructions_tokens = value.systemInstructionsTokens
+            builtin_tools_tokens = value.builtinToolsTokens
+            mcp_tools_tokens = value.mcpToolsTokens
+            user_tokens = value.userTokens
+            assistant_tokens = value.assistantTokens
+            tool_results_tokens = value.toolResultsTokens
+            summary_and_notices_tokens = value.summaryAndNoticesTokens
+            microcompacted_results = value.microcompactedResults
+            image_parts = value.imageParts
+            cache_audit =
+                if value.cacheAudit.totalUsage = Usage.zero then
+                    None
+                else
+                    Some(cacheAudit value.cacheAudit)
+            spent = spend value.spent
+            top_consumers =
+                value.topConsumers
+                |> List.map (fun consumer ->
+                    {
+                        kind = consumer.kind
+                        label = UnicodeText.prefixUtf8Bytes 256L consumer.label
+                        estimated_tokens = consumer.estimatedTokens
+                    })
+        }
 
     let private itemTextBytes = 16_384L
     let private partTextBytes = ClientLimits.recordPartPreviewUtf8Bytes
@@ -153,9 +163,11 @@ module internal BackendProjection =
         // Accepted input waiting for the next step boundary follows the chain, so clients show it at once.
         let queued = log |> List.filter _.queued
 
-        { session = session
-          chain = attached @ queued
-          tasks = tasks }
+        {
+            session = session
+            chain = attached @ queued
+            tasks = tasks
+        }
 
     /// A tool call's client identity: its assistant message and provider call ID.
     let callKey (assistant: MessageId) (callId: string) = messageText assistant + "/" + callId
@@ -211,8 +223,10 @@ module internal BackendProjection =
         | Outcome.Unknown text -> "Result unknown: " + text
 
     let private todoSnapshot (item: TodoItem) : TodoItemSnapshot =
-        { title = item.title
-          status = TodoStatus.key item.status }
+        {
+            title = item.title
+            status = TodoStatus.key item.status
+        }
 
     let private todoSummary =
         function
@@ -227,15 +241,17 @@ module internal BackendProjection =
         | _ -> None
 
     let private summary (context: ProjectionContext) name arguments (outcome: Outcome option) =
-        { action = name
-          subject =
-            context.subject name arguments
-            |> Option.map (fun text -> fst (capped 512L (text.ReplaceLineEndings " ")))
-          outcome =
-            outcome
-            |> Option.map (fun value ->
-                let line = (outcomeText value).ReplaceLineEndings " "
-                fst (capped 512L line)) }
+        {
+            action = name
+            subject =
+                context.subject name arguments
+                |> Option.map (fun text -> fst (capped 512L (text.ReplaceLineEndings " ")))
+            outcome =
+                outcome
+                |> Option.map (fun value ->
+                    let line = (outcomeText value).ReplaceLineEndings " "
+                    fst (capped 512L line))
+        }
 
     let private outcomeRecord (outcome: Outcome) : OutcomeRecord =
         let kind =
@@ -257,17 +273,21 @@ module internal BackendProjection =
 
         let text, cut = capped partTextBytes (outcomeText outcome)
 
-        { kind = kind
-          text = text
-          complete = not hasSaved && not cut
-          summary = todoSummary outcome
-          diff =
-            outcomeDiff outcome
-            |> Option.map (fun (preview, saved) ->
-                let text, cut = capped partTextBytes preview
+        {
+            kind = kind
+            text = text
+            complete = not hasSaved && not cut
+            summary = todoSummary outcome
+            diff =
+                outcomeDiff outcome
+                |> Option.map (fun (preview, saved) ->
+                    let text, cut = capped partTextBytes preview
 
-                { text = text
-                  complete = saved.IsNone && not cut }) }
+                    {
+                        text = text
+                        complete = saved.IsNone && not cut
+                    })
+        }
 
     let private inputSource =
         function
@@ -284,9 +304,11 @@ module internal BackendProjection =
         let partsPreview parts =
             let projected, complete = projectParts fileLength parts
 
-            { parts = projected
-              part_count = parts.Length
-              complete = complete }
+            {
+                parts = projected
+                part_count = parts.Length
+                complete = complete
+            }
 
         let textPreview text =
             let value, cut = capped itemTextBytes text
@@ -309,13 +331,15 @@ module internal BackendProjection =
                     |> List.map (fun call ->
                         let arguments, cut = capped argumentBytes call.arguments
 
-                        { id = call.id
-                          name = call.name
-                          arguments = arguments
-                          arguments_complete = not cut
-                          subject =
-                            context.subject call.name call.arguments
-                            |> Option.map (fun text -> fst (capped 512L (text.ReplaceLineEndings " "))) })
+                        {
+                            id = call.id
+                            name = call.name
+                            arguments = arguments
+                            arguments_complete = not cut
+                            subject =
+                                context.subject call.name call.arguments
+                                |> Option.map (fun text -> fst (capped 512L (text.ReplaceLineEndings " ")))
+                        })
 
                 MessageContent.Assistant(content, reasoning |> Option.map fst, calls)
             | MessageBody.Result(callId, reply) ->
@@ -328,11 +352,13 @@ module internal BackendProjection =
             | MessageBody.Summary text -> MessageContent.Summary(textPreview text)
             | MessageBody.Notice text -> MessageContent.Notice(textPreview text)
 
-        { session = sessionText message.session
-          id = messageText message.id
-          parent = message.parent |> Option.map messageText
-          sequence = stored.sequence
-          body = body }
+        {
+            session = sessionText message.session
+            id = messageText message.id
+            parent = message.parent |> Option.map messageText
+            sequence = stored.sequence
+            body = body
+        }
 
     /// A task as the protocol carries it, with its host-derived display summary.
     let taskRecord (context: ProjectionContext) (task: TaskRecord) : TaskSnapshot =
@@ -344,18 +370,20 @@ module internal BackendProjection =
             | TaskState.Running -> TaskRunState.Running, None
             | TaskState.Done outcome -> TaskRunState.Done(outcomeRecord outcome), Some outcome
 
-        { session = sessionText task.session
-          id = taskText task.id
-          call_id = task.callId
-          name = task.name
-          arguments = fst (capped argumentBytes task.arguments)
-          state = state
-          facts =
-            task.facts
-            |> Option.map (function
-                | TaskFacts.Shell(code, timeout) -> TaskFactsSnapshot.Shell(code, timeout))
-          started_at_ms = task.startedAt |> Option.map _.ToUnixTimeMilliseconds()
-          summary = summary context task.name task.arguments outcome }
+        {
+            session = sessionText task.session
+            id = taskText task.id
+            call_id = task.callId
+            name = task.name
+            arguments = fst (capped argumentBytes task.arguments)
+            state = state
+            facts =
+                task.facts
+                |> Option.map (function
+                    | TaskFacts.Shell(code, timeout) -> TaskFactsSnapshot.Shell(code, timeout))
+            started_at_ms = task.startedAt |> Option.map _.ToUnixTimeMilliseconds()
+            summary = summary context task.name task.arguments outcome
+        }
 
     /// The identity a permission prompt names: the call's key, as the client derives it from records.
     let questionId (task: TaskRecord) = callKey task.turn task.callId
@@ -392,10 +420,12 @@ module internal BackendProjection =
             Loop.askUser task.arguments
             |> Result.toOption
             |> Option.map (fun (text, options) ->
-                { id = questionId task
-                  kind = QuestionKind.Prompt
-                  text = text
-                  options = options })
+                {
+                    id = questionId task
+                    kind = QuestionKind.Prompt
+                    text = text
+                    options = options
+                })
         | TaskState.WaitingForPermission directory ->
             let text, rules =
                 match hostCommand task with
@@ -410,11 +440,13 @@ module internal BackendProjection =
 
                     String.concat
                         "\n"
-                        [ "UNSANDBOXED SHELL — run as the host user?"
-                          "This command can access host files, Galatea data including credentials, host.sock, and the network."
-                          "Working directory: " + cwd
-                          "Command: " + field "command" 20_480L
-                          "Justification: " + field "description" 7_168L ],
+                        [
+                            "UNSANDBOXED SHELL — run as the host user?"
+                            "This command can access host files, Galatea data including credentials, host.sock, and the network."
+                            "Working directory: " + cwd
+                            "Command: " + field "command" 20_480L
+                            "Justification: " + field "description" 7_168L
+                        ],
                     None
                 | None ->
                     let arguments, _ = capped 24_576L task.arguments
@@ -434,10 +466,12 @@ module internal BackendProjection =
                     text, rules
 
             Some
-                { id = questionId task
-                  kind = QuestionKind.Approval
-                  text = fst (capped (int64 ClientLimits.maxQuestionUtf8Bytes) text)
-                  options = [ denyAnswer; approveAnswer ] @ (if rules.IsSome then [ alwaysAnswer ] else []) }
+                {
+                    id = questionId task
+                    kind = QuestionKind.Approval
+                    text = fst (capped (int64 ClientLimits.maxQuestionUtf8Bytes) text)
+                    options = [ denyAnswer; approveAnswer ] @ (if rules.IsSome then [ alwaysAnswer ] else [])
+                }
         | _ -> None
 
     let runState =
@@ -453,15 +487,17 @@ module internal BackendProjection =
         |> Option.defaultValue ""
 
     let binding (settings: Settings) : BindingSnapshot =
-        { provider =
-            Config.sessionModel settings
-            |> Result.toOption
-            |> Option.flatten
-            |> Option.map _.provider
-          model = settings.model
-          reasoning_effort = settings.effort
-          tools = Set.difference settings.tools Host.AutomaticToolNames |> Set.toList
-          permission_mode = PermissionModes.ofCore settings.mode }
+        {
+            provider =
+                Config.sessionModel settings
+                |> Result.toOption
+                |> Option.flatten
+                |> Option.map _.provider
+            model = settings.model
+            reasoning_effort = settings.effort
+            tools = Set.difference settings.tools Host.AutomaticToolNames |> Set.toList
+            permission_mode = PermissionModes.ofCore settings.mode
+        }
 
     let worktreeState =
         function
@@ -474,56 +510,60 @@ module internal BackendProjection =
     let snapshotSummary context (state: SessionState) stepping (summary: SessionSummaryRecord) : SessionSnapshot =
         let session = summary.session
 
-        { instance = context.instance
-          session = sessionText session.id
-          group_id = context.groupOf session.id |> Option.map (fun (GroupId id) -> id)
-          selector = session.selector |> Option.defaultValue (sessionText session.id)
-          title = session.title
-          preview = preview summary.firstUserParts
-          parent = session.parent |> Option.map sessionText
-          root = sessionText session.root
-          profile = session.settings.profile
-          workspace =
-            match session.settings.workspace with
-            | Workspace.None -> WorkspaceSnapshot.None
-            | Workspace.Dir(path, access) ->
-                WorkspaceSnapshot.Dir(
-                    path,
-                    if access = WorkspaceAccess.ReadOnly then
-                        SnapshotAccess.ReadOnly
-                    else
-                        SnapshotAccess.ReadWrite
-                )
-            | Workspace.Worktree(wt, access) ->
-                match context.worktree wt.id with
-                | None -> WorkspaceSnapshot.Dir(wt.path, SnapshotAccess.ReadOnly)
-                | Some record ->
-                    WorkspaceSnapshot.Worktree(
-                        wt.path,
-                        wt.id,
-                        wt.repoRoot,
-                        wt.baseCommit,
-                        worktreeState record.state,
-                        record.diffSummary,
+        {
+            instance = context.instance
+            session = sessionText session.id
+            group_id = context.groupOf session.id |> Option.map (fun (GroupId id) -> id)
+            selector = session.selector |> Option.defaultValue (sessionText session.id)
+            title = session.title
+            preview = preview summary.firstUserParts
+            parent = session.parent |> Option.map sessionText
+            root = sessionText session.root
+            profile = session.settings.profile
+            workspace =
+                match session.settings.workspace with
+                | Workspace.None -> WorkspaceSnapshot.None
+                | Workspace.Dir(path, access) ->
+                    WorkspaceSnapshot.Dir(
+                        path,
                         if access = WorkspaceAccess.ReadOnly then
                             SnapshotAccess.ReadOnly
                         else
                             SnapshotAccess.ReadWrite
                     )
-          head = session.head |> Option.map messageText
-          state = runState state
-          stepping = stepping
-          question = summary.unfinishedTasks |> List.tryPick (question context session)
-          todos =
-            summary.todos
-            |> Option.filter (List.isEmpty >> not)
-            |> Option.map (List.map todoSnapshot)
-          binding = binding session.settings
-          budget_limit = session.budget
-          tokens_charged = Usage.spent session.spent
-          context =
-            { estimated_tokens = None
-              window_tokens = context.contextWindow session } }
+                | Workspace.Worktree(wt, access) ->
+                    match context.worktree wt.id with
+                    | None -> WorkspaceSnapshot.Dir(wt.path, SnapshotAccess.ReadOnly)
+                    | Some record ->
+                        WorkspaceSnapshot.Worktree(
+                            wt.path,
+                            wt.id,
+                            wt.repoRoot,
+                            wt.baseCommit,
+                            worktreeState record.state,
+                            record.diffSummary,
+                            if access = WorkspaceAccess.ReadOnly then
+                                SnapshotAccess.ReadOnly
+                            else
+                                SnapshotAccess.ReadWrite
+                        )
+            head = session.head |> Option.map messageText
+            state = runState state
+            stepping = stepping
+            question = summary.unfinishedTasks |> List.tryPick (question context session)
+            todos =
+                summary.todos
+                |> Option.filter (List.isEmpty >> not)
+                |> Option.map (List.map todoSnapshot)
+            binding = binding session.settings
+            budget_limit = session.budget
+            tokens_charged = Usage.spent session.spent
+            context =
+                {
+                    estimated_tokens = None
+                    window_tokens = context.contextWindow session
+                }
+        }
 
     let snapshot context state stepping summary estimatedTokens =
         let row = snapshotSummary context state stepping summary
@@ -531,7 +571,9 @@ module internal BackendProjection =
         { row with
             context =
                 { row.context with
-                    estimated_tokens = Some estimatedTokens } }
+                    estimated_tokens = Some estimatedTokens
+                }
+        }
 
     /// How a listing presents a Session: its activity text and priority (0 needs attention, 1 runs, 2 rests).
     let activity (state: SessionState) (tasks: TaskRecord list) =
@@ -550,10 +592,12 @@ module internal BackendProjection =
         | SessionState.Closed -> "closed", 2L
 
     type PageCursor =
-        { session: SessionId
-          position: ConversationPosition
-          after: int64
-          query: string option }
+        {
+            session: SessionId
+            position: ConversationPosition
+            after: int64
+            query: string option
+        }
 
     let private encodeCursor (cursor: PageCursor) =
         let segment =
@@ -562,13 +606,15 @@ module internal BackendProjection =
             | ConversationSegment.Queued -> "queued"
 
         let fields =
-            [| sessionText cursor.session
-               cursor.position.tip |> Option.map messageText |> Option.defaultValue ""
-               string<int64> cursor.position.watermark
-               messageText cursor.position.before.message
-               segment
-               string<int64> cursor.after
-               cursor.query |> Option.map (fun text -> "1" + text) |> Option.defaultValue "0" |]
+            [|
+                sessionText cursor.session
+                cursor.position.tip |> Option.map messageText |> Option.defaultValue ""
+                string<int64> cursor.position.watermark
+                messageText cursor.position.before.message
+                segment
+                string<int64> cursor.after
+                cursor.query |> Option.map (fun text -> "1" + text) |> Option.defaultValue "0"
+            |]
 
         Base64Url.EncodeToString(JsonSerializer.SerializeToUtf8Bytes(fields).AsSpan())
 
@@ -604,15 +650,21 @@ module internal BackendProjection =
                         after >= 0L && watermark > after && (filter = "0" || filter[0] = '1')
                         ->
                         Ok
-                            { session = SessionId session
-                              position =
-                                { tip = if tip = "" then None else Some(MessageId tip)
-                                  watermark = watermark
-                                  before =
-                                    { message = MessageId before
-                                      segment = segment } }
-                              after = after
-                              query = if filter = "0" then None else Some(filter.Substring 1) }
+                            {
+                                session = SessionId session
+                                position =
+                                    {
+                                        tip = if tip = "" then None else Some(MessageId tip)
+                                        watermark = watermark
+                                        before =
+                                            {
+                                                message = MessageId before
+                                                segment = segment
+                                            }
+                                    }
+                                after = after
+                                query = if filter = "0" then None else Some(filter.Substring 1)
+                            }
                     | _ -> invalid
                 | _ -> invalid
         with
@@ -649,28 +701,36 @@ module internal BackendProjection =
 
                     Some(
                         encodeCursor
-                            { session = session
-                              position =
-                                { tip = window.tip
-                                  watermark = window.watermark
-                                  before =
-                                    { message = oldest.message.id
-                                      segment =
-                                        if oldest.queued then
-                                            ConversationSegment.Queued
-                                        else
-                                            ConversationSegment.Attached } }
-                              after = after
-                              query = query.query }
+                            {
+                                session = session
+                                position =
+                                    {
+                                        tip = window.tip
+                                        watermark = window.watermark
+                                        before =
+                                            {
+                                                message = oldest.message.id
+                                                segment =
+                                                    if oldest.queued then
+                                                        ConversationSegment.Queued
+                                                    else
+                                                        ConversationSegment.Attached
+                                            }
+                                    }
+                                after = after
+                                query = query.query
+                            }
                     )
                 else
                     None
 
             let page =
-                { snapshot = Some window.watermark
-                  messages = messages |> List.map (messageRecord context fileLength)
-                  tasks = fetchTasks messages |> List.map (taskRecord context)
-                  cursor = next }
+                {
+                    snapshot = Some window.watermark
+                    messages = messages |> List.map (messageRecord context fileLength)
+                    tasks = fetchTasks messages |> List.map (taskRecord context)
+                    cursor = next
+                }
 
             if fits page then
                 Ok page
@@ -813,13 +873,15 @@ module internal BackendProjection =
                     Error "Saved content is not valid UTF-8."
 
             return
-                { record = record
-                  field = field
-                  range_start = offset
-                  range_end = next
-                  total_bytes = total
-                  complete = next = total
-                  text = text }
+                {
+                    record = record
+                    field = field
+                    range_start = offset
+                    range_end = next
+                    total_bytes = total
+                    complete = next = total
+                    text = text
+                }
         }
 
     /// A UTF-8 byte range of text that starts and ends on character boundaries.
@@ -840,12 +902,14 @@ module internal BackendProjection =
             match stored.message.body with
             | MessageBody.Input(Source.User, parts) ->
                 Some
-                    { input = record.value
-                      text =
-                        parts
-                        |> List.choose (function
-                            | Part.Text value -> Some value
-                            | _ -> None)
-                        |> String.concat "\n" }
+                    {
+                        input = record.value
+                        text =
+                            parts
+                            |> List.choose (function
+                                | Part.Text value -> Some value
+                                | _ -> None)
+                            |> String.concat "\n"
+                    }
             | _ -> None)
         |> ofOption "The input is not on the active conversation path."

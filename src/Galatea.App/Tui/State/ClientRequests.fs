@@ -37,7 +37,10 @@ module internal ClientRequests =
                 | Request.AnswerPayload(session, question, _), _ -> RequestSource.Answer(session, question)
                 | Request.Settings(_, SettingsRequest.Get _), RequestContext.SettingsRead panel ->
                     RequestSource.SettingsPanel panel
-                | Request.ReadHistory(_, { view = HistoryReadView.RecordText(record, field, _) }),
+                | Request.ReadHistory(_,
+                                      {
+                                          view = HistoryReadView.RecordText(record, field, _)
+                                      }),
                   (RequestContext.RecordText entry | RequestContext.ConversationBody entry) ->
                     RequestSource.RecordText(record, entry, field)
                 | _ -> RequestSource.Operation
@@ -48,11 +51,12 @@ module internal ClientRequests =
         let owner = localOwner target action
 
         let feedback =
-            ClientFeedback.report owner (string<int64> (state.feedback.sequence + 1L)) (Some target) text state.feedback
+            ClientFeedback.report owner (string<int64>(state.feedback.sequence + 1L)) (Some target) text state.feedback
 
         if target = state.active.target then
             { feedback with
-                actionOwner = Some owner }
+                actionOwner = Some owner
+            }
         else
             feedback
 
@@ -73,7 +77,8 @@ module internal ClientRequests =
 
         state.requestPrefix + "-" + string<int64> sequence,
         { state with
-            requestSequence = sequence }
+            requestSequence = sequence
+        }
 
     let private isDefaultSave =
         function
@@ -87,22 +92,26 @@ module internal ClientRequests =
 
     let private send initiatedByUser target panelScope context request state =
         let pending =
-            { target = target
-              panelScope = panelScope
-              context = context
-              request = request
-              unconfirmed = false
-              current = true }
+            {
+                target = target
+                panelScope = panelScope
+                context = context
+                request = request
+                unconfirmed = false
+                current = true
+            }
 
         let operation = pending.operation
 
         if not state.connected then
             { state with
-                feedback = localFeedback operation "Reconnect to send." state },
+                feedback = localFeedback operation "Reconnect to send." state
+            },
             []
         elif isDefaultSave request && savingDefaults state then
             { state with
-                feedback = localFeedback operation saveInProgress state },
+                feedback = localFeedback operation saveInProgress state
+            },
             []
         else
             let id = Request.id request
@@ -125,7 +134,8 @@ module internal ClientRequests =
                 feedback =
                     if initiatedByUser && target = state.active.target then
                         { state.feedback with
-                            actionOwner = Some owner }
+                            actionOwner = Some owner
+                        }
                     else
                         state.feedback
                 pending =
@@ -135,7 +145,8 @@ module internal ClientRequests =
                             { previous with current = false }
                         else
                             previous)
-                    |> Map.add id pending }
+                    |> Map.add id pending
+            }
             |> (fun next ->
                 match panelScope with
                 | Some scope ->
@@ -143,7 +154,8 @@ module internal ClientRequests =
                         (fun panel ->
                             if panel.scope = scope then
                                 { ClientPanel.withRequest (Some id) panel with
-                                    notice = None }
+                                    notice = None
+                                }
                             else
                                 panel)
                         next

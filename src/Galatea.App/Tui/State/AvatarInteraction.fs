@@ -19,11 +19,13 @@ type AvatarAction =
     | SetPan of Vector3
 
 type AvatarCamera =
-    { yaw: float32
-      pitch: float32
-      zoom: float32
-      pan: Vector3
-      composition: Composition }
+    {
+        yaw: float32
+        pitch: float32
+        zoom: float32
+        pan: Vector3
+        composition: Composition
+    }
 
 [<RequireQualifiedAccess>]
 type StageDisplay =
@@ -31,11 +33,13 @@ type StageDisplay =
     | Pmx of mode: AvatarRenderMode * preferredGraphics: AvatarDisplay option
 
 type AvatarInteraction =
-    { uiHidden: bool
-      diagnostics: bool
-      color: StageColor
-      display: StageDisplay
-      camera: AvatarCamera }
+    {
+        uiHidden: bool
+        diagnostics: bool
+        color: StageColor
+        display: StageDisplay
+        camera: AvatarCamera
+    }
 
     member this.mode =
         match this.display with
@@ -44,11 +48,13 @@ type AvatarInteraction =
 
 module internal AvatarInteraction =
     let private cameraFromScene (scene: SceneState) =
-        { yaw = scene.Yaw
-          pitch = scene.Pitch
-          zoom = scene.Zoom
-          pan = scene.Pan
-          composition = scene.Composition }
+        {
+            yaw = scene.Yaw
+            pitch = scene.Pitch
+            zoom = scene.Zoom
+            pan = scene.Pan
+            composition = scene.Composition
+        }
 
     let applyToScene avatar (scene: SceneState) =
         { scene with
@@ -58,7 +64,8 @@ module internal AvatarInteraction =
             Pan = avatar.camera.pan
             Composition = avatar.camera.composition
             Mode = avatar.mode
-            Color = avatar.color }
+            Color = avatar.color
+        }
 
     let private automaticGraphics (capabilities: TerminalCapabilities option) =
         match capabilities with
@@ -86,11 +93,13 @@ module internal AvatarInteraction =
         |> Option.map (fun display -> renderMode display None)
 
     let private createStage display color =
-        { uiHidden = false
-          diagnostics = false
-          color = color
-          display = display
-          camera = cameraFromScene Scene.initial }
+        {
+            uiHidden = false
+            diagnostics = false
+            color = color
+            display = display
+            camera = cameraFromScene Scene.initial
+        }
 
     let private pmxDisplay display caps =
         StageDisplay.Pmx(renderMode display (automaticMode caps), graphicsMode display caps)
@@ -123,7 +132,8 @@ module internal AvatarInteraction =
         | StageDisplay.Pmx(current, preferred) ->
             { avatar with
                 display = StageDisplay.Pmx(renderMode options.Display (Some current), preferred)
-                color = options.Color }
+                color = options.Color
+            }
         | StageDisplay.Companion _ -> avatar
 
     let commitCompanionOptions (options: CompanionOptions) avatar =
@@ -131,7 +141,8 @@ module internal AvatarInteraction =
         | StageDisplay.Companion _ ->
             { avatar with
                 display = StageDisplay.Companion options.Display
-                color = options.Color }
+                color = options.Color
+            }
         | StageDisplay.Pmx _ -> avatar
 
     let graphicsCapabilitiesChanged (previous: TerminalCapabilities) (next: TerminalCapabilities) =
@@ -145,21 +156,25 @@ module internal AvatarInteraction =
 
         let changeCamera change =
             { avatar with
-                camera = applyToScene avatar Scene.initial |> change |> cameraFromScene }
+                camera = applyToScene avatar Scene.initial |> change |> cameraFromScene
+            }
 
         match action with
         | AvatarAction.ToggleUiOverlay ->
             { avatar with
-                uiHidden = not avatar.uiHidden }
+                uiHidden = not avatar.uiHidden
+            }
         | AvatarAction.SetUiHidden hidden -> { avatar with uiHidden = hidden }
         | AvatarAction.ToggleDiagnostics ->
             { avatar with
-                diagnostics = not avatar.diagnostics }
+                diagnostics = not avatar.diagnostics
+            }
         | AvatarAction.ConfigureGraphics(preferred, automatic) ->
             match avatar.display with
             | StageDisplay.Pmx(current, _) ->
                 { avatar with
-                    display = StageDisplay.Pmx(defaultArg automatic current, preferred) }
+                    display = StageDisplay.Pmx(defaultArg automatic current, preferred)
+                }
             | StageDisplay.Companion _ -> avatar
         | AvatarAction.ApplyOptions(previous, next, capabilities) ->
             { avatar with
@@ -168,7 +183,8 @@ module internal AvatarInteraction =
                     if next.Display = previous.Display then
                         avatar.display
                     else
-                        pmxDisplay next.Display capabilities }
+                        pmxDisplay next.Display capabilities
+            }
         | AvatarAction.CycleComposition ->
             let composition =
                 match camera.composition with
@@ -182,10 +198,13 @@ module internal AvatarInteraction =
                         composition = composition
                         zoom = 1.f
                         pan = Vector3.Zero
-                        pitch = 0.f } }
+                        pitch = 0.f
+                    }
+            }
         | AvatarAction.ResetCamera ->
             { avatar with
-                camera = cameraFromScene Scene.initial }
+                camera = cameraFromScene Scene.initial
+            }
         | AvatarAction.Orbit(yaw, pitch) ->
             let zoom = max 1.f camera.zoom
             changeCamera (CameraInput.orbit (yaw / zoom) (pitch / zoom))
@@ -193,4 +212,5 @@ module internal AvatarInteraction =
         | AvatarAction.Zoom notches -> changeCamera (CameraInput.zoom notches)
         | AvatarAction.SetPan pan ->
             { avatar with
-                camera = { camera with pan = pan } }
+                camera = { camera with pan = pan }
+            }

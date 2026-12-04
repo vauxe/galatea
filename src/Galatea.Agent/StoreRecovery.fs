@@ -74,12 +74,14 @@ module internal StoreRecovery =
             setTaskState transaction task (TaskState.Done outcome) now
 
         let messages =
-            [ for callId, reply in plan.results do
-                  MessageBody.Result(callId, reply), None, now
+            [
+                for callId, reply in plan.results do
+                    MessageBody.Result(callId, reply), None, now
 
-              if not current.closed then
-                  for task, parts in plan.notices do
-                      MessageBody.Input(Source.Task task, parts), None, now ]
+                if not current.closed then
+                    for task, parts in plan.notices do
+                        MessageBody.Input(Source.Task task, parts), None, now
+            ]
 
         if messages.IsEmpty then
             []

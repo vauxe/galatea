@@ -22,489 +22,525 @@ open Galatea.App.CompanionPackFixture
 let private packTests =
     testList
         "packs"
-        [ testCase "PNG decode converts a linear ICC profile to premultiplied sRGB bytes"
-          <| fun () ->
-              use linear = SKColorSpace.CreateSrgbLinear()
+        [
+            testCase "PNG decode converts a linear ICC profile to premultiplied sRGB bytes"
+            <| fun () ->
+                use linear = SKColorSpace.CreateSrgbLinear()
 
-              use source =
-                  new SKBitmap(SKImageInfo(1, 1, SKColorType.Rgba8888, SKAlphaType.Premul, linear))
+                use source =
+                    new SKBitmap(SKImageInfo(1, 1, SKColorType.Rgba8888, SKAlphaType.Premul, linear))
 
-              let pixels = source.GetPixelSpan()
-              pixels[0] <- 64uy
-              pixels[3] <- 255uy
-              use image = SKImage.FromBitmap source
-              use encoded = image.Encode(SKEncodedImageFormat.Png, 100)
-              use codec = SKCodec.Create encoded
-              Expect.isFalse codec.Info.ColorSpace.IsSrgb "the fixture PNG carries its linear profile"
-              use decoded = CompanionValidation.decodePng (encoded.ToArray()) |> ok
-              Expect.isTrue decoded.ColorSpace.IsSrgb "decoded data is tagged sRGB"
-              Expect.equal decoded.AlphaType SKAlphaType.Premul "decoded data is premultiplied"
-              Expect.equal (decoded.GetPixelSpan()[0]) 137uy "linear red 64 encodes as sRGB red 137"
-          testCase "options strict JSON round trip"
-          <| fun () ->
-              for mode in
-                  [ CompanionMode.Auto
-                    CompanionMode.Off
-                    CompanionMode.Character "whale_2-girl" ] do
-                  for display in CellDisplay.Ordered do
-                      let options =
-                          { CompanionOptions.defaults with
-                              Mode = mode
-                              Display = display
-                              Emotes = false }
+                let pixels = source.GetPixelSpan()
+                pixels[0] <- 64uy
+                pixels[3] <- 255uy
+                use image = SKImage.FromBitmap source
+                use encoded = image.Encode(SKEncodedImageFormat.Png, 100)
+                use codec = SKCodec.Create encoded
+                Expect.isFalse codec.Info.ColorSpace.IsSrgb "the fixture PNG carries its linear profile"
+                use decoded = CompanionValidation.decodePng (encoded.ToArray()) |> ok
+                Expect.isTrue decoded.ColorSpace.IsSrgb "decoded data is tagged sRGB"
+                Expect.equal decoded.AlphaType SKAlphaType.Premul "decoded data is premultiplied"
+                Expect.equal (decoded.GetPixelSpan()[0]) 137uy "linear red 64 encodes as sRGB red 137"
+            testCase "options strict JSON round trip"
+            <| fun () ->
+                for mode in
+                    [
+                        CompanionMode.Auto
+                        CompanionMode.Off
+                        CompanionMode.Character "whale_2-girl"
+                    ] do
+                    for display in CellDisplay.Ordered do
+                        let options =
+                            { CompanionOptions.defaults with
+                                Mode = mode
+                                Display = display
+                                Emotes = false
+                            }
 
-                      Expect.equal
-                          (CompanionOptions.toJson options |> CompanionOptions.tryParse |> ok)
-                          options
-                          "preferences round trip"
+                        Expect.equal
+                            (CompanionOptions.toJson options |> CompanionOptions.tryParse |> ok)
+                            options
+                            "preferences round trip"
 
-              use empty = JsonDocument.Parse "{}"
-              Expect.equal (CompanionOptions.tryParse empty.RootElement |> ok) CompanionOptions.defaults "defaults"
-          testList
-              "invalid preferences"
-              [ for text in
-                    [ "{\"extra\":true}"
-                      "{\"mode\":\"../escape\"}"
-                      "{\"mode\":\"A\"}"
-                      "{\"display\":\"bad\"}"
-                      "{\"emotes\":null}"
-                      "{\"emotes\":false,\"emotes\":true}"
-                      "[]" ] do
-                    testCase text
-                    <| fun () ->
-                        use document = JsonDocument.Parse text
-                        CompanionOptions.tryParse document.RootElement |> refused ]
-          testCase "valid pack resolves absolute paths and attribution"
-          <| fun () ->
-              use fixture = new PackFixture()
-              let pack = fixture.Load()
-              Expect.equal pack.Id "deepseek" "id"
-              Expect.equal pack.RootDirectory fixture.Root "root"
-              Expect.isTrue (Path.IsPathFullyQualified pack.LicensePath) "resolved license"
-              Expect.isTrue (File.Exists pack.Poses[PoseSlot.Natural]) "resolved natural"
-          testList
-              "invalid manifests"
-              [ for name, before, after in
-                    [ "schema", "\"schema_version\":1", "\"schema_version\":2"
-                      "unknown", "\"schema_version\":1", "\"extra\":1,\"schema_version\":1"
-                      "duplicate", "\"schema_version\":1", "\"schema_version\":1,\"schema_version\":1"
-                      "traversal", "pose.png", "../pose.png"
-                      "rooted", "pose.png", "/tmp/pose.png"
-                      "backslash", "pose.png", "poses\\\\pose.png"
-                      "no natural", "\"natural\":\"pose.png\"", "\"duty\":\"pose.png\""
-                      "face bounds", "\"x\":8", "\"x\":30"
-                      "canvas", "\"width\":32", "\"width\":0"
-                      "unsafe id", "\"id\":\"deepseek\"", "\"id\":\"../bad\""
-                      "unknown pose", "\"natural\":\"pose.png\"", "\"bad\":\"pose.png\""
-                      "empty license", "\"license_file\":\"LICENSE.txt\"", "\"license_file\":\"\""
-                      "unknown face property", "\"rotation_deg\":0", "\"rotation_deg\":0,\"extra\":0" ] do
-                    testCase name
-                    <| fun () ->
-                        use fixture = new PackFixture()
-                        fixture.Manifest(manifest.Replace(before, after, StringComparison.Ordinal))
-                        CompanionPack.load fixture.Root |> refused ]
-          testCase "missing empty oversized files and symbolic links are rejected"
-          <| fun () ->
-              use fixture = new PackFixture()
-              let license = Path.Combine(fixture.Root, "LICENSE.txt")
-              File.Delete license
-              CompanionPack.load fixture.Root |> refused
-              File.WriteAllText(license, "")
-              CompanionPack.load fixture.Root |> refused
-              File.WriteAllText(license, "license")
-              let pose = Path.Combine(fixture.Root, "pose.png")
-              File.Delete pose
-              File.CreateSymbolicLink(pose, Path.Combine(fixture.Root, "green.png")) |> ignore
-              CompanionPack.load fixture.Root |> refused
-              File.Delete pose
-              File.WriteAllBytes(pose, Array.zeroCreate (8 * 1024 * 1024 + 1))
-              CompanionPack.load fixture.Root |> refused
-              fixture.Manifest(String.replicate 65537 " ")
-              CompanionPack.load fixture.Root |> refused
-          testCase "relative directories and symbolic link roots are refused"
-          <| fun () ->
-              CompanionPack.load "relative" |> refused
-              use fixture = new PackFixture()
-              let link = fixture.Root + "-link"
+                use empty = JsonDocument.Parse "{}"
+                Expect.equal (CompanionOptions.tryParse empty.RootElement |> ok) CompanionOptions.defaults "defaults"
+            testList
+                "invalid preferences"
+                [
+                    for text in
+                        [
+                            "{\"extra\":true}"
+                            "{\"mode\":\"../escape\"}"
+                            "{\"mode\":\"A\"}"
+                            "{\"display\":\"bad\"}"
+                            "{\"emotes\":null}"
+                            "{\"emotes\":false,\"emotes\":true}"
+                            "[]"
+                        ] do
+                        testCase text
+                        <| fun () ->
+                            use document = JsonDocument.Parse text
+                            CompanionOptions.tryParse document.RootElement |> refused
+                ]
+            testCase "valid pack resolves absolute paths and attribution"
+            <| fun () ->
+                use fixture = new PackFixture()
+                let pack = fixture.Load()
+                Expect.equal pack.Id "deepseek" "id"
+                Expect.equal pack.RootDirectory fixture.Root "root"
+                Expect.isTrue (Path.IsPathFullyQualified pack.LicensePath) "resolved license"
+                Expect.isTrue (File.Exists pack.Poses[PoseSlot.Natural]) "resolved natural"
+            testList
+                "invalid manifests"
+                [
+                    for name, before, after in
+                        [
+                            "schema", "\"schema_version\":1", "\"schema_version\":2"
+                            "unknown", "\"schema_version\":1", "\"extra\":1,\"schema_version\":1"
+                            "duplicate", "\"schema_version\":1", "\"schema_version\":1,\"schema_version\":1"
+                            "traversal", "pose.png", "../pose.png"
+                            "rooted", "pose.png", "/tmp/pose.png"
+                            "backslash", "pose.png", "poses\\\\pose.png"
+                            "no natural", "\"natural\":\"pose.png\"", "\"duty\":\"pose.png\""
+                            "face bounds", "\"x\":8", "\"x\":30"
+                            "canvas", "\"width\":32", "\"width\":0"
+                            "unsafe id", "\"id\":\"deepseek\"", "\"id\":\"../bad\""
+                            "unknown pose", "\"natural\":\"pose.png\"", "\"bad\":\"pose.png\""
+                            "empty license", "\"license_file\":\"LICENSE.txt\"", "\"license_file\":\"\""
+                            "unknown face property", "\"rotation_deg\":0", "\"rotation_deg\":0,\"extra\":0"
+                        ] do
+                        testCase name
+                        <| fun () ->
+                            use fixture = new PackFixture()
+                            fixture.Manifest(manifest.Replace(before, after, StringComparison.Ordinal))
+                            CompanionPack.load fixture.Root |> refused
+                ]
+            testCase "missing empty oversized files and symbolic links are rejected"
+            <| fun () ->
+                use fixture = new PackFixture()
+                let license = Path.Combine(fixture.Root, "LICENSE.txt")
+                File.Delete license
+                CompanionPack.load fixture.Root |> refused
+                File.WriteAllText(license, "")
+                CompanionPack.load fixture.Root |> refused
+                File.WriteAllText(license, "license")
+                let pose = Path.Combine(fixture.Root, "pose.png")
+                File.Delete pose
+                File.CreateSymbolicLink(pose, Path.Combine(fixture.Root, "green.png")) |> ignore
+                CompanionPack.load fixture.Root |> refused
+                File.Delete pose
+                File.WriteAllBytes(pose, Array.zeroCreate (8 * 1024 * 1024 + 1))
+                CompanionPack.load fixture.Root |> refused
+                fixture.Manifest(String.replicate 65537 " ")
+                CompanionPack.load fixture.Root |> refused
+            testCase "relative directories and symbolic link roots are refused"
+            <| fun () ->
+                CompanionPack.load "relative" |> refused
+                use fixture = new PackFixture()
+                let link = fixture.Root + "-link"
 
-              try
-                  Directory.CreateSymbolicLink(link, fixture.Root) |> ignore
-                  CompanionPack.load link |> refused
-              finally
-                  Directory.Delete link
-          testCase "reserved mode names are refused as pack and release IDs"
-          <| fun () ->
-              for id in [ "auto"; "off"; "AUTO"; "Off" ] do
-                  use fixture = new PackFixture()
+                try
+                    Directory.CreateSymbolicLink(link, fixture.Root) |> ignore
+                    CompanionPack.load link |> refused
+                finally
+                    Directory.Delete link
+            testCase "reserved mode names are refused as pack and release IDs"
+            <| fun () ->
+                for id in [ "auto"; "off"; "AUTO"; "Off" ] do
+                    use fixture = new PackFixture()
 
-                  fixture.Manifest(
-                      manifest.Replace("\"id\":\"deepseek\"", $"\"id\":\"%s{id}\"", StringComparison.Ordinal)
-                  )
+                    fixture.Manifest(
+                        manifest.Replace("\"id\":\"deepseek\"", $"\"id\":\"%s{id}\"", StringComparison.Ordinal)
+                    )
 
-                  let root = Path.Combine(fixture.Root, "catalog")
-                  let candidate = Path.Combine(root, "candidate")
-                  Directory.CreateDirectory candidate |> ignore
+                    let root = Path.Combine(fixture.Root, "catalog")
+                    let candidate = Path.Combine(root, "candidate")
+                    Directory.CreateDirectory candidate |> ignore
 
-                  for file in Directory.GetFiles fixture.Root do
-                      File.Copy(file, Path.Combine(candidate, Path.GetFileName file |> nonNull))
+                    for file in Directory.GetFiles fixture.Root do
+                        File.Copy(file, Path.Combine(candidate, Path.GetFileName file))
 
-                  Expect.equal (CompanionPack.load candidate) (Error "Invalid companion ID.") id
+                    Expect.equal (CompanionPack.load candidate) (Error "Invalid companion ID.") id
 
-                  Expect.equal
-                      (CompanionCatalog.discover root)
-                      ([], [ "candidate: Invalid companion ID." ])
-                      $"discovery rejects %s{id}"
+                    Expect.equal
+                        (CompanionCatalog.discover root)
+                        ([], [ "candidate: Invalid companion ID." ])
+                        $"discovery rejects %s{id}"
 
-                  let bytes = packZip fixture ""
-                  let spec = { release bytes with Id = id }
-                  let installed = Path.Combine(fixture.Root, "installed")
+                    let bytes = packZip fixture ""
+                    let spec = { release bytes with Id = id }
+                    let installed = Path.Combine(fixture.Root, "installed")
 
-                  Expect.equal
-                      (CompanionPackInstaller.installZipBytes installed spec bytes)
-                      (Error "Invalid release character ID.")
-                      $"installation rejects %s{id}"
+                    Expect.equal
+                        (CompanionPackInstaller.installZipBytes installed spec bytes)
+                        (Error "Invalid release character ID.")
+                        $"installation rejects %s{id}"
 
-                  Expect.isFalse (Directory.Exists installed) "rejection precedes staging"
-          testCase "catalog discovers sorted valid packs reports broken packs and matches models"
-          <| fun () ->
-              use fixture = new PackFixture()
-              let root = Path.Combine(fixture.Root, "catalog")
-              Directory.CreateDirectory root |> ignore
-              Expect.equal (CompanionCatalog.discover (Path.Combine(root, "missing"))) ([], []) "no installation"
-              let pack = fixture.Load()
+                    Expect.isFalse (Directory.Exists installed) "rejection precedes staging"
+            testCase "catalog discovers sorted valid packs reports broken packs and matches models"
+            <| fun () ->
+                use fixture = new PackFixture()
+                let root = Path.Combine(fixture.Root, "catalog")
+                Directory.CreateDirectory root |> ignore
+                Expect.equal (CompanionCatalog.discover (Path.Combine(root, "missing"))) ([], []) "no installation"
+                let pack = fixture.Load()
 
-              let other =
-                  { pack with
-                      Id = "claude"
-                      ModelMatch = [ "anthropic"; "claude" ] }
+                let other =
+                    { pack with
+                        Id = "claude"
+                        ModelMatch = [ "anthropic"; "claude" ]
+                    }
 
-              let broken = Path.Combine(root, "broken")
-              Directory.CreateDirectory broken |> ignore
-              let bytes = packZip fixture ""
+                let broken = Path.Combine(root, "broken")
+                Directory.CreateDirectory broken |> ignore
+                let bytes = packZip fixture ""
 
-              let installed =
-                  CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
+                let installed =
+                    CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
 
-              let packs, errors = CompanionCatalog.discover root
-              Expect.equal (List.map (fun (pack: CompanionPack) -> pack.Id) packs) [ "deepseek" ] "valid packs"
-              Expect.equal errors.Length 1 "nonfatal broken folder"
+                let packs, errors = CompanionCatalog.discover root
+                Expect.equal (List.map (fun (pack: CompanionPack) -> pack.Id) packs) [ "deepseek" ] "valid packs"
+                Expect.equal errors.Length 1 "nonfatal broken folder"
 
-              let choose mode model provider defaultId =
-                  CompanionCatalog.resolve mode model provider defaultId [ other; installed ]
-                  |> Option.map _.Id
+                let choose mode model provider defaultId =
+                    CompanionCatalog.resolve mode model provider defaultId [ other; installed ]
+                    |> Option.map _.Id
 
-              Expect.equal
-                  (choose CompanionMode.Auto (Some "DEEPSEEK-v3") (Some "anthropic") None)
-                  (Some "deepseek")
-                  "model takes priority"
+                Expect.equal
+                    (choose CompanionMode.Auto (Some "DEEPSEEK-v3") (Some "anthropic") None)
+                    (Some "deepseek")
+                    "model takes priority"
 
-              Expect.equal (choose CompanionMode.Auto None (Some "Anthropic") None) (Some "claude") "provider match"
-              Expect.equal (choose CompanionMode.Auto None None (Some "claude")) (Some "claude") "configured default"
-              Expect.equal (choose CompanionMode.Auto None None None) (Some "deepseek") "deepseek fallback"
+                Expect.equal (choose CompanionMode.Auto None (Some "Anthropic") None) (Some "claude") "provider match"
+                Expect.equal (choose CompanionMode.Auto None None (Some "claude")) (Some "claude") "configured default"
+                Expect.equal (choose CompanionMode.Auto None None None) (Some "deepseek") "deepseek fallback"
 
-              Expect.equal
-                  (choose (CompanionMode.Character "CLAUDE") None None None)
-                  (Some "claude")
-                  "explicit case insensitive"
+                Expect.equal
+                    (choose (CompanionMode.Character "CLAUDE") None None None)
+                    (Some "claude")
+                    "explicit case insensitive"
 
-              Expect.isNone (choose CompanionMode.Off None None None) "off"
-              Expect.isNone (choose (CompanionMode.Character "absent") None None None) "missing explicit pack"
+                Expect.isNone (choose CompanionMode.Off None None None) "off"
+                Expect.isNone (choose (CompanionMode.Character "absent") None None None) "missing explicit pack"
 
-              Expect.equal
-                  (CompanionCatalog.resolve CompanionMode.Auto None None None [ other ]
-                   |> Option.map _.Id)
-                  (Some "claude")
-                  "first pack fallback"
+                Expect.equal
+                    (CompanionCatalog.resolve CompanionMode.Auto None None None [ other ]
+                     |> Option.map _.Id)
+                    (Some "claude")
+                    "first pack fallback"
 
-              Expect.isNone (CompanionCatalog.resolve CompanionMode.Auto None None None []) "empty catalog"
-          testList
-              "zip layout"
-              [ for prefix in [ ""; "deepseek/" ] do
-                    testCase (if prefix = "" then "root" else "single folder")
-                    <| fun () ->
-                        use fixture = new PackFixture()
-                        let bytes = packZip fixture prefix
-                        let spec = release bytes
-                        let root = Path.Combine(fixture.Root, "installed")
-                        let pack = CompanionPackInstaller.installZipBytes root spec bytes |> ok
-                        Expect.equal pack.RootDirectory (Path.Combine(root, "deepseek")) "published paths"
-                        let replaced = CompanionPackInstaller.installZipBytes root spec bytes |> ok
-                        Expect.isTrue (File.Exists replaced.LicensePath) "replacement remains valid"
-                        Expect.equal (Directory.GetDirectories root |> Array.length) 1 "staging and backup removed" ]
-          testCase "cancelling a validated replacement before publish removes only staging"
-          <| fun () ->
-              use fixture = new PackFixture()
-              let destination = Path.Combine(fixture.Root, "installed")
-              let staging = Path.Combine(fixture.Root, ".stage-fixture")
-              Directory.CreateDirectory destination |> ignore
-              Directory.CreateDirectory staging |> ignore
-              File.WriteAllText(Path.Combine(destination, "original"), "installed")
-              use stop = new CancellationTokenSource()
-              stop.Cancel()
+                Expect.isNone (CompanionCatalog.resolve CompanionMode.Auto None None None []) "empty catalog"
+            testList
+                "zip layout"
+                [
+                    for prefix in [ ""; "deepseek/" ] do
+                        testCase (if prefix = "" then "root" else "single folder")
+                        <| fun () ->
+                            use fixture = new PackFixture()
+                            let bytes = packZip fixture prefix
+                            let spec = release bytes
+                            let root = Path.Combine(fixture.Root, "installed")
+                            let pack = CompanionPackInstaller.installZipBytes root spec bytes |> ok
+                            Expect.equal pack.RootDirectory (Path.Combine(root, "deepseek")) "published paths"
+                            let replaced = CompanionPackInstaller.installZipBytes root spec bytes |> ok
+                            Expect.isTrue (File.Exists replaced.LicensePath) "replacement remains valid"
+                            Expect.equal (Directory.GetDirectories root |> Array.length) 1 "staging and backup removed"
+                ]
+            testCase "cancelling a validated replacement before publish removes only staging"
+            <| fun () ->
+                use fixture = new PackFixture()
+                let destination = Path.Combine(fixture.Root, "installed")
+                let staging = Path.Combine(fixture.Root, ".stage-fixture")
+                Directory.CreateDirectory destination |> ignore
+                Directory.CreateDirectory staging |> ignore
+                File.WriteAllText(Path.Combine(destination, "original"), "installed")
+                use stop = new CancellationTokenSource()
+                stop.Cancel()
 
-              Expect.throwsT<OperationCanceledException>
-                  (fun () ->
-                      CompanionPackInstaller.publishValidated stop.Token staging staging destination CompanionPack.load
-                      |> ignore)
-                  "cancel at publish boundary"
+                Expect.throwsT<OperationCanceledException>
+                    (fun () ->
+                        CompanionPackInstaller.publishValidated
+                            stop.Token
+                            staging
+                            staging
+                            destination
+                            CompanionPack.load
+                        |> ignore)
+                    "cancel at publish boundary"
 
-              Expect.isTrue (File.Exists(Path.Combine(destination, "original"))) "previous installation survives"
-              Expect.isFalse (Directory.Exists staging) "staging removed"
-          testCase "pinned digest is validated before attempting ZIP parsing"
-          <| fun () ->
-              let bytes = [| 1uy; 2uy |]
+                Expect.isTrue (File.Exists(Path.Combine(destination, "original"))) "previous installation survives"
+                Expect.isFalse (Directory.Exists staging) "staging removed"
+            testCase "pinned digest is validated before attempting ZIP parsing"
+            <| fun () ->
+                let bytes = [| 1uy; 2uy |]
 
-              let spec =
-                  { release bytes with
-                      Sha256 = String.replicate 64 "0" }
+                let spec =
+                    { release bytes with
+                        Sha256 = String.replicate 64 "0"
+                    }
 
-              match CompanionPackInstaller.installZipBytes "/unused" spec bytes with
-              | Error error -> Expect.stringContains error "SHA-256 mismatch" "digest check precedes archive parser"
-              | Ok _ -> failtest "invalid digest accepted"
+                match CompanionPackInstaller.installZipBytes "/unused" spec bytes with
+                | Error error -> Expect.stringContains error "SHA-256 mismatch" "digest check precedes archive parser"
+                | Ok _ -> failtest "invalid digest accepted"
 
-              for digest in [ ""; String.replicate 64 "z"; String.replicate 63 "0" ] do
-                  CompanionPackInstaller.verifySha256 digest bytes |> refused
+                for digest in [ ""; String.replicate 64 "z"; String.replicate 63 "0" ] do
+                    CompanionPackInstaller.verifySha256 digest bytes |> refused
 
-              CompanionPackInstaller.verifySha256 ((release bytes).Sha256.ToLowerInvariant()) bytes
-              |> ok
-          testCase "corrupt ZIP metadata and compressed entries return errors and remove staging"
-          <| fun () ->
-              use fixture = new PackFixture()
-              let compressed = zipFiles [ "pack.json", Encoding.UTF8.GetBytes manifest, None ]
+                CompanionPackInstaller.verifySha256 ((release bytes).Sha256.ToLowerInvariant()) bytes
+                |> ok
+            testCase "corrupt ZIP metadata and compressed entries return errors and remove staging"
+            <| fun () ->
+                use fixture = new PackFixture()
+                let compressed = zipFiles [ "pack.json", Encoding.UTF8.GetBytes manifest, None ]
 
-              let dataOffset =
-                  30
-                  + int (BitConverter.ToUInt16(compressed, 26))
-                  + int (BitConverter.ToUInt16(compressed, 28))
+                let dataOffset =
+                    30
+                    + int (BitConverter.ToUInt16(compressed, 26))
+                    + int (BitConverter.ToUInt16(compressed, 28))
 
-              compressed[dataOffset] <- 0x07uy
+                compressed[dataOffset] <- 0x07uy
 
-              use memory = new MemoryStream(compressed, false)
-              use archive = new ZipArchive(memory, ZipArchiveMode.Read)
-              use entry = archive.Entries[0].Open()
+                use memory = new MemoryStream(compressed, false)
+                use archive = new ZipArchive(memory, ZipArchiveMode.Read)
+                use entry = archive.Entries[0].Open()
 
-              Expect.throwsT<InvalidDataException>
-                  (fun () -> entry.CopyTo Stream.Null)
-                  "fixture has corrupt deflate data"
+                Expect.throwsT<InvalidDataException>
+                    (fun () -> entry.CopyTo Stream.Null)
+                    "fixture has corrupt deflate data"
 
-              for bytes in [ [| 1uy; 2uy; 3uy |]; compressed ] do
-                  let root = Path.Combine(fixture.Root, "installed")
-                  CompanionPackInstaller.installZipBytes root (release bytes) bytes |> refused
-                  Expect.isEmpty (Directory.GetFileSystemEntries root) "corrupt archive staging removed"
+                for bytes in [ [| 1uy; 2uy; 3uy |]; compressed ] do
+                    let root = Path.Combine(fixture.Root, "installed")
+                    CompanionPackInstaller.installZipBytes root (release bytes) bytes |> refused
+                    Expect.isEmpty (Directory.GetFileSystemEntries root) "corrupt archive staging removed"
 
-          testList
-              "truncated PNG updates"
-              [ for asset in [ "pose.png"; "green.png"; "overlay.png" ] do
-                    testCase asset
-                    <| fun () ->
-                        use fixture = new PackFixture()
-                        writePng (Path.Combine(fixture.Root, "overlay.png")) 8 8 SKColors.White false
+            testList
+                "truncated PNG updates"
+                [
+                    for asset in [ "pose.png"; "green.png"; "overlay.png" ] do
+                        testCase asset
+                        <| fun () ->
+                            use fixture = new PackFixture()
+                            writePng (Path.Combine(fixture.Root, "overlay.png")) 8 8 SKColors.White false
 
-                        fixture.Manifest(
-                            manifest.Replace(
-                                "\"overlays\":{}",
-                                "\"overlays\":{\"sparkle\":\"overlay.png\"}",
-                                StringComparison.Ordinal
+                            fixture.Manifest(
+                                manifest.Replace(
+                                    "\"overlays\":{}",
+                                    "\"overlays\":{\"sparkle\":\"overlay.png\"}",
+                                    StringComparison.Ordinal
+                                )
                             )
-                        )
 
-                        let root = Path.Combine(fixture.Root, "installed")
-                        let bytes = packZip fixture ""
+                            let root = Path.Combine(fixture.Root, "installed")
+                            let bytes = packZip fixture ""
 
-                        let installed =
-                            CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
+                            let installed =
+                                CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
 
-                        File.WriteAllBytes(
-                            Path.Combine(fixture.Root, asset),
-                            [| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |]
-                        )
+                            File.WriteAllBytes(
+                                Path.Combine(fixture.Root, asset),
+                                [| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |]
+                            )
 
-                        CompanionPack.load fixture.Root |> refused
-                        let invalid = packZip fixture ""
-                        CompanionPackInstaller.installZipBytes root (release invalid) invalid |> refused
-                        let retained = CompanionPack.load installed.RootDirectory |> ok
-                        Expect.equal retained.AssetRevision installed.AssetRevision "working pack remains active"
-                        Expect.equal (Directory.GetDirectories root |> Array.length) 1 "invalid staging removed" ]
+                            CompanionPack.load fixture.Root |> refused
+                            let invalid = packZip fixture ""
+                            CompanionPackInstaller.installZipBytes root (release invalid) invalid |> refused
+                            let retained = CompanionPack.load installed.RootDirectory |> ok
+                            Expect.equal retained.AssetRevision installed.AssetRevision "working pack remains active"
+                            Expect.equal (Directory.GetDirectories root |> Array.length) 1 "invalid staging removed"
+                ]
 
-          testCase "PNG decoding rejects incomplete streams and dimensions outside the asset limit"
-          <| fun () ->
-              use fixture = new PackFixture()
-              let pose = Path.Combine(fixture.Root, "pose.png")
-              let original = File.ReadAllBytes pose
-              File.WriteAllBytes(pose, original[..40])
-              CompanionPack.load fixture.Root |> refused
+            testCase "PNG decoding rejects incomplete streams and dimensions outside the asset limit"
+            <| fun () ->
+                use fixture = new PackFixture()
+                let pose = Path.Combine(fixture.Root, "pose.png")
+                let original = File.ReadAllBytes pose
+                File.WriteAllBytes(pose, original[..40])
+                CompanionPack.load fixture.Root |> refused
 
-              for width, height in [ 4097, 1; 1, 4097 ] do
-                  writePng pose width height SKColors.White false
-                  CompanionPack.load fixture.Root |> refused
+                for width, height in [ 4097, 1; 1, 4097 ] do
+                    writePng pose width height SKColors.White false
+                    CompanionPack.load fixture.Root |> refused
 
-              writePng pose 4096 1 SKColors.White false
-              fixture.Load() |> ignore
+                writePng pose 4096 1 SKColors.White false
+                fixture.Load() |> ignore
 
-          testList
-              "post-swap validation rollback"
-              [ for nested in [ false; true ] do
-                    testCase (if nested then "nested pack" else "root pack")
-                    <| fun () ->
-                        use fixture = new PackFixture()
-                        let root = Path.Combine(fixture.Root, "installed")
-                        let bytes = packZip fixture ""
+            testList
+                "post-swap validation rollback"
+                [
+                    for nested in [ false; true ] do
+                        testCase (if nested then "nested pack" else "root pack")
+                        <| fun () ->
+                            use fixture = new PackFixture()
+                            let root = Path.Combine(fixture.Root, "installed")
+                            let bytes = packZip fixture ""
 
-                        let installed =
-                            CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
+                            let installed =
+                                CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
 
-                        writePng (Path.Combine(fixture.Root, "pose.png")) 32 48 SKColors.Magenta true
+                            writePng (Path.Combine(fixture.Root, "pose.png")) 32 48 SKColors.Magenta true
 
-                        for throws in [ false; true ] do
-                            let staging = Path.Combine(root, ".stage-test")
+                            for throws in [ false; true ] do
+                                let staging = Path.Combine(root, ".stage-test")
 
-                            let source =
-                                if nested then
-                                    Path.Combine(staging, "deepseek")
-                                else
+                                let source =
+                                    if nested then
+                                        Path.Combine(staging, "deepseek")
+                                    else
+                                        staging
+
+                                Directory.CreateDirectory source |> ignore
+
+                                for file in Directory.GetFiles fixture.Root do
+                                    File.Copy(file, Path.Combine(source, Path.GetFileName file))
+
+                                let validate destination =
+                                    Expect.equal destination installed.RootDirectory "validation uses final paths"
+                                    let backup = CompanionPack.load source |> ok
+
+                                    Expect.equal
+                                        backup.AssetRevision
+                                        installed.AssetRevision
+                                        "backup intact until validation"
+
+                                    if throws then
+                                        raise (IOException "post-swap read failed")
+                                    else
+                                        File.WriteAllBytes(Path.Combine(destination, "pose.png"), [| 1uy |])
+                                        CompanionPack.load destination
+
+                                CompanionPackInstaller.publishValidated
+                                    CancellationToken.None
                                     staging
+                                    source
+                                    installed.RootDirectory
+                                    validate
+                                |> refused
 
-                            Directory.CreateDirectory source |> ignore
+                                let restored = CompanionPack.load installed.RootDirectory |> ok
+                                Expect.equal restored.AssetRevision installed.AssetRevision "previous pack restored"
+                                Expect.isFalse (Directory.Exists staging) "failed new pack removed"
+                ]
 
-                            for file in Directory.GetFiles fixture.Root do
-                                File.Copy(file, Path.Combine(source, Path.GetFileName file |> nonNull))
+            testCase "validated install succeeds when the old backup cannot be removed"
+            <| fun () ->
+                use fixture = new PackFixture()
+                let root = Path.Combine(fixture.Root, "installed")
+                let bytes = packZip fixture ""
 
-                            let validate destination =
-                                Expect.equal destination installed.RootDirectory "validation uses final paths"
-                                let backup = CompanionPack.load source |> ok
+                let installed =
+                    CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
 
-                                Expect.equal
-                                    backup.AssetRevision
-                                    installed.AssetRevision
-                                    "backup intact until validation"
+                let blocked = Path.Combine(installed.RootDirectory, "blocked")
+                Directory.CreateDirectory blocked |> ignore
+                let file = Path.Combine(blocked, "keep.txt")
+                File.WriteAllText(file, "old backup")
+                let permissions = File.GetUnixFileMode blocked
 
-                                if throws then
-                                    raise (IOException "post-swap read failed")
-                                else
-                                    File.WriteAllBytes(Path.Combine(destination, "pose.png"), [| 1uy |])
-                                    CompanionPack.load destination
+                try
+                    File.SetUnixFileMode(blocked, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
 
-                            CompanionPackInstaller.publishValidated
-                                CancellationToken.None
-                                staging
-                                source
-                                installed.RootDirectory
-                                validate
-                            |> refused
+                    Expect.throwsT<UnauthorizedAccessException>
+                        (fun () -> File.Delete file)
+                        "fixture prevents backup deletion"
 
-                            let restored = CompanionPack.load installed.RootDirectory |> ok
-                            Expect.equal restored.AssetRevision installed.AssetRevision "previous pack restored"
-                            Expect.isFalse (Directory.Exists staging) "failed new pack removed" ]
+                    writePng (Path.Combine(fixture.Root, "pose.png")) 32 48 SKColors.Magenta true
+                    let updated = packZip fixture ""
 
-          testCase "validated install succeeds when the old backup cannot be removed"
-          <| fun () ->
-              use fixture = new PackFixture()
-              let root = Path.Combine(fixture.Root, "installed")
-              let bytes = packZip fixture ""
+                    let active =
+                        CompanionPackInstaller.installZipBytes root (release updated) updated |> ok
 
-              let installed =
-                  CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
+                    Expect.notEqual active.AssetRevision installed.AssetRevision "new artwork committed"
 
-              let blocked = Path.Combine(installed.RootDirectory, "blocked")
-              Directory.CreateDirectory blocked |> ignore
-              let file = Path.Combine(blocked, "keep.txt")
-              File.WriteAllText(file, "old backup")
-              let permissions = File.GetUnixFileMode blocked
+                    Expect.equal
+                        (fixture.Load()).AssetRevision
+                        active.AssetRevision
+                        "reported success matches active pack"
 
-              try
-                  File.SetUnixFileMode(blocked, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+                    Expect.isNonEmpty
+                        (Directory.GetDirectories(root, ".stage-*"))
+                        "unremovable backup retained for cleanup"
+                finally
+                    for directory in Directory.GetDirectories(root, "blocked", SearchOption.AllDirectories) do
+                        File.SetUnixFileMode(directory, permissions)
 
-                  Expect.throwsT<UnauthorizedAccessException>
-                      (fun () -> File.Delete file)
-                      "fixture prevents backup deletion"
+            testList
+                "unsafe archive"
+                [
+                    for name, attributes in
+                        [
+                            "../escape", None
+                            "/absolute", None
+                            "a\\b", None
+                            "C:/drive", None
+                            "link", Some(0xA000 <<< 16)
+                        ] do
+                        testCase name
+                        <| fun () ->
+                            use fixture = new PackFixture()
+                            let bytes = zipFiles [ name, [| 1uy |], attributes ]
+                            let root = Path.Combine(fixture.Root, "installed")
+                            CompanionPackInstaller.installZipBytes root (release bytes) bytes |> refused
+                            Expect.isEmpty (Directory.GetFileSystemEntries root) "error removes staging"
+                ]
+            testCase "archive entry and inflation budgets are enforced"
+            <| fun () ->
+                use fixture = new PackFixture()
 
-                  writePng (Path.Combine(fixture.Root, "pose.png")) 32 48 SKColors.Magenta true
-                  let updated = packZip fixture ""
+                for bytes in
+                    [
+                        zipFiles [ for i in 0..128 -> string i, [||], None ]
+                        zipFiles [ "bomb", Array.zeroCreate (32 * 1024 * 1024 + 1), None ]
+                    ] do
+                    CompanionPackInstaller.installZipBytes
+                        (Path.Combine(fixture.Root, "installed"))
+                        (release bytes)
+                        bytes
+                    |> refused
 
-                  let active =
-                      CompanionPackInstaller.installZipBytes root (release updated) updated |> ok
+                let huge = Array.zeroCreate<byte>(16 * 1024 * 1024 + 1)
 
-                  Expect.notEqual active.AssetRevision installed.AssetRevision "new artwork committed"
+                CompanionPackInstaller.installZipBytes fixture.Root (release huge) huge
+                |> refused
+            testCase "release ID mismatch leaves existing installation intact"
+            <| fun () ->
+                use fixture = new PackFixture()
+                let bytes = packZip fixture ""
+                let spec = { release bytes with Id = "claude" }
 
-                  Expect.equal
-                      (fixture.Load()).AssetRevision
-                      active.AssetRevision
-                      "reported success matches active pack"
+                CompanionPackInstaller.installZipBytes (Path.Combine(fixture.Root, "installed")) spec bytes
+                |> refused
 
-                  Expect.isNonEmpty
-                      (Directory.GetDirectories(root, ".stage-*"))
-                      "unremovable backup retained for cleanup"
-              finally
-                  for directory in Directory.GetDirectories(root, "blocked", SearchOption.AllDirectories) do
-                      File.SetUnixFileMode(directory, permissions)
+                Expect.isTrue (File.Exists(Path.Combine(fixture.Root, "pack.json"))) "source intact"
+            testCaseAsync "download refuses HTTP and propagates offline errors"
+            <| async {
+                let mutable calls = 0
 
-          testList
-              "unsafe archive"
-              [ for name, attributes in
-                    [ "../escape", None
-                      "/absolute", None
-                      "a\\b", None
-                      "C:/drive", None
-                      "link", Some(0xA000 <<< 16) ] do
-                    testCase name
-                    <| fun () ->
-                        use fixture = new PackFixture()
-                        let bytes = zipFiles [ name, [| 1uy |], attributes ]
-                        let root = Path.Combine(fixture.Root, "installed")
-                        CompanionPackInstaller.installZipBytes root (release bytes) bytes |> refused
-                        Expect.isEmpty (Directory.GetFileSystemEntries root) "error removes staging" ]
-          testCase "archive entry and inflation budgets are enforced"
-          <| fun () ->
-              use fixture = new PackFixture()
+                let fetch _ (_: CancellationToken) =
+                    calls <- calls + 1
+                    Task.FromResult(Error "offline")
 
-              for bytes in
-                  [ zipFiles [ for i in 0..128 -> string i, [||], None ]
-                    zipFiles [ "bomb", Array.zeroCreate (32 * 1024 * 1024 + 1), None ] ] do
-                  CompanionPackInstaller.installZipBytes (Path.Combine(fixture.Root, "installed")) (release bytes) bytes
-                  |> refused
+                let spec = release [||]
 
-              let huge = Array.zeroCreate<byte> (16 * 1024 * 1024 + 1)
+                let! insecure =
+                    CompanionPackInstaller.installFromRelease
+                        fetch
+                        "/unused"
+                        { spec with
+                            ArchiveUri = Uri "http://example.invalid/pack.zip"
+                        }
+                        CancellationToken.None
+                    |> Async.AwaitTask
 
-              CompanionPackInstaller.installZipBytes fixture.Root (release huge) huge
-              |> refused
-          testCase "release ID mismatch leaves existing installation intact"
-          <| fun () ->
-              use fixture = new PackFixture()
-              let bytes = packZip fixture ""
-              let spec = { release bytes with Id = "claude" }
+                refused insecure
+                Expect.equal calls 0 "HTTP never fetched"
 
-              CompanionPackInstaller.installZipBytes (Path.Combine(fixture.Root, "installed")) spec bytes
-              |> refused
+                let! offline =
+                    CompanionPackInstaller.installFromRelease fetch "/unused" spec CancellationToken.None
+                    |> Async.AwaitTask
 
-              Expect.isTrue (File.Exists(Path.Combine(fixture.Root, "pack.json"))) "source intact"
-          testCaseAsync "download refuses HTTP and propagates offline errors"
-          <| async {
-              let mutable calls = 0
-
-              let fetch _ (_: CancellationToken) =
-                  calls <- calls + 1
-                  Task.FromResult(Error "offline")
-
-              let spec = release [||]
-
-              let! insecure =
-                  CompanionPackInstaller.installFromRelease
-                      fetch
-                      "/unused"
-                      { spec with
-                          ArchiveUri = Uri "http://example.invalid/pack.zip" }
-                      CancellationToken.None
-                  |> Async.AwaitTask
-
-              refused insecure
-              Expect.equal calls 0 "HTTP never fetched"
-
-              let! offline =
-                  CompanionPackInstaller.installFromRelease fetch "/unused" spec CancellationToken.None
-                  |> Async.AwaitTask
-
-              Expect.equal offline (Error "offline") "offline gracefully refused"
-          } ]
+                Expect.equal offline (Error "offline") "offline gracefully refused"
+            }
+        ]
 
 
 let private downloadTests =
@@ -512,7 +548,8 @@ let private downloadTests =
         new HttpClient(
             { new HttpMessageHandler() with
                 override _.SendAsync(request, cancellation) =
-                    send (request.RequestUri |> nonNull) cancellation }
+                    send (request.RequestUri |> nonNull) cancellation
+            }
         )
 
     let redirect location =
@@ -524,7 +561,8 @@ let private downloadTests =
         let stream =
             { new MemoryStream() with
                 override _.CanSeek = false
-                override _.ReadAsync(buffer: Memory<byte>, cancellation: CancellationToken) = read buffer cancellation }
+                override _.ReadAsync(buffer: Memory<byte>, cancellation: CancellationToken) = read buffer cancellation
+            }
 
         let content = new StreamContent(stream)
         content.Headers.ContentLength <- Option.toNullable length
@@ -535,291 +573,315 @@ let private downloadTests =
 
     testList
         "release downloads"
-        [ testCase "pinned releases preserve metadata and recommend by model before provider"
-          <| fun () ->
-              let catalog = CompanionReleaseCatalog.all
+        [
+            testCase "pinned releases preserve metadata and recommend by model before provider"
+            <| fun () ->
+                let catalog = CompanionReleaseCatalog.all
 
-              let expected =
-                  [ "claude",
-                    "Claude",
-                    3381333L,
-                    "45e8ae253f6b8c076d06277287cfda72c74e406121308e978886cfc7d85ec0eb",
-                    [ "claude"; "anthropic" ]
-                    "deepseek",
-                    "DeepSeek Whale-girl",
-                    3291191L,
-                    "ddec674b4d57ad29eab39c4d7621b454009a47e754cb6c5a8a387f6c7595ad26",
-                    [ "deepseek" ]
-                    "gemini",
-                    "Gemini Cat-girl",
-                    3666824L,
-                    "328415420ac341d594bf44dbe6c004baad7b6b07a73bfc84472e57c54925d46f",
-                    [ "gemini"; "google" ]
-                    "glm",
-                    "GLM Wolf-girl",
-                    3143375L,
-                    "234d9507369ed8f0174342e3e391825870bde50c05bbcdfccf53fa35f73a44b6",
-                    [ "glm"; "zhipu"; "chatglm"; "bigmodel" ]
-                    "gpt",
-                    "GPT Dragon-girl",
-                    3241445L,
-                    "05d22ff3e2408746aefc907e3919c5eb07d942d6b014dca17e72c8908925e5cc",
-                    [ "gpt"; "openai"; "chatgpt"; "o1-"; "o3-"; "o4-" ]
-                    "grok",
-                    "Grok",
-                    3510993L,
-                    "2041f841a6c58b6c922fa6f13e89a5ba4ae8e95a97eb3db587a46d04aefe7273",
-                    [ "grok"; "xai"; "x-ai" ]
-                    "kimi",
-                    "Kimi",
-                    3798993L,
-                    "8c55ed201cb133dad6afc645febe9d29fc5131cdd6f8b3718b48de08b9cd166b",
-                    [ "kimi"; "moonshot" ]
-                    "qwen",
-                    "Qwen",
-                    3694052L,
-                    "195ad3df1157d58cf03204c758cde1f8a1d69cad9b6ff24e1a46c0bc14737bc6",
-                    [ "qwen"; "tongyi"; "dashscope" ] ]
+                let expected =
+                    [
+                        "claude",
+                        "Claude",
+                        3381333L,
+                        "45e8ae253f6b8c076d06277287cfda72c74e406121308e978886cfc7d85ec0eb",
+                        [ "claude"; "anthropic" ]
+                        "deepseek",
+                        "DeepSeek Whale-girl",
+                        3291191L,
+                        "ddec674b4d57ad29eab39c4d7621b454009a47e754cb6c5a8a387f6c7595ad26",
+                        [ "deepseek" ]
+                        "gemini",
+                        "Gemini Cat-girl",
+                        3666824L,
+                        "328415420ac341d594bf44dbe6c004baad7b6b07a73bfc84472e57c54925d46f",
+                        [ "gemini"; "google" ]
+                        "glm",
+                        "GLM Wolf-girl",
+                        3143375L,
+                        "234d9507369ed8f0174342e3e391825870bde50c05bbcdfccf53fa35f73a44b6",
+                        [ "glm"; "zhipu"; "chatglm"; "bigmodel" ]
+                        "gpt",
+                        "GPT Dragon-girl",
+                        3241445L,
+                        "05d22ff3e2408746aefc907e3919c5eb07d942d6b014dca17e72c8908925e5cc",
+                        [ "gpt"; "openai"; "chatgpt"; "o1-"; "o3-"; "o4-" ]
+                        "grok",
+                        "Grok",
+                        3510993L,
+                        "2041f841a6c58b6c922fa6f13e89a5ba4ae8e95a97eb3db587a46d04aefe7273",
+                        [ "grok"; "xai"; "x-ai" ]
+                        "kimi",
+                        "Kimi",
+                        3798993L,
+                        "8c55ed201cb133dad6afc645febe9d29fc5131cdd6f8b3718b48de08b9cd166b",
+                        [ "kimi"; "moonshot" ]
+                        "qwen",
+                        "Qwen",
+                        3694052L,
+                        "195ad3df1157d58cf03204c758cde1f8a1d69cad9b6ff24e1a46c0bc14737bc6",
+                        [ "qwen"; "tongyi"; "dashscope" ]
+                    ]
 
-              Expect.equal
-                  (catalog
-                   |> List.map (fun spec -> spec.Id, spec.DisplayName, spec.Bytes, spec.Sha256, spec.ModelMatch))
-                  expected
-                  "eight pinned archives"
+                Expect.equal
+                    (catalog
+                     |> List.map (fun spec -> spec.Id, spec.DisplayName, spec.Bytes, spec.Sha256, spec.ModelMatch))
+                    expected
+                    "eight pinned archives"
 
-              for spec in catalog do
-                  Expect.equal spec.Version "v1" "version"
+                for spec in catalog do
+                    Expect.equal spec.Version "v1" "version"
 
-                  Expect.equal
-                      spec.ArchiveUri.AbsoluteUri
-                      ("https://github.com/vauxe/galatea/releases/download/companions-v1/"
-                       + spec.Id
-                       + "-v1.zip")
-                      "release download URL"
+                    Expect.equal
+                        spec.ArchiveUri.AbsoluteUri
+                        ("https://github.com/vauxe/galatea/releases/download/companions-v1/"
+                         + spec.Id
+                         + "-v1.zip")
+                        "release download URL"
 
-                  let author, license =
-                      if spec.Id = "deepseek" then
-                          "ZipZipPipe (original prototype: 上善无形)", "CC-BY-NC-SA-4.0"
-                      else
-                          "ZipZipPipe", "ZipZipPipe author sharing statement (BV1bARXBYEZz)"
+                    let author, license =
+                        if spec.Id = "deepseek" then
+                            "ZipZipPipe (original prototype: 上善无形)", "CC-BY-NC-SA-4.0"
+                        else
+                            "ZipZipPipe", "ZipZipPipe author sharing statement (BV1bARXBYEZz)"
 
-                  Expect.equal (spec.Author, spec.License) (author, license) "release credit"
+                    Expect.equal (spec.Author, spec.License) (author, license) "release credit"
 
-              for model, provider, expectedId in
-                  [ Some "vendor/O3-mini", Some "anthropic", "gpt"
-                    Some "GEMINI-3", Some "openai", "gemini"
-                    Some "custom", Some "DashScope", "qwen"
-                    None, Some "Moonshot", "kimi"
-                    Some "unknown", None, "deepseek" ] do
-                  Expect.equal
-                      (CompanionReleaseCatalog.resolveRecommended model provider).Id
-                      expectedId
-                      "recommendation"
+                for model, provider, expectedId in
+                    [
+                        Some "vendor/O3-mini", Some "anthropic", "gpt"
+                        Some "GEMINI-3", Some "openai", "gemini"
+                        Some "custom", Some "DashScope", "qwen"
+                        None, Some "Moonshot", "kimi"
+                        Some "unknown", None, "deepseek"
+                    ] do
+                    Expect.equal
+                        (CompanionReleaseCatalog.resolveRecommended model provider).Id
+                        expectedId
+                        "recommendation"
 
-          testCaseTask "HTTPS redirects stream progress and verify the digest before installing"
-          <| fun () ->
-              task {
-                  use fixture = new PackFixture()
-                  let bytes = packZip fixture ""
-                  let progress = ResizeArray<CompanionDownloadProgress>()
-                  let requests = ResizeArray<Uri>()
-                  let spec = { release bytes with ArchiveUri = uri }
-                  let root = Path.Combine(fixture.Root, "installed")
+            testCaseTask "HTTPS redirects stream progress and verify the digest before installing"
+            <| fun () ->
+                task {
+                    use fixture = new PackFixture()
+                    let bytes = packZip fixture ""
+                    let progress = ResizeArray<CompanionDownloadProgress>()
+                    let requests = ResizeArray<Uri>()
+                    let spec = { release bytes with ArchiveUri = uri }
+                    let root = Path.Combine(fixture.Root, "installed")
 
-                  use client =
-                      makeClient (fun requested _ ->
-                          requests.Add requested
+                    use client =
+                        makeClient (fun requested _ ->
+                            requests.Add requested
 
-                          if requested = uri then
-                              Task.FromResult(redirect "https://release-assets.githubusercontent.com/entry")
-                          elif requested.AbsolutePath = "/entry" then
-                              Task.FromResult(redirect "/archive")
-                          else
-                              let mutable offset = 0
+                            if requested = uri then
+                                Task.FromResult(redirect "https://release-assets.githubusercontent.com/entry")
+                            elif requested.AbsolutePath = "/entry" then
+                                Task.FromResult(redirect "/archive")
+                            else
+                                let mutable offset = 0
 
-                              response (Some spec.Bytes) (fun buffer _ ->
-                                  let count = min 127 (min buffer.Length (bytes.Length - offset))
-                                  bytes.AsMemory(offset, count).CopyTo buffer
-                                  offset <- offset + count
-                                  ValueTask<int>(count))
-                              |> Task.FromResult)
+                                response (Some spec.Bytes) (fun buffer _ ->
+                                    let count = min 127 (min buffer.Length (bytes.Length - offset))
+                                    bytes.AsMemory(offset, count).CopyTo buffer
+                                    offset <- offset + count
+                                    ValueTask<int>(count))
+                                |> Task.FromResult)
 
-                  let fetch url =
-                      CompanionPackInstaller.downloadArchiveUsing client url progress.Add
+                    let fetch url =
+                        CompanionPackInstaller.downloadArchiveUsing client url progress.Add
 
-                  let! installed = CompanionPackInstaller.installFromRelease fetch root spec CancellationToken.None
-                  Expect.equal (ok installed).Id spec.Id "validated ZIP installed"
+                    let! installed =
+                        CompanionPackInstaller.installFromRelease fetch root spec CancellationToken.None
 
-                  Expect.equal
-                      (requests |> Seq.map _.Host |> Seq.toList)
-                      [ "github.com"
-                        "release-assets.githubusercontent.com"
-                        "release-assets.githubusercontent.com" ]
-                      "absolute and relative redirects"
+                    Expect.equal (ok installed).Id spec.Id "validated ZIP installed"
 
-                  let expectedBytes =
-                      [ for loaded in 127..127 .. bytes.Length - 1 do
-                            yield int64 loaded
-                        yield spec.Bytes ]
+                    Expect.equal
+                        (requests |> Seq.map _.Host |> Seq.toList)
+                        [
+                            "github.com"
+                            "release-assets.githubusercontent.com"
+                            "release-assets.githubusercontent.com"
+                        ]
+                        "absolute and relative redirects"
 
-                  Expect.equal
-                      (List.ofSeq progress)
-                      (expectedBytes
-                       |> List.map (fun count ->
-                           { DownloadedBytes = count
-                             TotalBytes = Some spec.Bytes }))
-                      "one cumulative callback for each chunk"
+                    let expectedBytes =
+                        [
+                            for loaded in 127..127 .. bytes.Length - 1 do
+                                yield int64 loaded
+                            yield spec.Bytes
+                        ]
 
-                  let wrong =
-                      { spec with
-                          Sha256 = String.replicate 64 "0" }
+                    Expect.equal
+                        (List.ofSeq progress)
+                        (expectedBytes
+                         |> List.map (fun count ->
+                             {
+                                 DownloadedBytes = count
+                                 TotalBytes = Some spec.Bytes
+                             }))
+                        "one cumulative callback for each chunk"
 
-                  let! rejected = CompanionPackInstaller.installFromRelease fetch root wrong CancellationToken.None
-                  Expect.equal rejected (Error "Companion archive SHA-256 mismatch.") "mismatched bytes refused"
-              }
+                    let wrong =
+                        { spec with
+                            Sha256 = String.replicate 64 "0"
+                        }
 
-          testCaseTask "redirects reject HTTP and stop after five HTTPS hops"
-          <| fun () ->
-              task {
-                  for target, expectedCalls in [ "http://release-assets.githubusercontent.com/pack.zip", 1; "/loop", 6 ] do
-                      let mutable calls = 0
+                    let! rejected =
+                        CompanionPackInstaller.installFromRelease fetch root wrong CancellationToken.None
 
-                      use client =
-                          makeClient (fun _ _ ->
-                              calls <- calls + 1
-                              Task.FromResult(redirect target))
+                    Expect.equal rejected (Error "Companion archive SHA-256 mismatch.") "mismatched bytes refused"
+                }
 
-                      let! rejected =
-                          CompanionPackInstaller.downloadArchiveUsing client uri ignore CancellationToken.None
+            testCaseTask "redirects reject HTTP and stop after five HTTPS hops"
+            <| fun () ->
+                task {
+                    for target, expectedCalls in
+                        [ "http://release-assets.githubusercontent.com/pack.zip", 1; "/loop", 6 ] do
+                        let mutable calls = 0
 
-                      refused rejected
-                      Expect.equal calls expectedCalls "blocked before sending an unsafe or extra request"
-              }
+                        use client =
+                            makeClient (fun _ _ ->
+                                calls <- calls + 1
+                                Task.FromResult(redirect target))
 
-          testCaseTask "oversized responses are rejected from headers or at the first excess byte"
-          <| fun () ->
-              task {
-                  let limit = 16L * 1024L * 1024L
+                        let! rejected =
+                            CompanionPackInstaller.downloadArchiveUsing client uri ignore CancellationToken.None
 
-                  for declared in [ Some(limit + 1L); None ] do
-                      let mutable bytesRead = 0L
+                        refused rejected
+                        Expect.equal calls expectedCalls "blocked before sending an unsafe or extra request"
+                }
 
-                      let mutable progress =
-                          { DownloadedBytes = 0L
-                            TotalBytes = None }
+            testCaseTask "oversized responses are rejected from headers or at the first excess byte"
+            <| fun () ->
+                task {
+                    let limit = 16L * 1024L * 1024L
 
-                      use client =
-                          makeClient (fun _ _ ->
-                              response declared (fun buffer _ ->
-                                  bytesRead <- bytesRead + int64 buffer.Length
-                                  ValueTask<int>(buffer.Length))
-                              |> Task.FromResult)
+                    for declared in [ Some(limit + 1L); None ] do
+                        let mutable bytesRead = 0L
 
-                      let onProgress value = progress <- value
+                        let mutable progress =
+                            {
+                                DownloadedBytes = 0L
+                                TotalBytes = None
+                            }
 
-                      let! rejected =
-                          CompanionPackInstaller.downloadArchiveUsing client uri onProgress CancellationToken.None
+                        use client =
+                            makeClient (fun _ _ ->
+                                response declared (fun buffer _ ->
+                                    bytesRead <- bytesRead + int64 buffer.Length
+                                    ValueTask<int>(buffer.Length))
+                                |> Task.FromResult)
 
-                      Expect.equal rejected (Error "Companion archive exceeds 16 MiB.") "size limit"
-                      let expectedRead = if declared.IsSome then 0L else limit + 1L
-                      Expect.equal bytesRead expectedRead "abort at the limit without draining the body"
-                      Expect.equal progress.TotalBytes None "unknown length remains unknown"
+                        let onProgress value = progress <- value
 
-                      Expect.equal
-                          progress.DownloadedBytes
-                          (if declared.IsSome then 0L else limit)
-                          "reported accepted bytes"
-              }
+                        let! rejected =
+                            CompanionPackInstaller.downloadArchiveUsing client uri onProgress CancellationToken.None
 
-          testCaseTask "cancellation interrupts a pending streamed read"
-          <| fun () ->
-              task {
-                  use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                        Expect.equal rejected (Error "Companion archive exceeds 16 MiB.") "size limit"
+                        let expectedRead = if declared.IsSome then 0L else limit + 1L
+                        Expect.equal bytesRead expectedRead "abort at the limit without draining the body"
+                        Expect.equal progress.TotalBytes None "unknown length remains unknown"
 
-                  let entered =
-                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+                        Expect.equal
+                            progress.DownloadedBytes
+                            (if declared.IsSome then 0L else limit)
+                            "reported accepted bytes"
+                }
 
-                  use client =
-                      makeClient (fun _ _ ->
-                          response None (fun _ token ->
-                              ValueTask<int>(
-                                  task {
-                                      entered.SetResult()
-                                      do! Task.Delay(Timeout.Infinite, token)
-                                      return 0
-                                  }
-                              ))
-                          |> Task.FromResult)
+            testCaseTask "cancellation interrupts a pending streamed read"
+            <| fun () ->
+                task {
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
-                  let pending =
-                      CompanionPackInstaller.downloadArchiveUsing client uri ignore cancellation.Token
+                    let entered =
+                        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                  do! entered.Task.WaitAsync(TimeSpan.FromSeconds 3.)
-                  cancellation.Cancel()
+                    use client =
+                        makeClient (fun _ _ ->
+                            response None (fun _ token ->
+                                ValueTask<int>(
+                                    task {
+                                        entered.SetResult()
+                                        do! Task.Delay(Timeout.Infinite, token)
+                                        return 0
+                                    }
+                                ))
+                            |> Task.FromResult)
 
-                  try
-                      let! _ = pending.WaitAsync(TimeSpan.FromSeconds 3.)
-                      failtest "cancelled download returned a result"
-                  with :? OperationCanceledException ->
-                      Expect.isTrue pending.IsCanceled "the streaming task accepted cancellation"
-              } ]
+                    let pending =
+                        CompanionPackInstaller.downloadArchiveUsing client uri ignore cancellation.Token
+
+                    do! entered.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+                    cancellation.Cancel()
+
+                    try
+                        let! _ = pending.WaitAsync(TimeSpan.FromSeconds 3.)
+                        failtest "cancelled download returned a result"
+                    with :? OperationCanceledException ->
+                        Expect.isTrue pending.IsCanceled "the streaming task accepted cancellation"
+                }
+        ]
 
 let tests =
     testList
         "companion packs/unit"
-        [ packTests
-          downloadTests
-          testList
-              "installation recovery"
-              [ testCase "bad update preserves installed pack and removes staging"
-                <| fun () ->
-                    use fixture = new PackFixture()
-                    let root = Path.Combine(fixture.Root, "installed")
-                    let bytes = packZip fixture ""
+        [
+            packTests
+            downloadTests
+            testList
+                "installation recovery"
+                [
+                    testCase "bad update preserves installed pack and removes staging"
+                    <| fun () ->
+                        use fixture = new PackFixture()
+                        let root = Path.Combine(fixture.Root, "installed")
+                        let bytes = packZip fixture ""
 
-                    let installed =
-                        CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
+                        let installed =
+                            CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
 
-                    let original = File.ReadAllBytes installed.Poses[PoseSlot.Natural]
+                        let original = File.ReadAllBytes installed.Poses[PoseSlot.Natural]
 
-                    fixture.Manifest(
-                        manifest.Replace("\"id\":\"deepseek\"", "\"id\":\"claude\"", StringComparison.Ordinal)
-                    )
+                        fixture.Manifest(
+                            manifest.Replace("\"id\":\"deepseek\"", "\"id\":\"claude\"", StringComparison.Ordinal)
+                        )
 
-                    let invalid = packZip fixture ""
-                    CompanionPackInstaller.installZipBytes root (release invalid) invalid |> refused
+                        let invalid = packZip fixture ""
+                        CompanionPackInstaller.installZipBytes root (release invalid) invalid |> refused
 
-                    Expect.sequenceEqual
-                        (File.ReadAllBytes installed.Poses[PoseSlot.Natural])
-                        original
-                        "original installation retained"
+                        Expect.sequenceEqual
+                            (File.ReadAllBytes installed.Poses[PoseSlot.Natural])
+                            original
+                            "original installation retained"
 
-                    Expect.equal (Directory.GetDirectories root |> Array.length) 1 "no staging remnants"
-                testCaseAsync "HTTPS fetch installs verified bytes and forwards cancellation token"
-                <| async {
-                    use fixture = new PackFixture()
-                    use cancellation = new CancellationTokenSource()
-                    let bytes = packZip fixture ""
-                    let spec = release bytes
+                        Expect.equal (Directory.GetDirectories root |> Array.length) 1 "no staging remnants"
+                    testCaseAsync "HTTPS fetch installs verified bytes and forwards cancellation token"
+                    <| async {
+                        use fixture = new PackFixture()
+                        use cancellation = new CancellationTokenSource()
+                        let bytes = packZip fixture ""
+                        let spec = release bytes
 
-                    let fetch uri token =
-                        Expect.equal uri spec.ArchiveUri "pinned release URI"
-                        Expect.equal token cancellation.Token "caller owns cancellation"
-                        Task.FromResult(Ok bytes)
+                        let fetch uri token =
+                            Expect.equal uri spec.ArchiveUri "pinned release URI"
+                            Expect.equal token cancellation.Token "caller owns cancellation"
+                            Task.FromResult(Ok bytes)
 
-                    let! installed =
-                        CompanionPackInstaller.installFromRelease
-                            fetch
-                            (Path.Combine(fixture.Root, "installed"))
-                            spec
-                            cancellation.Token
-                        |> Async.AwaitTask
+                        let! installed =
+                            CompanionPackInstaller.installFromRelease
+                                fetch
+                                (Path.Combine(fixture.Root, "installed"))
+                                spec
+                                cancellation.Token
+                            |> Async.AwaitTask
 
-                    Expect.equal (ok installed).Id "deepseek" "download installed"
-                }
-                testCase "installer refuses malformed root paths as an expected error"
-                <| fun () ->
-                    let bytes = [| 1uy |]
+                        Expect.equal (ok installed).Id "deepseek" "download installed"
+                    }
+                    testCase "installer refuses malformed root paths as an expected error"
+                    <| fun () ->
+                        let bytes = [| 1uy |]
 
-                    CompanionPackInstaller.installZipBytes "/tmp/\u0000" (release bytes) bytes
-                    |> refused ] ]
+                        CompanionPackInstaller.installZipBytes "/tmp/\u0000" (release bytes) bytes
+                        |> refused
+                ]
+        ]

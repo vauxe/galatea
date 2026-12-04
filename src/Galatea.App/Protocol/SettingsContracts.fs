@@ -7,60 +7,76 @@ open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
 type ProviderDto =
-    { kind: string
-      base_url: string option
-      key_env: string option
-      key_file: string option
-      auth_file: string option }
+    {
+        kind: string
+        base_url: string option
+        key_env: string option
+        key_file: string option
+        auth_file: string option
+    }
 
 type ModelDto =
-    { provider: string
-      model: string
-      max_tokens: int64 option
-      context_window: int64 option
-      reasoning_effort: string option
-      reasoning_summary: string option }
+    {
+        provider: string
+        model: string
+        max_tokens: int64 option
+        context_window: int64 option
+        reasoning_effort: string option
+        reasoning_summary: string option
+    }
 
 type McpAuthDto =
-    { env: string option
-      file: string option }
+    {
+        env: string option
+        file: string option
+    }
 
 type McpMountDto =
-    { prefix: string
-      required: bool option
-      auth: McpAuthDto option
-      command: string option
-      args: string list option
-      env: string list option
-      url: string option }
+    {
+        prefix: string
+        required: bool option
+        auth: McpAuthDto option
+        command: string option
+        args: string list option
+        env: string list option
+        url: string option
+    }
 
 type PermissionsDto =
-    { mode: string option
-      allow_unsandboxed: bool option
-      allow: string list option
-      ask: string list option
-      deny: string list option }
+    {
+        mode: string option
+        allow_unsandboxed: bool option
+        allow: string list option
+        ask: string list option
+        deny: string list option
+    }
 
 type HookCommandDto =
-    { matcher: string option
-      command: string
-      timeout_ms: int64 option }
+    {
+        matcher: string option
+        command: string
+        timeout_ms: int64 option
+    }
 
 type HooksDto =
-    { pre_tool_use: HookCommandDto list option
-      post_tool_use: HookCommandDto list option
-      stop: HookCommandDto list option }
+    {
+        pre_tool_use: HookCommandDto list option
+        post_tool_use: HookCommandDto list option
+        stop: HookCommandDto list option
+    }
 
 type ShellDto = { pass_env: string list option }
 
 type ConfigDto =
-    { providers: Map<string, ProviderDto> option
-      model: ModelDto option
-      classifier_model: ModelDto option
-      shell: ShellDto option
-      mcp: McpMountDto list option
-      permissions: PermissionsDto option
-      hooks: HooksDto option }
+    {
+        providers: Map<string, ProviderDto> option
+        model: ModelDto option
+        classifier_model: ModelDto option
+        shell: ShellDto option
+        mcp: McpMountDto list option
+        permissions: PermissionsDto option
+        hooks: HooksDto option
+    }
 
 [<RequireQualifiedAccess; WireContract("")>]
 type ConfigurationSection =
@@ -102,13 +118,15 @@ module SettingsOperation =
 
 [<WireContract("")>]
 type CapabilityQuery =
-    { session_id: string option
-      profile: string option
-      [<WireField("query=\"\"")>]
-      query: string
-      cursor: string option
-      [<WireField("page_size=30")>]
-      page_size: int }
+    {
+        session_id: string option
+        profile: string option
+        [<WireField("query=\"\"")>]
+        query: string
+        cursor: string option
+        [<WireField("page_size=30")>]
+        page_size: int
+    }
 
 [<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
 type SettingsRequest =
@@ -157,54 +175,66 @@ module SettingsRequest =
         HostJson.decode<SettingsRequest> root |> Result.bind validate
 
 type ProviderSettings =
-    { provider: string
-      kind: ProviderKind
-      model: string
-      base_url: string
-      key_env: string option
-      key_file: string option
-      auth_file: string option
-      context_window: int64
-      max_tokens: int64
-      reasoning_effort: string option
-      reasoning_summary: string option }
+    {
+        provider: string
+        kind: ProviderKind
+        model: string
+        base_url: string
+        key_env: string option
+        key_file: string option
+        auth_file: string option
+        context_window: int64
+        max_tokens: int64
+        reasoning_effort: string option
+        reasoning_summary: string option
+    }
 
 type ProjectSettings =
-    { workdir: string
-      context_window: int64 option
-      provider: string
-      model: string
-      reasoning_effort: string option }
+    {
+        workdir: string
+        context_window: int64 option
+        provider: string
+        model: string
+        reasoning_effort: string option
+    }
 
 type ProviderReadiness =
-    { credential_present: bool
-      status: string }
+    {
+        credential_present: bool
+        status: string
+    }
 
 type ChatGptReadiness =
-    { status: string
-      next_command: string option
-      can_query: bool
-      email: string option }
+    {
+        status: string
+        next_command: string option
+        can_query: bool
+        email: string option
+    }
 
 type AvailableModel = Galatea.App.Common.AvailableModel
 
 type AvailableModelsReply =
-    { provider: string option
-      models: AvailableModel list }
+    {
+        provider: string option
+        models: AvailableModel list
+    }
 
 type SettingsSnapshot =
-    { version: string
-      saved: ProviderSettings option
-      config: ConfigDto
-      provider_models: Map<string, string list>
-      provider_readiness: Map<string, ProviderReadiness>
-      default_chatgpt: ChatGptReadiness option
-      preset_env_present: string list
-      project: ProjectSettings option
-      model_choices: string list
-      reasoning_choices: string list
-      restart_required: bool
-      notices: string list option }
+    {
+        version: string
+        saved: ProviderSettings option
+        config: ConfigDto
+        provider_models: Map<string, string list>
+        provider_readiness: Map<string, ProviderReadiness>
+        default_chatgpt: ChatGptReadiness option
+        preset_env_present: string list
+        project: ProjectSettings option
+        model_choices: string list
+        reasoning_choices: string list
+        restart_required: bool
+        notices: string list option
+    }
 
 module internal SettingsSnapshot =
     let noModelNotice =

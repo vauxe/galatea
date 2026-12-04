@@ -6,51 +6,55 @@ open System.IO
 open SkiaSharp
 
 type CompanionRenderRequest =
-    { Pack: CompanionPack
-      Pose: PoseSlot
-      FaceKey: string
-      PreviousFaceKey: string option
-      DissolveProgress: float32
-      Emote: EmoteOverlay
-      EmotesEnabled: bool
-      Columns: int
-      Rows: int
-      CellPixelWidth: int
-      CellPixelHeight: int
-      Mode: CellDisplay
-      FitCanvas: bool
-      Silhouette: bool
-      Color: StageColor
-      BackdropColor: struct (byte * byte * byte)
-      ForegroundColor: struct (byte * byte * byte) }
+    {
+        Pack: CompanionPack
+        Pose: PoseSlot
+        FaceKey: string
+        PreviousFaceKey: string option
+        DissolveProgress: float32
+        Emote: EmoteOverlay
+        EmotesEnabled: bool
+        Columns: int
+        Rows: int
+        CellPixelWidth: int
+        CellPixelHeight: int
+        Mode: CellDisplay
+        FitCanvas: bool
+        Silhouette: bool
+        Color: StageColor
+        BackdropColor: struct (byte * byte * byte)
+        ForegroundColor: struct (byte * byte * byte)
+    }
 
 [<Struct>]
 type private CompanionFrameKey =
-    { Revision: string
-      Pose: PoseSlot
-      PosePath: string
-      FacePath: string option
-      PreviousFacePath: string option
-      OverlayPath: string option
-      CanvasWidth: int
-      CanvasHeight: int
-      FaceBounds: struct (int * int * int * int * float32)
-      NaturalBounds: SKRect
-      HeadBounds: SKRect
-      Face: string
-      PreviousFace: string option
-      Dissolve: float32
-      Emote: EmoteOverlay
-      Columns: int
-      Rows: int
-      CellWidth: int
-      CellHeight: int
-      Mode: CellDisplay
-      FitCanvas: bool
-      Silhouette: bool
-      Color: StageColor
-      Backdrop: struct (byte * byte * byte)
-      Foreground: struct (byte * byte * byte) }
+    {
+        Revision: string
+        Pose: PoseSlot
+        PosePath: string
+        FacePath: string option
+        PreviousFacePath: string option
+        OverlayPath: string option
+        CanvasWidth: int
+        CanvasHeight: int
+        FaceBounds: struct (int * int * int * int * float32)
+        NaturalBounds: SKRect
+        HeadBounds: SKRect
+        Face: string
+        PreviousFace: string option
+        Dissolve: float32
+        Emote: EmoteOverlay
+        Columns: int
+        Rows: int
+        CellWidth: int
+        CellHeight: int
+        Mode: CellDisplay
+        FitCanvas: bool
+        Silhouette: bool
+        Color: StageColor
+        Backdrop: struct (byte * byte * byte)
+        Foreground: struct (byte * byte * byte)
+    }
 
 module CompanionRenderer =
     let shouldRender columns rows =
@@ -334,36 +338,38 @@ type CompanionRenderer
                 req.ForegroundColor)
 
     let frameKey (req: CompanionRenderRequest) =
-        { Revision = req.Pack.AssetRevision
-          Pose = req.Pose
-          PosePath = req.Pack.Poses[req.Pose]
-          FacePath = facePath req req.FaceKey
-          PreviousFacePath = req.PreviousFaceKey |> Option.bind (facePath req)
-          OverlayPath = req.Pack.Overlays.TryFind req.Emote
-          CanvasWidth = req.Pack.Canvas.Width
-          CanvasHeight = req.Pack.Canvas.Height
-          FaceBounds =
-            struct (req.Pack.FaceRect.X,
-                    req.Pack.FaceRect.Y,
-                    req.Pack.FaceRect.Width,
-                    req.Pack.FaceRect.Height,
-                    req.Pack.FaceRect.RotationDeg)
-          NaturalBounds = req.Pack.NaturalBounds
-          HeadBounds = req.Pack.HeadBounds
-          Face = req.FaceKey
-          PreviousFace = req.PreviousFaceKey
-          Dissolve = req.DissolveProgress
-          Emote = req.Emote
-          Columns = req.Columns
-          Rows = req.Rows
-          CellWidth = req.CellPixelWidth
-          CellHeight = req.CellPixelHeight
-          Mode = req.Mode
-          FitCanvas = req.FitCanvas
-          Silhouette = req.Silhouette
-          Color = req.Color
-          Backdrop = req.BackdropColor
-          Foreground = req.ForegroundColor }
+        {
+            Revision = req.Pack.AssetRevision
+            Pose = req.Pose
+            PosePath = req.Pack.Poses[req.Pose]
+            FacePath = facePath req req.FaceKey
+            PreviousFacePath = req.PreviousFaceKey |> Option.bind (facePath req)
+            OverlayPath = req.Pack.Overlays.TryFind req.Emote
+            CanvasWidth = req.Pack.Canvas.Width
+            CanvasHeight = req.Pack.Canvas.Height
+            FaceBounds =
+                struct (req.Pack.FaceRect.X,
+                        req.Pack.FaceRect.Y,
+                        req.Pack.FaceRect.Width,
+                        req.Pack.FaceRect.Height,
+                        req.Pack.FaceRect.RotationDeg)
+            NaturalBounds = req.Pack.NaturalBounds
+            HeadBounds = req.Pack.HeadBounds
+            Face = req.FaceKey
+            PreviousFace = req.PreviousFaceKey
+            Dissolve = req.DissolveProgress
+            Emote = req.Emote
+            Columns = req.Columns
+            Rows = req.Rows
+            CellWidth = req.CellPixelWidth
+            CellHeight = req.CellPixelHeight
+            Mode = req.Mode
+            FitCanvas = req.FitCanvas
+            Silhouette = req.Silhouette
+            Color = req.Color
+            Backdrop = req.BackdropColor
+            Foreground = req.ForegroundColor
+        }
 
     let workingBitmap (req: CompanionRenderRequest) =
         match scratch with
@@ -498,7 +504,8 @@ type CompanionRenderer
                     if request.EmotesEnabled then
                         request.Emote
                     else
-                        EmoteOverlay.NoEmote }
+                        EmoteOverlay.NoEmote
+            }
 
         let key = frameKey req
 

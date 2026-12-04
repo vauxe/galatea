@@ -22,10 +22,12 @@ module internal TranscriptMath =
 
     [<Struct>]
     type InlineSpan =
-        { start: int
-          finish: int
-          bodyStart: int
-          bodyEnd: int }
+        {
+            start: int
+            finish: int
+            bodyStart: int
+            bodyEnd: int
+        }
 
     let inlineSpans (source: string) (excluded: bool array) =
         let spans = ResizeArray<InlineSpan>()
@@ -47,10 +49,12 @@ module internal TranscriptMath =
 
                     if opens && dollarEnd > index + 1 then
                         spans.Add
-                            { start = index
-                              finish = dollarEnd + 1
-                              bodyStart = index + 1
-                              bodyEnd = dollarEnd }
+                            {
+                                start = index
+                                finish = dollarEnd + 1
+                                bodyStart = index + 1
+                                bodyEnd = dollarEnd
+                            }
 
                         dollarEnd <- -1
                     elif closes then
@@ -68,10 +72,12 @@ module internal TranscriptMath =
                 | ')' -> parenEnd <- index
                 | '(' when parenEnd > index + 2 ->
                     spans.Add
-                        { start = index
-                          finish = parenEnd + 2
-                          bodyStart = index + 2
-                          bodyEnd = parenEnd }
+                        {
+                            start = index
+                            finish = parenEnd + 2
+                            bodyStart = index + 2
+                            bodyEnd = parenEnd
+                        }
 
                     parenEnd <- -1
                 | _ -> ()
@@ -89,277 +95,283 @@ module internal TranscriptMath =
 
     let private symbols =
         dict
-            [ "alpha", "α"
-              "beta", "β"
-              "gamma", "γ"
-              "delta", "δ"
-              "epsilon", "ϵ"
-              "zeta", "ζ"
-              "eta", "η"
-              "theta", "θ"
-              "iota", "ι"
-              "kappa", "κ"
-              "lambda", "λ"
-              "mu", "μ"
-              "nu", "ν"
-              "xi", "ξ"
-              "omicron", "ο"
-              "pi", "π"
-              "rho", "ρ"
-              "sigma", "σ"
-              "tau", "τ"
-              "upsilon", "υ"
-              "phi", "ϕ"
-              "chi", "χ"
-              "psi", "ψ"
-              "omega", "ω"
-              "Alpha", "Α"
-              "Beta", "Β"
-              "Gamma", "Γ"
-              "Delta", "Δ"
-              "Epsilon", "Ε"
-              "Zeta", "Ζ"
-              "Eta", "Η"
-              "Theta", "Θ"
-              "Iota", "Ι"
-              "Kappa", "Κ"
-              "Lambda", "Λ"
-              "Mu", "Μ"
-              "Nu", "Ν"
-              "Xi", "Ξ"
-              "Omicron", "Ο"
-              "Pi", "Π"
-              "Rho", "Ρ"
-              "Sigma", "Σ"
-              "Tau", "Τ"
-              "Upsilon", "Υ"
-              "Phi", "Φ"
-              "Chi", "Χ"
-              "Psi", "Ψ"
-              "Omega", "Ω"
-              "varepsilon", "ε"
-              "varphi", "φ"
-              "vartheta", "ϑ"
-              "varrho", "ϱ"
-              "varsigma", "ς"
-              "varpi", "ϖ"
-              "varkappa", "ϰ"
-              "times", "×"
-              "cdot", "⋅"
-              "div", "÷"
-              "pm", "±"
-              "mp", "∓"
-              "le", "≤"
-              "leq", "≤"
-              "ge", "≥"
-              "geq", "≥"
-              "ne", "≠"
-              "neq", "≠"
-              "approx", "≈"
-              "equiv", "≡"
-              "cong", "≅"
-              "sim", "∼"
-              "simeq", "≃"
-              "propto", "∝"
-              "ll", "≪"
-              "gg", "≫"
-              "in", "∈"
-              "notin", "∉"
-              "ni", "∋"
-              "subset", "⊂"
-              "subseteq", "⊆"
-              "supset", "⊃"
-              "supseteq", "⊇"
-              "cup", "∪"
-              "cap", "∩"
-              "setminus", "∖"
-              "emptyset", "∅"
-              "varnothing", "∅"
-              "forall", "∀"
-              "exists", "∃"
-              "nexists", "∄"
-              "neg", "¬"
-              "lnot", "¬"
-              "land", "∧"
-              "wedge", "∧"
-              "lor", "∨"
-              "vee", "∨"
-              "top", "⊤"
-              "bot", "⊥"
-              "to", "→"
-              "rightarrow", "→"
-              "leftarrow", "←"
-              "leftrightarrow", "↔"
-              "Rightarrow", "⇒"
-              "implies", "⇒"
-              "Leftarrow", "⇐"
-              "Leftrightarrow", "⇔"
-              "iff", "⇔"
-              "mapsto", "↦"
-              "uparrow", "↑"
-              "downarrow", "↓"
-              "infty", "∞"
-              "partial", "∂"
-              "nabla", "∇"
-              "sum", "∑"
-              "prod", "∏"
-              "coprod", "∐"
-              "int", "∫"
-              "iint", "∬"
-              "iiint", "∭"
-              "oint", "∮"
-              "dots", "…"
-              "ldots", "…"
-              "cdots", "⋯"
-              "vdots", "⋮"
-              "ddots", "⋱"
-              "angle", "∠"
-              "perp", "⊥"
-              "parallel", "∥"
-              "deg", "°"
-              "degree", "°"
-              "prime", "′"
-              "hbar", "ℏ"
-              "ell", "ℓ"
-              "Re", "ℜ"
-              "Im", "ℑ"
-              "aleph", "ℵ"
-              "langle", "⟨"
-              "rangle", "⟩"
-              "lfloor", "⌊"
-              "rfloor", "⌋"
-              "lceil", "⌈"
-              "rceil", "⌉"
-              "|", "‖"
-              "{", "{"
-              "}", "}"
-              "%", "%"
-              "_", "_"
-              "&", "&"
-              "#", "#"
-              "$", "$"
-              ",", " "
-              ";", " "
-              ":", " "
-              " ", " "
-              "quad", " "
-              "qquad", "  "
-              "!", "" ]
+            [
+                "alpha", "α"
+                "beta", "β"
+                "gamma", "γ"
+                "delta", "δ"
+                "epsilon", "ϵ"
+                "zeta", "ζ"
+                "eta", "η"
+                "theta", "θ"
+                "iota", "ι"
+                "kappa", "κ"
+                "lambda", "λ"
+                "mu", "μ"
+                "nu", "ν"
+                "xi", "ξ"
+                "omicron", "ο"
+                "pi", "π"
+                "rho", "ρ"
+                "sigma", "σ"
+                "tau", "τ"
+                "upsilon", "υ"
+                "phi", "ϕ"
+                "chi", "χ"
+                "psi", "ψ"
+                "omega", "ω"
+                "Alpha", "Α"
+                "Beta", "Β"
+                "Gamma", "Γ"
+                "Delta", "Δ"
+                "Epsilon", "Ε"
+                "Zeta", "Ζ"
+                "Eta", "Η"
+                "Theta", "Θ"
+                "Iota", "Ι"
+                "Kappa", "Κ"
+                "Lambda", "Λ"
+                "Mu", "Μ"
+                "Nu", "Ν"
+                "Xi", "Ξ"
+                "Omicron", "Ο"
+                "Pi", "Π"
+                "Rho", "Ρ"
+                "Sigma", "Σ"
+                "Tau", "Τ"
+                "Upsilon", "Υ"
+                "Phi", "Φ"
+                "Chi", "Χ"
+                "Psi", "Ψ"
+                "Omega", "Ω"
+                "varepsilon", "ε"
+                "varphi", "φ"
+                "vartheta", "ϑ"
+                "varrho", "ϱ"
+                "varsigma", "ς"
+                "varpi", "ϖ"
+                "varkappa", "ϰ"
+                "times", "×"
+                "cdot", "⋅"
+                "div", "÷"
+                "pm", "±"
+                "mp", "∓"
+                "le", "≤"
+                "leq", "≤"
+                "ge", "≥"
+                "geq", "≥"
+                "ne", "≠"
+                "neq", "≠"
+                "approx", "≈"
+                "equiv", "≡"
+                "cong", "≅"
+                "sim", "∼"
+                "simeq", "≃"
+                "propto", "∝"
+                "ll", "≪"
+                "gg", "≫"
+                "in", "∈"
+                "notin", "∉"
+                "ni", "∋"
+                "subset", "⊂"
+                "subseteq", "⊆"
+                "supset", "⊃"
+                "supseteq", "⊇"
+                "cup", "∪"
+                "cap", "∩"
+                "setminus", "∖"
+                "emptyset", "∅"
+                "varnothing", "∅"
+                "forall", "∀"
+                "exists", "∃"
+                "nexists", "∄"
+                "neg", "¬"
+                "lnot", "¬"
+                "land", "∧"
+                "wedge", "∧"
+                "lor", "∨"
+                "vee", "∨"
+                "top", "⊤"
+                "bot", "⊥"
+                "to", "→"
+                "rightarrow", "→"
+                "leftarrow", "←"
+                "leftrightarrow", "↔"
+                "Rightarrow", "⇒"
+                "implies", "⇒"
+                "Leftarrow", "⇐"
+                "Leftrightarrow", "⇔"
+                "iff", "⇔"
+                "mapsto", "↦"
+                "uparrow", "↑"
+                "downarrow", "↓"
+                "infty", "∞"
+                "partial", "∂"
+                "nabla", "∇"
+                "sum", "∑"
+                "prod", "∏"
+                "coprod", "∐"
+                "int", "∫"
+                "iint", "∬"
+                "iiint", "∭"
+                "oint", "∮"
+                "dots", "…"
+                "ldots", "…"
+                "cdots", "⋯"
+                "vdots", "⋮"
+                "ddots", "⋱"
+                "angle", "∠"
+                "perp", "⊥"
+                "parallel", "∥"
+                "deg", "°"
+                "degree", "°"
+                "prime", "′"
+                "hbar", "ℏ"
+                "ell", "ℓ"
+                "Re", "ℜ"
+                "Im", "ℑ"
+                "aleph", "ℵ"
+                "langle", "⟨"
+                "rangle", "⟩"
+                "lfloor", "⌊"
+                "rfloor", "⌋"
+                "lceil", "⌈"
+                "rceil", "⌉"
+                "|", "‖"
+                "{", "{"
+                "}", "}"
+                "%", "%"
+                "_", "_"
+                "&", "&"
+                "#", "#"
+                "$", "$"
+                ",", " "
+                ";", " "
+                ":", " "
+                " ", " "
+                "quad", " "
+                "qquad", "  "
+                "!", ""
+            ]
 
     let private superscript =
         dict
-            [ '0', '⁰'
-              '1', '¹'
-              '2', '²'
-              '3', '³'
-              '4', '⁴'
-              '5', '⁵'
-              '6', '⁶'
-              '7', '⁷'
-              '8', '⁸'
-              '9', '⁹'
-              '+', '⁺'
-              '-', '⁻'
-              '=', '⁼'
-              '(', '⁽'
-              ')', '⁾'
-              'a', 'ᵃ'
-              'b', 'ᵇ'
-              'c', 'ᶜ'
-              'd', 'ᵈ'
-              'e', 'ᵉ'
-              'f', 'ᶠ'
-              'g', 'ᵍ'
-              'h', 'ʰ'
-              'i', 'ⁱ'
-              'j', 'ʲ'
-              'k', 'ᵏ'
-              'l', 'ˡ'
-              'm', 'ᵐ'
-              'n', 'ⁿ'
-              'o', 'ᵒ'
-              'p', 'ᵖ'
-              'r', 'ʳ'
-              's', 'ˢ'
-              't', 'ᵗ'
-              'u', 'ᵘ'
-              'v', 'ᵛ'
-              'w', 'ʷ'
-              'x', 'ˣ'
-              'y', 'ʸ'
-              'z', 'ᶻ'
-              'A', 'ᴬ'
-              'B', 'ᴮ'
-              'D', 'ᴰ'
-              'E', 'ᴱ'
-              'G', 'ᴳ'
-              'H', 'ᴴ'
-              'I', 'ᴵ'
-              'J', 'ᴶ'
-              'K', 'ᴷ'
-              'L', 'ᴸ'
-              'M', 'ᴹ'
-              'N', 'ᴺ'
-              'O', 'ᴼ'
-              'P', 'ᴾ'
-              'R', 'ᴿ'
-              'T', 'ᵀ'
-              'U', 'ᵁ'
-              'V', 'ⱽ'
-              'W', 'ᵂ'
-              'α', 'ᵅ'
-              'β', 'ᵝ'
-              'γ', 'ᵞ'
-              'δ', 'ᵟ'
-              'ε', 'ᵋ'
-              'ϵ', 'ᵋ'
-              'θ', 'ᶿ'
-              'ι', 'ᶥ'
-              'ɩ', 'ᶥ'
-              'φ', 'ᵠ'
-              'ϕ', 'ᵠ'
-              'χ', 'ᵡ' ]
+            [
+                '0', '⁰'
+                '1', '¹'
+                '2', '²'
+                '3', '³'
+                '4', '⁴'
+                '5', '⁵'
+                '6', '⁶'
+                '7', '⁷'
+                '8', '⁸'
+                '9', '⁹'
+                '+', '⁺'
+                '-', '⁻'
+                '=', '⁼'
+                '(', '⁽'
+                ')', '⁾'
+                'a', 'ᵃ'
+                'b', 'ᵇ'
+                'c', 'ᶜ'
+                'd', 'ᵈ'
+                'e', 'ᵉ'
+                'f', 'ᶠ'
+                'g', 'ᵍ'
+                'h', 'ʰ'
+                'i', 'ⁱ'
+                'j', 'ʲ'
+                'k', 'ᵏ'
+                'l', 'ˡ'
+                'm', 'ᵐ'
+                'n', 'ⁿ'
+                'o', 'ᵒ'
+                'p', 'ᵖ'
+                'r', 'ʳ'
+                's', 'ˢ'
+                't', 'ᵗ'
+                'u', 'ᵘ'
+                'v', 'ᵛ'
+                'w', 'ʷ'
+                'x', 'ˣ'
+                'y', 'ʸ'
+                'z', 'ᶻ'
+                'A', 'ᴬ'
+                'B', 'ᴮ'
+                'D', 'ᴰ'
+                'E', 'ᴱ'
+                'G', 'ᴳ'
+                'H', 'ᴴ'
+                'I', 'ᴵ'
+                'J', 'ᴶ'
+                'K', 'ᴷ'
+                'L', 'ᴸ'
+                'M', 'ᴹ'
+                'N', 'ᴺ'
+                'O', 'ᴼ'
+                'P', 'ᴾ'
+                'R', 'ᴿ'
+                'T', 'ᵀ'
+                'U', 'ᵁ'
+                'V', 'ⱽ'
+                'W', 'ᵂ'
+                'α', 'ᵅ'
+                'β', 'ᵝ'
+                'γ', 'ᵞ'
+                'δ', 'ᵟ'
+                'ε', 'ᵋ'
+                'ϵ', 'ᵋ'
+                'θ', 'ᶿ'
+                'ι', 'ᶥ'
+                'ɩ', 'ᶥ'
+                'φ', 'ᵠ'
+                'ϕ', 'ᵠ'
+                'χ', 'ᵡ'
+            ]
 
     let private subscript =
         dict
-            [ '0', '₀'
-              '1', '₁'
-              '2', '₂'
-              '3', '₃'
-              '4', '₄'
-              '5', '₅'
-              '6', '₆'
-              '7', '₇'
-              '8', '₈'
-              '9', '₉'
-              '+', '₊'
-              '-', '₋'
-              '=', '₌'
-              '(', '₍'
-              ')', '₎'
-              'a', 'ₐ'
-              'e', 'ₑ'
-              'h', 'ₕ'
-              'i', 'ᵢ'
-              'j', 'ⱼ'
-              'k', 'ₖ'
-              'l', 'ₗ'
-              'm', 'ₘ'
-              'n', 'ₙ'
-              'o', 'ₒ'
-              'p', 'ₚ'
-              'r', 'ᵣ'
-              's', 'ₛ'
-              't', 'ₜ'
-              'u', 'ᵤ'
-              'v', 'ᵥ'
-              'x', 'ₓ'
-              'β', 'ᵦ'
-              'γ', 'ᵧ'
-              'ρ', 'ᵨ'
-              'φ', 'ᵩ'
-              'ϕ', 'ᵩ'
-              'χ', 'ᵪ' ]
+            [
+                '0', '₀'
+                '1', '₁'
+                '2', '₂'
+                '3', '₃'
+                '4', '₄'
+                '5', '₅'
+                '6', '₆'
+                '7', '₇'
+                '8', '₈'
+                '9', '₉'
+                '+', '₊'
+                '-', '₋'
+                '=', '₌'
+                '(', '₍'
+                ')', '₎'
+                'a', 'ₐ'
+                'e', 'ₑ'
+                'h', 'ₕ'
+                'i', 'ᵢ'
+                'j', 'ⱼ'
+                'k', 'ₖ'
+                'l', 'ₗ'
+                'm', 'ₘ'
+                'n', 'ₙ'
+                'o', 'ₒ'
+                'p', 'ₚ'
+                'r', 'ᵣ'
+                's', 'ₛ'
+                't', 'ₜ'
+                'u', 'ᵤ'
+                'v', 'ᵥ'
+                'x', 'ₓ'
+                'β', 'ᵦ'
+                'γ', 'ᵧ'
+                'ρ', 'ᵨ'
+                'φ', 'ᵩ'
+                'ϕ', 'ᵩ'
+                'χ', 'ᵪ'
+            ]
 
     let private script (alphabet: Collections.Generic.IDictionary<char, char>) (text: string) =
         let mapped = Array.zeroCreate text.Length

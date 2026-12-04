@@ -55,7 +55,8 @@ module internal ClientDrafts =
 
     let private attachmentError target text (state: ClientSnapshot) =
         { state with
-            feedback = localFeedbackFor target ClientOperation.ClipboardImage text state }
+            feedback = localFeedbackFor target ClientOperation.ClipboardImage text state
+        }
 
     let startAttachment (state: ClientSnapshot) =
         match state.interaction.attachmentRead, attachmentReason state with
@@ -65,22 +66,28 @@ module internal ClientDrafts =
             let id, next = requestId (resolveLocal ClientOperation.ClipboardImage state)
 
             let read =
-                { id = id
-                  target = state.selected
-                  discard = false }
+                {
+                    id = id
+                    target = state.selected
+                    discard = false
+                }
 
             { next with
                 feedback = ClientFeedback.progress readingClipboard next.feedback
                 interaction =
                     { next.interaction with
-                        attachmentRead = Some read } },
+                        attachmentRead = Some read
+                    }
+            },
             [ ClientEffect.ReadAttachment id ]
 
     let private releaseAttachments (attachments: PendingAttachment list) =
-        [ let paths = attachments |> List.map _.path
+        [
+            let paths = attachments |> List.map _.path
 
-          if not paths.IsEmpty then
-              yield ClientEffect.ReleaseAttachments paths ]
+            if not paths.IsEmpty then
+                yield ClientEffect.ReleaseAttachments paths
+        ]
 
     let finishAttachment id result (state: ClientSnapshot) =
         match state.interaction.attachmentRead with
@@ -94,7 +101,9 @@ module internal ClientDrafts =
                             state.feedback
                     interaction =
                         { state.interaction with
-                            attachmentRead = None } }
+                            attachmentRead = None
+                        }
+                }
 
             match result, next.conversations.TryFind read.target with
             | Ok(Some image), Some view when not read.discard && view.attachments.Length < attachmentLimit ->
@@ -102,14 +111,16 @@ module internal ClientDrafts =
                     read.target
                     (fun view ->
                         { view with
-                            attachments = view.attachments @ [ image ] })
+                            attachments = view.attachments @ [ image ]
+                        })
                     next,
                 []
             | Ok(Some image), _ -> next, releaseAttachments [ image ]
             | _, _ when read.discard -> next, []
             | Ok None, _ when next.active = ActiveSurface.Session read.target ->
                 { next with
-                    feedback = ClientFeedback.attention "No image in clipboard." next.feedback },
+                    feedback = ClientFeedback.attention "No image in clipboard." next.feedback
+                },
                 []
             | Ok None, _ -> next, []
             | Error reason, _ -> attachmentError read.target reason next, []
@@ -144,17 +155,22 @@ module internal ClientDrafts =
             { state with
                 interaction =
                     { state.interaction with
-                        attachmentRead = attachmentRead } }
+                        attachmentRead = attachmentRead
+                    }
+            }
 
     let retain id surface editor attachments admission (state: ClientSnapshot) =
         let draft =
-            { surface = surface
-              editor = editor
-              attachments = attachments
-              admission = admission }
+            {
+                surface = surface
+                editor = editor
+                attachments = attachments
+                admission = admission
+            }
 
         { state with
-            drafts = state.drafts.Add(id, PromptDraft.Recovered draft) }
+            drafts = state.drafts.Add(id, PromptDraft.Recovered draft)
+        }
 
     let recover id admission (state: ClientSnapshot) =
         match state.drafts.TryFind id with
@@ -178,7 +194,8 @@ module internal ClientDrafts =
                     |> setAttachments surface submission.attachments
 
                 { next with
-                    drafts = state.drafts.Remove id }
+                    drafts = state.drafts.Remove id
+                }
             else
                 retain id surface editor submission.attachments admission state
         | Some(PromptDraft.Recovered draft) -> retain id draft.surface draft.editor draft.attachments admission state
@@ -186,7 +203,8 @@ module internal ClientDrafts =
 
     let track id surface submission (state: ClientSnapshot) =
         { state with
-            drafts = state.drafts.Add(id, PromptDraft.Submitted(surface, submission)) }
+            drafts = state.drafts.Add(id, PromptDraft.Submitted(surface, submission))
+        }
 
     let messageReason target (state: ClientSnapshot) =
         if not state.connected then
@@ -194,7 +212,8 @@ module internal ClientDrafts =
         elif
             selectedSession
                 { state with
-                    active = ActiveSurface.Session target }
+                    active = ActiveSurface.Session target
+                }
             |> Option.bind _.group_id
             |> Option.isSome
         then
@@ -202,7 +221,8 @@ module internal ClientDrafts =
         elif
             selectedSession
                 { state with
-                    active = ActiveSurface.Session target }
+                    active = ActiveSurface.Session target
+                }
             |> Option.exists (fun session -> session.state = SessionRunState.Closed)
         then
             Some "This chat has ended. Start a new chat."
@@ -215,11 +235,13 @@ module internal ClientDrafts =
         match state.conversations.TryFind target, messageReason target state with
         | None, _ ->
             { state with
-                feedback = localFeedback ClientOperation.Message "This chat is no longer available." state },
+                feedback = localFeedback ClientOperation.Message "This chat is no longer available." state
+            },
             []
         | Some _, Some reason ->
             { state with
-                feedback = localFeedback ClientOperation.Message reason state },
+                feedback = localFeedback ClientOperation.Message reason state
+            },
             []
         | Some view, None when String.IsNullOrWhiteSpace text && (contextOnly || view.attachments.IsEmpty) -> state, []
         | Some _, None when
@@ -238,7 +260,8 @@ module internal ClientDrafts =
                              sprintf
                                  "Message exceeds the %d-byte UTF-8 limit. Shorten it or reference a file with @path; the draft was kept."
                                  ClientLimits.maxMessageUtf8Bytes)
-                        state },
+                        state
+            },
             []
         | Some _, None when
             (state.pending
@@ -258,7 +281,8 @@ module internal ClientDrafts =
                              "Too many messages are waiting for confirmation. Shell output was kept here."
                          else
                              "Too many messages are waiting for confirmation. Your draft was kept.")
-                        state },
+                        state
+            },
             []
         | Some view, None ->
             let creating =
@@ -270,33 +294,37 @@ module internal ClientDrafts =
                        | _ -> false)
 
             let message =
-                { id = id
-                  target =
-                    match view.session with
-                    | Some session -> MessageTarget.Session session
-                    | None ->
-                        MessageTarget.Selector(
-                            target,
-                            { workdir = Some view.workdir |> Option.filter ((<>) "")
-                              provider = view.providerChoice.explicitValue
-                              model = view.modelChoice.explicitValue
-                              reasoning_effort = view.effortChoice.patch
-                              profile = view.setup.profile
-                              raw_prompt = view.setup.rawPrompt
-                              tools = view.setup.tools
-                              instructions = view.setup.instructions
-                              permission_mode = view.setup.permissionMode
-                              max_budget = None }
-                        )
-                  text = text
-                  attachments =
-                    if contextOnly then
-                        []
-                    else
-                        (view.attachments |> List.map _.path)
-                  require_idle = None
-                  idle_overrides = None
-                  context_only = contextOnly }
+                {
+                    id = id
+                    target =
+                        match view.session with
+                        | Some session -> MessageTarget.Session session
+                        | None ->
+                            MessageTarget.Selector(
+                                target,
+                                {
+                                    workdir = Some view.workdir |> Option.filter ((<>) "")
+                                    provider = view.providerChoice.explicitValue
+                                    model = view.modelChoice.explicitValue
+                                    reasoning_effort = view.effortChoice.patch
+                                    profile = view.setup.profile
+                                    raw_prompt = view.setup.rawPrompt
+                                    tools = view.setup.tools
+                                    instructions = view.setup.instructions
+                                    permission_mode = view.setup.permissionMode
+                                    max_budget = None
+                                }
+                            )
+                    text = text
+                    attachments =
+                        if contextOnly then
+                            []
+                        else
+                            (view.attachments |> List.map _.path)
+                    require_idle = None
+                    idle_overrides = None
+                    context_only = contextOnly
+                }
 
             let label =
                 if contextOnly then
@@ -319,7 +347,8 @@ module internal ClientDrafts =
                         target
                         (fun view ->
                             { view with
-                                queued = view.queued @ [ { message = message; origin = origin } ] })
+                                queued = view.queued @ [ { message = message; origin = origin } ]
+                            })
                         next,
                     []
                 elif contextOnly then
@@ -345,7 +374,8 @@ module internal ClientDrafts =
                                          | FeedbackOwner.Message _ -> true
                                          | _ -> false)
                                         && condition.target = Some target
-                                    )) }
+                                    ))
+                        }
 
                 let surface = ActiveSurface.Session target
 
@@ -369,7 +399,8 @@ module internal ClientDrafts =
                         "Your message went through. Check the restored draft before sending it again."
                         next.feedback
                 else
-                    next.feedback }
+                    next.feedback
+        }
 
     let acceptedAttachments paths target (state: ClientSnapshot) =
         if List.isEmpty paths then
@@ -382,7 +413,8 @@ module internal ClientDrafts =
                         { view with
                             attachments =
                                 view.attachments
-                                |> List.filter (fun image -> not (List.contains image.path paths)) })
+                                |> List.filter (fun image -> not (List.contains image.path paths))
+                        })
                     state
 
             next, [ ClientEffect.ReleaseAttachments paths ]
@@ -447,9 +479,11 @@ module internal ClientDrafts =
                     feedback =
                         if pending.target = state.active.target then
                             { state.feedback with
-                                actionOwner = Some(requestOwner pending) }
+                                actionOwner = Some(requestOwner pending)
+                            }
                         else
-                            state.feedback },
+                            state.feedback
+                },
                 [ ClientEffect.Send pending.request ]
             | _ -> state, []
         | _ ->
@@ -460,10 +494,11 @@ module internal ClientDrafts =
                     else
                         ClientFeedback.report
                             FeedbackOwner.Connection
-                            (string<int64> (state.feedback.sequence + 1L))
+                            (string<int64>(state.feedback.sequence + 1L))
                             None
                             "Reconnect to retry your message."
-                            state.feedback },
+                            state.feedback
+            },
             []
 
     let restoreRecovered id (state: ClientSnapshot) =
@@ -487,7 +522,8 @@ module internal ClientDrafts =
 
                 let restored =
                     { next with
-                        drafts = state.drafts.Remove id }
+                        drafts = state.drafts.Remove id
+                    }
 
                 let feedback =
                     if
@@ -501,7 +537,8 @@ module internal ClientDrafts =
                             restored.feedback
 
                 { restored with
-                    feedback = ClientFeedback.confirm "Recovered message restored." feedback },
+                    feedback = ClientFeedback.confirm "Recovered message restored." feedback
+                },
                 []
             else
                 validationFailed
@@ -515,5 +552,6 @@ module internal ClientDrafts =
         | Some(PromptDraft.Recovered draft) -> state, [ ClientEffect.Copy(state.active.target, draft.editor.Text) ]
         | _ ->
             { state with
-                feedback = localFeedback ClientOperation.Recovery "Recovered message is unavailable." state },
+                feedback = localFeedback ClientOperation.Recovery "Recovered message is unavailable." state
+            },
             []

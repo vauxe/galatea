@@ -11,6 +11,7 @@
     <Compile Include="StoreTests.fs" />
     <Compile Include="TransitionTests.fs" />
     <Compile Include="HostTests.fs" />
+    <Compile Include="StoreGoldenTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

@@ -41,8 +41,10 @@ module internal StoreSql =
 
         use reader = command.ExecuteReader()
 
-        [ while reader.Read() do
-              yield read reader ]
+        [
+            while reader.Read() do
+                yield read reader
+        ]
 
     let text (reader: SqliteDataReader) (index: int) =
         if reader.IsDBNull index then

@@ -47,14 +47,16 @@ Reply with exactly one line: ALLOW, or BLOCK: <short reason>."""
 
         String.concat
             "\n"
-            [ "Working directory: " + defaultArg request.settings.directory "(none)"
-              "Recent user requests:"
-              for text in request.userMessages do
-                  "- " + cap text
-              "Action:"
-              "Tool: " + request.call.name
-              target
-              "Arguments: " + request.call.arguments ]
+            [
+                "Working directory: " + defaultArg request.settings.directory "(none)"
+                "Recent user requests:"
+                for text in request.userMessages do
+                    "- " + cap text
+                "Action:"
+                "Tool: " + request.call.name
+                target
+                "Arguments: " + request.call.arguments
+            ]
 
     /// Parses the classifier reply. Anything other than an exact ALLOW blocks.
     let parse (text: string) =
@@ -71,21 +73,28 @@ Reply with exactly one line: ALLOW, or BLOCK: <short reason>."""
                     | _ -> false
 
                 let modelRequest =
-                    { settings = request.settings
-                      instructions =
-                        if hostCommand then
-                            "This command runs as the backend OS user outside the sandbox. It can use the host network, modify files outside the workspace, and access Galatea credentials and host.sock.\n"
-                            + "Require the user's recent request to justify both the action and running it outside the sandbox.\n"
-                            + instructions
-                        else
-                            instructions
-                      tools = []
-                      messages =
-                        [ { id = MessageId "classify"
-                            session = SessionId "classifier"
-                            parent = None
-                            at = DateTimeOffset.UnixEpoch
-                            body = MessageBody.Input(Source.System "auto-mode", [ Part.Text(describe request) ]) } ] }
+                    {
+                        settings = request.settings
+                        instructions =
+                            if hostCommand then
+                                "This command runs as the backend OS user outside the sandbox. It can use the host network, modify files outside the workspace, and access Galatea credentials and host.sock.\n"
+                                + "Require the user's recent request to justify both the action and running it outside the sandbox.\n"
+                                + instructions
+                            else
+                                instructions
+                        tools = []
+                        messages =
+                            [
+                                {
+                                    id = MessageId "classify"
+                                    session = SessionId "classifier"
+                                    parent = None
+                                    at = DateTimeOffset.UnixEpoch
+                                    body =
+                                        MessageBody.Input(Source.System "auto-mode", [ Part.Text(describe request) ])
+                                }
+                            ]
+                    }
 
                 match! (model modelRequest.settings).stream modelRequest (fun _ _ -> ()) cancellation with
                 | Error error -> return Error error.message

@@ -15,17 +15,19 @@ module internal ClientSettings =
         JsonSerializerOptions(WriteIndented = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)
 
     let private modelView lookup (model: ProviderConfiguration) : ProviderSettings =
-        { provider = model.provider
-          kind = model.kind
-          model = model.model
-          base_url = model.baseUrl
-          key_env = model.keyEnvironment
-          key_file = model.keyFile
-          auth_file = model.authFile
-          context_window = Config.previewWindow lookup model
-          max_tokens = model.maxOutputTokens
-          reasoning_effort = model.reasoningEffort
-          reasoning_summary = model.reasoningSummary |> Option.map _.key }
+        {
+            provider = model.provider
+            kind = model.kind
+            model = model.model
+            base_url = model.baseUrl
+            key_env = model.keyEnvironment
+            key_file = model.keyFile
+            auth_file = model.authFile
+            context_window = Config.previewWindow lookup model
+            max_tokens = model.maxOutputTokens
+            reasoning_effort = model.reasoningEffort
+            reasoning_summary = model.reasoningSummary |> Option.map _.key
+        }
 
     let private envPresent name =
         Environment.GetEnvironmentVariable name |> String.IsNullOrWhiteSpace |> not
@@ -34,10 +36,12 @@ module internal ClientSettings =
         let local = ChatGptCredentials.localStatus DateTimeOffset.UtcNow path
         let status, command, canQuery = ChatGptCredentials.describe local.state
 
-        { status = status
-          next_command = command
-          can_query = canQuery
-          email = local.email }
+        {
+            status = status
+            next_command = command
+            can_query = canQuery
+            email = local.email
+        }
 
     let private readiness (provider: ProviderDefinition) =
         let present, status =
@@ -63,14 +67,18 @@ module internal ClientSettings =
                  | Some command -> local.status + " Run " + command + "."
                  | None -> local.status)
 
-        { credential_present = present
-          status = status }
+        {
+            credential_present = present
+            status = status
+        }
 
     let private snapshot lookup directory loadedMcp (saved: HostConfiguration) version project =
         let configured =
-            [ yield! Option.toList saved.model
-              yield! Option.toList saved.classifierModel
-              yield! project |> Option.map snd |> Option.toList ]
+            [
+                yield! Option.toList saved.model
+                yield! Option.toList saved.classifierModel
+                yield! project |> Option.map snd |> Option.toList
+            ]
 
         let providerModels =
             saved.providers
@@ -91,41 +99,50 @@ module internal ClientSettings =
                 { defaultChatGpt with
                     next_command =
                         defaultChatGpt.next_command
-                        |> Option.map (fun command -> command + " " + quotedPath) }
+                        |> Option.map (fun command -> command + " " + quotedPath)
+                }
             | _ -> defaultChatGpt
 
-        { version = version
-          saved = Option.map (modelView lookup) saved.model
-          config = saved.document
-          project =
-            project
-            |> Option.map (fun (workdir, model: ProviderConfiguration) ->
-                { workdir = workdir
-                  context_window = Some(Config.previewWindow lookup model)
-                  provider = model.provider
-                  model = model.model
-                  reasoning_effort = model.reasoningEffort })
-          provider_models = providerModels
-          provider_readiness = saved.providers |> Map.map (fun _ provider -> readiness provider)
-          default_chatgpt = Some defaultChatGpt
-          preset_env_present =
-            [ for name in ProviderPresets.keyEnvironments do
-                  if envPresent name then
-                      yield name
-              if File.Exists(AgentDirectory.chatGptAuthPath directory) then
-                  yield ProviderPresets.chatGptAuthPreset ]
-          model_choices = providerModels |> Map.values |> Seq.concat |> Seq.distinct |> Seq.toList
-          reasoning_choices =
-            match project |> Option.map snd |> Option.orElse saved.model with
-            | Some model ->
-                [ match ModelReasoning.resolve None None model.kind (Some model.baseUrl) model.model with
-                  | ReasoningSupport.Supported(levels, _) -> yield! levels
-                  | _ -> ()
-                  yield! model.reasoningEffort |> Option.filter ModelReasoning.isEffort |> Option.toList ]
-                |> List.distinct
-            | None -> []
-          restart_required = saved.mcp <> loadedMcp
-          notices = None }
+        {
+            version = version
+            saved = Option.map (modelView lookup) saved.model
+            config = saved.document
+            project =
+                project
+                |> Option.map (fun (workdir, model: ProviderConfiguration) ->
+                    {
+                        workdir = workdir
+                        context_window = Some(Config.previewWindow lookup model)
+                        provider = model.provider
+                        model = model.model
+                        reasoning_effort = model.reasoningEffort
+                    })
+            provider_models = providerModels
+            provider_readiness = saved.providers |> Map.map (fun _ provider -> readiness provider)
+            default_chatgpt = Some defaultChatGpt
+            preset_env_present =
+                [
+                    for name in ProviderPresets.keyEnvironments do
+                        if envPresent name then
+                            yield name
+                    if File.Exists(AgentDirectory.chatGptAuthPath directory) then
+                        yield ProviderPresets.chatGptAuthPreset
+                ]
+            model_choices = providerModels |> Map.values |> Seq.concat |> Seq.distinct |> Seq.toList
+            reasoning_choices =
+                match project |> Option.map snd |> Option.orElse saved.model with
+                | Some model ->
+                    [
+                        match ModelReasoning.resolve None None model.kind (Some model.baseUrl) model.model with
+                        | ReasoningSupport.Supported(levels, _) -> yield! levels
+                        | _ -> ()
+                        yield! model.reasoningEffort |> Option.filter ModelReasoning.isEffort |> Option.toList
+                    ]
+                    |> List.distinct
+                | None -> []
+            restart_required = saved.mcp <> loadedMcp
+            notices = None
+        }
 
     let private replyBytes value =
         (HostJson.serializeToUtf8Bytes value).Length
@@ -174,7 +191,8 @@ module internal ClientSettings =
                     |> Option.defaultWith (fun () -> List.map fst kept)
 
             { view with
-                notices = if included.IsEmpty then None else Some(List.rev included) }
+                notices = if included.IsEmpty then None else Some(List.rev included)
+            }
 
     let private apply (config: ConfigDto) section =
         match section with
@@ -183,7 +201,8 @@ module internal ClientSettings =
         | ConfigurationSection.ClassifierModel model -> { config with classifier_model = model }
         | ConfigurationSection.Permissions permissions ->
             { config with
-                permissions = permissions }
+                permissions = permissions
+            }
         | ConfigurationSection.Shell shell -> { config with shell = shell }
         | ConfigurationSection.Mcp mounts -> { config with mcp = mounts }
         | ConfigurationSection.Hooks hooks -> { config with hooks = hooks }
@@ -379,20 +398,24 @@ module internal ClientSettings =
                 let existing =
                     defaultArg
                         saved.permissions
-                        { mode = None
-                          allow_unsandboxed = None
-                          allow = None
-                          ask = None
-                          deny = None }
+                        {
+                            mode = None
+                            allow_unsandboxed = None
+                            allow = None
+                            ask = None
+                            deny = None
+                        }
 
                 let allow = defaultArg existing.allow []
 
                 let permissions =
                     { existing with
-                        allow = Some(List.distinct (allow @ added)) }
+                        allow = Some(List.distinct (allow @ added))
+                    }
 
                 replace
                     previous
                     { saved with
-                        permissions = Some permissions }
+                        permissions = Some permissions
+                    }
                 |> Result.map ignore)

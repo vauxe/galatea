@@ -54,7 +54,7 @@ module internal WebFetchTool =
         && host <> "localhost"
         && not (
             List.exists
-                (fun suffix -> host.EndsWith(suffix, StringComparison.Ordinal))
+                (fun (suffix: string) -> host.EndsWith(suffix, StringComparison.Ordinal))
                 [ ".localhost"; ".local"; ".internal" ]
         )
 
@@ -178,7 +178,8 @@ module internal WebFetchTool =
 
                     member _.Credentials
                         with get () = credentials
-                        and set value = credentials <- value }
+                        and set value = credentials <- value
+                }
 
             let handler = transport ()
             handler.Proxy <- fixedProxy
@@ -357,7 +358,8 @@ module internal WebFetchTool =
                         "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.7"
                     )
 
-                    use! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
+                    use! response =
+                        client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
 
                     match int response.StatusCode with
                     | 301
@@ -410,16 +412,20 @@ module internal WebFetchTool =
                     | :? NotSupportedException as failure -> return Outcome.Failed failure.Message
             }
 
-        { spec =
-            { name = "web_fetch"
-              description = "Read an HTTP or HTTPS page or textual response. HTML is converted to Markdown."
-              schema =
-                """{"type":"object","properties":{"url":{"type":"string"},"max_chars":{"type":"integer","minimum":1000,"maximum":100000}},"required":["url"],"additionalProperties":false}""" }
-          source = ToolSource.Local "Galatea"
-          kind = ToolKind.ReadWithoutWorkspace
-          inlineWait = fun _ -> timeout
-          target = fun _ arguments -> parse arguments |> Result.map (fun (url, _) -> Target.Url url.AbsoluteUri)
-          run = fun context arguments ct -> run context arguments ct |> ToolResult.fromTask }
+        {
+            spec =
+                {
+                    name = "web_fetch"
+                    description = "Read an HTTP or HTTPS page or textual response. HTML is converted to Markdown."
+                    schema =
+                        """{"type":"object","properties":{"url":{"type":"string"},"max_chars":{"type":"integer","minimum":1000,"maximum":100000}},"required":["url"],"additionalProperties":false}"""
+                }
+            source = ToolSource.Local "Galatea"
+            kind = ToolKind.ReadWithoutWorkspace
+            inlineWait = fun _ -> timeout
+            target = fun _ arguments -> parse arguments |> Result.map (fun (url, _) -> Target.Url url.AbsoluteUri)
+            run = fun context arguments ct -> run context arguments ct |> ToolResult.fromTask
+        }
 
     let create checkRedirect =
         createWith

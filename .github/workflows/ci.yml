@@ -56,10 +56,11 @@ jobs:
           cache-dependency-path: |
             **/packages.lock.json
       - name: Build and run unit suites
+        if: runner.os != 'macOS'
         run: dotnet run --project tools/Build -- --target unit
-      - name: Run terminal device integration tests on macOS
+      - name: Build and run unit and terminal device suites on macOS
         if: runner.os == 'macOS'
-        run: dotnet run --project tools/Build -- --target terminal-device
+        run: dotnet run --project tools/Build -- --target unit terminal-device
       - name: Upload unit test logs on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -86,14 +87,8 @@ jobs:
       - name: Install bubblewrap
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
       # Unit tests already run in the matrix. Full covers integration and e2e.
-      - name: Build and run full suites
-        run: dotnet run --project tools/Build -- --target full
-      - name: Check terminal lifecycle with one pool worker
-        env:
-          DOTNET_PROCESSOR_COUNT: '1'
-          DOTNET_ThreadPool_ForceMinWorkerThreads: '1'
-          DOTNET_ThreadPool_ForceMaxWorkerThreads: '1'
-        run: timeout 30s dotnet tests/Galatea.Terminal.Tests/bin/Debug/net10.0/Galatea.Terminal.Tests.dll --filter 'Galatea.Terminal.ui app.integration.lifecycle'
+      - name: Build and run full suites and single-worker terminal lifecycle tests
+        run: dotnet run --project tools/Build -- --target full terminal-lifecycle
       - name: Upload full test logs on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

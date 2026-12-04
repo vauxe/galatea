@@ -75,7 +75,8 @@ type internal AvatarView
             poseClock <-
                 { poseClock with
                     Anchor = timestamp
-                    Seconds = current.Time }
+                    Seconds = current.Time
+                }
 
             animation <-
                 { animation with
@@ -83,7 +84,8 @@ type internal AvatarView
                     ActionStart = current.Time
                     Presence = AvatarPresence.Awake
                     PresenceStart = current.Time
-                    PresenceFrom = AvatarPresence.sleepWeight current }
+                    PresenceFrom = AvatarPresence.sleepWeight current
+                }
 
         runner.NotifyUserActivity timestamp
 
@@ -135,7 +137,8 @@ type internal AvatarView
                         Galatea.Avatar.Action.Nod
                     else
                         Galatea.Avatar.Action.Wave
-                ActionStart = poseClock.At timestamp }
+                ActionStart = poseClock.At timestamp
+            }
 
         publishScene ()
         invalidate ()
@@ -188,7 +191,8 @@ type internal AvatarView
                 { animation with
                     Action = Action.Idle
                     ActionStart = pose.Time
-                    SpeakingUntil = 0. }
+                    SpeakingUntil = 0.
+                }
 
         let directive = AvatarDirector.toPmxDirective output
 
@@ -210,7 +214,8 @@ type internal AvatarView
                 Gaze = directive.Gaze
                 Fatigue = directive.Fatigue
                 Action = if newAction then action.Value else animation.Action
-                ActionStart = if newAction then pose.Time else animation.ActionStart }
+                ActionStart = if newAction then pose.Time else animation.ActionStart
+            }
 
         animation <- AvatarInteraction.applyToScene avatar animation
 
@@ -221,7 +226,8 @@ type internal AvatarView
             animation <-
                 { animation with
                     BackdropColor = GlyphFitter.rgbWord backdrop
-                    ForegroundColor = GlyphFitter.rgbWord foreground })
+                    ForegroundColor = GlyphFitter.rgbWord foreground
+                })
 
         if animation.Visual <> previousVisual then
             image <- None
@@ -320,10 +326,12 @@ type internal AvatarView
                     sprintf "%d fps" renderFps
 
             let details =
-                [ sprintf "%s %s / %.1f ms" (if renderer.IsSoftware then "CPU" else "GPU") rate renderMs
-                  sprintf "%A / %.0f%% · %A / %A" state.Composition (state.Zoom * 100.f) state.Action state.Expression
-                  renderer.Description
-                  "Drag orbit · Right-drag pan · Wheel zoom" ]
+                [
+                    sprintf "%s %s / %.1f ms" (if renderer.IsSoftware then "CPU" else "GPU") rate renderMs
+                    sprintf "%A / %.0f%% · %A / %A" state.Composition (state.Zoom * 100.f) state.Action state.Expression
+                    renderer.Description
+                    "Drag orbit · Right-drag pan · Wheel zoom"
+                ]
 
             let heading = Ui.span "GALATEA / AVATAR" (TerminalTheme.foreground palette.Accent)
 
@@ -362,32 +370,34 @@ type internal AvatarView
         let act action = dispatch (ClientAction.Avatar action)
 
         Ui.canvas
-            { Measure = fun _ -> height
-              Focusable = avatar.uiHidden
-              Draw =
-                fun painter ->
-                    let useGraphics =
-                        displayed
-                        |> Option.exists (fun frame ->
-                            frame.GraphicsPayload.IsSome
-                            && (match avatar.mode, frame.GraphicsFormat with
-                                | AvatarRenderMode.Graphics, GraphicsFormat.KittyPng
-                                | AvatarRenderMode.Sixel, GraphicsFormat.SixelDcs -> true
-                                | _ -> false))
+            {
+                Measure = fun _ -> height
+                Focusable = avatar.uiHidden
+                Draw =
+                    fun painter ->
+                        let useGraphics =
+                            displayed
+                            |> Option.exists (fun frame ->
+                                frame.GraphicsPayload.IsSome
+                                && (match avatar.mode, frame.GraphicsFormat with
+                                    | AvatarRenderMode.Graphics, GraphicsFormat.KittyPng
+                                    | AvatarRenderMode.Sixel, GraphicsFormat.SixelDcs -> true
+                                    | _ -> false))
 
-                    match displayed with
-                    | Some frame -> frame.Draw(painter, enableGraphics = useGraphics)
-                    | None ->
-                        painter.FillAll(Style.Default |> Style.withBackground background)
+                        match displayed with
+                        | Some frame -> frame.Draw(painter, enableGraphics = useGraphics)
+                        | None ->
+                            painter.FillAll(Style.Default |> Style.withBackground background)
 
-                        let message =
-                            if image.IsNone then
-                                "Loading avatar..."
-                            else
-                                "Resizing avatar..."
+                            let message =
+                                if image.IsNone then
+                                    "Loading avatar..."
+                                else
+                                    "Resizing avatar..."
 
-                        painter.Write(2, height - 2, message, TerminalTheme.foreground palette.Muted)
-                        |> ignore }
+                            painter.Write(2, height - 2, message, TerminalTheme.foreground palette.Muted)
+                            |> ignore
+            }
         |> Ui.noSelect
         |> Ui.key AvatarControl.Stage.key
         |> Ui.inRegion FocusRegion.Avatar
@@ -453,9 +463,11 @@ type internal AvatarView
                     prior <- next
 
                 Some
-                    { Move = move
-                      Finish = move
-                      Wheel = None }
+                    {
+                        Move = move
+                        Finish = move
+                        Wheel = None
+                    }
 
             bindings.Drag <- Some(drag false)
             bindings.RightDrag <- Some(drag true))

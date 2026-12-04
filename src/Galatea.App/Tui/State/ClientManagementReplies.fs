@@ -11,7 +11,8 @@ module internal ClientManagementReplies =
         | Some pending ->
             let next =
                 { state with
-                    pending = state.pending.Remove id }
+                    pending = state.pending.Remove id
+                }
 
             if pending.current then apply pending next else next, []
         | None -> state, []
@@ -41,18 +42,21 @@ module internal ClientManagementReplies =
                         | GroupPresetReply.Listed names -> { editor with presets = Some names }, None
                         | GroupPresetReply.Found preset ->
                             { editor with
-                                selectedPreset = Some preset },
+                                selectedPreset = Some preset
+                            },
                             None
                         | GroupPresetReply.Saved preset ->
                             { editor with
                                 presets =
                                     Some(preset.name :: defaultArg editor.presets [] |> List.distinct |> List.sort)
-                                selectedPreset = Some preset },
+                                selectedPreset = Some preset
+                            },
                             Some("Saved preset " + preset.name)
                         | GroupPresetReply.Deleted name ->
                             { editor with
                                 presets = editor.presets |> Option.map (List.filter ((<>) name))
-                                selectedPreset = None },
+                                selectedPreset = None
+                            },
                             Some("Deleted preset " + name)
 
                     { panel with
@@ -62,8 +66,10 @@ module internal ClientManagementReplies =
                             PanelPage.GroupEditor(
                                 GroupDetail.Edit
                                     { changed with
-                                        confirmPresetDelete = false }
-                            ) }
+                                        confirmPresetDelete = false
+                                    }
+                            )
+                    }
                 | _ -> panel
 
             PanelRouter.reply pending id apply state, [])
@@ -75,7 +81,8 @@ module internal ClientManagementReplies =
                     update
                         { panel with
                             request = None
-                            notice = None })
+                            notice = None
+                        })
 
             let updateList update =
                 PanelRouter.map (fun panel ->
@@ -85,7 +92,9 @@ module internal ClientManagementReplies =
                             state =
                                 PanelPage.Profiles
                                     { local with
-                                        names = update local.names } }
+                                        names = update local.names
+                                    }
+                        }
                     | _ -> panel)
 
             match reply with
@@ -95,16 +104,21 @@ module internal ClientManagementReplies =
                         match panel.state with
                         | PanelPage.GroupEditor(GroupDetail.Edit editor) ->
                             { panel with
-                                state = PanelPage.GroupEditor(GroupDetail.Edit { editor with profiles = Some names }) }
-                        | PanelPage.SettingsDetail { detail = SettingsDetail.SessionProfile _ } ->
+                                state = PanelPage.GroupEditor(GroupDetail.Edit { editor with profiles = Some names })
+                            }
+                        | PanelPage.SettingsDetail {
+                                                       detail = SettingsDetail.SessionProfile _
+                                                   } ->
                             { panel with
                                 state =
                                     PanelPage.SettingsDetail(
                                         ConfigDetailModel.Create(SettingsDetail.SessionProfile names, None)
-                                    ) }
+                                    )
+                            }
                         | PanelPage.Profiles local ->
                             { panel with
-                                state = PanelPage.Profiles { local with names = names } }
+                                state = PanelPage.Profiles { local with names = names }
+                            }
                         | _ -> panel)
                     next,
                 []
@@ -126,7 +140,8 @@ module internal ClientManagementReplies =
                                             (GroupForms.groupProfile index profile)
                                             { editor with profiles = None }
                                     )
-                                ) }
+                                )
+                        }
                     | _ -> panel
 
                 complete update next, []
@@ -140,7 +155,8 @@ module internal ClientManagementReplies =
                                 state =
                                     PanelPage.ProfileDetail(
                                         ProfileForm.Create(ProfileDetail.Edit(profile.name, profile.permission_mode))
-                                    ) }
+                                    )
+                            }
                             |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
                         next
 
@@ -148,7 +164,9 @@ module internal ClientManagementReplies =
                     { loaded with
                         interaction =
                             { loaded.interaction with
-                                focusIntent = FocusIntent.PanelOpened PanelKind.ProfileDetail } },
+                                focusIntent = FocusIntent.PanelOpened PanelKind.ProfileDetail
+                            }
+                    },
                     []
                 else
                     loaded, []
@@ -161,7 +179,8 @@ module internal ClientManagementReplies =
                                 state =
                                     PanelPage.ProfileDetail(
                                         ProfileForm.Create(ProfileDetail.Edit(profile.name, profile.permission_mode))
-                                    ) }
+                                    )
+                            }
                             |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
                         next
                     |> updateList (fun names -> profile.name :: names |> List.distinct |> List.sort)
@@ -170,8 +189,9 @@ module internal ClientManagementReplies =
             | ProfileReply.Deleted name ->
                 let removed (panel: ClientPanel) =
                     match panel.state with
-                    | PanelPage.ProfileDetail { mode = ProfileDetail.Edit(original, _) | ProfileDetail.ConfirmDelete original } ->
-                        original = name
+                    | PanelPage.ProfileDetail {
+                                                  mode = ProfileDetail.Edit(original, _) | ProfileDetail.ConfirmDelete original
+                                              } -> original = name
                     | _ -> false
 
                 let changed =
@@ -179,7 +199,8 @@ module internal ClientManagementReplies =
 
                 let changed =
                     { changed with
-                        coveredPanels = changed.coveredPanels |> List.filter (fst >> removed >> not) }
+                        coveredPanels = changed.coveredPanels |> List.filter (fst >> removed >> not)
+                    }
                     |> PanelRouter.evictClosed
 
                 if changed.panel |> Option.exists removed then
@@ -258,22 +279,24 @@ module internal ClientManagementReplies =
                     | _ -> true))
 
         let released =
-            [ for KeyValue(target, view) in state.conversations do
-                  if not (keep target) then
-                      yield! (view.attachments |> List.map _.path)
+            [
+                for KeyValue(target, view) in state.conversations do
+                    if not (keep target) then
+                        yield! (view.attachments |> List.map _.path)
 
-                      for queued in view.queued do
-                          yield! queued.message.attachments
+                        for queued in view.queued do
+                            yield! queued.message.attachments
 
-              for KeyValue(_, draft) in retiredDrafts do
-                  match draft with
-                  | PromptDraft.Submitted(_, submitted) -> yield! (submitted.attachments |> List.map _.path)
-                  | PromptDraft.Recovered recovered -> yield! (recovered.attachments |> List.map _.path)
+                for KeyValue(_, draft) in retiredDrafts do
+                    match draft with
+                    | PromptDraft.Submitted(_, submitted) -> yield! (submitted.attachments |> List.map _.path)
+                    | PromptDraft.Recovered recovered -> yield! (recovered.attachments |> List.map _.path)
 
-              for KeyValue(_, pending) in retired do
-                  match pending.request with
-                  | Request.Message message -> yield! message.attachments
-                  | _ -> () ]
+                for KeyValue(_, pending) in retired do
+                    match pending.request with
+                    | Request.Message message -> yield! message.attachments
+                    | _ -> ()
+            ]
             |> List.distinct
 
         let keepEditor key _ =
@@ -321,7 +344,8 @@ module internal ClientManagementReplies =
                                 | ReaderKey.Conversation target
                                 | ReaderKey.Panel(_, target, _, _) -> keep target)
                         clipboardPending = interaction.clipboardPending |> Option.filter (fun data -> keep data.target)
-                        historyPositions = Map.filter keepEditor interaction.historyPositions }
+                        historyPositions = Map.filter keepEditor interaction.historyPositions
+                    }
                 feedback =
                     { feedback with
                         conditions =
@@ -330,7 +354,9 @@ module internal ClientManagementReplies =
                                 groupFeedback owner || Option.forall keep condition.target)
                         actionOwner =
                             feedback.actionOwner
-                            |> Option.filter (fun owner -> not selectedDeleted || groupFeedback owner) } }
+                            |> Option.filter (fun owner -> not selectedDeleted || groupFeedback owner)
+                    }
+            }
             |> PanelRouter.map panelUpdate
             |> PanelRouter.mapStatus (fun local ->
                 { local with
@@ -338,7 +364,9 @@ module internal ClientManagementReplies =
                         local.snapshot
                         |> Option.map (fun status ->
                             { status with
-                                sessions = List.filter (fun row -> keepSession row.session) status.sessions }) })
+                                sessions = List.filter (fun row -> keepSession row.session) status.sessions
+                            })
+                })
             |> PanelRouter.evictClosed
 
         let next =
@@ -356,20 +384,24 @@ module internal ClientManagementReplies =
                     conversations = next.conversations.Add(id, draft next workdir)
                     interaction =
                         { next.interaction with
-                            focusIntent = FocusIntent.Composer }
-                    presentationUpdates = next.presentationUpdates.Add id }
+                            focusIntent = FocusIntent.Composer
+                        }
+                    presentationUpdates = next.presentationUpdates.Add id
+                }
                 |> PanelRouter.showConversation
             else
                 next
 
         next,
-        [ for KeyValue(target, view) in state.conversations do
-              if not (keep target) then
-                  for shell in Option.toList view.shellRunning do
-                      yield ClientEffect.InterruptShell shell
+        [
+            for KeyValue(target, view) in state.conversations do
+                if not (keep target) then
+                    for shell in Option.toList view.shellRunning do
+                        yield ClientEffect.InterruptShell shell
 
-          if not released.IsEmpty then
-              yield ClientEffect.ReleaseAttachments released ]
+            if not released.IsEmpty then
+                yield ClientEffect.ReleaseAttachments released
+        ]
 
     let deleted id session count (state: ClientSnapshot) =
         let next =
@@ -379,18 +411,22 @@ module internal ClientManagementReplies =
                     pending
                     id
                     { state with
-                        pending = state.pending.Remove id }
+                        pending = state.pending.Remove id
+                    }
             | None -> state
 
         let next, interrupted = removeSessions session next
 
         let next =
             { next with
-                feedback = ClientFeedback.confirm (sprintf "Deleted %d session(s)." count) next.feedback }
+                feedback = ClientFeedback.confirm (sprintf "Deleted %d session(s)." count) next.feedback
+            }
 
         match next.panel with
-        | Some { state = PanelPage.Hub browser
-                 request = None } when next.connected ->
+        | Some {
+                   state = PanelPage.Hub browser
+                   request = None
+               } when next.connected ->
             let query = HubModel.query browser
             let id, next = requestId next
 

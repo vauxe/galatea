@@ -69,9 +69,11 @@ let compile (path: string) =
             if cp <> 32 && Array.forall ((=) 0uy) coverage then
                 invalid "Only the space baseline may have empty coverage."
 
-            { GlyphAtlas.Codepoint = cp
-              GlyphAtlas.Imported = cp <> 32
-              GlyphAtlas.Coverage = coverage })
+            {
+                GlyphAtlas.Codepoint = cp
+                GlyphAtlas.Imported = cp <> 32
+                GlyphAtlas.Coverage = coverage
+            })
         |> Seq.toArray
 
     // Encoding validates ordering, uniqueness, the empty-space baseline, and file size.

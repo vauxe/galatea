@@ -271,36 +271,42 @@ module internal TranscriptMarkdown =
     let clusters (text: string) baseOffset : TranscriptCell array =
         let elements = StringInfo.GetTextElementEnumerator text
 
-        [| while elements.MoveNext() do
-               let value = elementAt text elements.ElementIndex
-               let measured = TextWidth.measure value
-               let copy = if value |> Seq.exists Char.IsControl then "�" else value
-               let start = baseOffset + elements.ElementIndex
-               let finish = start + value.Length
+        [|
+            while elements.MoveNext() do
+                let value = elementAt text elements.ElementIndex
+                let measured = TextWidth.measure value
+                let copy = if value |> Seq.exists Char.IsControl then "�" else value
+                let start = baseOffset + elements.ElementIndex
+                let finish = start + value.Length
 
-               if value = "\t" then
-                   for index = 1 to 4 do
-                       yield
-                           { text = " "
-                             copyText = if index = 1 then "\t" else ""
-                             width = 1
-                             sourceStart = start
-                             sourceEnd = finish
-                             emphasis = InlineStyle.None
-                             token = Plain
-                             role = CellRole.Source
-                             link = "" }
-               else
-                   yield
-                       { text = if measured = 0 then " " else copy
-                         copyText = copy
-                         width = max 1 measured
-                         sourceStart = start
-                         sourceEnd = finish
-                         emphasis = InlineStyle.None
-                         token = Plain
-                         role = CellRole.Source
-                         link = "" } |]
+                if value = "\t" then
+                    for index = 1 to 4 do
+                        yield
+                            {
+                                text = " "
+                                copyText = if index = 1 then "\t" else ""
+                                width = 1
+                                sourceStart = start
+                                sourceEnd = finish
+                                emphasis = InlineStyle.None
+                                token = Plain
+                                role = CellRole.Source
+                                link = ""
+                            }
+                else
+                    yield
+                        {
+                            text = if measured = 0 then " " else copy
+                            copyText = copy
+                            width = max 1 measured
+                            sourceStart = start
+                            sourceEnd = finish
+                            emphasis = InlineStyle.None
+                            token = Plain
+                            role = CellRole.Source
+                            link = ""
+                        }
+        |]
 
     /// Cells of a code line with the token of each character.
     let private codeCells (line: string) baseOffset (tokens: TokenKind array) =
@@ -320,7 +326,8 @@ module internal TranscriptMarkdown =
                 copyText = if index = 0 then copy else ""
                 sourceStart = start
                 sourceEnd = finish
-                emphasis = style })
+                emphasis = style
+            })
 
     let private markBrackets (source: string) (localBrackets: HashSet<int>) start finish =
         for index = max 0 start to min source.Length finish - 1 do
@@ -351,12 +358,14 @@ module internal TranscriptMarkdown =
             start
 
     type private InlineMap =
-        { hidden: bool array
-          styles: InlineStyle array
-          links: string array
-          localBrackets: HashSet<int>
-          replacements: Dictionary<int, TranscriptCell array>
-          tableBreaks: Dictionary<int, int> }
+        {
+            hidden: bool array
+            styles: InlineStyle array
+            links: string array
+            localBrackets: HashSet<int>
+            replacements: Dictionary<int, TranscriptCell array>
+            tableBreaks: Dictionary<int, int>
+        }
 
     let private inlineMap (source: string) (parsed: MarkdownDocument) =
         let hidden = Array.create source.Length false
@@ -602,12 +611,14 @@ module internal TranscriptMarkdown =
         for item in nodes do
             walk item
 
-        { hidden = hidden
-          styles = styles
-          links = links
-          localBrackets = localBrackets
-          replacements = replacements
-          tableBreaks = tableBreaks }
+        {
+            hidden = hidden
+            styles = styles
+            links = links
+            localBrackets = localBrackets
+            replacements = replacements
+            tableBreaks = tableBreaks
+        }
 
     let private lineCells (line: string) baseOffset (markup: InlineMap) =
         let result = ResizeArray<TranscriptCell>()
@@ -625,7 +636,8 @@ module internal TranscriptMarkdown =
                     result.Add
                         { cell with
                             emphasis = cell.emphasis ||| style
-                            link = link }
+                            link = link
+                        }
 
                 index <- cells[0].sourceEnd - baseOffset
             | _ when markup.hidden[absolute] -> index <- index + 1
@@ -643,19 +655,21 @@ module internal TranscriptMarkdown =
 
                 for countIndex = 1 to count do
                     result.Add
-                        { text = if measured = 0 then " " else copy
-                          copyText =
-                            if element = "\t" then
-                                (if countIndex = 1 then "\t" else "")
-                            else
-                                copy
-                          width = if element = "\t" then 1 else max 1 measured
-                          sourceStart = absolute
-                          sourceEnd = absolute + element.Length
-                          emphasis = markup.styles[absolute]
-                          token = Plain
-                          role = CellRole.Source
-                          link = markup.links[absolute] }
+                        {
+                            text = if measured = 0 then " " else copy
+                            copyText =
+                                if element = "\t" then
+                                    (if countIndex = 1 then "\t" else "")
+                                else
+                                    copy
+                            width = if element = "\t" then 1 else max 1 measured
+                            sourceStart = absolute
+                            sourceEnd = absolute + element.Length
+                            emphasis = markup.styles[absolute]
+                            token = Plain
+                            role = CellRole.Source
+                            link = markup.links[absolute]
+                        }
 
                 index <- index + element.Length
 
@@ -692,50 +706,61 @@ module internal TranscriptMarkdown =
             { cell with
                 copyText = ""
                 sourceStart = -1
-                sourceEnd = -1 })
+                sourceEnd = -1
+            })
 
     let private tableDividerCells (widths: int array) =
         let rule = "─"
         let junction = "─┼─"
 
-        [| for column = 0 to widths.Length - 1 do
-               let w = max 1 widths[column]
+        [|
+            for column = 0 to widths.Length - 1 do
+                let w = max 1 widths[column]
 
-               for _ = 1 to w do
-                   yield
-                       { text = rule
-                         copyText = ""
-                         width = 1
-                         sourceStart = -1
-                         sourceEnd = -1
-                         emphasis = InlineStyle.None
-                         token = Plain
-                         role = CellRole.Source
-                         link = "" }
+                for _ = 1 to w do
+                    yield
+                        {
+                            text = rule
+                            copyText = ""
+                            width = 1
+                            sourceStart = -1
+                            sourceEnd = -1
+                            emphasis = InlineStyle.None
+                            token = Plain
+                            role = CellRole.Source
+                            link = ""
+                        }
 
-               if column + 1 < widths.Length then
-                   for ch in junction do
-                       yield
-                           { text = string<char> ch
-                             copyText = ""
-                             width = 1
-                             sourceStart = -1
-                             sourceEnd = -1
-                             emphasis = InlineStyle.None
-                             token = Plain
-                             role = CellRole.Source
-                             link = "" } |]
+                if column + 1 < widths.Length then
+                    for ch in junction do
+                        yield
+                            {
+                                text = string<char> ch
+                                copyText = ""
+                                width = 1
+                                sourceStart = -1
+                                sourceEnd = -1
+                                emphasis = InlineStyle.None
+                                token = Plain
+                                role = CellRole.Source
+                                link = ""
+                            }
+        |]
 
     type private TablePart =
-        { cells: TranscriptCell array
-          width: int
-          start: int
-          finish: int
-          followingBreak: (int * int) option }
+        {
+            cells: TranscriptCell array
+            width: int
+            start: int
+            finish: int
+            followingBreak: (int * int) option
+        }
 
     type private PhysicalTableRow =
-        { columns: TablePart array array
-          separators: int array }
+        {
+            columns: TablePart array array
+            separators: int array
+        }
 
     let private splitTableCell (value: string, position) (markup: InlineMap) =
         let parts = ResizeArray<TablePart>()
@@ -754,11 +779,13 @@ module internal TranscriptMarkdown =
                 lineCells (value.Substring(first, last - first)) (position + first) markup
 
             parts.Add
-                { cells = cells
-                  width = cells |> Array.sumBy _.width
-                  start = position + first
-                  finish = position + last
-                  followingBreak = followingBreak }
+                {
+                    cells = cells
+                    width = cells |> Array.sumBy _.width
+                    start = position + first
+                    finish = position + last
+                    followingBreak = followingBreak
+                }
 
         let mutable start = 0
         let mutable index = 0
@@ -776,40 +803,45 @@ module internal TranscriptMarkdown =
 
     let private tableCells (row: PhysicalTableRow) (widths: int array) subRow =
         let space =
-            { text = " "
-              copyText = ""
-              width = 1
-              sourceStart = -1
-              sourceEnd = -1
-              emphasis = InlineStyle.None
-              token = Plain
-              role = CellRole.Source
-              link = "" }
+            {
+                text = " "
+                copyText = ""
+                width = 1
+                sourceStart = -1
+                sourceEnd = -1
+                emphasis = InlineStyle.None
+                token = Plain
+                role = CellRole.Source
+                link = ""
+            }
 
-        [| for column = 0 to row.columns.Length - 1 do
-               let parts = row.columns[column]
+        [|
+            for column = 0 to row.columns.Length - 1 do
+                let parts = row.columns[column]
 
-               let width = if subRow < parts.Length then parts[subRow].width else 0
+                let width = if subRow < parts.Length then parts[subRow].width else 0
 
-               if subRow < parts.Length then
-                   yield! parts[subRow].cells
+                if subRow < parts.Length then
+                    yield! parts[subRow].cells
 
-               for _ = 1 to widths[column] - width do
-                   yield space
+                for _ = 1 to widths[column] - width do
+                    yield space
 
-               if column < row.separators.Length then
-                   let separator = if subRow = 0 then row.separators[column] else -1
-                   yield space
+                if column < row.separators.Length then
+                    let separator = if subRow = 0 then row.separators[column] else -1
+                    yield space
 
-                   yield
-                       { space with
-                           text = "│"
-                           role = CellRole.TableSeparator
-                           copyText = if subRow = 0 then "\t" else ""
-                           sourceStart = separator
-                           sourceEnd = if separator < 0 then -1 else separator + 1 }
+                    yield
+                        { space with
+                            text = "│"
+                            role = CellRole.TableSeparator
+                            copyText = if subRow = 0 then "\t" else ""
+                            sourceStart = separator
+                            sourceEnd = if separator < 0 then -1 else separator + 1
+                        }
 
-                   yield space |]
+                    yield space
+        |]
 
     let private tableRows
         (source: string)
@@ -850,63 +882,72 @@ module internal TranscriptMarkdown =
         let mutable ordinal = -1
 
         let rows =
-            [ for child in table do
-                  match child with
-                  | :? Extensions.Tables.TableRow as row ->
-                      ordinal <- ordinal + 1
+            [
+                for child in table do
+                    match child with
+                    | :? Extensions.Tables.TableRow as row ->
+                        ordinal <- ordinal + 1
 
-                      // Markdig uses an empty span for a row whose
-                      // cells contain no source text.
-                      let rowIndex =
-                          if row.Span.End >= row.Span.Start then lineAt row.Span.Start
-                          elif ordinal = 0 then first
-                          else first + ordinal + 1
+                        // Markdig uses an empty span for a row whose
+                        // cells contain no source text.
+                        let rowIndex =
+                            if row.Span.End >= row.Span.Start then lineAt row.Span.Start
+                            elif ordinal = 0 then first
+                            else first + ordinal + 1
 
-                      if rowIndex >= 0 && rowIndex < lines.Length then
-                          let line, offset, _ = lines[rowIndex]
-                          let pipes = separators line offset
-                          let leadingPipe = line.TrimStart().StartsWith('|')
+                        if rowIndex >= 0 && rowIndex < lines.Length then
+                            let line, offset, _ = lines[rowIndex]
+                            let pipes = separators line offset
+                            let leadingPipe = line.TrimStart().StartsWith('|')
 
-                          let fallback column =
-                              let pipe = if leadingPipe then column else column - 1
+                            let fallback column =
+                                let pipe = if leadingPipe then column else column - 1
 
-                              if pipe >= 0 && pipe < pipes.Length then
-                                  pipes[pipe] + 1
-                              else
-                                  offset
+                                if pipe >= 0 && pipe < pipes.Length then
+                                    pipes[pipe] + 1
+                                else
+                                    offset
 
-                          let parts =
-                              [ for column, item in row |> Seq.indexed do
-                                    match item with
-                                    | :? Extensions.Tables.TableCell as cell ->
-                                        if
-                                            cell.Span.Start < 0
-                                            || cell.Span.End < cell.Span.Start
-                                            || cell.Span.End >= source.Length
-                                        then
-                                            yield "", fallback column
-                                        else
-                                            let raw =
-                                                source.Substring(cell.Span.Start, cell.Span.End - cell.Span.Start + 1)
+                            let parts =
+                                [
+                                    for column, item in row |> Seq.indexed do
+                                        match item with
+                                        | :? Extensions.Tables.TableCell as cell ->
+                                            if
+                                                cell.Span.Start < 0
+                                                || cell.Span.End < cell.Span.Start
+                                                || cell.Span.End >= source.Length
+                                            then
+                                                yield "", fallback column
+                                            else
+                                                let raw =
+                                                    source.Substring(
+                                                        cell.Span.Start,
+                                                        cell.Span.End - cell.Span.Start + 1
+                                                    )
 
-                                            let leading = raw.Length - raw.TrimStart().Length
-                                            yield raw.Trim(), cell.Span.Start + leading
-                                    | _ -> () ]
+                                                let leading = raw.Length - raw.TrimStart().Length
+                                                yield raw.Trim(), cell.Span.Start + leading
+                                        | _ -> ()
+                                ]
 
-                          let parts = List.toArray parts
+                            let parts = List.toArray parts
 
-                          let separators =
-                              Array.init (max 0 (parts.Length - 1)) (fun column ->
-                                  let value, position = parts[column]
-                                  let finish = position + value.Length
-                                  let next = snd parts[column + 1]
-                                  source.IndexOf('|', finish, max 0 (next - finish)))
+                            let separators =
+                                Array.init (max 0 (parts.Length - 1)) (fun column ->
+                                    let value, position = parts[column]
+                                    let finish = position + value.Length
+                                    let next = snd parts[column + 1]
+                                    source.IndexOf('|', finish, max 0 (next - finish)))
 
-                          yield
-                              rowIndex,
-                              { columns = parts |> Array.map (fun part -> splitTableCell part markup)
-                                separators = separators }
-                  | _ -> () ]
+                            yield
+                                rowIndex,
+                                {
+                                    columns = parts |> Array.map (fun part -> splitTableCell part markup)
+                                    separators = separators
+                                }
+                    | _ -> ()
+            ]
 
         let columns =
             rows |> List.fold (fun count (_, row) -> max count row.columns.Length) 0
@@ -1233,19 +1274,22 @@ module internal TranscriptMarkdown =
                             cells[index] <-
                                 { cell with
                                     sourceStart = cell.sourceStart + baseOffset
-                                    sourceEnd = cell.sourceEnd + baseOffset }
+                                    sourceEnd = cell.sourceEnd + baseOffset
+                                }
 
                 let isPresentation = style = CodeHeader || style = TableDivider || style = Rule
 
                 let line =
-                    { cells = cells
-                      quoteDepth = quoteDepth[index]
-                      breakAfter = not isPresentation && hardBreak
-                      horizontal = code[index] || style = Table || style = TableHeader || style = TableDivider
-                      style = style
-                      lineStart = if isPresentation then -1 else baseOffset + start
-                      lineEnd = if isPresentation then -1 else baseOffset + finish
-                      tableSubRow = tableSubRow }
+                    {
+                        cells = cells
+                        quoteDepth = quoteDepth[index]
+                        breakAfter = not isPresentation && hardBreak
+                        horizontal = code[index] || style = Table || style = TableHeader || style = TableDivider
+                        style = style
+                        lineStart = if isPresentation then -1 else baseOffset + start
+                        lineEnd = if isPresentation then -1 else baseOffset + finish
+                        tableSubRow = tableSubRow
+                    }
 
                 (if index < prefixLines then prefix else tail).Add line
 
@@ -1299,8 +1343,10 @@ module internal TranscriptMarkdown =
                                 finish
                                 (hardBreak && subRow = height - 1)
                                 (Some
-                                    { physicalEnd = baseOffset + offset + line.Length
-                                      breaks = breaks })
+                                    {
+                                        physicalEnd = baseOffset + offset + line.Length
+                                        breaks = breaks
+                                    })
                 | TableDivider -> emitPhysical (tableDividerCells tableDividers[index])
                 | Code ->
                     let prefix = copyPrefixes[index]
@@ -1323,7 +1369,8 @@ module internal TranscriptMarkdown =
                             if cells[i].sourceStart >= start && cells[i].sourceStart < finish then
                                 cells[i] <-
                                     { cells[i] with
-                                        role = CellRole.ListMarker }
+                                        role = CellRole.ListMarker
+                                    }
 
                     emitPhysical cells
 
@@ -1336,19 +1383,23 @@ module internal TranscriptMarkdown =
             let tail =
                 splitLines entry.text
                 |> List.map (fun (line, start, hardBreak) ->
-                    { quoteDepth = 0
-                      cells = clusters line start
-                      breakAfter = hardBreak
-                      horizontal = false
-                      style = Prose
-                      lineStart = start
-                      lineEnd = start + line.Length
-                      tableSubRow = None })
+                    {
+                        quoteDepth = 0
+                        cells = clusters line start
+                        breakAfter = hardBreak
+                        horizontal = false
+                        style = Prose
+                        lineStart = start
+                        lineEnd = start + line.Length
+                        tableSubRow = None
+                    })
                 |> List.toArray
 
-            { prefixEnd = 0
-              finalized = []
-              tail = tail }
+            {
+                prefixEnd = 0
+                finalized = []
+                tail = tail
+            }
         else
             let prefixEnd, finalized =
                 match previous with
@@ -1363,10 +1414,12 @@ module internal TranscriptMarkdown =
             let boundary, completed, tail =
                 classifyLines prefixEnd (entry.text.Substring prefixEnd)
 
-            { prefixEnd = prefixEnd + boundary
-              finalized =
-                if completed.Length = 0 then
-                    finalized
-                else
-                    completed :: finalized
-              tail = tail }
+            {
+                prefixEnd = prefixEnd + boundary
+                finalized =
+                    if completed.Length = 0 then
+                        finalized
+                    else
+                        completed :: finalized
+                tail = tail
+            }

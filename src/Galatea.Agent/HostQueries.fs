@@ -6,30 +6,32 @@ open System.Threading
 open System.Threading.Tasks
 
 type internal HostQueriesPorts =
-    { config: HostConfig
-      store: Store
-      runtime: HostRuntime
-      shutdown: CancellationTokenSource
-      catalog: ToolCatalog
-      requireOpen: SessionId -> Result<Session, string>
-      wake: SessionId -> unit
-      isStepping: SessionId -> bool
-      isOpen: SessionId -> bool
-      track: SessionId -> Task -> unit
-      publishStepRelease: SessionId -> CancellationTokenSource -> (unit -> MessageId option) -> unit
-      budgetSpent: Session -> bool
-      captureRequest: Session -> Map<string, ToolAdapter> -> ContextView * bool * (Message list -> ModelRequest)
-      finishStep: SessionId -> CancellationTokenSource -> bool -> unit
-      freezeInstructions: Session -> ModelRequest -> unit
-      compact:
-          Session
-              -> string option
-              -> ModelRequest option
-              -> Message list
-              -> Microcompaction option
-              -> CancellationToken
-              -> Task<bool>
-      append: SessionId -> MessageBody -> StoredMessage option }
+    {
+        config: HostConfig
+        store: Store
+        runtime: HostRuntime
+        shutdown: CancellationTokenSource
+        catalog: ToolCatalog
+        requireOpen: SessionId -> Result<Session, string>
+        wake: SessionId -> unit
+        isStepping: SessionId -> bool
+        isOpen: SessionId -> bool
+        track: SessionId -> Task -> unit
+        publishStepRelease: SessionId -> CancellationTokenSource -> (unit -> unit) -> unit
+        budgetSpent: Session -> bool
+        captureRequest: Session -> Map<string, ToolAdapter> -> ContextView * bool * (Message list -> ModelRequest)
+        finishStep: SessionId -> CancellationTokenSource -> bool -> unit
+        freezeInstructions: Session -> ModelRequest -> unit
+        compact:
+            Session
+                -> string option
+                -> ModelRequest option
+                -> Message list
+                -> Microcompaction option
+                -> CancellationToken
+                -> Task<bool>
+        append: SessionId -> MessageBody -> StoredMessage option
+    }
 
 type internal HostQueries(ports: HostQueriesPorts) =
     let config = ports.config
@@ -68,9 +70,7 @@ type internal HostQueries(ports: HostQueriesPorts) =
                         let again = runtime.Transition(HostState.loopEnded id)
 
                         if again && not shutdown.IsCancellationRequested && isOpen id then
-                            wake id
-
-                        None)
+                            wake id)
             }
 
         runtime.Run(fun () ->
@@ -162,7 +162,8 @@ type internal HostQueries(ports: HostQueriesPorts) =
 
                                     let candidate =
                                         { request with
-                                            messages = request.messages @ [ prompt ] }
+                                            messages = request.messages @ [ prompt ]
+                                        }
 
                                     let window = config.contextWindow current.settings
                                     let reserved = config.reservedOutput current.settings

@@ -15,13 +15,15 @@ module internal PanelView =
         let read slot action = send (PanelMsg.Read(slot, action))
 
         let activities =
-            [ for id in Option.toList panel.requestId do
-                  yield PanelWidgets.requestActivity state id
-              match panel.state with
-              | PanelPage.Settings _
-              | PanelPage.BackdropDim _ when state.preferencesPending.IsSome || ClientRequests.savingDefaults state ->
-                  yield "Saving…"
-              | _ -> () ]
+            [
+                for id in Option.toList panel.requestId do
+                    yield PanelWidgets.requestActivity state id
+                match panel.state with
+                | PanelPage.Settings _
+                | PanelPage.BackdropDim _ when state.preferencesPending.IsSome || ClientRequests.savingDefaults state ->
+                    yield "Saving…"
+                | _ -> ()
+            ]
             |> List.distinct
 
         let feedback =
@@ -30,23 +32,31 @@ module internal PanelView =
         let activity = activities |> List.map (TerminalTheme.secondary palette)
 
         let spans =
-            [ for index, span in List.indexed (activity @ feedback) do
-                  if index > 0 then
-                      yield TerminalTheme.secondary palette " · "
+            [
+                for index, span in List.indexed (activity @ feedback) do
+                    if index > 0 then
+                        yield TerminalTheme.secondary palette " · "
 
-                  yield span ]
+                    yield span
+            ]
 
         let notices =
-            [ for notice in Option.toList panel.notice do
-                  let tone =
-                      match notice with
-                      | PanelNotice.Info _ -> palette.Muted
-                      | PanelNotice.Attention _ -> palette.Attention
+            [
+                for notice in Option.toList panel.notice do
+                    let tone =
+                        match notice with
+                        | PanelNotice.Info _ -> palette.Muted
+                        | PanelNotice.Attention _ -> palette.Attention
 
-                  yield
-                      Ui.spans
-                          Wrap
-                          [ [ Ui.span (PanelWidgets.safeDisplay notice.text) (TerminalTheme.foreground tone) ] ] ]
+                    yield
+                        Ui.spans
+                            Wrap
+                            [
+                                [
+                                    Ui.span (PanelWidgets.safeDisplay notice.text) (TerminalTheme.foreground tone)
+                                ]
+                            ]
+            ]
 
         let status = PanelChrome.statusStrip panel.keyScope width height spans
         let occupied = status |> List.sumBy (fun row -> UiMeasure.height row width)
@@ -55,11 +65,13 @@ module internal PanelView =
         let bodyHeight = max 1 (height - 2 - occupied - noticeRows)
 
         let context wrap =
-            { scope = panel.keyScope
-              dispatch = wrap >> send
-              palette = palette
-              width = bodyWidth
-              height = bodyHeight }
+            {
+                scope = panel.keyScope
+                dispatch = wrap >> send
+                palette = palette
+                width = bodyWidth
+                height = bodyHeight
+            }
 
         let render (presentation: PanelPresentation) =
             let header =
@@ -93,19 +105,24 @@ module internal PanelView =
                     status
                     { presentation with
                         header = header
-                        body = notices @ presentation.body }
+                        body = notices @ presentation.body
+                    }
 
-            { element = element
-              readers = presentation.readers }
+            {
+                element = element
+                readers = presentation.readers
+            }
 
         let frame =
-            { state = state
-              panel = panel
-              terminalLink = terminalLink
-              width = bodyWidth
-              height = bodyHeight
-              dispatch = dispatch
-              palette = palette }
+            {
+                state = state
+                panel = panel
+                terminalLink = terminalLink
+                width = bodyWidth
+                height = bodyHeight
+                dispatch = dispatch
+                palette = palette
+            }
 
         match panel.state with
         | PanelPage.Hub local -> Hub.presentation frame width local |> render

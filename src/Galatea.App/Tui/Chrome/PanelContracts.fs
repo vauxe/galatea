@@ -7,28 +7,34 @@ open Galatea.Terminal
 open Galatea.Protocol
 
 type internal PanelContent =
-    { body: Element list
-      footer: Element list
-      hint: string option
-      readers: Map<ReaderKey, TranscriptState> }
+    {
+        body: Element list
+        footer: Element list
+        hint: string option
+        readers: Map<ReaderKey, TranscriptState>
+    }
 
 module internal PanelContent =
     let empty =
-        { body = []
-          footer = []
-          hint = None
-          readers = Map.empty }
+        {
+            body = []
+            footer = []
+            hint = None
+            readers = Map.empty
+        }
 
     let elements content = { empty with body = content }
     let element content = elements [ content ]
 
     let combine first second =
-        { body = first.body @ second.body
-          footer = first.footer @ second.footer
-          hint = second.hint |> Option.orElse first.hint
-          readers =
-            (first.readers, second.readers)
-            ||> Map.fold (fun readers key reader -> readers.Add(key, reader)) }
+        {
+            body = first.body @ second.body
+            footer = first.footer @ second.footer
+            hint = second.hint |> Option.orElse first.hint
+            readers =
+                (first.readers, second.readers)
+                ||> Map.fold (fun readers key reader -> readers.Add(key, reader))
+        }
 
     type Builder() =
         member _.Yield(value: Element) = element value
@@ -46,14 +52,18 @@ module internal PanelContent =
     let build = Builder()
 
 type internal PreparedClientView =
-    { element: Element
-      readers: Map<ReaderKey, TranscriptState> }
+    {
+        element: Element
+        readers: Map<ReaderKey, TranscriptState>
+    }
 
 type internal PanelRenderFrame =
-    { state: ClientSnapshot
-      panel: ClientPanel
-      terminalLink: string option
-      width: int
-      height: int
-      palette: TerminalPalette
-      dispatch: ClientAction -> unit }
+    {
+        state: ClientSnapshot
+        panel: ClientPanel
+        terminalLink: string option
+        width: int
+        height: int
+        palette: TerminalPalette
+        dispatch: ClientAction -> unit
+    }

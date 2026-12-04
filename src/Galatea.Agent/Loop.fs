@@ -163,6 +163,8 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
         |> List.truncate count
         |> List.rev
 
+    let retryBudget = TimeSpan.FromSeconds 60.
+
     /// The delay before retrying a failed request, or None when it must not be retried.
     /// Only rate limits and outages that did not start generation are retried.
     let retryWait (error: ProviderError) (delay: TimeSpan) =
@@ -170,24 +172,18 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
         | ProviderErrorKind.RateLimit
         | ProviderErrorKind.Unavailable when not error.started ->
             match error.retryAfter with
-            | Some after when after > delay -> Some(min after (TimeSpan.FromSeconds 60.))
-            | _ -> Some delay
+            | Some after when after > retryBudget -> None
+            | after -> Some(max (min retryBudget delay) (defaultArg after TimeSpan.Zero))
         | _ -> None
 
     let jitteredRetryWait sample (error: ProviderError) delay =
-        let cap = TimeSpan.FromSeconds 60.
+        let jittered =
+            if delay <= TimeSpan.Zero then
+                TimeSpan.Zero
+            else
+                min retryBudget (delay * (0.75 + 0.5 * sample))
 
-        retryWait error delay
-        |> Option.map (fun _ ->
-            let local =
-                if delay <= TimeSpan.Zero then
-                    TimeSpan.Zero
-                else
-                    min cap (delay * (0.75 + 0.5 * sample))
-
-            match error.retryAfter with
-            | Some after -> max local (min after cap)
-            | None -> local)
+        retryWait error jittered
 
     /// A classifier verdict as a permission decision. A block or a failure opens a prompt.
     let classified (verdict: Result<Verdict * Usage, string>) =

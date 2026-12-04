@@ -127,7 +127,8 @@ module internal PrintClient =
                         CliRequest.id (),
                         { SessionsQuery.empty with
                             cursor = cursor
-                            page_size = Some 100 }
+                            page_size = Some 100
+                        }
                     )
 
                 match! send query with
@@ -165,7 +166,8 @@ module internal PrintClient =
                             CliRequest.id (),
                             { SessionsQuery.empty with
                                 session_id = Some session
-                                include_ended = true }
+                                include_ended = true
+                            }
                         )
 
                     match! send query with
@@ -277,12 +279,14 @@ module internal PrintClient =
 
                 output.WriteLine(
                     JsonSerializer.Serialize(
-                        {| session_id = Option.toObj session
-                           selector = Option.toObj selector
-                           status = status
-                           text = collected.ToString()
-                           tokens_charged = defaultArg tokens 0L
-                           error = error |}
+                        {|
+                            session_id = Option.toObj session
+                            selector = Option.toObj selector
+                            status = status
+                            text = collected.ToString()
+                            tokens_charged = defaultArg tokens 0L
+                            error = error
+                        |}
                     )
                 )
             | PrintFormat.Text when streamed && not endedLine -> output.WriteLine()
@@ -348,14 +352,18 @@ module internal PrintClient =
         let rec read offset total =
             task {
                 let range =
-                    { offset = offset
-                      maximumBytes = 16_384 }
+                    {
+                        offset = offset
+                        maximumBytes = 16_384
+                    }
 
                 let request =
                     Request.ReadHistory(
                         CliRequest.id (),
-                        { session = session
-                          view = HistoryReadView.RecordText(record, RecordField.Text, range) }
+                        {
+                            session = session
+                            view = HistoryReadView.RecordText(record, RecordField.Text, range)
+                        }
                     )
 
                 match! CliRequest.exchangeTracked connection cancellation cancellation observe request with
@@ -461,10 +469,10 @@ module internal PrintClient =
 
                         settled <- true
                     | Notification.TurnFinished _ -> ()
-                    | Notification.Message { id = id
-                                             body = MessageContent.Input(_, _, false) } when
-                        id = receipt && not attached
-                        ->
+                    | Notification.Message {
+                                               id = id
+                                               body = MessageContent.Input(_, _, false)
+                                           } when id = receipt && not attached ->
                         attached <- true
                         output.Notification notification
                     | _ when attached ->
@@ -476,8 +484,10 @@ module internal PrintClient =
 
                             if not reasoning then
                                 output.Delta text
-                        | Notification.Message { id = id
-                                                 body = MessageContent.Assistant(content, _, _) } ->
+                        | Notification.Message {
+                                                   id = id
+                                                   body = MessageContent.Assistant(content, _, _)
+                                               } ->
                             stepDelta <- false
 
                             if output.ReadsText then
@@ -525,13 +535,15 @@ module internal PrintClient =
         task {
             let message =
                 Request.Message
-                    { id = CliRequest.id ()
-                      target = target
-                      text = text
-                      attachments = []
-                      context_only = false
-                      require_idle = Some true
-                      idle_overrides = overrides }
+                    {
+                        id = CliRequest.id ()
+                        target = target
+                        text = text
+                        attachments = []
+                        context_only = false
+                        require_idle = Some true
+                        idle_overrides = overrides
+                    }
 
             let buffered = TurnBuffer(session)
 
@@ -620,8 +632,10 @@ module internal PrintClient =
             | Ok(Some { state = SessionRunState.Running }) ->
                 return
                     Error "Session is currently running; wait for it to finish or stop it before running -p against it."
-            | Ok(Some { state = SessionRunState.Waiting
-                        question = question }) ->
+            | Ok(Some {
+                          state = SessionRunState.Waiting
+                          question = question
+                      }) ->
                 let detail =
                     question
                     |> Option.map (fun prompt -> " " + prompt.text)
@@ -652,8 +666,10 @@ module internal PrintClient =
                             let overrides =
                                 if binding.IsSome || options.budget.IsSome then
                                     Some
-                                        { binding = binding
-                                          max_budget = options.budget }
+                                        {
+                                            binding = binding
+                                            max_budget = options.budget
+                                        }
                                 else
                                     None
 
@@ -667,7 +683,8 @@ module internal PrintClient =
                                     model = options.binding.model
                                     reasoning_effort = options.binding.reasoning_effort
                                     permission_mode = options.binding.permission_mode
-                                    max_budget = options.budget }
+                                    max_budget = options.budget
+                                }
                             ),
                             None
 

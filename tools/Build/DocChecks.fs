@@ -9,9 +9,11 @@ open Markdig.Syntax
 open Markdig.Syntax.Inlines
 
 type DocCheck =
-    { FilesChecked: int
-      LinksChecked: int
-      Failures: string array }
+    {
+        FilesChecked: int
+        LinksChecked: int
+        Failures: string array
+    }
 
 let private pipeline = MarkdownPipelineBuilder().UsePreciseSourceLocation().Build()
 
@@ -143,9 +145,11 @@ let checkFiles (docs: (string * string) list) (exists: string -> bool) =
                         | _ -> ()
                     | _ -> ()
 
-    { FilesChecked = normalizedDocs.Length
-      LinksChecked = linksChecked
-      Failures = failures.ToArray() }
+    {
+        FilesChecked = normalizedDocs.Length
+        LinksChecked = linksChecked
+        Failures = failures.ToArray()
+    }
 
 let private enumerateMarkdown (repo: string) =
     let results = ResizeArray<string>()
@@ -155,7 +159,7 @@ let private enumerateMarkdown (repo: string) =
             results.Add(Path.GetRelativePath(repo, file).Replace('\\', '/'))
 
         for sub in Directory.EnumerateDirectories directory do
-            let name = Path.GetFileName sub |> nonNull
+            let name = Path.GetFileName sub
 
             let skip =
                 ignoredDirectories.Contains name

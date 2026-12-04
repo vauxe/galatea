@@ -235,10 +235,12 @@ module StrictJson =
             path + " " + message
 
     type internal WireFormat =
-        { tag: string
-          caseName: string -> string
-          isContract: Type -> bool
-          decodeContract: Type -> JsonElement -> Result<obj | null, string> }
+        {
+            tag: string
+            caseName: string -> string
+            isContract: Type -> bool
+            decodeContract: Type -> JsonElement -> Result<obj | null, string>
+        }
 
     let rec private buildShape wireFormat (visiting: Type list) (target: Type) : Shape =
         if target = typeof<JsonElement> then
@@ -375,7 +377,7 @@ module StrictJson =
 
                 let extra =
                     if byName.Count > 64 then
-                        Array.zeroCreate<bool> (byName.Count - 64)
+                        Array.zeroCreate<bool>(byName.Count - 64)
                     else
                         Array.empty
 

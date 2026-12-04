@@ -6,11 +6,13 @@ open System.Text.Json
 
 module internal SessionQuery =
     let spec =
-        { name = BuiltInTool.SessionQuery
-          description =
-            "Run one read-only SQLite query over Session history. Load the galatea-query Skill for table columns, allowed functions, and examples."
-          schema =
-            """{"type":"object","properties":{"sql":{"type":"string","description":"Nonblank SQL without NUL, up to 16384 UTF-8 bytes.","minLength":1,"maxLength":16384}},"required":["sql"],"additionalProperties":false}""" }
+        {
+            name = BuiltInTool.SessionQuery
+            description =
+                "Run one read-only SQLite query over Session history. Load the galatea-query Skill for table columns, allowed functions, and examples."
+            schema =
+                """{"type":"object","properties":{"sql":{"type":"string","description":"Nonblank SQL without NUL, up to 16384 UTF-8 bytes.","minLength":1,"maxLength":16384}},"required":["sql"],"additionalProperties":false}"""
+        }
 
     let parse arguments =
         let decode (root: JsonElement) =

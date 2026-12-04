@@ -4,42 +4,52 @@ open System
 open System.Diagnostics
 
 type internal PointerScope =
-    { Surface: obj
-      FocusScope: string
-      Modal: string option }
+    {
+        Surface: obj
+        FocusScope: string
+        Modal: string option
+    }
 
 type internal PresentedLayout =
-    { CompositionSequence: int64
-      Root: Arranged
-      PointerRoot: Arranged
-      Scope: PointerScope
-      Targets: FocusTarget list
-      FocusedKey: string
-      View: UiViewState }
+    {
+        CompositionSequence: int64
+        Root: Arranged
+        PointerRoot: Arranged
+        Scope: PointerScope
+        Targets: FocusTarget list
+        FocusedKey: string
+        View: UiViewState
+    }
 
 type private ClickTarget =
-    { Owner: Arranged
-      Row: (int * string option * string) option
-      Hit: PointerHit option
-      Handler: MouseArgs -> unit }
+    {
+        Owner: Arranged
+        Row: (int * string option * string) option
+        Hit: PointerHit option
+        Handler: MouseArgs -> unit
+    }
 
 type private ClickIdentity =
     | Control of ClickTarget
     | Word of anchor: struct (int * int) * endpoint: struct (int * int) * text: string
 
 type private FrameRange =
-    { Snapshot: CellSelection.Snapshot
-      Anchor: struct (int * int)
-      Endpoint: struct (int * int)
-      Scope: PointerScope }
+    {
+        Snapshot: CellSelection.Snapshot
+        Anchor: struct (int * int)
+        Endpoint: struct (int * int)
+        Scope: PointerScope
+    }
 
 type private PointerPress =
-    { Event: MouseEvent
-      Path: Arranged list
-      Scope: PointerScope
-      Click: ClickTarget option
-      DoubleClick: ClickTarget option
-      Outside: (unit -> unit) option }
+    {
+        Event: MouseEvent
+        Path: Arranged list
+        Scope: PointerScope
+        Click: ClickTarget option
+        DoubleClick: ClickTarget option
+        Outside: (unit -> unit) option
+    }
 
 type private PointerGesture =
     | Pending of PointerPress * CellSelection.Snapshot option
@@ -74,9 +84,11 @@ type internal UiPointer
         lastClick <- None
 
     let scopeOf root =
-        { Surface = pointerScope ()
-          FocusScope = (UiFocus.scopeOf root).Element.Key
-          Modal = UiFocus.modalLayer root |> Option.map (fun (_, node) -> node.Element.Key) }
+        {
+            Surface = pointerScope ()
+            FocusScope = (UiFocus.scopeOf root).Element.Key
+            Modal = UiFocus.modalLayer root |> Option.map (fun (_, node) -> node.Element.Key)
+        }
 
     let cancelChangedScope scope =
         let oldScope =
@@ -89,14 +101,16 @@ type internal UiPointer
             clearFrameSelection ()
 
     let mouseArgs (event: MouseEvent) (node: Arranged) clicks =
-        { Column = event.Column
-          Row = event.Row
-          LocalColumn = event.Column - node.Bounds.X
-          LocalRow = event.Row - node.Bounds.Y
-          Bounds = node.Bounds
-          Button = event.Button
-          Modifiers = event.Modifiers
-          ClickCount = clicks }
+        {
+            Column = event.Column
+            Row = event.Row
+            LocalColumn = event.Column - node.Bounds.X
+            LocalRow = event.Row - node.Bounds.Y
+            Bounds = node.Bounds
+            Button = event.Button
+            Modifiers = event.Modifiers
+            ClickCount = clicks
+        }
 
     let activeOwner (root: Arranged) (owner: Arranged) =
         if owner.Element.Key = "" then
@@ -152,10 +166,12 @@ type internal UiPointer
             let target row =
                 binding (bindingsFor node)
                 |> Option.map (fun handler ->
-                    { Owner = node
-                      Row = row
-                      Hit = pointerHit event node
-                      Handler = handler })
+                    {
+                        Owner = node
+                        Row = row
+                        Hit = pointerHit event node
+                        Handler = handler
+                    })
 
             match node.Element.Node with
             | ListBox spec ->
@@ -280,10 +296,12 @@ type internal UiPointer
                             snapshot.Extract(anchor, endpoint)
                             |> Option.map (fun text ->
                                 Word(anchor, endpoint, text),
-                                { Snapshot = snapshot
-                                  Anchor = anchor
-                                  Endpoint = endpoint
-                                  Scope = press.Scope }))
+                                {
+                                    Snapshot = snapshot
+                                    Anchor = anchor
+                                    Endpoint = endpoint
+                                    Scope = press.Scope
+                                }))
                     | _ -> None
 
                 let identity =
@@ -344,10 +362,12 @@ type internal UiPointer
                     snapshot
                     |> Option.map (fun value ->
                         FrameDrag
-                            { Snapshot = value
-                              Anchor = position press.Event
-                              Endpoint = point
-                              Scope = press.Scope })
+                            {
+                                Snapshot = value
+                                Anchor = position press.Event
+                                Endpoint = point
+                                Scope = press.Scope
+                            })
             | (Drag | Move), Some(FrameDrag range) when sameButton Left ->
                 pointer <- Some(FrameDrag { range with Endpoint = point })
             | Press, Some(OwnedDrag(press, drag, owner, _)) when
@@ -394,10 +414,12 @@ type internal UiPointer
 
                         copyRange
                             (scopeOf current)
-                            { Snapshot = value
-                              Anchor = position press.Event
-                              Endpoint = point
-                              Scope = press.Scope })
+                            {
+                                Snapshot = value
+                                Anchor = position press.Event
+                                Endpoint = point
+                                Scope = press.Scope
+                            })
                 else
                     let current = prepare ()
                     stationary current event displayed press snapshot None
@@ -422,8 +444,10 @@ type internal UiPointer
                 if displayed.Scope.Surface = pointerScope () then
                     let divider =
                         match path with
-                        | { Element = { Node = ListBox spec; Key = key }
-                            Bounds = bounds } :: _ ->
+                        | {
+                              Element = { Node = ListBox spec; Key = key }
+                              Bounds = bounds
+                          } :: _ ->
                             displayed.View.ListIndexAt(key, spec, event.Row - bounds.Y)
                             |> spec.Dividers.Contains
                         | _ -> false
@@ -436,7 +460,8 @@ type internal UiPointer
                         |> Option.iter (fun node ->
                             updateFocus (fun state ->
                                 { state with
-                                    FocusedKey = node.Element.Key }))
+                                    FocusedKey = node.Element.Key
+                                }))
 
                     let click, double, drag =
                         match event.Button, outside with
@@ -449,16 +474,18 @@ type internal UiPointer
                         | _ -> None, None, None
 
                     let press =
-                        { Event = event
-                          Path = path
-                          Scope = displayed.Scope
-                          Outside = outside
-                          Click =
-                            click
-                            |> Option.bind (fun binding -> clickTarget event displayed.View binding path)
-                          DoubleClick =
-                            double
-                            |> Option.bind (fun binding -> clickTarget event displayed.View binding path) }
+                        {
+                            Event = event
+                            Path = path
+                            Scope = displayed.Scope
+                            Outside = outside
+                            Click =
+                                click
+                                |> Option.bind (fun binding -> clickTarget event displayed.View binding path)
+                            DoubleClick =
+                                double
+                                |> Option.bind (fun binding -> clickTarget event displayed.View binding path)
+                        }
 
                     let owned =
                         drag

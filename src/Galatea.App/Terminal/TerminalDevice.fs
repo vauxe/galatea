@@ -197,8 +197,10 @@ type internal TerminalReader(input: int) =
         use _stop = stop.Token.Register(fun () -> wake.Wake())
 
         let descriptors =
-            [| PollDescriptor(Descriptor = input, Events = 1s)
-               PollDescriptor(Descriptor = wake.Descriptor, Events = 1s) |]
+            [|
+                PollDescriptor(Descriptor = input, Events = 1s)
+                PollDescriptor(Descriptor = wake.Descriptor, Events = 1s)
+            |]
 
         let mutable result = None
 

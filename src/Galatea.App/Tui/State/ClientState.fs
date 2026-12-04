@@ -85,7 +85,8 @@ module internal ClientState =
 
     let resolveLocal operation (state: ClientSnapshot) =
         { state with
-            feedback = ClientFeedback.resolve (localOwner state.active.target operation) state.feedback }
+            feedback = ClientFeedback.resolve (localOwner state.active.target operation) state.feedback
+        }
 
     let resolveOperation operation (state: ClientSnapshot) =
         let feedback =
@@ -105,59 +106,61 @@ module internal ClientState =
         |> Option.defaultValue fallback
 
     let create workdir selector =
-        { active = ActiveSurface.Session selector
-          windowFocused = true
-          nowMs = 0L
-          turnTimings = Map.empty
-          director = DirectorSignals.empty
-          liveSessions = Set.empty
-          lastSession = selector
-          groupReturn = None
-          groups = Map.empty
-          groupSummaries = []
-          groupListError = None
-          deletedGroups = Set.empty
-          subscribedGroup = None
-          groupOpenVersion = 0L
-          groupAnswerOptions = Map.empty
-          requestPrefix = Guid.NewGuid().ToString("N")
-          requestSequence = 0L
-          panelSequence = 0L
-          footerPathPicker = None
-          customThemes = Map.empty
-          themeDiagnostics = []
-          themePicker = None
-          workdir = workdir
-          conversations = Map.ofList [ selector, fresh workdir ]
-          presentationUpdates = Set.singleton selector
-          sessionInstance = None
-          host = None
-          sessions = Map.empty
-          records = Map.empty
-          pending = Map.empty
-          messageOrder = []
-          drafts = Map.empty
-          metadataRefresh = []
-          compactingSessions = Set.empty
-          recordProgress = Map.empty
-          pendingCopy = None
-          modelCapabilities = Map.empty
-          conversationDefaults = None
-          companionCharacter = None
-          companionPacks = []
-          preferences = ClientPreferences.defaults
-          preferencesPending = None
-          setup = None
-          setupAutoOpen = false
-          setupCompletedAt = None
-          starterDismissed = false
-          panel = None
-          coveredPanels = []
-          interaction = TerminalInteractionState.empty
-          reconnecting = false
-          connected = true
-          feedback = ClientFeedback.empty
-          attention = Set.empty }
+        {
+            active = ActiveSurface.Session selector
+            windowFocused = true
+            nowMs = 0L
+            turnTimings = Map.empty
+            director = DirectorSignals.empty
+            liveSessions = Set.empty
+            lastSession = selector
+            groupReturn = None
+            groups = Map.empty
+            groupSummaries = []
+            groupListError = None
+            deletedGroups = Set.empty
+            subscribedGroup = None
+            groupOpenVersion = 0L
+            groupAnswerOptions = Map.empty
+            requestPrefix = Guid.NewGuid().ToString("N")
+            requestSequence = 0L
+            panelSequence = 0L
+            footerPathPicker = None
+            customThemes = Map.empty
+            themeDiagnostics = []
+            themePicker = None
+            workdir = workdir
+            conversations = Map.ofList [ selector, fresh workdir ]
+            presentationUpdates = Set.singleton selector
+            sessionInstance = None
+            host = None
+            sessions = Map.empty
+            records = Map.empty
+            pending = Map.empty
+            messageOrder = []
+            drafts = Map.empty
+            metadataRefresh = []
+            compactingSessions = Set.empty
+            recordProgress = Map.empty
+            pendingCopy = None
+            modelCapabilities = Map.empty
+            conversationDefaults = None
+            companionCharacter = None
+            companionPacks = []
+            preferences = ClientPreferences.defaults
+            preferencesPending = None
+            setup = None
+            setupAutoOpen = false
+            setupCompletedAt = None
+            starterDismissed = false
+            panel = None
+            coveredPanels = []
+            interaction = TerminalInteractionState.empty
+            reconnecting = false
+            connected = true
+            feedback = ClientFeedback.empty
+            attention = Set.empty
+        }
 
     let draftDefaults state workdir =
         match state.conversationDefaults with
@@ -195,27 +198,36 @@ module internal ClientState =
 
     let savingPreferences (state: ClientSnapshot) =
         { state with
-            feedback = ClientFeedback.progress "Saving preferences…" state.feedback },
+            feedback = ClientFeedback.progress "Saving preferences…" state.feedback
+        },
         []
 
     let choiceTarget (state: ClientSnapshot) =
         match state.panel, state.coveredPanels with
-        | Some { state = PanelPage.ChoicePicker _
-                 scope = scope },
+        | Some {
+                   state = PanelPage.ChoicePicker _
+                   scope = scope
+               },
           _ when state.themePicker = Some scope -> Some FormField.Theme
-        | Some { state = PanelPage.ChoicePicker _
-                 scope = scope
-                 owner = owner },
-          ({ state = PanelPage.Settings local
-             owner = parent },
+        | Some {
+                   state = PanelPage.ChoicePicker _
+                   scope = scope
+                   owner = owner
+               },
+          ({
+               state = PanelPage.Settings local
+               owner = parent
+           },
            _) :: _ when owner = parent && owner = state.selected ->
             local.pendingPick |> Option.filter (fst >> (=) scope) |> Option.map snd
         | _ -> None
 
     let displayedTheme (state: ClientSnapshot) =
         match state.panel, choiceTarget state with
-        | Some { state = PanelPage.ChoicePicker picker }, Some FormField.Theme ->
-            picker.selected |> Option.bind (ClientTheme.parse >> Result.toOption)
+        | Some {
+                   state = PanelPage.ChoicePicker picker
+               },
+          Some FormField.Theme -> picker.selected |> Option.bind (ClientTheme.parse >> Result.toOption)
         | _ -> None
         |> Option.orElseWith (fun () -> state.preferencesPending |> Option.map _.preferences.theme)
         |> Option.defaultValue state.preferences.theme
@@ -253,7 +265,9 @@ module internal ClientState =
 
     let desiredGroupSubscription state =
         match state.panel with
-        | Some { state = PanelPage.GroupEditor(GroupDetail.Loading group) } -> Some group
+        | Some {
+                   state = PanelPage.GroupEditor(GroupDetail.Loading group)
+               } -> Some group
         | _ ->
             match state.active with
             | ActiveSurface.Session _ -> state.groupReturn |> Option.map _.groupId
@@ -377,7 +391,8 @@ module internal ClientState =
             |> Option.map (fun dto -> dto, models |> Seq.map (fun model -> model.slug, model) |> Map.ofSeq)
 
         { state with
-            modelCapabilities = state.modelCapabilities |> Map.change name (fun _ -> entry) }
+            modelCapabilities = state.modelCapabilities |> Map.change name (fun _ -> entry)
+        }
 
     let invalidateModelCapabilities settings (state: ClientSnapshot) =
         let definition = providerDefinition (Some settings)
@@ -408,7 +423,8 @@ module internal ClientState =
         { state with
             modelCapabilities =
                 state.modelCapabilities
-                |> Map.filter (fun name (dto, _) -> definition name = Some dto) }
+                |> Map.filter (fun name (dto, _) -> definition name = Some dto)
+        }
         |> PanelRouter.map invalidatePicker
 
     let reasoningSupport settings provider model (state: ClientSnapshot) =
@@ -462,18 +478,20 @@ module internal ClientState =
         match state.records.TryFind session with
         | None -> []
         | Some records ->
-            [ match records.step with
-              | ModelStep.Streaming after ->
-                  yield
-                      RecordProjection.modelCall
-                          session
-                          (RecordProjection.turnAfter session after)
-                          (records.position + 1L)
-                          CallRunState.Running
-              | ModelStep.Inactive -> ()
+            [
+                match records.step with
+                | ModelStep.Streaming after ->
+                    yield
+                        RecordProjection.modelCall
+                            session
+                            (RecordProjection.turnAfter session after)
+                            (records.position + 1L)
+                            CallRunState.Running
+                | ModelStep.Inactive -> ()
 
-              for id in records.liveTasks do
-                  yield SessionRecords.call records records.tasks[id] ]
+                for id in records.liveTasks do
+                    yield SessionRecords.call records records.tasks[id]
+            ]
 
     let call session id state =
         activeCalls session state
@@ -632,7 +650,8 @@ module internal ClientState =
                         panel
                     else
                         { panel with
-                            state = PanelPage.Rewind { local with targetItemId = target } }
+                            state = PanelPage.Rewind { local with targetItemId = target }
+                        }
                 | _ -> panel)
             state
 
@@ -709,8 +728,10 @@ module internal ClientState =
             || not (pendingAnswers state).IsEmpty
 
     let historyRequest query state : HistoryRead =
-        { session = (conversation state).session |> Option.defaultValue ""
-          view = HistoryReadView.Conversation query }
+        {
+            session = (conversation state).session |> Option.defaultValue ""
+            view = HistoryReadView.Conversation query
+        }
 
     let currentDefaults (pending: PendingRequest) state =
         pending.current
@@ -746,7 +767,8 @@ module internal ClientState =
                 state.selected
                 (fun view ->
                     { view with
-                        gitBranchRequest = Some(id, view.workdir, view.session) })
+                        gitBranchRequest = Some(id, view.workdir, view.session)
+                    })
                 next,
             [ ClientEffect.ReadGitBranch(state.selected, id, view.workdir) ]
 
@@ -758,7 +780,8 @@ module internal ClientState =
                 id,
                 { SessionsQuery.empty with
                     session_id = Some session
-                    include_ended = true }
+                    include_ended = true
+                }
             )
 
         if initiatedByUser then
@@ -793,7 +816,8 @@ module internal ClientState =
 
         let query =
             { SessionsQuery.empty with
-                cursor = cursor }
+                cursor = cursor
+            }
 
         sendRequest (RequestContext.GroupCandidates cursor.IsSome) (Request.Sessions(id, query)) next
 
@@ -802,10 +826,10 @@ module internal ClientState =
         | PanelPage.ProfileDetail { mode = ProfileDetail.Loading name } when panel.request.IsNone && state.connected ->
             let id, next = requestId state
             sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.Get name)) next
-        | PanelPage.GroupEditor(GroupDetail.Edit { selection = Some GroupEditorSelection.ExistingSessions
-                                                   candidatesLoaded = false }) when
-            panel.request.IsNone && state.connected
-            ->
+        | PanelPage.GroupEditor(GroupDetail.Edit {
+                                                     selection = Some GroupEditorSelection.ExistingSessions
+                                                     candidatesLoaded = false
+                                                 }) when panel.request.IsNone && state.connected ->
             requestGroupCandidates None state
         | PanelPage.Status _ when state.connected ->
             let id, next = requestId state
@@ -828,8 +852,10 @@ module internal ClientState =
                 RequestContext.Default
                 (Request.ReadHistory(
                     id,
-                    { session = session
-                      view = HistoryReadView.Context }
+                    {
+                        session = session
+                        view = HistoryReadView.Context
+                    }
                 ))
                 next
         | _ -> state, []
@@ -845,7 +871,9 @@ module internal ClientState =
             | _ -> []
 
         match panel.state with
-        | PanelPage.GroupEditor(GroupDetail.Edit { selection = Some(GroupEditorSelection.Inline index) }) ->
+        | PanelPage.GroupEditor(GroupDetail.Edit {
+                                                     selection = Some(GroupEditorSelection.Inline index)
+                                                 }) ->
             [ FormField.Group(GroupField.Member(index, GroupMemberField.RolePrompt)) ]
         | _ ->
             fields
@@ -869,11 +897,13 @@ module internal ClientState =
         match (conversation state).session with
         | None ->
             { state with
-                feedback = localFeedback ClientOperation.Rename "Send a message before naming this Session." state },
+                feedback = localFeedback ClientOperation.Rename "Send a message before naming this Session." state
+            },
             []
         | Some _ when String.IsNullOrWhiteSpace title ->
             { state with
-                feedback = localFeedback ClientOperation.Rename "Enter a Session title." state },
+                feedback = localFeedback ClientOperation.Rename "Enter a Session title." state
+            },
             []
         | Some _ when
             state.pending
@@ -884,7 +914,8 @@ module internal ClientState =
                     | _ -> false))
             ->
             { state with
-                feedback = localFeedback ClientOperation.Rename "A rename request is already pending." state },
+                feedback = localFeedback ClientOperation.Rename "A rename request is already pending." state
+            },
             []
         | Some session ->
             let id, state = requestId state
@@ -905,8 +936,10 @@ module internal ClientState =
             let request =
                 Request.ReadHistory(
                     id,
-                    { session = session
-                      view = HistoryReadView.Conversation query }
+                    {
+                        session = session
+                        view = HistoryReadView.Conversation query
+                    }
                 )
 
             let next =
@@ -915,7 +948,8 @@ module internal ClientState =
                     (fun value ->
                         { value with
                             historyRequest = Some(id, reveal)
-                            reveal = reveal |> Option.orElse value.reveal })
+                            reveal = reveal |> Option.orElse value.reveal
+                        })
                     state
 
             if initiatedByUser then
@@ -951,11 +985,13 @@ module internal ClientState =
                 initiatedByUser
                 target
                 None
-                { query = None
-                  around = None
-                  cursor = None
-                  after = Some known
-                  pageSize = 32 }
+                {
+                    query = None
+                    around = None
+                    cursor = None
+                    after = Some known
+                    pageSize = 32
+                }
                 state
         | _ -> state, []
 
@@ -973,11 +1009,13 @@ module internal ClientState =
                 initiatedByUser
                 target
                 around
-                { query = None
-                  around = around |> Option.map _.record
-                  cursor = cursor
-                  after = None
-                  pageSize = 32 }
+                {
+                    query = None
+                    around = around |> Option.map _.record
+                    cursor = cursor
+                    after = None
+                    pageSize = 32
+                }
                 state
 
     let finishHistory target id state =
@@ -991,7 +1029,8 @@ module internal ClientState =
                     (fun value ->
                         { value with
                             historyRequest = None
-                            desiredHistoryTarget = None })
+                            desiredHistoryTarget = None
+                        })
                     state
 
             match wanted with
@@ -1089,11 +1128,14 @@ module internal ClientState =
                             if textChanged then
                                 state.interaction.historyPositions.Remove key
                             else
-                                state.interaction.historyPositions } }
+                                state.interaction.historyPositions
+                    }
+            }
 
     let private clearGroupSubscriptionError cid (state: ClientSnapshot) =
         { state with
-            feedback = ClientFeedback.resolve (operationOwner cid ClientOperation.GroupSubscription) state.feedback }
+            feedback = ClientFeedback.resolve (operationOwner cid ClientOperation.GroupSubscription) state.feedback
+        }
 
     let prepareEvent event (state: ClientSnapshot) =
         let state =
@@ -1121,7 +1163,8 @@ module internal ClientState =
                 match state.pending.TryFind id with
                 | Some pending when pending.current ->
                     { state with
-                        feedback = ClientFeedback.resolve (requestOwner pending) state.feedback }
+                        feedback = ClientFeedback.resolve (requestOwner pending) state.feedback
+                    }
                 | _ -> state
             | ClientEvent.Act action ->
                 localAction action
@@ -1142,7 +1185,9 @@ module internal ClientState =
             { state with
                 interaction =
                     { state.interaction with
-                        backtrackPrimed = false } }
+                        backtrackPrimed = false
+                    }
+            }
         | _ -> state
 
     let selectFeedback (state: ClientSnapshot) =
@@ -1166,7 +1211,8 @@ module internal ClientState =
 
     let validationFailed action text (state: ClientSnapshot) =
         { state with
-            feedback = localFeedback action text state },
+            feedback = localFeedback action text state
+        },
         []
 
     let querySettings context request (state: ClientSnapshot) =
@@ -1193,33 +1239,37 @@ module internal ClientState =
     let pickerModels settings activeProvider activeModel (picker: ModelPickerModel) =
         let query = picker.filter.Text.Trim()
 
-        [ for name in SettingFields.providerChoices settings do
-              let provider = Some name
+        [
+            for name in SettingFields.providerChoices settings do
+                let provider = Some name
 
-              let rows =
-                  match picker.availableModels.TryFind provider |> Option.bind _.models with
-                  | Some listed ->
-                      [ for item in listed do
-                            if AvailableModel.matches query item.slug item.display_name then
-                                item.slug,
-                                (if item.display_name = item.slug then
-                                     item.slug
-                                 else
-                                     item.display_name + " · " + item.slug)
-                        for slug in Option.toList activeModel do
-                            if
-                                provider = activeProvider
-                                && AvailableModel.matches query slug slug
-                                && not (listed |> List.exists (fun item -> item.slug = slug))
-                            then
-                                slug, slug + " · bound, outside account list" ]
-                  | _ ->
-                      SettingFields.modelChoicesFor provider settings
-                      |> List.mapi (fun index slug -> slug, sprintf "%d. %s" (index + 1) slug)
-                      |> List.filter (fun (slug, _) -> AvailableModel.matches query slug slug)
+                let rows =
+                    match picker.availableModels.TryFind provider |> Option.bind _.models with
+                    | Some listed ->
+                        [
+                            for item in listed do
+                                if AvailableModel.matches query item.slug item.display_name then
+                                    item.slug,
+                                    (if item.display_name = item.slug then
+                                         item.slug
+                                     else
+                                         item.display_name + " · " + item.slug)
+                            for slug in Option.toList activeModel do
+                                if
+                                    provider = activeProvider
+                                    && AvailableModel.matches query slug slug
+                                    && not (listed |> List.exists (fun item -> item.slug = slug))
+                                then
+                                    slug, slug + " · bound, outside account list"
+                        ]
+                    | _ ->
+                        SettingFields.modelChoicesFor provider settings
+                        |> List.mapi (fun index slug -> slug, sprintf "%d. %s" (index + 1) slug)
+                        |> List.filter (fun (slug, _) -> AvailableModel.matches query slug slug)
 
-              if query = "" || not rows.IsEmpty then
-                  yield provider, rows ]
+                if query = "" || not rows.IsEmpty then
+                    yield provider, rows
+        ]
 
     let private loadAvailableModels (panel: ClientPanel) provider state =
         let id, next = requestId state
@@ -1266,7 +1316,8 @@ module internal ClientState =
                     PanelRouter.update
                         (fun panel ->
                             { panel with
-                                state = PanelPage.ModelPicker { local with selected = Some first } })
+                                state = PanelPage.ModelPicker { local with selected = Some first }
+                            })
                         state
                 | _ -> state
             | _ -> state
@@ -1281,7 +1332,8 @@ module internal ClientState =
                     PanelRouter.update
                         (fun panel ->
                             { panel with
-                                state = PanelPage.ModelPicker { local with effort = selected } })
+                                state = PanelPage.ModelPicker { local with effort = selected }
+                            })
                         state
                 | _ -> state
             | _ -> state
@@ -1315,7 +1367,8 @@ module internal ClientState =
                     state
                 else
                     { state with
-                        pending = Set.fold (fun (pending: Map<_, _>) id -> pending.Remove id) state.pending retired }
+                        pending = Set.fold (fun (pending: Map<_, _>) id -> pending.Remove id) state.pending retired
+                    }
 
         match next.panel, target with
         | Some panel, Some provider when not (panel.availableModels.ContainsKey provider) ->
@@ -1324,10 +1377,13 @@ module internal ClientState =
 
     let receiveAvailableModels id provider outcome (state: ClientSnapshot) =
         match state.pending.TryFind id with
-        | Some { request = Request.Settings(_, SettingsRequest.AvailableModels requested) } when requested = provider ->
+        | Some {
+                   request = Request.Settings(_, SettingsRequest.AvailableModels requested)
+               } when requested = provider ->
             let next =
                 { state with
-                    pending = state.pending.Remove id }
+                    pending = state.pending.Remove id
+                }
 
             let matches (panel: ClientPanel) =
                 match panel.availableModels.TryFind provider with
@@ -1358,13 +1414,15 @@ module internal ClientState =
                             model
                     else
                         { model with
-                            availableModels = model.availableModels.Add(provider, result) }
+                            availableModels = model.availableModels.Add(provider, result)
+                        }
 
                 PanelRouter.map
                     (fun current ->
                         if current.scope = panel.scope then
                             { current with
-                                state = PanelPage.ModelPicker accepted }
+                                state = PanelPage.ModelPicker accepted
+                            }
                         else
                             current)
                     next,
@@ -1424,33 +1482,38 @@ module internal ClientState =
                     state
             else
                 let view =
-                    { query = query
-                      entries =
-                        previous
-                        |> Option.filter (fun view -> view.query = query)
-                        |> Option.map _.entries
-                        |> Option.defaultValue []
-                      cursor = cursor
-                      sessionId = session
-                      baseline = baseline
-                      status = CapabilityStatus.Loading
-                      notice = Some "Refreshing tools…" }
+                    {
+                        query = query
+                        entries =
+                            previous
+                            |> Option.filter (fun view -> view.query = query)
+                            |> Option.map _.entries
+                            |> Option.defaultValue []
+                        cursor = cursor
+                        sessionId = session
+                        baseline = baseline
+                        status = CapabilityStatus.Loading
+                        notice = Some "Refreshing tools…"
+                    }
 
                 let next =
                     change
                         state.selected
                         (fun conversation ->
                             { conversation with
-                                capabilities = Some view })
+                                capabilities = Some view
+                            })
                         state
 
                 let request =
                     SettingsRequest.Capabilities
-                        { session_id = session
-                          profile = conversation.setup.profile
-                          query = query
-                          page_size = 30
-                          cursor = cursor }
+                        {
+                            session_id = session
+                            profile = conversation.setup.profile
+                            query = query
+                            page_size = 30
+                            cursor = cursor
+                        }
 
                 querySettings (RequestContext.CapabilitySearch followUp) request next
         | _ -> state, []
@@ -1495,7 +1558,8 @@ module internal ClientState =
 
         { state with
             pending = pending
-            conversations = state.conversations |> Map.map (fun _ view -> { view with capabilities = None }) }
+            conversations = state.conversations |> Map.map (fun _ view -> { view with capabilities = None })
+        }
         |> PanelRouter.map (fun panel ->
             ClientPanel.withRequest (panel.requestId |> Option.filter (fun id -> not (retired.ContainsKey id))) panel)
 
@@ -1510,10 +1574,11 @@ module internal ClientState =
             feedback =
                 ClientFeedback.report
                     (FeedbackOwner.ChatDefaultSave section)
-                    (string<int64> (state.feedback.sequence + 1L))
+                    (string<int64>(state.feedback.sequence + 1L))
                     None
                     text
-                    state.feedback }
+                    state.feedback
+        }
 
     let chatDefaultFailure section target reason state =
         chatDefaultWarning section target ("Applied to this chat; saving global default failed: " + reason) state
@@ -1540,7 +1605,8 @@ module internal ClientState =
                     feedback =
                         ClientFeedback.resolve
                             (localOwner target (ClientOperation.Settings SettingsOperation.Update))
-                            state.feedback }
+                            state.feedback
+                }
 
             let id, next = requestId state
 
@@ -1580,21 +1646,26 @@ module internal ClientState =
 
         let profilePermissionMode =
             match state.panel with
-            | Some { state = PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, mode) } } when name = profile ->
-                mode
+            | Some {
+                       state = PanelPage.ProfileDetail {
+                                                           mode = ProfileDetail.Edit(name, mode)
+                                                       }
+                   } when name = profile -> mode
             | _ -> None
 
         { next with
             active = ActiveSurface.Session id
             interaction =
                 { next.interaction with
-                    focusIntent = FocusIntent.Composer }
+                    focusIntent = FocusIntent.Composer
+                }
             lastSession = id
             groupReturn = None
             feedback =
                 { next.feedback with
                     progress = None
-                    actionOwner = None }
+                    actionOwner = None
+                }
             conversations =
                 next.conversations.Add(
                     id,
@@ -1602,10 +1673,12 @@ module internal ClientState =
                      |> ConversationState.setup (
                          { DraftSetup.empty with
                              profile = Some profile
-                             profilePermissionMode = profilePermissionMode }
+                             profilePermissionMode = profilePermissionMode
+                         }
                      ))
                 )
-            presentationUpdates = Set.add id next.presentationUpdates }
+            presentationUpdates = Set.add id next.presentationUpdates
+        }
         |> PanelRouter.showConversation
         |> queryConfiguration
 
@@ -1624,7 +1697,8 @@ module internal ClientState =
                     then
                         { state.feedback with progress = None }
                     else
-                        state.feedback }
+                        state.feedback
+            }
 
     let sendControlRequest control (state: ClientSnapshot) =
         let operation =
@@ -1653,7 +1727,8 @@ module internal ClientState =
                         localFeedback
                             ClientOperation.Control
                             "A fork is awaiting confirmation. Use /fork before choosing another turn."
-                            state },
+                            state
+                },
                 []
         | None ->
             let id, next = requestId state
@@ -1668,7 +1743,8 @@ module internal ClientState =
                 else
                     { sent with
                         compactingSessions = sent.compactingSessions.Add session
-                        feedback = ClientFeedback.progress compactingNotice sent.feedback },
+                        feedback = ClientFeedback.progress compactingNotice sent.feedback
+                    },
                     effects
             | _ -> sendRequest RequestContext.Default request next
 
@@ -1694,7 +1770,8 @@ module internal ClientState =
             state, []
         | Some _ when not state.connected ->
             { state with
-                feedback = localFeedback ClientOperation.SessionMetadata "Reconnect to load chat details." state },
+                feedback = localFeedback ClientOperation.SessionMetadata "Reconnect to load chat details." state
+            },
             []
         | Some _ when hasPendingMetadata (Some state.selected) state -> state, []
         | Some session -> requestSessionMetadata initiatedByUser state.selected session state
@@ -1720,7 +1797,8 @@ module internal ClientState =
 
                 { state with
                     conversations = state.conversations.Add(key, view)
-                    presentationUpdates = state.presentationUpdates.Add key }
+                    presentationUpdates = state.presentationUpdates.Add key
+                }
 
         let next =
             { next with
@@ -1731,14 +1809,16 @@ module internal ClientState =
                             if selectionChanged || state.activeGroup.IsSome then
                                 FocusIntent.Composer
                             else
-                                next.interaction.focusIntent }
+                                next.interaction.focusIntent
+                    }
                 lastSession = key
                 groupReturn =
                     if state.active = ActiveSurface.Session key then
                         state.groupReturn
                     else
                         None
-                feedback = { next.feedback with progress = None } }
+                feedback = { next.feedback with progress = None }
+            }
             |> PanelRouter.showConversation
 
         let next, historyEffects = history userOwned key None None next
@@ -1760,7 +1840,9 @@ module internal ClientState =
             { result with
                 feedback =
                     { result.feedback with
-                        actionOwner = None } },
+                        actionOwner = None
+                    }
+            },
             effects
         else
             result, effects
@@ -1789,7 +1871,9 @@ module internal ClientState =
                         { selected.interaction with
                             terminal = next.interaction.terminal
                             focusIntent = next.interaction.focusIntent
-                            focusReturns = next.interaction.focusReturns } }
+                            focusReturns = next.interaction.focusReturns
+                        }
+                }
                 |> PanelRouter.restoreReaders next,
                 effects
             | _ -> next, []
@@ -1798,9 +1882,11 @@ module internal ClientState =
         | Some { state = PanelPage.Context _ } ->
             let refreshed, read = requestContext next
             refreshed, effects @ read
-        | Some({ state = PanelPage.Settings { settings = None }
-                 request = None
-                 notice = None } as panel) when next.connected ->
+        | Some({
+                   state = PanelPage.Settings { settings = None }
+                   request = None
+                   notice = None
+               } as panel) when next.connected ->
             let loaded, read =
                 querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
 
@@ -1820,15 +1906,19 @@ module internal ClientState =
                 SetupWizard.manageChatGpt
                     state.preferences
                     settings
-                    { name = name
-                      path = dto.auth_file
-                      existing = true }
+                    {
+                        name = name
+                        path = dto.auth_file
+                        existing = true
+                    }
 
             let closed, cleanup = closePanel state
 
             let list =
-                { panel = PanelKind.SettingsDetail
-                  slot = "" }
+                {
+                    panel = PanelKind.SettingsDetail
+                    slot = ""
+                }
 
             let selected =
                 closed
@@ -1836,7 +1926,8 @@ module internal ClientState =
 
             { selected with
                 setup = Some wizard
-                setupAutoOpen = false },
+                setupAutoOpen = false
+            },
             cleanup @ List.map ClientEffect.Setup work
         | _ -> PanelRouter.notify (PanelNotice.Attention "The saved ChatGPT provider is unavailable.") state
 

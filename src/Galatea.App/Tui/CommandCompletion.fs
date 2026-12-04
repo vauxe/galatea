@@ -3,23 +3,29 @@ namespace Galatea.Tui
 open System
 
 type CommandSuggestion<'Action> =
-    { name: string
-      description: string
-      disabledReason: string option
-      action: 'Action }
+    {
+        name: string
+        description: string
+        disabledReason: string option
+        action: 'Action
+    }
 
 /// Immutable omni-palette completion state; matching is derived for each query.
 type CommandCompletion<'Action> =
     private
-        { query: string option
-          index: int
-          matches: CommandSuggestion<'Action> list }
+        {
+            query: string option
+            index: int
+            matches: CommandSuggestion<'Action> list
+        }
 
 module CommandCompletion =
     let empty =
-        { query = None
-          index = 0
-          matches = [] }
+        {
+            query = None
+            index = 0
+            matches = []
+        }
 
     let index completion = completion.index
     let matches completion = completion.matches
@@ -144,7 +150,8 @@ module CommandCompletion =
         let urgent, rest = completion.matches |> List.partition predicate
 
         { completion with
-            matches = urgent @ rest }
+            matches = urgent @ rest
+        }
 
     let updateQuery (rawQuery: string) choices completion =
         let normalized = rawQuery.Trim()
@@ -162,9 +169,11 @@ module CommandCompletion =
             |> Option.bind (fun identity -> found |> List.tryFindIndex (fun item -> item.action = identity))
             |> Option.defaultValue 0
 
-        { query = Some normalized
-          index = index
-          matches = found }
+        {
+            query = Some normalized
+            index = index
+            matches = found
+        }
 
     let move direction completion =
         let count = List.length completion.matches

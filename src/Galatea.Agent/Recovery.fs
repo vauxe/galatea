@@ -29,8 +29,10 @@ module internal Recovery =
 
         let turnId, latestCalls =
             match latest with
-            | { id = id
-                body = MessageBody.Assistant turn } :: _ -> Some id, turn.calls
+            | {
+                  id = id
+                  body = MessageBody.Assistant turn
+              } :: _ -> Some id, turn.calls
             | _ -> None, []
 
         let paired =
@@ -63,47 +65,49 @@ module internal Recovery =
                 | _ -> None)
             |> Set.ofList
 
-        { settle =
-            tasks
-            |> List.choose (fun task ->
-                match task.state with
-                | TaskState.Done result when
-                    task.name = BuiltInTool.Todo
-                    && result <> Outcome.Cancelled
-                    && Some task.turn = turnId
-                    && not (paired.Contains task.callId)
-                    ->
-                    Some(task.id, Outcome.Cancelled)
-                | TaskState.Done _ -> None
-                | _ -> Some(task.id, outcome task))
-          results =
-            latestCalls
-            |> List.filter (fun call -> not (paired.Contains call.id))
-            |> List.map (fun call ->
-                let reply =
-                    match Map.tryFind (call.id, call.name, call.arguments) issuedTasks with
-                    | _ when call.name = BuiltInTool.Todo -> TaskReply.Finished Outcome.Cancelled
-                    | Some task when reported.Contains task.id -> TaskReply.Started(task.id, task.output)
-                    | Some task -> TaskReply.Finished(outcome task)
-                    | None -> TaskReply.Finished Outcome.Cancelled
+        {
+            settle =
+                tasks
+                |> List.choose (fun task ->
+                    match task.state with
+                    | TaskState.Done result when
+                        task.name = BuiltInTool.Todo
+                        && result <> Outcome.Cancelled
+                        && Some task.turn = turnId
+                        && not (paired.Contains task.callId)
+                        ->
+                        Some(task.id, Outcome.Cancelled)
+                    | TaskState.Done _ -> None
+                    | _ -> Some(task.id, outcome task))
+            results =
+                latestCalls
+                |> List.filter (fun call -> not (paired.Contains call.id))
+                |> List.map (fun call ->
+                    let reply =
+                        match Map.tryFind (call.id, call.name, call.arguments) issuedTasks with
+                        | _ when call.name = BuiltInTool.Todo -> TaskReply.Finished Outcome.Cancelled
+                        | Some task when reported.Contains task.id -> TaskReply.Started(task.id, task.output)
+                        | Some task -> TaskReply.Finished(outcome task)
+                        | None -> TaskReply.Finished Outcome.Cancelled
 
-                call.id, reply)
-          notices =
-            tasks
-            |> List.choose (fun task ->
-                if started.Contains task.id && not (reported.Contains task.id) then
-                    let parts =
-                        match task.state with
-                        | TaskState.Done result -> Loop.describeOutcome task result
-                        | TaskState.Running -> [ Part.Text(interruption) ]
-                        | TaskState.Pending
-                        | TaskState.Approved
-                        | TaskState.WaitingForPermission _
-                        | TaskState.WaitingForAnswer -> [ Part.Text "The task was cancelled before it started." ]
+                    call.id, reply)
+            notices =
+                tasks
+                |> List.choose (fun task ->
+                    if started.Contains task.id && not (reported.Contains task.id) then
+                        let parts =
+                            match task.state with
+                            | TaskState.Done result -> Loop.describeOutcome task result
+                            | TaskState.Running -> [ Part.Text(interruption) ]
+                            | TaskState.Pending
+                            | TaskState.Approved
+                            | TaskState.WaitingForPermission _
+                            | TaskState.WaitingForAnswer -> [ Part.Text "The task was cancelled before it started." ]
 
-                    Some(task.id, parts)
-                else
-                    None) }
+                        Some(task.id, parts)
+                    else
+                        None)
+        }
 
     let internal plan = reconcile interrupted
 
@@ -177,8 +181,10 @@ module PrivateChildRecovery =
                             let (SessionId cid) = child.id
 
                             head.message.id,
-                            [ Part.Text
-                                  $"The host stopped before child Session %s{cid} finished. Its final answer is unknown. Use session_query to inspect its messages and tasks, then resume with agent_send or close it with agent_manage." ]
+                            [
+                                Part.Text
+                                    $"The host stopped before child Session %s{cid} finished. Its final answer is unknown. Use session_query to inspect its messages and tasks, then resume with agent_send or close it with agent_manage."
+                            ]
 
                     markChildReported tx child.id headId
 

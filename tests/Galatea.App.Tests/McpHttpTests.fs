@@ -16,35 +16,41 @@ open Galatea.TestSupport
 let private maximum = 4 * 1024 * 1024
 
 let private mountOptions transport =
-    { prefix = "fixture"
-      required = true
-      auth = None
-      discoveryTimeout = TimeSpan.FromSeconds 3.
-      callTimeout = TimeSpan.FromSeconds 3.
-      transport = transport }
+    {
+        prefix = "fixture"
+        required = true
+        auth = None
+        discoveryTimeout = TimeSpan.FromSeconds 3.
+        callTimeout = TimeSpan.FromSeconds 3.
+        transport = transport
+    }
 
 let private context: ToolContext =
-    { isChild = false
-      session = SessionId "test"
-      turn = MessageId "turn"
-      settings =
-        { providerProfile = None
-          instructions = None
-          model = ""
-          effort = None
-          workspace = Galatea.Agent.Workspace.Dir(Path.GetTempPath(), Galatea.Agent.WorkspaceAccess.ReadWrite)
-          profile = None
-          rawPrompt = false
-          tools = Set.empty
-          mode = PermissionMode.Auto }
-      directory = Some "/"
-      sessionDirectory = "/"
-      worktreeReads = fun () -> Ok(None, [])
-      reviewedPath = None
-      commitObservation = fun commit -> commit ()
-      yieldTurn = ignore
-      write = ignore
-      save = fun _ _ -> failtest "This fixture returns text." }
+    {
+        isChild = false
+        session = SessionId "test"
+        turn = MessageId "turn"
+        settings =
+            {
+                providerProfile = None
+                instructions = None
+                model = ""
+                effort = None
+                workspace = Galatea.Agent.Workspace.Dir(Path.GetTempPath(), Galatea.Agent.WorkspaceAccess.ReadWrite)
+                profile = None
+                rawPrompt = false
+                tools = Set.empty
+                mode = PermissionMode.Auto
+            }
+        directory = Some "/"
+        sessionDirectory = "/"
+        worktreeReads = fun () -> Ok(None, [])
+        reviewedPath = None
+        commitObservation = fun commit -> commit ()
+        yieldTurn = ignore
+        write = ignore
+        save = fun _ _ -> failtest "This fixture returns text."
+    }
 
 let private noImages _ = failtest "This fixture returns text."
 let private bearer value = Some(McpAuth.Environment value)
@@ -92,15 +98,17 @@ let private responseLimit =
                     { new HttpMessageHandler() with
                         override _.SendAsync(_, _) =
                             let streamed =
-                                { new MemoryStream(Array.zeroCreate<byte> (maximum + 1), false) with
-                                    override _.CanSeek = false }
+                                { new MemoryStream(Array.zeroCreate<byte>(maximum + 1), false) with
+                                    override _.CanSeek = false
+                                }
 
                             let content = new StreamContent(streamed)
 
                             if declared then
                                 content.Headers.ContentLength <- Nullable(int64 maximum + 1L)
 
-                            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK, Content = content)) }
+                            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK, Content = content))
+                    }
 
                 use handler = new McpToolAdapters.ResponseHandler(maximum, endpoint, None, inner)
                 use http = new HttpClient(handler, false)
@@ -111,7 +119,7 @@ let private responseLimit =
                             task {
                                 use! response = http.GetAsync(endpoint, HttpCompletionOption.ResponseHeadersRead)
                                 use! body = response.Content.ReadAsStreamAsync()
-                                let! _ = body.ReadExactlyAsync(Array.zeroCreate<byte> (maximum + 1)).AsTask()
+                                let! _ = body.ReadExactlyAsync(Array.zeroCreate<byte>(maximum + 1)).AsTask()
                                 return ()
                             })
                         "oversized content is refused"
@@ -164,102 +172,112 @@ let private validateTool (tool: ToolAdapter) =
     Expect.equal (tool.inlineWait "{}") (TimeSpan.FromSeconds 30.) "inline wait"
 
 let private stdioCases =
-    [ testCaseTask "MCP stdio forwards only the configured host variable names"
-      <| fun () ->
-          task {
-              let passed = "GALATEA_STDIO_PASSED"
-              let hidden = "GALATEA_STDIO_HIDDEN"
+    [
+        testCaseTask "MCP stdio forwards only the configured host variable names"
+        <| fun () ->
+            task {
+                let passed = "GALATEA_STDIO_PASSED"
+                let hidden = "GALATEA_STDIO_HIDDEN"
 
-              let script =
-                  """test "$GALATEA_STDIO_PASSED" = "fixture value" && test -z "${GALATEA_STDIO_HIDDEN+x}" || exit 31"""
-                  + "\n"
-                  + stdioScript
+                let script =
+                    """test "$GALATEA_STDIO_PASSED" = "fixture value" && test -z "${GALATEA_STDIO_HIDDEN+x}" || exit 31"""
+                    + "\n"
+                    + stdioScript
 
-              let raw =
-                  JsonSerializer.Serialize
-                      {| mcp =
-                          [ {| prefix = "fixture"
-                               required = true
-                               command = "/bin/sh"
-                               args = [ "-c"; script; "fixture"; listResult [ declaration ] ]
-                               env = [ passed ] |} ] |}
+                let raw =
+                    JsonSerializer.Serialize
+                        {|
+                            mcp =
+                                [
+                                    {|
+                                        prefix = "fixture"
+                                        required = true
+                                        command = "/bin/sh"
+                                        args = [ "-c"; script; "fixture"; listResult [ declaration ] ]
+                                        env = [ passed ]
+                                    |}
+                                ]
+                        |}
 
-              let configuration = Config.parse raw |> Result.defaultWith failtest
+                let configuration = Config.parse raw |> Result.defaultWith failtest
 
-              let previous =
-                  Environment.GetEnvironmentVariable passed, Environment.GetEnvironmentVariable hidden
+                let previous =
+                    Environment.GetEnvironmentVariable passed, Environment.GetEnvironmentVariable hidden
 
-              try
-                  Environment.SetEnvironmentVariable(passed, "fixture value")
-                  Environment.SetEnvironmentVariable(hidden, "hidden")
+                try
+                    Environment.SetEnvironmentVariable(passed, "fixture value")
+                    Environment.SetEnvironmentVariable(hidden, "hidden")
 
-                  let environment =
-                      ExecutionEnvironment.keepEnvironment (Config.secretEnvironment configuration)
+                    let environment =
+                        ExecutionEnvironment.keepEnvironment (Config.secretEnvironment configuration)
 
-                  let! mounted =
-                      McpToolAdapters.mount environment noImages configuration.mcp.Head CancellationToken.None
+                    let! mounted =
+                        McpToolAdapters.mount environment noImages configuration.mcp.Head CancellationToken.None
 
-                  use mount = mounted |> Result.defaultWith failtest
-                  validateTool (List.exactlyOne mount.tools)
-                  do! mount.close ()
-              finally
-                  Environment.SetEnvironmentVariable(passed, fst previous)
-                  Environment.SetEnvironmentVariable(hidden, snd previous)
-          }
+                    use mount = mounted |> Result.defaultWith failtest
+                    validateTool (List.exactlyOne mount.tools)
+                    do! mount.close ()
+                finally
+                    Environment.SetEnvironmentVariable(passed, fst previous)
+                    Environment.SetEnvironmentVariable(hidden, snd previous)
+            }
 
-      testCaseTask "MCP stdio discovers tools, reconnects after exit, and bounds server messages"
-      <| fun () ->
-          task {
-              let! result =
-                  McpToolAdapters.mount
-                      (ExecutionEnvironment.keepEnvironment Set.empty)
-                      noImages
-                      (stdio [ declaration ])
-                      CancellationToken.None
+        testCaseTask "MCP stdio discovers tools, reconnects after exit, and bounds server messages"
+        <| fun () ->
+            task {
+                let! result =
+                    McpToolAdapters.mount
+                        (ExecutionEnvironment.keepEnvironment Set.empty)
+                        noImages
+                        (stdio [ declaration ])
+                        CancellationToken.None
 
-              use mount = Result.defaultWith failtest result
-              let tool = List.exactlyOne mount.tools
-              validateTool tool
+                use mount = Result.defaultWith failtest result
+                let tool = List.exactlyOne mount.tools
+                validateTool tool
 
-              let run arguments =
-                  tool.run context arguments CancellationToken.None
+                let run arguments =
+                    tool.run context arguments CancellationToken.None
 
-              let! echoed = run "{}"
-              Expect.equal echoed.outcome (Outcome.Returned [ Part.Text "echoed" ]) "stdio invocation"
-              let! dropped = run """{"disconnect":true}"""
+                let! echoed = run "{}"
+                Expect.equal echoed.outcome (Outcome.Returned [ Part.Text "echoed" ]) "stdio invocation"
+                let! dropped = run """{"disconnect":true}"""
 
-              match dropped.outcome with
-              | Outcome.Failed _ -> ()
-              | other -> failtestf "Expected a connection failure but received %A." other
+                match dropped.outcome with
+                | Outcome.Failed _ -> ()
+                | other -> failtestf "Expected a connection failure but received %A." other
 
-              let! reconnected = run "{}"
-              Expect.equal reconnected echoed "the next call reconnects"
-              let! oversized = run """{"oversized":true}"""
+                let! reconnected = run "{}"
+                Expect.equal reconnected echoed "the next call reconnects"
+                let! oversized = run """{"oversized":true}"""
 
-              match oversized.outcome with
-              | Outcome.Failed reason -> Expect.stringContains reason "4194304-byte limit" "stdio bounds each message"
-              | other -> failtestf "Expected an oversized response failure but received %A." other
-          }
-      testCaseTask "MCP discovery refuses duplicate names, invalid names, and invalid schemas"
-      <| fun () ->
-          task {
-              for declarations in
-                  [ [ declaration; declaration ]
-                    [ declaration.Replace("echo", "bad name") ]
-                    [ declaration.Replace("{ \"type\": \"object\" }", "[]") ] ] do
-                  let! result =
-                      McpToolAdapters.mount
-                          (ExecutionEnvironment.keepEnvironment Set.empty)
-                          noImages
-                          (stdio declarations)
-                          CancellationToken.None
+                match oversized.outcome with
+                | Outcome.Failed reason -> Expect.stringContains reason "4194304-byte limit" "stdio bounds each message"
+                | other -> failtestf "Expected an oversized response failure but received %A." other
+            }
+        testCaseTask "MCP discovery refuses duplicate names, invalid names, and invalid schemas"
+        <| fun () ->
+            task {
+                for declarations in
+                    [
+                        [ declaration; declaration ]
+                        [ declaration.Replace("echo", "bad name") ]
+                        [ declaration.Replace("{ \"type\": \"object\" }", "[]") ]
+                    ] do
+                    let! result =
+                        McpToolAdapters.mount
+                            (ExecutionEnvironment.keepEnvironment Set.empty)
+                            noImages
+                            (stdio declarations)
+                            CancellationToken.None
 
-                  match result with
-                  | Error _ -> ()
-                  | Ok mount ->
-                      do! mount.close ()
-                      failtest "Invalid tool metadata was published."
-          } ]
+                    match result with
+                    | Error _ -> ()
+                    | Ok mount ->
+                        do! mount.close ()
+                        failtest "Invalid tool metadata was published."
+            }
+    ]
 
 let private serveSessions
     (listener: HttpListener)
@@ -275,7 +293,9 @@ let private serveSessions
         let post (request: HttpListenerContext) =
             task {
                 let response = request.Response
-                use! body = JsonDocument.ParseAsync(request.Request.InputStream, cancellationToken = cancellation)
+
+                use! body =
+                    JsonDocument.ParseAsync(request.Request.InputStream, cancellationToken = cancellation)
 
                 let root = body.RootElement
                 let methodName = root.GetProperty("method").GetString()
@@ -378,7 +398,8 @@ let private streamableHttp withholdDelete =
         try
             let options =
                 { mountOptions (McpMountTransport.Http(maximum, url)) with
-                    auth = bearer authorization }
+                    auth = bearer authorization
+                }
 
             let arguments = """{"number":3.25,"flag":true,"list":[0,null],"object":{"x":"y"}}"""
 
@@ -400,7 +421,8 @@ let private streamableHttp withholdDelete =
                     let run () =
                         tool.run
                             { context with
-                                sessionDirectory = storage.FullName }
+                                sessionDirectory = storage.FullName
+                            }
                             arguments
                             stop.Token
 
@@ -436,12 +458,16 @@ let private streamableHttp withholdDelete =
 let tests =
     testList
         "MCP SDK adapters"
-        [ testList "unit" [ credentials; responseLimit ]
-          testList
-              "integration"
-              [ testCaseTask
-                    "MCP Streamable HTTP preserves typed arguments and reconnects after session expiry"
-                    (fun () -> streamableHttp false)
-                testCaseTask "MCP reconnect finishes while the expired session DELETE withholds headers" (fun () ->
-                    streamableHttp true)
-                yield! stdioCases ] ]
+        [
+            testList "unit" [ credentials; responseLimit ]
+            testList
+                "integration"
+                [
+                    testCaseTask
+                        "MCP Streamable HTTP preserves typed arguments and reconnects after session expiry"
+                        (fun () -> streamableHttp false)
+                    testCaseTask "MCP reconnect finishes while the expired session DELETE withholds headers" (fun () ->
+                        streamableHttp true)
+                    yield! stdioCases
+                ]
+        ]

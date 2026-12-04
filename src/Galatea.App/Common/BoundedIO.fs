@@ -222,7 +222,7 @@ module internal BoundedIO =
             raise (tooLarge label maxBytes)
 
         use value = new MemoryStream(min 8192 maxBytes)
-        let buffer = Array.zeroCreate<byte> (min 8192 maxBytes)
+        let buffer = Array.zeroCreate<byte>(min 8192 maxBytes)
         value.Write(prefix)
         let mutable total = prefix.Length
         let mutable reading = true

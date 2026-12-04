@@ -26,44 +26,58 @@ module internal ConfigDetailPanel =
         let groups =
             match collection with
             | SettingsCollection.Providers ->
-                [ "Configured providers",
-                  [ for KeyValue(name, provider) in ConfigForms.providers settings.config do
-                        let status =
-                            match settings.provider_readiness.TryFind name with
-                            | Some info -> (if info.credential_present then "✓ " else "! ") + info.status
-                            | None -> "! Readiness unknown"
+                [
+                    "Configured providers",
+                    [
+                        for KeyValue(name, provider) in ConfigForms.providers settings.config do
+                            let status =
+                                match settings.provider_readiness.TryFind name with
+                                | Some info -> (if info.credential_present then "✓ " else "! ") + info.status
+                                | None -> "! Readiness unknown"
 
-                        entry
-                            ("provider:" + name)
-                            name
-                            (provider.kind + " · " + status)
-                            (SettingsDetail.Provider(Some name)) ]
-                  "+ Add provider",
-                  [ for preset in Galatea.App.Common.ProviderPresets.all ->
-                        entry ("preset:" + preset.name) preset.label "" (SettingsDetail.AddProvider preset) ] ]
-            | SettingsCollection.Mcp ->
-                [ "",
-                  [ for index, mount in ConfigForms.mounts settings.config |> List.indexed do
-                        entry
-                            (string<int> index)
-                            mount.prefix
-                            (if mount.url.IsSome then "http" else "stdio")
-                            (SettingsDetail.Mount(Some index))
-                    entry "add" "+ Add MCP mount" "" (SettingsDetail.Mount None) ] ]
-            | SettingsCollection.Hooks ->
-                [ for group, label in ConfigForms.hookGroups ->
-                      label,
-                      [ for index, hook in ConfigForms.hookList group settings.config |> List.indexed do
                             entry
-                                (group.key + ":" + string<int> index)
-                                hook.command
-                                label
-                                (SettingsDetail.Hook(group, Some index))
-                        entry
-                            (group.key + ":add")
-                            ("+ Add " + label.ToLowerInvariant() + " hook")
-                            ""
-                            (SettingsDetail.Hook(group, None)) ] ]
+                                ("provider:" + name)
+                                name
+                                (provider.kind + " · " + status)
+                                (SettingsDetail.Provider(Some name))
+                    ]
+                    "+ Add provider",
+                    [
+                        for preset in Galatea.App.Common.ProviderPresets.all ->
+                            entry ("preset:" + preset.name) preset.label "" (SettingsDetail.AddProvider preset)
+                    ]
+                ]
+            | SettingsCollection.Mcp ->
+                [
+                    "",
+                    [
+                        for index, mount in ConfigForms.mounts settings.config |> List.indexed do
+                            entry
+                                (string<int> index)
+                                mount.prefix
+                                (if mount.url.IsSome then "http" else "stdio")
+                                (SettingsDetail.Mount(Some index))
+                        entry "add" "+ Add MCP mount" "" (SettingsDetail.Mount None)
+                    ]
+                ]
+            | SettingsCollection.Hooks ->
+                [
+                    for group, label in ConfigForms.hookGroups ->
+                        label,
+                        [
+                            for index, hook in ConfigForms.hookList group settings.config |> List.indexed do
+                                entry
+                                    (group.key + ":" + string<int> index)
+                                    hook.command
+                                    label
+                                    (SettingsDetail.Hook(group, Some index))
+                            entry
+                                (group.key + ":add")
+                                ("+ Add " + label.ToLowerInvariant() + " hook")
+                                ""
+                                (SettingsDetail.Hook(group, None))
+                        ]
+                ]
 
         PanelContent.build {
             if reloadPending then
@@ -71,7 +85,8 @@ module internal ConfigDetailPanel =
 
             let listFrame =
                 { frame with
-                    height = if reloadPending then frame.height - 1 else frame.height }
+                    height = if reloadPending then frame.height - 1 else frame.height
+                }
 
             yield
                 groups
@@ -106,14 +121,16 @@ module internal ConfigDetailPanel =
                 yield
                     renderDefaultList
                         frame
-                        [ "", "None", select None
-                          for name in names do
-                              name,
-                              (if view.setup.profile = Some name then
-                                   name + " · ✓"
-                               else
-                                   name),
-                              select (Some name) ]
+                        [
+                            "", "None", select None
+                            for name in names do
+                                name,
+                                (if view.setup.profile = Some name then
+                                     name + " · ✓"
+                                 else
+                                     name),
+                                select (Some name)
+                        ]
 
                 yield renderMenuHint frame "↑↓ select · Enter open · Esc back"
             }
@@ -121,46 +138,54 @@ module internal ConfigDetailPanel =
             let actions =
                 match detail with
                 | SettingsDetail.TokenBudget ->
-                    [ renderButton frame "detail:clear-budget" "Clear limit" (fun () ->
-                          renderChangePage
-                              frame
-                              (PanelAction.SetFieldText(FormField.Detail ConfigFieldId.TokenBudget, "0"))
+                    [
+                        renderButton frame "detail:clear-budget" "Clear limit" (fun () ->
+                            renderChangePage
+                                frame
+                                (PanelAction.SetFieldText(FormField.Detail ConfigFieldId.TokenBudget, "0"))
 
-                          action frame DetailAction.Save) ]
+                            action frame DetailAction.Save)
+                    ]
                 | SettingsDetail.Model _ -> [ command frame "detail:clear" "Clear model" DetailAction.ClearModel ]
                 | SettingsDetail.Provider _
                 | SettingsDetail.AddProvider _ ->
                     let read = DetailForms.read frame.panel
 
-                    [ match settings with
-                      | Some settings when ConfigForms.providerKind read = Galatea.App.Common.ProviderKind.ChatGpt ->
-                          let label =
-                              match ConfigForms.savedChatGpt detail settings read with
-                              | Some name when
-                                  settings.provider_readiness.TryFind name |> Option.exists _.credential_present
-                                  ->
-                                  "Manage ChatGPT sign-in"
-                              | Some _ -> "Sign in with ChatGPT"
-                              | None -> "Save and sign in"
+                    [
+                        match settings with
+                        | Some settings when ConfigForms.providerKind read = Galatea.App.Common.ProviderKind.ChatGpt ->
+                            let label =
+                                match ConfigForms.savedChatGpt detail settings read with
+                                | Some name when
+                                    settings.provider_readiness.TryFind name |> Option.exists _.credential_present
+                                    ->
+                                    "Manage ChatGPT sign-in"
+                                | Some _ -> "Sign in with ChatGPT"
+                                | None -> "Save and sign in"
 
-                          command frame "detail:chatgpt" label DetailAction.ChatGptSignIn
-                      | _ -> ()
-                      match detail with
-                      | SettingsDetail.Provider(Some name) ->
-                          command frame "detail:delete" "Delete provider" (DetailAction.RemoveProvider name)
-                      | _ -> () ]
+                            command frame "detail:chatgpt" label DetailAction.ChatGptSignIn
+                        | _ -> ()
+                        match detail with
+                        | SettingsDetail.Provider(Some name) ->
+                            command frame "detail:delete" "Delete provider" (DetailAction.RemoveProvider name)
+                        | _ -> ()
+                    ]
                 | SettingsDetail.Mount(Some index) ->
-                    [ command frame "detail:delete" "Delete mount" (DetailAction.RemoveMount index) ]
+                    [
+                        command frame "detail:delete" "Delete mount" (DetailAction.RemoveMount index)
+                    ]
                 | SettingsDetail.Hook(group, Some index) ->
-                    [ if index > 0 then
-                          command frame "detail:up" "Move up" (DetailAction.MoveHook(group, index, -1))
-                      if
-                          settings
-                          |> Option.exists (fun snapshot ->
-                              index + 1 < (ConfigForms.hookList group snapshot.config).Length)
-                      then
-                          command frame "detail:down" "Move down" (DetailAction.MoveHook(group, index, 1))
-                      command frame "detail:delete" "Delete hook" (DetailAction.RemoveHook(group, index)) ]
+                    [
+                        if index > 0 then
+                            command frame "detail:up" "Move up" (DetailAction.MoveHook(group, index, -1))
+                        if
+                            settings
+                            |> Option.exists (fun snapshot ->
+                                index + 1 < (ConfigForms.hookList group snapshot.config).Length)
+                        then
+                            command frame "detail:down" "Move down" (DetailAction.MoveHook(group, index, 1))
+                        command frame "detail:delete" "Delete hook" (DetailAction.RemoveHook(group, index))
+                    ]
                 | _ -> []
 
             ConfigFormView.form

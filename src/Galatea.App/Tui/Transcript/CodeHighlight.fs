@@ -134,56 +134,60 @@ module CodeHighlight =
     let private none = words ""
 
     let private define name family keywords types =
-        { Name = name
-          Family = family
-          Constants =
-            words (
-                match name with
-                | "python" -> "True False None"
-                | "javascript" -> "true false null undefined NaN Infinity"
-                | "c" -> "true false nullptr NULL"
-                | "sql" -> "null true false"
-                | "yaml" -> "true false null True False Null TRUE FALSE NULL yes no on off"
-                | "toml" -> "true false inf nan"
-                | "go"
-                | "ruby" -> "true false nil"
-                | "rust" -> "true false"
-                | "jvm" -> "true false null nil"
-                | "fsharp"
-                | "csharp"
-                | "json" -> "true false null"
-                | _ -> ""
-            )
-          Keywords = keywords
-          CaseInsensitiveKeywords = family = Sql
-          Types = types }
+        {
+            Name = name
+            Family = family
+            Constants =
+                words (
+                    match name with
+                    | "python" -> "True False None"
+                    | "javascript" -> "true false null undefined NaN Infinity"
+                    | "c" -> "true false nullptr NULL"
+                    | "sql" -> "null true false"
+                    | "yaml" -> "true false null True False Null TRUE FALSE NULL yes no on off"
+                    | "toml" -> "true false inf nan"
+                    | "go"
+                    | "ruby" -> "true false nil"
+                    | "rust" -> "true false"
+                    | "jvm" -> "true false null nil"
+                    | "fsharp"
+                    | "csharp"
+                    | "json" -> "true false null"
+                    | _ -> ""
+                )
+            Keywords = keywords
+            CaseInsensitiveKeywords = family = Sql
+            Types = types
+        }
 
     let private languages =
-        [ [ "fsharp"; "fs"; "fsx"; "fsi"; "f#" ], define "fsharp" ML fsharp true
-          [ "ocaml"; "ml"; "mli" ], define "ocaml" ML fsharp true
-          [ "csharp"; "cs"; "c#" ], define "csharp" CLike csharp true
-          [ "javascript"; "js"; "jsx"; "mjs"; "cjs"; "typescript"; "ts"; "tsx" ],
-          define "javascript" CLike javascript true
-          [ "java"; "kotlin"; "kt"; "kts"; "scala"; "swift"; "dart"; "groovy" ], define "jvm" CLike jvm true
-          [ "go"; "golang" ], define "go" CLike go true
-          [ "rust"; "rs" ], define "rust" CLike rust true
-          [ "c"; "h"; "cpp"; "c++"; "cc"; "hpp"; "cxx"; "objc"; "php" ], define "c" CLike c true
-          [ "python"; "py"; "pyi" ], define "python" Hash python true
-          [ "ruby"; "rb" ], define "ruby" Hash ruby true
-          [ "bash"; "sh"; "shell"; "zsh"; "fish"; "console"; "shellsession" ], define "shell" Hash shell false
-          [ "powershell"; "ps1"; "pwsh" ], define "powershell" Hash powershell false
-          [ "yaml"; "yml" ], define "yaml" Hash data false
-          [ "toml" ], define "toml" Hash (words "true false") false
-          [ "ini"; "conf" ], define "ini" Hash data false
-          [ "dockerfile"; "make"; "makefile"; "r" ], define "data" Hash data false
-          [ "sql"; "psql"; "mysql"; "sqlite" ], define "sql" Sql sql false
-          [ "json"; "jsonc"; "json5" ], define "json" Json data false
-          [ "html"; "xml"; "svg"; "xaml"; "fsproj"; "csproj"; "props"; "targets"; "vue" ],
-          define "markup" Markup none false
-          [ "css" ], define "css" Css none false
-          [ "scss"; "sass"; "less" ], define "scss" Css none false
-          [ "md"; "markdown" ], define "markdown" Markdown none false
-          [ "diff"; "patch" ], define "diff" Diff none false ]
+        [
+            [ "fsharp"; "fs"; "fsx"; "fsi"; "f#" ], define "fsharp" ML fsharp true
+            [ "ocaml"; "ml"; "mli" ], define "ocaml" ML fsharp true
+            [ "csharp"; "cs"; "c#" ], define "csharp" CLike csharp true
+            [ "javascript"; "js"; "jsx"; "mjs"; "cjs"; "typescript"; "ts"; "tsx" ],
+            define "javascript" CLike javascript true
+            [ "java"; "kotlin"; "kt"; "kts"; "scala"; "swift"; "dart"; "groovy" ], define "jvm" CLike jvm true
+            [ "go"; "golang" ], define "go" CLike go true
+            [ "rust"; "rs" ], define "rust" CLike rust true
+            [ "c"; "h"; "cpp"; "c++"; "cc"; "hpp"; "cxx"; "objc"; "php" ], define "c" CLike c true
+            [ "python"; "py"; "pyi" ], define "python" Hash python true
+            [ "ruby"; "rb" ], define "ruby" Hash ruby true
+            [ "bash"; "sh"; "shell"; "zsh"; "fish"; "console"; "shellsession" ], define "shell" Hash shell false
+            [ "powershell"; "ps1"; "pwsh" ], define "powershell" Hash powershell false
+            [ "yaml"; "yml" ], define "yaml" Hash data false
+            [ "toml" ], define "toml" Hash (words "true false") false
+            [ "ini"; "conf" ], define "ini" Hash data false
+            [ "dockerfile"; "make"; "makefile"; "r" ], define "data" Hash data false
+            [ "sql"; "psql"; "mysql"; "sqlite" ], define "sql" Sql sql false
+            [ "json"; "jsonc"; "json5" ], define "json" Json data false
+            [ "html"; "xml"; "svg"; "xaml"; "fsproj"; "csproj"; "props"; "targets"; "vue" ],
+            define "markup" Markup none false
+            [ "css" ], define "css" Css none false
+            [ "scss"; "sass"; "less" ], define "scss" Css none false
+            [ "md"; "markdown" ], define "markdown" Markdown none false
+            [ "diff"; "patch" ], define "diff" Diff none false
+        ]
 
     /// The language named by a code fence's info string, such as "fsharp" in ```fsharp.
     let language (info: string) =

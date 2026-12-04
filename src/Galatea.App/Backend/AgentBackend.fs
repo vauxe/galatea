@@ -62,7 +62,9 @@ module internal AgentRequests =
                 setup.reasoning_effort
                 |> Option.orElseWith (fun () -> profile |> Option.bind _.reasoning_effort |> Option.map Some)
 
-            let! selected = Config.selectModel service.Configuration.LookupWindow config defaults provider model effort
+            let! selected =
+                Config.selectModel service.Configuration.LookupWindow config defaults provider model effort
+
             let whitelist = choose setup.tools _.tools |> Option.map Set.ofList
             let available = service.RootToolNames
 
@@ -72,24 +74,26 @@ module internal AgentRequests =
                     "The tool whitelist contains an unavailable root tool."
 
             let settings =
-                { providerProfile = Config.snapshotModel selected
-                  instructions = choose setup.instructions (fun role -> Some role.system_prompt)
-                  model = selected |> Option.map _.model |> Option.orElse model |> Option.defaultValue ""
-                  effort =
-                    selected
-                    |> Option.bind _.reasoningEffort
-                    |> Option.orElse (Option.flatten effort)
-                  workspace =
-                    full
-                    |> Option.map (fun path -> Workspace.Dir(path, WorkspaceAccess.ReadWrite))
-                    |> Option.defaultValue Workspace.None
-                  profile = setup.profile
-                  rawPrompt = choose setup.raw_prompt _.raw_prompt |> Option.defaultValue false
-                  tools = defaultArg whitelist available
-                  mode =
-                    choose setup.permission_mode _.permission_mode
-                    |> Option.map PermissionModes.toCore
-                    |> Option.defaultValue config.permissions.mode }
+                {
+                    providerProfile = Config.snapshotModel selected
+                    instructions = choose setup.instructions (fun role -> Some role.system_prompt)
+                    model = selected |> Option.map _.model |> Option.orElse model |> Option.defaultValue ""
+                    effort =
+                        selected
+                        |> Option.bind _.reasoningEffort
+                        |> Option.orElse (Option.flatten effort)
+                    workspace =
+                        full
+                        |> Option.map (fun path -> Workspace.Dir(path, WorkspaceAccess.ReadWrite))
+                        |> Option.defaultValue Workspace.None
+                    profile = setup.profile
+                    rawPrompt = choose setup.raw_prompt _.raw_prompt |> Option.defaultValue false
+                    tools = defaultArg whitelist available
+                    mode =
+                        choose setup.permission_mode _.permission_mode
+                        |> Option.map PermissionModes.toCore
+                        |> Option.defaultValue config.permissions.mode
+                }
 
             return settings, (profile |> Option.bind _.display_name)
         }
@@ -98,18 +102,22 @@ module internal AgentRequests =
         let key () = Guid.NewGuid().ToString("N")
 
         let prepare id handle coordinator acquire =
-            { sessionId = id
-              handle = handle
-              isCoordinator = coordinator
-              acquire =
-                fun () ->
-                    acquire ()
-                    |> Result.map (fun (session, wt) -> GroupMemberEdit.Add(session, handle, coordinator), wt) }
+            {
+                sessionId = id
+                handle = handle
+                isCoordinator = coordinator
+                acquire =
+                    fun () ->
+                        acquire ()
+                        |> Result.map (fun (session, wt) -> GroupMemberEdit.Add(session, handle, coordinator), wt)
+            }
 
         result {
             match spec with
             | GroupMemberSpec.ExistingSession(id, requested, memberRole) ->
-                let! session = service.FindSession(SessionId id) |> ofOption "The Session is unavailable."
+                let! session =
+                    service.FindSession(SessionId id) |> ofOption "The Session is unavailable."
+
                 do! check (session.parent.IsNone && not session.closed) "Only open root Sessions can join a group."
 
                 let! handle =
@@ -128,7 +136,8 @@ module internal AgentRequests =
                                 spec.workdir
                         provider = spec.provider
                         model = spec.model
-                        reasoning_effort = spec.reasoning_effort }
+                        reasoning_effort = spec.reasoning_effort
+                    }
 
                 let! settings, _ = prepareSession service setup
                 let id = SessionId(key ())
@@ -151,7 +160,7 @@ module internal AgentRequests =
         }
 
     /// Hash length-prefixed fields with distinct tags for options and target cases.
-    let private requestDigest (request: Galatea.Protocol.Message) =
+    let requestDigest (request: Galatea.Protocol.Message) =
         use hash = IncrementalHash.CreateHash HashAlgorithmName.SHA256
         let numberBytes = Array.zeroCreate<byte> 4
 
@@ -233,7 +242,9 @@ module internal AgentRequests =
                         { session with
                             settings =
                                 { session.settings with
-                                    mode = PermissionMode.Auto } }
+                                    mode = PermissionMode.Auto
+                                }
+                        }
                      |> Map.keys
                      |> Set.ofSeq)
                     change
@@ -274,7 +285,8 @@ module internal AgentRequests =
                                 { updated with
                                     providerProfile = Config.snapshotModel selected
                                     model = model.model
-                                    effort = model.reasoningEffort }
+                                    effort = model.reasoningEffort
+                                }
                     }
 
             return directory, apply
@@ -410,7 +422,9 @@ module internal AgentRequests =
                     request.idle_overrides
                     |> Option.map (fun overrides ->
                         { overrides with
-                            binding = overrides.binding |> Option.filter ((<>) BindingRequest.empty) }) }
+                            binding = overrides.binding |> Option.filter ((<>) BindingRequest.empty)
+                        })
+            }
 
         let digest = requestDigest request
 
@@ -437,7 +451,8 @@ module internal AgentRequests =
                              workspace =
                                  service.Store.GetWorktree wt.id
                                  |> Workspace.reviewMount "Worktree unavailable."
-                                 |> Result.defaultValue Workspace.None }
+                                 |> Result.defaultValue Workspace.None
+                         }
                      | _ -> source.settings),
                     id,
                     selector,
@@ -546,10 +561,12 @@ module internal AgentRequests =
         | Ok page -> Notification.Sessions(id, page)
         | Error reason ->
             Notification.Problem
-                { id = Some id
-                  session = query.session_id
-                  code = ProblemCode.InvalidRequest
-                  text = reason }
+                {
+                    id = Some id
+                    session = query.session_id
+                    code = ProblemCode.InvalidRequest
+                    text = reason
+                }
 
     let private history (service: AgentService) id (request: HistoryRead) =
         result {
@@ -579,10 +596,12 @@ module internal AgentRequests =
                 | Error(code, reason) ->
                     return
                         Notification.Problem
-                            { id = Some id
-                              session = Some(text session.id)
-                              code = code
-                              text = reason }
+                            {
+                                id = Some id
+                                session = Some(text session.id)
+                                code = code
+                                text = reason
+                            }
             | HistoryReadView.RecordText(record, field, range) ->
                 let message, call = BackendProjection.recordKey record
 
@@ -602,15 +621,22 @@ module internal AgentRequests =
                             let bytes = Utf8.encode value
 
                             return
-                                [ int64 bytes.LongLength,
-                                  fun offset count ->
-                                      Ok(bytes.AsSpan(int offset, min count (bytes.Length - int offset)).ToArray()) ]
+                                [
+                                    int64 bytes.LongLength,
+                                    fun offset count ->
+                                        Ok(bytes.AsSpan(int offset, min count (bytes.Length - int offset)).ToArray())
+                                ]
                         | FieldText.Stored(FileRef reference) ->
-                            let! path = BackendFiles.resolve (service.Store.SessionDirectory session.id) reference
+                            let! path =
+                                BackendFiles.resolve (service.Store.SessionDirectory session.id) reference
+
                             let! total, _ = BackendFiles.readWindow 0L 0 path
 
                             return
-                                [ total, fun offset count -> BackendFiles.readWindow offset count path |> Result.map snd ]
+                                [
+                                    total,
+                                    fun offset count -> BackendFiles.readWindow offset count path |> Result.map snd
+                                ]
                         | FieldText.Parts parts ->
                             let! sources = traverse windows parts
                             return List.concat sources
@@ -681,10 +707,12 @@ module internal AgentRequests =
                 return
                     Ok(
                         Notification.Problem
-                            { id = Some id
-                              session = None
-                              code = code
-                              text = detail }
+                            {
+                                id = Some id
+                                session = None
+                                code = code
+                                text = detail
+                            }
                     )
         }
 
@@ -760,7 +788,8 @@ module internal AgentRequests =
                                 (service.ToolCatalog session)
                                 session.settings.tools
                                 { query with
-                                    session_id = Some(text session.id) })
+                                    session_id = Some(text session.id)
+                                })
                     | None ->
                         service.DraftToolCatalog query.profile
                         |> Result.bind (fun (catalog, selected) -> Capabilities.page catalog selected query))
@@ -796,13 +825,17 @@ module internal AgentRequests =
             Task.FromResult(Ok(Notification.Quitting id))
 
     let snapshots (service: AgentService) mode () =
-        [ Notification.Host
-              { instance = service.Context.instance
-                mode = mode }
-          yield! service.OpenSessionSnapshots()
-          for index, notice in List.indexed service.Notices do
-              if not (String.IsNullOrWhiteSpace notice) then
-                  Notification.StartupNotice(service.Context.instance, index, notice) ]
+        [
+            Notification.Host
+                {
+                    instance = service.Context.instance
+                    mode = mode
+                }
+            yield! service.OpenSessionSnapshots()
+            for index, notice in List.indexed service.Notices do
+                if not (String.IsNullOrWhiteSpace notice) then
+                    Notification.StartupNotice(service.Context.instance, index, notice)
+        ]
 
 /// Entry points with the shape of `AgentHost`; the caller supplies the model and the tools.
 module internal AgentBackend =
@@ -886,7 +919,8 @@ module internal AgentBackend =
                         | Ok services ->
                             use _services =
                                 { new System.IAsyncDisposable with
-                                    member _.DisposeAsync() = ValueTask(services.close ()) }
+                                    member _.DisposeAsync() = ValueTask(services.close ())
+                                }
 
                             use store = Store.Open(Config.storeDirectory directory)
                             use transport: ClientTransport = create config
@@ -898,10 +932,12 @@ module internal AgentBackend =
                             onReady service transport
 
                             let handlers =
-                                { request = ClientHandlers.respond (AgentRequests.handle service)
-                                  failed = fun _ -> shutdown.Cancel()
-                                  stop = shutdown.Cancel
-                                  snapshots = AgentRequests.snapshots service transport.Mode }
+                                {
+                                    request = ClientHandlers.respond (AgentRequests.handle service)
+                                    failed = fun _ -> shutdown.Cancel()
+                                    stop = shutdown.Cancel
+                                    snapshots = AgentRequests.snapshots service transport.Mode
+                                }
 
                             use watching = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
 

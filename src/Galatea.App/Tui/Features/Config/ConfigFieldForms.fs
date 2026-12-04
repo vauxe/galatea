@@ -15,27 +15,34 @@ type internal DetailInput =
     | Path
 
 type internal FieldSpec<'id> =
-    { id: 'id
-      label: string
-      input: DetailInput }
+    {
+        id: 'id
+        label: string
+        input: DetailInput
+    }
 
 module internal DetailForms =
     let text id label =
-        { id = id
-          label = label
-          input = DetailInput.Text }
+        {
+            id = id
+            label = label
+            input = DetailInput.Text
+        }
 
     let multiline id label =
         { text id label with
-            input = DetailInput.Multiline }
+            input = DetailInput.Multiline
+        }
 
     let path id label =
         { text id label with
-            input = DetailInput.Path }
+            input = DetailInput.Path
+        }
 
     let choice id label choices =
         { text id label with
-            input = DetailInput.Choices choices }
+            input = DetailInput.Choices choices
+        }
 
     let options values =
         values |> List.map (fun value -> value, value)
@@ -55,10 +62,12 @@ module internal DetailForms =
         lines value |> List.map _.Trim() |> List.filter ((<>) "")
 
     let modes =
-        [ SessionPermissionMode.Auto
-          SessionPermissionMode.Ask
-          SessionPermissionMode.Plan
-          SessionPermissionMode.Bypass ]
+        [
+            SessionPermissionMode.Auto
+            SessionPermissionMode.Ask
+            SessionPermissionMode.Plan
+            SessionPermissionMode.Bypass
+        ]
 
     let modeChoices = modes |> List.map (fun mode -> mode.key, mode.key)
 
@@ -79,12 +88,16 @@ module internal DetailForms =
                 ToolsMode.All
 
     let toolsFields field =
-        [ choice
-              (field ToolSelectionField.Mode)
-              "Allowed tools"
-              [ ToolsMode.All.key, "Default"
-                ToolsMode.List.key, "Explicit list (empty for chat only)" ]
-          multiline (field ToolSelectionField.Names) "Tool names · one per line" ]
+        [
+            choice
+                (field ToolSelectionField.Mode)
+                "Allowed tools"
+                [
+                    ToolsMode.All.key, "Default"
+                    ToolsMode.List.key, "Explicit list (empty for chat only)"
+                ]
+            multiline (field ToolSelectionField.Names) "Tool names · one per line"
+        ]
 
     let toolsValues field tools =
         let mode =
@@ -93,8 +106,10 @@ module internal DetailForms =
             else
                 ToolsMode.All
 
-        [ field ToolSelectionField.Mode, mode.key
-          field ToolSelectionField.Names, listText tools ]
+        [
+            field ToolSelectionField.Mode, mode.key
+            field ToolSelectionField.Names, listText tools
+        ]
 
     let toolsLabel =
         function
@@ -125,37 +140,43 @@ module internal DetailForms =
     let private pf = ConfigFieldId.Profile
 
     let profileFields isNew =
-        [ if isNew then
-              text (pf ProfileField.Name) "Name"
-          text (pf ProfileField.DisplayName) "Display name"
-          text (pf ProfileField.Provider) "Provider"
-          text (pf ProfileField.Model) "Model"
-          text (pf ProfileField.ReasoningEffort) "Reasoning effort"
-          choice (pf ProfileField.PermissionMode) "Permission mode" (("", "Inherit") :: modeChoices)
-          yield! toolsFields ConfigFieldId.ProfileTools
-          choice (pf ProfileField.RawPrompt) "Raw prompt" (("", "Inherit") :: options [ "false"; "true" ])
-          multiline (pf ProfileField.SystemPrompt) "System prompt" ]
+        [
+            if isNew then
+                text (pf ProfileField.Name) "Name"
+            text (pf ProfileField.DisplayName) "Display name"
+            text (pf ProfileField.Provider) "Provider"
+            text (pf ProfileField.Model) "Model"
+            text (pf ProfileField.ReasoningEffort) "Reasoning effort"
+            choice (pf ProfileField.PermissionMode) "Permission mode" (("", "Inherit") :: modeChoices)
+            yield! toolsFields ConfigFieldId.ProfileTools
+            choice (pf ProfileField.RawPrompt) "Raw prompt" (("", "Inherit") :: options [ "false"; "true" ])
+            multiline (pf ProfileField.SystemPrompt) "System prompt"
+        ]
 
     let profileValues (profile: Profile option) =
-        [ if profile.IsNone then
-              pf ProfileField.Name, ""
-          pf ProfileField.DisplayName, (profile |> Option.bind _.display_name |> raw)
-          pf ProfileField.Provider, (profile |> Option.bind _.provider |> raw)
-          pf ProfileField.Model, (profile |> Option.bind _.model |> raw)
-          pf ProfileField.ReasoningEffort, (profile |> Option.bind _.reasoning_effort |> raw)
-          pf ProfileField.PermissionMode, (profile |> Option.bind _.permission_mode |> Option.map _.key |> raw)
-          yield! toolsValues ConfigFieldId.ProfileTools (profile |> Option.bind _.tools)
-          pf ProfileField.RawPrompt, (profile |> Option.bind _.raw_prompt |> Option.map boolText |> raw)
-          pf ProfileField.SystemPrompt, (profile |> Option.map _.system_prompt |> raw) ]
+        [
+            if profile.IsNone then
+                pf ProfileField.Name, ""
+            pf ProfileField.DisplayName, (profile |> Option.bind _.display_name |> raw)
+            pf ProfileField.Provider, (profile |> Option.bind _.provider |> raw)
+            pf ProfileField.Model, (profile |> Option.bind _.model |> raw)
+            pf ProfileField.ReasoningEffort, (profile |> Option.bind _.reasoning_effort |> raw)
+            pf ProfileField.PermissionMode, (profile |> Option.bind _.permission_mode |> Option.map _.key |> raw)
+            yield! toolsValues ConfigFieldId.ProfileTools (profile |> Option.bind _.tools)
+            pf ProfileField.RawPrompt, (profile |> Option.bind _.raw_prompt |> Option.map boolText |> raw)
+            pf ProfileField.SystemPrompt, (profile |> Option.map _.system_prompt |> raw)
+        ]
 
     let profile original read =
-        { name = original |> Option.defaultWith (fun () -> read (pf ProfileField.Name))
-          display_name = optional (read (pf ProfileField.DisplayName))
-          provider = optional (read (pf ProfileField.Provider))
-          model = optional (read (pf ProfileField.Model))
-          reasoning_effort = optional (read (pf ProfileField.ReasoningEffort))
-          permission_mode = SessionPermissionMode.tryOfKey (read (pf ProfileField.PermissionMode))
-          tools = tools ConfigFieldId.ProfileTools read
-          raw_prompt = optional (read (pf ProfileField.RawPrompt)) |> Option.map ((=) "true")
-          system_prompt = read (pf ProfileField.SystemPrompt) }
+        {
+            name = original |> Option.defaultWith (fun () -> read (pf ProfileField.Name))
+            display_name = optional (read (pf ProfileField.DisplayName))
+            provider = optional (read (pf ProfileField.Provider))
+            model = optional (read (pf ProfileField.Model))
+            reasoning_effort = optional (read (pf ProfileField.ReasoningEffort))
+            permission_mode = SessionPermissionMode.tryOfKey (read (pf ProfileField.PermissionMode))
+            tools = tools ConfigFieldId.ProfileTools read
+            raw_prompt = optional (read (pf ProfileField.RawPrompt)) |> Option.map ((=) "true")
+            system_prompt = read (pf ProfileField.SystemPrompt)
+        }
         |> Profile.validate

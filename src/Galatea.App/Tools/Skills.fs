@@ -23,9 +23,11 @@ type internal SkillContent =
     | BuiltIn of (Galatea.Agent.ToolContext -> string)
 
 type internal ActivatedSkill =
-    { name: string
-      description: string
-      content: SkillContent }
+    {
+        name: string
+        description: string
+        content: SkillContent
+    }
 
 type SkillNotice = { source: string; reason: string }
 
@@ -169,8 +171,10 @@ module Skills =
         function
         | SkillsFailure.InvalidSkill reason -> { source = source; reason = reason }
         | failure ->
-            { source = source
-              reason = failure.Message }
+            {
+                source = source
+                reason = failure.Message
+            }
 
     let internal discover maximumBytes directory =
         try
@@ -192,8 +196,10 @@ module Skills =
                     | skillDirectory :: tail when containsLink skillDirectory ->
                         collect
                             activated
-                            ({ source = skillDirectory
-                               reason = "skill directories must not be links" }
+                            ({
+                                source = skillDirectory
+                                reason = "skill directories must not be links"
+                             }
                              :: notices)
                             tail
                     | skillDirectory :: tail ->
@@ -208,21 +214,24 @@ module Skills =
                                 match metadata source body with
                                 | Error failure -> collect activated (notice source failure :: notices) tail
                                 | Ok(name, description) ->
-                                    let directoryName =
-                                        skillDirectory |> Path.GetFileName |> Option.ofObj |> Option.defaultValue ""
+                                    let directoryName = Path.GetFileName skillDirectory
 
                                     if directoryName <> name then
                                         collect
                                             activated
-                                            ({ source = source
-                                               reason = "metadata name must equal the skill directory name" }
+                                            ({
+                                                source = source
+                                                reason = "metadata name must equal the skill directory name"
+                                             }
                                              :: notices)
                                             tail
                                     else
                                         collect
-                                            ({ name = name
-                                               description = description
-                                               content = SkillContent.File source }
+                                            ({
+                                                name = name
+                                                description = description
+                                                content = SkillContent.File source
+                                             }
                                              :: activated)
                                             notices
                                             tail

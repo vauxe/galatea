@@ -81,15 +81,17 @@ let run repo =
             TestProcess.runCommand
                 repo
                 "dotnet"
-                [ "publish"
-                  "src/Galatea.App/Galatea.App.fsproj"
-                  "--configuration"
-                  "Release"
-                  "--no-restore"
-                  "--self-contained"
-                  "false"
-                  "--output"
-                  staging ])
+                [
+                    "publish"
+                    "src/Galatea.App/Galatea.App.fsproj"
+                    "--configuration"
+                    "Release"
+                    "--no-restore"
+                    "--self-contained"
+                    "false"
+                    "--output"
+                    staging
+                ])
 
     printfn "Installed: %s" command
     printfn "If a background host is running, run 'galatea stop' to use the new installation on the next launch."

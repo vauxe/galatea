@@ -129,438 +129,465 @@ let private waitUntil
 let tests =
     testList
         "terminal layout interaction"
-        [ testList
-              "integration"
-              [ testCaseTask "the todo row handles click, Enter and scrolling without changing the draft"
-                <| fun () ->
-                    task {
-                        let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
-                        let presentation = TestPresentation(80, 24)
-                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
-                        let token = deadline.Token
-                        let session = QueryResponseFixtures.snapshot "todo-session"
-
-                        let update event state =
-                            ClientTransition.update 0L event state |> fst
-
-                        let items =
-                            [ for index in 1..12 ->
-                                  { title = sprintf "Checklist %02d" index
-                                    status = if index = 1 then "in_progress" else "pending" } ]
-
-                        let mutable state =
-                            ClientState.create
-                                (WorkspaceSnapshot.directory session.workspace |> Option.get)
-                                session.selector
-                            |> update (ClientEvent.Received(Notification.Session { session with todos = Some items }))
-                            |> update (ClientEvent.Act(ClientAction.TypeComposerText "preserved draft"))
-
-                        let mutable redraw = ignore
-
-                        let view () =
-                            TerminalClientView.render
-                                { columns = 80
-                                  lines = 24
-                                  palette = palette
-                                  terminalLink = None
-                                  pulse = 0
-                                  dispatch =
-                                    fun action ->
-                                        state <- update (ClientEvent.Act action) state
-                                        redraw ()
-                                  nextCompanionDisplay = id
-                                  nextCompanionCharacter = None
-                                  renderAvatar = None }
-                                state
-
-                        let app = UiApp(presentation.Device, view, (fun _ -> TerminalTheme.theme palette))
-                        redraw <- app.Invalidate
-                        presentation.Attach app
-                        let running = app.RunAsync token
-                        let key = ComposerControl.Todo.key
-                        let listKey = "composer:todo-items:" + session.session
-
-                        do!
-                            withAsyncCleanup
-                                (fun () ->
-                                    task {
-                                        do! waitFor presentation "▸ 0/12 · Checklist 01" token
-
-                                        do!
-                                            presentation.ClickControl(
-                                                key,
-                                                token,
-                                                whenFrame = (fun frame -> frame.ScreenContains "▸ 0/12 · Checklist 01")
-                                            )
-
-                                        let! frame, list =
-                                            presentation.WaitForFrame(
-                                                "seven visible checklist rows",
-                                                (fun frame ->
-                                                    frame.ClippedBounds listKey
-                                                    |> Option.filter (fun _ -> frame.ScreenContains "Checklist 07")
-                                                    |> Option.map (fun bounds -> frame, bounds)),
-                                                token
-                                            )
-
-                                        Expect.equal list.Height 7 "seven rows can scroll"
-
-                                        Expect.isFalse
-                                            (frame.ScreenContains "Checklist 12")
-                                            "last item starts below the fold"
-
-                                        presentation.Push(
-                                            String.replicate 6 (sprintf "\u001b[<65;%d;%dM" (list.X + 3) (list.Y + 2))
-                                        )
-
-                                        do! waitFor presentation "Checklist 12" token
-
-                                        do! presentation.WaitForFocusedMetric(key, token)
-                                        presentation.Push("\r")
-                                        do! presentation.WaitForNoBounds(listKey, token)
-                                        do! waitAbsent presentation "Checklist 12" token
-                                        do! presentation.WaitForFocusedMetric(key, token)
-                                        presentation.Push("\r")
-                                        let! repeated = presentation.WaitForBounds(listKey, token)
-                                        Expect.equal repeated.Height 7 "Enter toggles the same strip"
-
-                                        app.Post(fun () ->
-                                            state <- update (ClientEvent.Received(Notification.Session session)) state
-                                            app.Invalidate())
-
-                                        do! presentation.WaitForNoBounds(key, token)
-                                        do! waitFor presentation "preserved draft" token
-                                    })
-                                (fun () -> stopView app running)
-                    }
-
-                testCaseTask "the context track is passive and its metrics are a keyboard and mouse button"
-                <| fun () ->
-                    task {
-                        let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
-                        let actions = ConcurrentQueue<ClientAction>()
-                        let presentation = TestPresentation(100, 24)
-                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
-                        let token = deadline.Token
-                        let initial = ClientState.create (Path.GetTempPath()) "main"
-
-                        let session: SessionSnapshot =
-                            { group_id = None
-                              session = "s"
-                              selector = "main"
-                              title = None
-                              preview = ""
-                              parent = None
-                              state = SessionRunState.Idle
-                              stepping = false
-                              binding =
-                                { provider = None
-                                  model = "echo"
-                                  reasoning_effort = None
-                                  tools = []
-                                  permission_mode = SessionPermissionMode.Ask }
-                              todos = None
-                              question = None
-                              root = "s"
-                              profile = None
-                              workspace = WorkspaceSnapshot.Dir(initial.workdir, SnapshotAccess.ReadWrite)
-                              head = None
-                              budget_limit = None
-                              instance = "fixture"
-                              tokens_charged = 0L
-                              context =
-                                { estimated_tokens = Some 48000L
-                                  window_tokens = 200000L } }
-
-                        let state =
-                            ClientTransition.update
-                                0L
-                                (ClientEvent.Received(Notification.Session session))
-                                { initial with connected = true }
-                            |> fst
-
-                        let view () =
-                            TerminalClientView.render
-                                { columns = 100
-                                  lines = 24
-                                  palette = palette
-                                  terminalLink = None
-                                  pulse = 0
-                                  dispatch = actions.Enqueue
-                                  nextCompanionDisplay = id
-                                  nextCompanionCharacter = None
-                                  renderAvatar = None }
-                                state
-
-                        let app = UiApp(presentation.Device, view, (fun _ -> TerminalTheme.theme palette))
-                        presentation.Attach app
-                        let running = app.RunAsync token
-
-                        do!
-                            withAsyncCleanup
-                                (fun () ->
-                                    task {
-                                        let! frame, bounds =
-                                            presentation.WaitForFrame(
-                                                "context metrics on the horizon",
-                                                (fun frame ->
-                                                    if frame.ScreenContains "24% · 48k/200k" then
-                                                        frame.ClippedBounds "horizon.context"
-                                                        |> Option.map (fun bounds -> frame, bounds)
-                                                    else
-                                                        None),
-                                                token
-                                            )
-
-                                        let y = bounds.Y + 1
-
-                                        let ordinary = frame.Cell(bounds.X, bounds.Y) |> Option.get
-
-                                        Expect.isFalse
-                                            (ordinary.Attributes.HasFlag TextAttributes.Underline)
-                                            "ordinary context button"
-
-                                        let hovered =
-                                            { ordinary with
-                                                Attributes = ordinary.Attributes ||| TextAttributes.Underline }
-
-
-                                        presentation.ClickAt(1, bounds.Y)
-                                        presentation.Push(sprintf "\u001b[<35;%d;%dM" (bounds.X + 1) y)
-
-                                        do!
-                                            presentation.WaitForFrame(
-                                                "context hover",
-                                                (fun frame ->
-                                                    frame.ClippedBounds "horizon.context"
-                                                    |> Option.bind (fun rect -> frame.Cell(rect.X, rect.Y))
-                                                    |> Option.filter ((=) hovered)
-                                                    |> Option.map ignore),
-                                                token
-                                            )
-
-                                        Expect.isEmpty actions "clicking the gauge does not open context"
-
-                                        do! presentation.ClickControl("horizon.context", token)
-
-                                        do!
-                                            waitUntil
-                                                presentation
-                                                "context mouse activation"
-                                                (fun () -> actions.Count = 1)
-                                                token
-
-                                        do! presentation.WaitForFocusedMetric("horizon.context", token)
-                                        presentation.Push("\r ")
-
-                                        do!
-                                            waitUntil
-                                                presentation
-                                                "context keyboard activation"
-                                                (fun () -> actions.Count = 3)
-                                                token
-
-                                        Expect.all
-                                            actions
-                                            ((=) (ClientAction.OpenPanel PanelKind.Context))
-                                            "mouse, Enter and Space activate the same context button"
-                                    })
-                                (fun () -> stopView app running)
-                    }
-
-                testCaseTask "The shell sharing button changes sharing without running the draft"
-                <| fun () ->
-                    task {
-                        use peer = new ClientConnectionFixture()
-                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
-                        let presentation = TestPresentation(width = 40, height = 12)
-
-                        let running =
-                            TerminalClient.runWith
-                                presentation.Device
-                                presentation.Attach
-                                (fun _ -> Ok())
-                                (Path.GetTempPath())
-                                "main"
-                                peer.Connection
-                                cancellation.Token
-
-                        do!
-                            (Galatea.TestSupport.withAsyncCleanup
-                                (fun () ->
-                                    task {
-                                        do! waitFor presentation "❯ " cancellation.Token
-                                        presentation.Push "!printf hello"
-                                        do! waitFor presentation "Enter run" cancellation.Token
-
-                                        do! presentation.TabToMetric("composer:sharing", cancellation.Token)
-
-                                        do! waitFor presentation "Enter keep output local" cancellation.Token
-
-                                        Expect.isFalse
-                                            (presentation.ScreenContains "Enter run")
-                                            "activation hint follows the button"
-
-                                        presentation.Push "\r"
-
-                                        do! waitFor presentation "Enter share output" cancellation.Token
-
-                                        do! presentation.TabToMetric("composer:editor", cancellation.Token)
-
-                                        Expect.equal
-                                            presentation.FocusedEditor
-                                            (Some("printf hello", 12))
-                                            "activation leaves command unsent"
-
-                                        do! presentation.TabToMetric("conversation", cancellation.Token)
-                                        presentation.Push "\u001b"
-
-                                        return!
-                                            waitUntil
-                                                presentation
-                                                "Escape returns to input"
-                                                (fun () -> presentation.FocusedRegion = Some "composer")
-                                                cancellation.Token
-
-                                    })
-                                (fun () ->
-                                    task {
-                                        cancellation.Cancel()
-
-                                        try
-                                            return! awaitUnit running
-                                        with :? OperationCanceledException ->
-                                            return ()
-                                    }))
-                    }
-                testCaseTask "composer footer follows focus and survives compact resize"
-                <| fun () ->
-                    task {
-                        use peer = new ClientConnectionFixture()
-                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-                        let presentation = TestPresentation(width = 40, height = 12)
-
-                        let running =
-                            TerminalClient.runWith
-                                presentation.Device
-                                presentation.Attach
-                                (fun _ -> Ok())
-                                (Path.GetTempPath())
-                                "main"
-                                peer.Connection
-                                cancellation.Token
-
-                        do!
-                            (Galatea.TestSupport.withAsyncCleanup
-                                (fun () ->
-                                    task {
-                                        do! waitFor presentation "❯ " cancellation.Token
-                                        presentation.Push(String.replicate 31 "x")
-                                        do! waitFor presentation "Enter send" cancellation.Token
-
-                                        do!
-                                            waitUntil
-                                                presentation
-                                                "one text row and visible cursor"
-                                                (fun () ->
-                                                    presentation.Bounds "composer:editor"
-                                                    |> Option.exists (fun bounds -> bounds.Height = 1)
-                                                    && presentation.TerminalCursor.IsSome)
-                                                cancellation.Token
-
-                                        presentation.Push "x"
-
-                                        do!
-                                            waitUntil
-                                                presentation
-                                                "wrapped insertion point"
-                                                (fun () ->
-                                                    presentation.Bounds "composer:editor"
-                                                    |> Option.exists (fun bounds -> bounds.Height = 2))
-                                                cancellation.Token
-
-                                        presentation.Push "\u0010help"
-                                        do! waitFor presentation "❯ help" cancellation.Token
-                                        presentation.Push "\r"
-
-                                        do!
-                                            waitUntil
-                                                presentation
-                                                "Help focus"
-                                                (fun () -> presentation.FocusedRegion = Some "panel")
-                                                cancellation.Token
-
-                                        presentation.Push("\t")
-                                        do! Task.Delay(50, cancellation.Token)
-
-                                        Expect.equal
-                                            presentation.FocusedRegion
-                                            (Some "panel")
-                                            "centered scrim modal traps focus until dismissed"
-
-                                        presentation.Push "\u001b"
-
-                                        do!
-                                            waitUntil
-                                                presentation
-                                                "Help dismissed"
-                                                (fun () ->
-                                                    presentation.FocusedRegion = Some "composer"
-                                                    && presentation.Bounds "panel:scroll" |> Option.isNone)
-                                                cancellation.Token
-
-                                        do! waitFor presentation "Enter send" cancellation.Token
-
-                                        do! presentation.TabToMetric("conversation", cancellation.Token)
-                                        presentation.Push "\u001b"
-
-                                        do!
-                                            waitUntil
-                                                presentation
-                                                "reading Escape restores composer"
-                                                (fun () -> presentation.FocusedRegion = Some "composer")
-                                                cancellation.Token
-
-
-                                        for columns, rows in [ 40, 8; 80, 24; 40, 12 ] do
-                                            presentation.Resize(columns, rows)
-
-                                            let! resized =
-                                                presentation.WaitForFrame(
-                                                    "composer and context remain visible",
-                                                    (fun frame ->
-                                                        let visible key =
-                                                            frame.Bounds key
-                                                            |> Option.exists (fun bounds ->
-                                                                bounds.Height >= 1 && bounds.Bottom <= rows)
-
-                                                        if
-                                                            frame.Size = struct (columns, rows)
-                                                            && visible "composer:editor"
-                                                            && visible "footer.supporting"
-                                                            && frame.TerminalCursor.IsSome
-                                                        then
-                                                            Some frame
-                                                        else
-                                                            None),
-                                                    cancellation.Token,
-                                                    timeout = TimeSpan.FromSeconds 3.
+        [
+            testList
+                "integration"
+                [
+                    testCaseTask "the todo row handles click, Enter and scrolling without changing the draft"
+                    <| fun () ->
+                        task {
+                            let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
+                            let presentation = TestPresentation(80, 24)
+                            use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                            let token = deadline.Token
+                            let session = QueryResponseFixtures.snapshot "todo-session"
+
+                            let update event state =
+                                ClientTransition.update 0L event state |> fst
+
+                            let items =
+                                [
+                                    for index in 1..12 ->
+                                        {
+                                            title = sprintf "Checklist %02d" index
+                                            status = if index = 1 then "in_progress" else "pending"
+                                        }
+                                ]
+
+                            let mutable state =
+                                ClientState.create
+                                    (WorkspaceSnapshot.directory session.workspace |> Option.get)
+                                    session.selector
+                                |> update (
+                                    ClientEvent.Received(Notification.Session { session with todos = Some items })
+                                )
+                                |> update (ClientEvent.Act(ClientAction.TypeComposerText "preserved draft"))
+
+                            let mutable redraw = ignore
+
+                            let view () =
+                                TerminalClientView.render
+                                    {
+                                        columns = 80
+                                        lines = 24
+                                        palette = palette
+                                        terminalLink = None
+                                        pulse = 0
+                                        dispatch =
+                                            fun action ->
+                                                state <- update (ClientEvent.Act action) state
+                                                redraw ()
+                                        nextCompanionDisplay = id
+                                        nextCompanionCharacter = None
+                                        renderAvatar = None
+                                    }
+                                    state
+
+                            let app = UiApp(presentation.Device, view, (fun _ -> TerminalTheme.theme palette))
+                            redraw <- app.Invalidate
+                            presentation.Attach app
+                            let running = app.RunAsync token
+                            let key = ComposerControl.Todo.key
+                            let listKey = "composer:todo-items:" + session.session
+
+                            do!
+                                withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            do! waitFor presentation "▸ 0/12 · Checklist 01" token
+
+                                            do!
+                                                presentation.ClickControl(
+                                                    key,
+                                                    token,
+                                                    whenFrame =
+                                                        (fun frame -> frame.ScreenContains "▸ 0/12 · Checklist 01")
                                                 )
 
+                                            let! frame, list =
+                                                presentation.WaitForFrame(
+                                                    "seven visible checklist rows",
+                                                    (fun frame ->
+                                                        frame.ClippedBounds listKey
+                                                        |> Option.filter (fun _ ->
+                                                            frame.ScreenContains "Checklist 07")
+                                                        |> Option.map (fun bounds -> frame, bounds)),
+                                                    token
+                                                )
+
+                                            Expect.equal list.Height 7 "seven rows can scroll"
+
+                                            Expect.isFalse
+                                                (frame.ScreenContains "Checklist 12")
+                                                "last item starts below the fold"
+
+                                            presentation.Push(
+                                                String.replicate
+                                                    6
+                                                    (sprintf "\u001b[<65;%d;%dM" (list.X + 3) (list.Y + 2))
+                                            )
+
+                                            do! waitFor presentation "Checklist 12" token
+
+                                            do! presentation.WaitForFocusedMetric(key, token)
+                                            presentation.Push("\r")
+                                            do! presentation.WaitForNoBounds(listKey, token)
+                                            do! waitAbsent presentation "Checklist 12" token
+                                            do! presentation.WaitForFocusedMetric(key, token)
+                                            presentation.Push("\r")
+                                            let! repeated = presentation.WaitForBounds(listKey, token)
+                                            Expect.equal repeated.Height 7 "Enter toggles the same strip"
+
+                                            app.Post(fun () ->
+                                                state <-
+                                                    update (ClientEvent.Received(Notification.Session session)) state
+
+                                                app.Invalidate())
+
+                                            do! presentation.WaitForNoBounds(key, token)
+                                            do! waitFor presentation "preserved draft" token
+                                        })
+                                    (fun () -> stopView app running)
+                        }
+
+                    testCaseTask "the context track is passive and its metrics are a keyboard and mouse button"
+                    <| fun () ->
+                        task {
+                            let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
+                            let actions = ConcurrentQueue<ClientAction>()
+                            let presentation = TestPresentation(100, 24)
+                            use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                            let token = deadline.Token
+                            let initial = ClientState.create (Path.GetTempPath()) "main"
+
+                            let session: SessionSnapshot =
+                                {
+                                    group_id = None
+                                    session = "s"
+                                    selector = "main"
+                                    title = None
+                                    preview = ""
+                                    parent = None
+                                    state = SessionRunState.Idle
+                                    stepping = false
+                                    binding =
+                                        {
+                                            provider = None
+                                            model = "echo"
+                                            reasoning_effort = None
+                                            tools = []
+                                            permission_mode = SessionPermissionMode.Ask
+                                        }
+                                    todos = None
+                                    question = None
+                                    root = "s"
+                                    profile = None
+                                    workspace = WorkspaceSnapshot.Dir(initial.workdir, SnapshotAccess.ReadWrite)
+                                    head = None
+                                    budget_limit = None
+                                    instance = "fixture"
+                                    tokens_charged = 0L
+                                    context =
+                                        {
+                                            estimated_tokens = Some 48000L
+                                            window_tokens = 200000L
+                                        }
+                                }
+
+                            let state =
+                                ClientTransition.update
+                                    0L
+                                    (ClientEvent.Received(Notification.Session session))
+                                    { initial with connected = true }
+                                |> fst
+
+                            let view () =
+                                TerminalClientView.render
+                                    {
+                                        columns = 100
+                                        lines = 24
+                                        palette = palette
+                                        terminalLink = None
+                                        pulse = 0
+                                        dispatch = actions.Enqueue
+                                        nextCompanionDisplay = id
+                                        nextCompanionCharacter = None
+                                        renderAvatar = None
+                                    }
+                                    state
+
+                            let app = UiApp(presentation.Device, view, (fun _ -> TerminalTheme.theme palette))
+                            presentation.Attach app
+                            let running = app.RunAsync token
+
+                            do!
+                                withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            let! frame, bounds =
+                                                presentation.WaitForFrame(
+                                                    "context metrics on the horizon",
+                                                    (fun frame ->
+                                                        if frame.ScreenContains "24% · 48k/200k" then
+                                                            frame.ClippedBounds "horizon.context"
+                                                            |> Option.map (fun bounds -> frame, bounds)
+                                                        else
+                                                            None),
+                                                    token
+                                                )
+
+                                            let y = bounds.Y + 1
+
+                                            let ordinary = frame.Cell(bounds.X, bounds.Y) |> Option.get
+
+                                            Expect.isFalse
+                                                (ordinary.Attributes.HasFlag TextAttributes.Underline)
+                                                "ordinary context button"
+
+                                            let hovered =
+                                                { ordinary with
+                                                    Attributes = ordinary.Attributes ||| TextAttributes.Underline
+                                                }
+
+
+                                            presentation.ClickAt(1, bounds.Y)
+                                            presentation.Push(sprintf "\u001b[<35;%d;%dM" (bounds.X + 1) y)
+
+                                            do!
+                                                presentation.WaitForFrame(
+                                                    "context hover",
+                                                    (fun frame ->
+                                                        frame.ClippedBounds "horizon.context"
+                                                        |> Option.bind (fun rect -> frame.Cell(rect.X, rect.Y))
+                                                        |> Option.filter ((=) hovered)
+                                                        |> Option.map ignore),
+                                                    token
+                                                )
+
+                                            Expect.isEmpty actions "clicking the gauge does not open context"
+
+                                            do! presentation.ClickControl("horizon.context", token)
+
+                                            do!
+                                                waitUntil
+                                                    presentation
+                                                    "context mouse activation"
+                                                    (fun () -> actions.Count = 1)
+                                                    token
+
+                                            do! presentation.WaitForFocusedMetric("horizon.context", token)
+                                            presentation.Push("\r ")
+
+                                            do!
+                                                waitUntil
+                                                    presentation
+                                                    "context keyboard activation"
+                                                    (fun () -> actions.Count = 3)
+                                                    token
+
+                                            Expect.all
+                                                actions
+                                                ((=) (ClientAction.OpenPanel PanelKind.Context))
+                                                "mouse, Enter and Space activate the same context button"
+                                        })
+                                    (fun () -> stopView app running)
+                        }
+
+                    testCaseTask "The shell sharing button changes sharing without running the draft"
+                    <| fun () ->
+                        task {
+                            use peer = new ClientConnectionFixture()
+                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                            let presentation = TestPresentation(width = 40, height = 12)
+
+                            let running =
+                                TerminalClient.runWith
+                                    presentation.Device
+                                    presentation.Attach
+                                    (fun _ -> Ok())
+                                    (Path.GetTempPath())
+                                    "main"
+                                    peer.Connection
+                                    cancellation.Token
+
+                            do!
+                                (Galatea.TestSupport.withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            do! waitFor presentation "❯ " cancellation.Token
+                                            presentation.Push "!printf hello"
+                                            do! waitFor presentation "Enter run" cancellation.Token
+
+                                            do! presentation.TabToMetric("composer:sharing", cancellation.Token)
+
+                                            do! waitFor presentation "Enter keep output local" cancellation.Token
+
+                                            Expect.isFalse
+                                                (presentation.ScreenContains "Enter run")
+                                                "activation hint follows the button"
+
+                                            presentation.Push "\r"
+
+                                            do! waitFor presentation "Enter share output" cancellation.Token
+
+                                            do! presentation.TabToMetric("composer:editor", cancellation.Token)
+
                                             Expect.equal
-                                                (resized.FocusedEditor |> Option.map fst)
-                                                (Some(String.replicate 32 "x"))
-                                                "navigation and resizing preserve the unsent draft"
+                                                presentation.FocusedEditor
+                                                (Some("printf hello", 12))
+                                                "activation leaves command unsent"
 
-                                        return ()
-                                    })
-                                (fun () ->
-                                    task {
-                                        cancellation.Cancel()
+                                            do! presentation.TabToMetric("conversation", cancellation.Token)
+                                            presentation.Push "\u001b"
 
-                                        try
-                                            return! awaitUnit running
-                                        with :? OperationCanceledException ->
+                                            return!
+                                                waitUntil
+                                                    presentation
+                                                    "Escape returns to input"
+                                                    (fun () -> presentation.FocusedRegion = Some "composer")
+                                                    cancellation.Token
+
+                                        })
+                                    (fun () ->
+                                        task {
+                                            cancellation.Cancel()
+
+                                            try
+                                                return! awaitUnit running
+                                            with :? OperationCanceledException ->
+                                                return ()
+                                        }))
+                        }
+                    testCaseTask "composer footer follows focus and survives compact resize"
+                    <| fun () ->
+                        task {
+                            use peer = new ClientConnectionFixture()
+                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+                            let presentation = TestPresentation(width = 40, height = 12)
+
+                            let running =
+                                TerminalClient.runWith
+                                    presentation.Device
+                                    presentation.Attach
+                                    (fun _ -> Ok())
+                                    (Path.GetTempPath())
+                                    "main"
+                                    peer.Connection
+                                    cancellation.Token
+
+                            do!
+                                (Galatea.TestSupport.withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            do! waitFor presentation "❯ " cancellation.Token
+                                            presentation.Push(String.replicate 31 "x")
+                                            do! waitFor presentation "Enter send" cancellation.Token
+
+                                            do!
+                                                waitUntil
+                                                    presentation
+                                                    "one text row and visible cursor"
+                                                    (fun () ->
+                                                        presentation.Bounds "composer:editor"
+                                                        |> Option.exists (fun bounds -> bounds.Height = 1)
+                                                        && presentation.TerminalCursor.IsSome)
+                                                    cancellation.Token
+
+                                            presentation.Push "x"
+
+                                            do!
+                                                waitUntil
+                                                    presentation
+                                                    "wrapped insertion point"
+                                                    (fun () ->
+                                                        presentation.Bounds "composer:editor"
+                                                        |> Option.exists (fun bounds -> bounds.Height = 2))
+                                                    cancellation.Token
+
+                                            presentation.Push "\u0010help"
+                                            do! waitFor presentation "❯ help" cancellation.Token
+                                            presentation.Push "\r"
+
+                                            do!
+                                                waitUntil
+                                                    presentation
+                                                    "Help focus"
+                                                    (fun () -> presentation.FocusedRegion = Some "panel")
+                                                    cancellation.Token
+
+                                            presentation.Push("\t")
+                                            do! Task.Delay(50, cancellation.Token)
+
+                                            Expect.equal
+                                                presentation.FocusedRegion
+                                                (Some "panel")
+                                                "centered scrim modal traps focus until dismissed"
+
+                                            presentation.Push "\u001b"
+
+                                            do!
+                                                waitUntil
+                                                    presentation
+                                                    "Help dismissed"
+                                                    (fun () ->
+                                                        presentation.FocusedRegion = Some "composer"
+                                                        && presentation.Bounds "panel:scroll" |> Option.isNone)
+                                                    cancellation.Token
+
+                                            do! waitFor presentation "Enter send" cancellation.Token
+
+                                            do! presentation.TabToMetric("conversation", cancellation.Token)
+                                            presentation.Push "\u001b"
+
+                                            do!
+                                                waitUntil
+                                                    presentation
+                                                    "reading Escape restores composer"
+                                                    (fun () -> presentation.FocusedRegion = Some "composer")
+                                                    cancellation.Token
+
+
+                                            for columns, rows in [ 40, 8; 80, 24; 40, 12 ] do
+                                                presentation.Resize(columns, rows)
+
+                                                let! resized =
+                                                    presentation.WaitForFrame(
+                                                        "composer and context remain visible",
+                                                        (fun frame ->
+                                                            let visible key =
+                                                                frame.Bounds key
+                                                                |> Option.exists (fun bounds ->
+                                                                    bounds.Height >= 1 && bounds.Bottom <= rows)
+
+                                                            if
+                                                                frame.Size = struct (columns, rows)
+                                                                && visible "composer:editor"
+                                                                && visible "footer.supporting"
+                                                                && frame.TerminalCursor.IsSome
+                                                            then
+                                                                Some frame
+                                                            else
+                                                                None),
+                                                        cancellation.Token,
+                                                        timeout = TimeSpan.FromSeconds 3.
+                                                    )
+
+                                                Expect.equal
+                                                    (resized.FocusedEditor |> Option.map fst)
+                                                    (Some(String.replicate 32 "x"))
+                                                    "navigation and resizing preserve the unsent draft"
+
                                             return ()
-                                    }))
-                    } ] ]
+                                        })
+                                    (fun () ->
+                                        task {
+                                            cancellation.Cancel()
+
+                                            try
+                                                return! awaitUnit running
+                                            with :? OperationCanceledException ->
+                                                return ()
+                                        }))
+                        }
+                ]
+        ]

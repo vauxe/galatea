@@ -270,10 +270,12 @@ type internal CompanionView
             | TransitionCurve.SnappyCut -> 0.
 
         let deadlines =
-            [ if now < value.TransitionStartedAt + transitionDuration then
-                  yield min (now + 0.04) (value.TransitionStartedAt + transitionDuration)
-              yield! AvatarDirector.nextBlinkWakeup now value |> Option.toList
-              yield! runner.NextWakeup input |> Option.toList ]
+            [
+                if now < value.TransitionStartedAt + transitionDuration then
+                    yield min (now + 0.04) (value.TransitionStartedAt + transitionDuration)
+                yield! AvatarDirector.nextBlinkWakeup now value |> Option.toList
+                yield! runner.NextWakeup input |> Option.toList
+            ]
 
         match
             deadlines
@@ -338,9 +340,11 @@ type internal CompanionView
                         dispatch (ClientAction.FocusRegion FocusRegion.Composer))
 
         Ui.canvas
-            { Measure = fun _ -> height
-              Focusable = avatar.uiHidden
-              Draw = draw }
+            {
+                Measure = fun _ -> height
+                Focusable = avatar.uiHidden
+                Draw = draw
+            }
         |> Ui.noSelect
         |> Ui.key AvatarControl.Stage.key
         |> Ui.inRegion FocusRegion.Avatar
@@ -484,27 +488,29 @@ type internal CompanionView
     member _.GalleryRequest(width, height, appearance: CompanionOptions, pack, silhouette, palette) =
         let struct (backdrop, foreground) = TerminalTheme.stageColors palette
 
-        { Pack = pack
-          Columns = width
-          Rows = height
-          CellPixelWidth = cellWidth
-          CellPixelHeight = cellHeight
-          Pose = if silhouette then PoseSlot.Natural else PoseSlot.Proud
-          FaceKey = if silhouette then "calm_open" else "cheerful_open"
-          PreviousFaceKey = None
-          DissolveProgress = 1.f
-          Emote =
-            if silhouette then
-                EmoteOverlay.NoEmote
-            else
-                EmoteOverlay.Sparkle
-          EmotesEnabled = appearance.Emotes
-          FitCanvas = true
-          Silhouette = silhouette
-          Mode = appearance.Display
-          Color = appearance.Color
-          BackdropColor = backdrop
-          ForegroundColor = foreground }
+        {
+            Pack = pack
+            Columns = width
+            Rows = height
+            CellPixelWidth = cellWidth
+            CellPixelHeight = cellHeight
+            Pose = if silhouette then PoseSlot.Natural else PoseSlot.Proud
+            FaceKey = if silhouette then "calm_open" else "cheerful_open"
+            PreviousFaceKey = None
+            DissolveProgress = 1.f
+            Emote =
+                if silhouette then
+                    EmoteOverlay.NoEmote
+                else
+                    EmoteOverlay.Sparkle
+            EmotesEnabled = appearance.Emotes
+            FitCanvas = true
+            Silhouette = silhouette
+            Mode = appearance.Display
+            Color = appearance.Color
+            BackdropColor = backdrop
+            ForegroundColor = foreground
+        }
 
     member _.GalleryFrame(request) =
         lock renderGate (fun () ->
@@ -542,7 +548,8 @@ type internal CompanionView
                 | Some palette, Some target ->
                     let warm =
                         { this.GalleryRequest(width, height, appearance, target, false, palette) with
-                            FitCanvas = false }
+                            FitCanvas = false
+                        }
 
                     this.GalleryFrame warm
                     |> Option.map (fun frame -> warm, frame)
@@ -645,23 +652,25 @@ type internal CompanionView
             let struct (backdrop, foreground) = TerminalTheme.stageColors palette
 
             let request =
-                { Pack = pack
-                  Pose = value.Pose
-                  FaceKey = value.FaceKey
-                  PreviousFaceKey = previousFace
-                  DissolveProgress = progress
-                  Emote = value.Emote
-                  FitCanvas = false
-                  Silhouette = false
-                  EmotesEnabled = options.Emotes
-                  Columns = width
-                  Rows = height
-                  CellPixelWidth = cellWidth
-                  CellPixelHeight = cellHeight
-                  Mode = mode
-                  Color = avatar.color
-                  BackdropColor = backdrop
-                  ForegroundColor = foreground }
+                {
+                    Pack = pack
+                    Pose = value.Pose
+                    FaceKey = value.FaceKey
+                    PreviousFaceKey = previousFace
+                    DissolveProgress = progress
+                    Emote = value.Emote
+                    FitCanvas = false
+                    Silhouette = false
+                    EmotesEnabled = options.Emotes
+                    Columns = width
+                    Rows = height
+                    CellPixelWidth = cellWidth
+                    CellPixelHeight = cellHeight
+                    Mode = mode
+                    Color = avatar.color
+                    BackdropColor = backdrop
+                    ForegroundColor = foreground
+                }
 
             lock renderGate (fun () ->
                 if not disposed then
@@ -676,10 +685,13 @@ type internal CompanionView
                             && request.FaceKey <> previous.FaceKey
                             && now - updatedAt < 0.18
                             && not lipSilent
-                            && { request with
-                                   FaceKey = previous.FaceKey
-                                   PreviousFaceKey = previous.PreviousFaceKey
-                                   DissolveProgress = previous.DissolveProgress } = previous
+                            && ({ request with
+                                    FaceKey = previous.FaceKey
+                                    PreviousFaceKey = previous.PreviousFaceKey
+                                    DissolveProgress = previous.DissolveProgress
+                                }
+                                    =
+                                    previous)
                             ->
                             previous
                         | _ -> request
@@ -736,13 +748,15 @@ type internal CompanionView
     member _.RenderDiagnostics(avatar: AvatarInteraction, palette: TerminalPalette) =
         match selected, output, avatar.display with
         | Some pack, Some value, StageDisplay.Companion mode when avatar.diagnostics && not avatar.uiHidden ->
-            [ sprintf "GALATEA / COMPANION · %s" pack.Id
-              sprintf "%A / %A / %A" value.Pose value.Emotion value.Gaze
-              sprintf
-                  "%A · cache %d hits / %d misses"
-                  mode
-                  (lock renderGate (fun () -> cacheHits + readyHits))
-                  (lock renderGate (fun () -> cacheMisses)) ]
+            [
+                sprintf "GALATEA / COMPANION · %s" pack.Id
+                sprintf "%A / %A / %A" value.Pose value.Emotion value.Gaze
+                sprintf
+                    "%A · cache %d hits / %d misses"
+                    mode
+                    (lock renderGate (fun () -> cacheHits + readyHits))
+                    (lock renderGate (fun () -> cacheMisses))
+            ]
             |> List.map (fun line -> [ Ui.span line (TerminalTheme.foreground palette.Muted) ])
             |> Ui.spans Ellipsis
             |> Ui.fixedWidth 60

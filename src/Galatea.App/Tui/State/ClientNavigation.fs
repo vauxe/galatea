@@ -43,7 +43,10 @@ module ClientNavigation =
                                 else
                                     terminal.View.ClearManualScrolls()
                             // No position from the previous frame should select a new control.
-                            FocusedBounds = { Rect.Empty with X = -1; Y = -1 } } } }
+                            FocusedBounds = { Rect.Empty with X = -1; Y = -1 }
+                        }
+                }
+        }
 
     let private requestFocus = setFocus false
 
@@ -54,12 +57,16 @@ module ClientNavigation =
         { state with
             interaction =
                 { state.interaction with
-                    focusReturns = FocusReturns.setSurface None state.interaction.focusReturns } }
+                    focusReturns = FocusReturns.setSurface None state.interaction.focusReturns
+                }
+        }
 
     let private panelFocus key =
         requestFocus
-            { key = Some key
-              region = FocusRegion.Panel }
+            {
+                key = Some key
+                region = FocusRegion.Panel
+            }
 
     let private focusOpenedPanel state =
         match state.panel |> Option.bind (PanelFocus.initial state) with
@@ -96,22 +103,28 @@ module ClientNavigation =
                 )
             | FocusIntent.OmniOpened ->
                 requestFocus
-                    { key = Some OmniControl.Editor.key
-                      region = FocusRegion.Omni }
+                    {
+                        key = Some OmniControl.Editor.key
+                        region = FocusRegion.Omni
+                    }
                     next
             | FocusIntent.OmniClosed ->
                 let focus =
                     FocusReturns.omni before.interaction.focusReturns
                     |> Option.defaultValue
-                        { key = None
-                          region = FocusRegion.Composer }
+                        {
+                            key = None
+                            region = FocusRegion.Composer
+                        }
 
                 requestFocus
                     focus
                     { next with
                         interaction =
                             { next.interaction with
-                                focusReturns = FocusReturns.setOmni None next.interaction.focusReturns } }
+                                focusReturns = FocusReturns.setOmni None next.interaction.focusReturns
+                            }
+                    }
             | FocusIntent.Unchanged
             | FocusIntent.StageVisibility _ -> next
 
@@ -151,7 +164,9 @@ module ClientNavigation =
         { result with
             interaction =
                 { result.interaction with
-                    focusIntent = FocusIntent.Unchanged } }
+                    focusIntent = FocusIntent.Unchanged
+                }
+        }
 
     /// Resolve an unavailable key within its region, then return to the composer.
     let fallback (state: ClientSnapshot) region (targets: FocusTarget list) =

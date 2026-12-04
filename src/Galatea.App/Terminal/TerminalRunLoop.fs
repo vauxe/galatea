@@ -15,18 +15,21 @@ type internal UiRunPhase =
     | Stopping
 
 type internal UiRun =
-    { Inbox: UiMailbox
-      Cancellation: CancellationTokenSource
-      mutable Phase: UiRunPhase
-      mutable Suspension: (CancellationToken -> Task<unit -> unit>) option
-      mutable CancellationCompletion: Task }
+    {
+        Inbox: UiMailbox
+        Cancellation: CancellationTokenSource
+        mutable Phase: UiRunPhase
+        mutable Suspension: (CancellationToken -> Task<unit -> unit>) option
+        mutable CancellationCompletion: Task
+    }
 
 type internal TerminalModeState() =
+    [<VolatileField>]
     let mutable capabilities: TerminalCapabilities option = None
 
     member _.Capabilities
-        with get () = Volatile.Read(&capabilities)
-        and set value = Volatile.Write(&capabilities, value)
+        with get () = capabilities
+        and set value = capabilities <- value
 
     member val QueryColors = false with get, set
     member val QueryCellPixels = false with get, set
@@ -35,15 +38,17 @@ type internal TerminalModeState() =
     member val ManagesColorUpdates = false with get, set
 
 type internal TerminalRunCallbacks<'Layout> =
-    { Starting: unit -> unit
-      Stopped: unit -> unit
-      ClearSelection: unit -> unit
-      Render: unit -> PreparedTerminalFrame<'Layout>
-      PrepareLayout: unit -> unit
-      Dispatch: InputEvent -> bool
-      AfterUpdate: unit -> unit
-      FrameCompleted: UiFrameTiming -> unit
-      CapabilitiesChanged: TerminalCapabilities -> unit }
+    {
+        Starting: unit -> unit
+        Stopped: unit -> unit
+        ClearSelection: unit -> unit
+        Render: unit -> PreparedTerminalFrame<'Layout>
+        PrepareLayout: unit -> unit
+        Dispatch: InputEvent -> bool
+        AfterUpdate: unit -> unit
+        FrameCompleted: UiFrameTiming -> unit
+        CapabilitiesChanged: TerminalCapabilities -> unit
+    }
 
 type internal TerminalRunLoop<'Layout>
     (
@@ -424,12 +429,14 @@ type internal TerminalRunLoop<'Layout>
                             | None ->
                                 let delay =
                                     if presentation.IsIdle then
-                                        [ if dirty then
-                                              TimeSpan.FromMilliseconds(
-                                                  max 0. (frameInterval.TotalMilliseconds - elapsedSinceFrame ())
-                                              )
-                                          if inbox.HasAttention then
-                                              attentionDelay () ]
+                                        [
+                                            if dirty then
+                                                TimeSpan.FromMilliseconds(
+                                                    max 0. (frameInterval.TotalMilliseconds - elapsedSinceFrame ())
+                                                )
+                                            if inbox.HasAttention then
+                                                attentionDelay ()
+                                        ]
                                         |> List.sort
                                         |> List.tryHead
                                     else
@@ -506,7 +513,8 @@ type internal TerminalRunLoop<'Layout>
 
             use _run =
                 { new IAsyncDisposable with
-                    member _.DisposeAsync() = ValueTask(releaseRun run) }
+                    member _.DisposeAsync() = ValueTask(releaseRun run)
+                }
 
             let buffered = Queue<UiDelivery>()
 

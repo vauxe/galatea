@@ -12,15 +12,19 @@ type HostMode =
 type HostSnapshot = { instance: string; mode: HostMode }
 
 type BindingSnapshot =
-    { provider: string option
-      model: string
-      reasoning_effort: string option
-      tools: string list
-      permission_mode: SessionPermissionMode }
+    {
+        provider: string option
+        model: string
+        reasoning_effort: string option
+        tools: string list
+        permission_mode: SessionPermissionMode
+    }
 
 type ContextSnapshot =
-    { estimated_tokens: int64 option
-      window_tokens: int64 }
+    {
+        estimated_tokens: int64 option
+        window_tokens: int64
+    }
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type QuestionKind =
@@ -37,10 +41,12 @@ type QuestionKind =
             |> ResultWorkflow.ofOption "is not a known QuestionKind."
 
 type QuestionSnapshot =
-    { id: string
-      kind: QuestionKind
-      text: string
-      options: string list }
+    {
+        id: string
+        kind: QuestionKind
+        text: string
+        options: string list
+    }
 
 module internal QuestionSnapshot =
     let denyAnswer = "Deny"
@@ -76,11 +82,13 @@ module internal TodoItemSnapshot =
             let skipped = (withStatus "skipped").Length
 
             let counts =
-                [ progress
-                  if failed > 0 then
-                      $"%d{failed} failed"
-                  if skipped > 0 then
-                      $"%d{skipped} skipped" ]
+                [
+                    progress
+                    if failed > 0 then
+                        $"%d{failed} failed"
+                    if skipped > 0 then
+                        $"%d{skipped} skipped"
+                ]
                 |> String.concat " · "
 
             (if failed > 0 then "✗" else "–"), counts, None
@@ -164,20 +172,26 @@ type SessionSnapshot =
 
 module SessionSnapshot =
     let matchesQuery (query: string) (snapshot: SessionSnapshot) =
-        [ defaultArg snapshot.title ""
-          snapshot.preview
-          snapshot.session
-          snapshot.selector
-          yield! WorkspaceSnapshot.directory snapshot.workspace |> Option.toList ]
+        [
+            defaultArg snapshot.title ""
+            snapshot.preview
+            snapshot.session
+            snapshot.selector
+            yield! WorkspaceSnapshot.directory snapshot.workspace |> Option.toList
+        ]
         |> List.exists (fun value -> value.Contains(query, StringComparison.OrdinalIgnoreCase))
 
 /// The accepted list ordering remains stable while later Session snapshots update its display.
 type SessionListEntry =
-    { snapshot: SessionSnapshot
-      activity: string
-      priority: int64
-      last_activity: int64 }
+    {
+        snapshot: SessionSnapshot
+        activity: string
+        priority: int64
+        last_activity: int64
+    }
 
 type SessionPage =
-    { entries: SessionListEntry list
-      cursor: string option }
+    {
+        entries: SessionListEntry list
+        cursor: string option
+    }

@@ -137,10 +137,12 @@ type CallTargetView =
     member this.isModel = this = CallTargetView.Model
 
 type ShellCompletion =
-    { command: string
-      outcome: string option
-      warnings: string list
-      outputRange: int * int }
+    {
+        command: string
+        outcome: string option
+        warnings: string list
+        outputRange: int * int
+    }
 
 [<RequireQualifiedAccess>]
 type ShellMetadata =
@@ -159,9 +161,11 @@ type ItemMetadata =
 
 module ItemMetadata =
     let empty =
-        { starts_turn = None
-          awaiting_approval = false
-          shell = None }
+        {
+            starts_turn = None
+            awaiting_approval = false
+            shell = None
+        }
 
 [<RequireQualifiedAccess>]
 type ClientText =
@@ -267,13 +271,15 @@ type ToolOutput =
     | Shell of ShellMetadata
 
 type ToolItemBody =
-    { identity: ToolIdentity
-      arguments: string option
-      summary: ToolSummary option
-      diff: TextPreview option
-      awaitingApproval: bool
-      fieldAvailability: Map<RecordField, ContentAvailability>
-      output: ToolOutput }
+    {
+        identity: ToolIdentity
+        arguments: string option
+        summary: ToolSummary option
+        diff: TextPreview option
+        awaitingApproval: bool
+        fieldAvailability: Map<RecordField, ContentAvailability>
+        output: ToolOutput
+    }
 
 [<RequireQualifiedAccess>]
 type ClientItemBody =
@@ -296,13 +302,15 @@ module ClientItemBody =
         | ItemKind.Reasoning -> ClientItemBody.Reasoning
         | ItemKind.Tool ->
             ClientItemBody.Tool
-                { identity = ToolIdentity.Unspecified
-                  arguments = None
-                  summary = None
-                  diff = None
-                  awaitingApproval = false
-                  fieldAvailability = Map.ofList [ RecordField.Arguments, ContentAvailability.Exact ]
-                  output = ToolOutput.Text }
+                {
+                    identity = ToolIdentity.Unspecified
+                    arguments = None
+                    summary = None
+                    diff = None
+                    awaitingApproval = false
+                    fieldAvailability = Map.ofList [ RecordField.Arguments, ContentAvailability.Exact ]
+                    output = ToolOutput.Text
+                }
         | ItemKind.Shell -> ClientItemBody.Shell(ShellMetadata.Retained None)
         | ItemKind.Context -> ClientItemBody.Context
         | ItemKind.Message -> ClientItemBody.Message
@@ -310,20 +318,22 @@ module ClientItemBody =
         | ItemKind.Notice -> ClientItemBody.Notice(NoticeDisposition.ofText text)
 
 type ClientItem =
-    { id: string
-      body: ClientItemBody
-      label: string
-      textContent: ClientText
-      source: ClientItemSource
-      state: ItemState
-      call: string option
-      turn: string option
+    {
+        id: string
+        body: ClientItemBody
+        label: string
+        textContent: ClientText
+        source: ClientItemSource
+        state: ItemState
+        call: string option
+        turn: string option
 
-      record: RecordId option
-      parts: HistoryPart list
-      availability: ContentAvailability option
-      partCount: int64 option
-      fullText: Map<RecordField, string> }
+        record: RecordId option
+        parts: HistoryPart list
+        availability: ContentAvailability option
+        partCount: int64 option
+        fullText: Map<RecordField, string>
+    }
 
     member this.kind =
         match this.body with
@@ -364,7 +374,8 @@ type ClientItem =
         | ClientItemBody.User(Some starts) ->
             Some
                 { ItemMetadata.empty with
-                    starts_turn = Some starts }
+                    starts_turn = Some starts
+                }
         | ClientItemBody.Tool tool ->
             match tool.awaitingApproval, tool.output with
             | false, ToolOutput.Text -> None
@@ -375,12 +386,14 @@ type ClientItem =
                         shell =
                             match output with
                             | ToolOutput.Shell shell -> Some shell
-                            | ToolOutput.Text -> None }
+                            | ToolOutput.Text -> None
+                    }
         | ClientItemBody.Shell shell
         | ClientItemBody.CapturedShell shell ->
             Some
                 { ItemMetadata.empty with
-                    shell = Some shell }
+                    shell = Some shell
+                }
         | _ -> None
 
     member this.tool = this.toolIdentity |> Option.map _.name
@@ -400,7 +413,8 @@ module ClientItem =
         match item.body with
         | ClientItemBody.Tool tool ->
             { item with
-                body = ClientItemBody.Tool(change tool) }
+                body = ClientItemBody.Tool(change tool)
+            }
         | _ -> invalidOp "Tool fields require a tool item."
 
     let toolIdentity value item =
@@ -412,7 +426,8 @@ module ClientItem =
                 mapTool
                     (fun tool ->
                         { tool with
-                            identity = ToolIdentity.Unspecified })
+                            identity = ToolIdentity.Unspecified
+                        })
                     item
             | _ -> item
 
@@ -448,7 +463,8 @@ module ClientItem =
                             output =
                                 metadata.shell
                                 |> Option.map ToolOutput.Shell
-                                |> Option.defaultValue ToolOutput.Text }
+                                |> Option.defaultValue ToolOutput.Text
+                        }
                 | ClientItemBody.Shell _, Some shell -> ClientItemBody.Shell shell
                 | ClientItemBody.Context, Some shell
                 | ClientItemBody.CapturedShell _, Some shell -> ClientItemBody.CapturedShell shell
@@ -489,15 +505,18 @@ module ClientItem =
             mapTool
                 (fun tool ->
                     { tool with
-                        fieldAvailability = tool.fieldAvailability.Add(field, value) })
+                        fieldAvailability = tool.fieldAvailability.Add(field, value)
+                    })
                 item
         | _ -> { item with availability = Some value }
 
     let missingToolFields (item: ClientItem) =
-        [ RecordField.Arguments
-          RecordField.Text
-          if item.diff.IsSome then
-              RecordField.Diff ]
+        [
+            RecordField.Arguments
+            RecordField.Text
+            if item.diff.IsSome then
+                RecordField.Diff
+        ]
         |> List.filter (fun field ->
             match fieldAvailability field item with
             | Some ContentAvailability.Chunked

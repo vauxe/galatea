@@ -7,15 +7,17 @@ open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
 type Profile =
-    { name: string
-      display_name: string option
-      provider: string option
-      model: string option
-      reasoning_effort: string option
-      permission_mode: SessionPermissionMode option
-      tools: string list option
-      raw_prompt: bool option
-      system_prompt: string }
+    {
+        name: string
+        display_name: string option
+        provider: string option
+        model: string option
+        reasoning_effort: string option
+        permission_mode: SessionPermissionMode option
+        tools: string list option
+        raw_prompt: bool option
+        system_prompt: string
+    }
 
 [<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
 type ProfileRequest =
@@ -41,7 +43,10 @@ module internal CollaborationChecks =
     let profile (profile: Profile) =
         result {
             let! _ = RequestChecks.profileName "$.profile.name" profile.name
-            let! _ = traverseOption (RequestChecks.identity "$.profile.display_name") profile.display_name
+
+            let! _ =
+                traverseOption (RequestChecks.identity "$.profile.display_name") profile.display_name
+
             do! RequestChecks.modelOptions profile.provider profile.model profile.reasoning_effort
             do! RequestChecks.toolNames "$.tools" profile.tools
             do! RequestChecks.instructionText "$.profile.system_prompt" profile.system_prompt
@@ -130,19 +135,23 @@ type GroupWorkspace =
 
 [<WireContract("")>]
 type GroupPresetMember =
-    { handle: string
-      role_prompt: string option
-      profile: string option
-      is_coordinator: bool
-      workspace: GroupWorkspace
-      provider: string option
-      model: string option
-      reasoning_effort: WirePatch<string> }
+    {
+        handle: string
+        role_prompt: string option
+        profile: string option
+        is_coordinator: bool
+        workspace: GroupWorkspace
+        provider: string option
+        model: string option
+        reasoning_effort: WirePatch<string>
+    }
 
 type GroupPreset =
-    { name: string
-      title: string
-      members: GroupPresetMember list }
+    {
+        name: string
+        title: string
+        members: GroupPresetMember list
+    }
 
 [<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
 type GroupPresetRequest =
@@ -161,15 +170,17 @@ type GroupPresetReply =
 
 [<WireContract("")>]
 type InlineAgentSpec =
-    { handle: string
-      role_prompt: string option
-      profile: string option
-      is_coordinator: bool
-      workspace: GroupWorkspace
-      workdir: string option
-      provider: string option
-      model: string option
-      reasoning_effort: WirePatch<string> }
+    {
+        handle: string
+        role_prompt: string option
+        profile: string option
+        is_coordinator: bool
+        workspace: GroupWorkspace
+        workdir: string option
+        provider: string option
+        model: string option
+        reasoning_effort: WirePatch<string>
+    }
 
 [<RequireQualifiedAccess>]
 type GroupMemberSpec =
@@ -177,42 +188,50 @@ type GroupMemberSpec =
     | InlineAgent of spec: InlineAgentSpec
 
 type GroupMember =
-    { session_id: string
-      handle: string
-      is_coordinator: bool
-      worktree_id: string option
-      workspace: GroupWorkspace
-      muted: bool
-      state: SessionRunState option
-      pending_wakes: int
-      turn_active: bool option
-      question: QuestionSnapshot option }
+    {
+        session_id: string
+        handle: string
+        is_coordinator: bool
+        worktree_id: string option
+        workspace: GroupWorkspace
+        muted: bool
+        state: SessionRunState option
+        pending_wakes: int
+        turn_active: bool option
+        question: QuestionSnapshot option
+    }
 
 type GroupSnapshot =
-    { group_id: string
-      title: string
-      archived: bool
-      created_at: int64
-      updated_at: int64
-      latest_seq: int64
-      members: GroupMember list }
+    {
+        group_id: string
+        title: string
+        archived: bool
+        created_at: int64
+        updated_at: int64
+        latest_seq: int64
+        members: GroupMember list
+    }
 
 type GroupSummary =
-    { group_id: string
-      title: string
-      archived: bool
-      coordinator: string option
-      handles: string list
-      updated_at: int64 }
+    {
+        group_id: string
+        title: string
+        archived: bool
+        coordinator: string option
+        handles: string list
+        updated_at: int64
+    }
 
 module internal GroupSummary =
     let ofSnapshot (snapshot: GroupSnapshot) =
-        { group_id = snapshot.group_id
-          title = snapshot.title
-          coordinator = snapshot.members |> List.tryFind _.is_coordinator |> Option.map _.handle
-          archived = snapshot.archived
-          handles = List.map _.handle snapshot.members
-          updated_at = snapshot.updated_at }
+        {
+            group_id = snapshot.group_id
+            title = snapshot.title
+            coordinator = snapshot.members |> List.tryFind _.is_coordinator |> Option.map _.handle
+            archived = snapshot.archived
+            handles = List.map _.handle snapshot.members
+            updated_at = snapshot.updated_at
+        }
 
 [<RequireQualifiedAccess>]
 type GroupDispatch =
@@ -222,19 +241,23 @@ type GroupDispatch =
     | Handles of handles: string list * order: GroupOrder
 
 type GroupMessage =
-    { group_id: string
-      seq: int64
-      id: string
-      sender_kind: GroupActorKind
-      session_id: string option
-      handle: string
-      content: string
-      created_at: int64 }
+    {
+        group_id: string
+        seq: int64
+        id: string
+        sender_kind: GroupActorKind
+        session_id: string option
+        handle: string
+        content: string
+        created_at: int64
+    }
 
 type GroupHistory =
-    { group_id: string
-      messages: GroupMessage list
-      next_after: int64 option }
+    {
+        group_id: string
+        messages: GroupMessage list
+        next_after: int64 option
+    }
 
 [<RequireQualifiedAccess>]
 type GroupMemberEdit =
@@ -250,11 +273,13 @@ type GroupMemberEdit =
         | GroupMemberEdit.SetMuted(id, _) -> id
 
 type GroupEdit =
-    { title: string option
-      clear_coordinator: bool
-      archived: bool option
-      additions: GroupMemberSpec list
-      members: GroupMemberEdit list }
+    {
+        title: string option
+        clear_coordinator: bool
+        archived: bool option
+        additions: GroupMemberSpec list
+        members: GroupMemberEdit list
+    }
 
 [<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
 type GroupRequest =
@@ -421,15 +446,17 @@ module GroupRequest =
 module GroupPreset =
     let internal withWorkdir (m: GroupPresetMember) workdir =
         GroupMemberSpec.InlineAgent
-            { handle = m.handle
-              is_coordinator = m.is_coordinator
-              workspace = m.workspace
-              workdir = if m.workspace = GroupWorkspace.None then None else workdir
-              profile = m.profile
-              role_prompt = m.role_prompt
-              provider = m.provider
-              model = m.model
-              reasoning_effort = m.reasoning_effort }
+            {
+                handle = m.handle
+                is_coordinator = m.is_coordinator
+                workspace = m.workspace
+                workdir = if m.workspace = GroupWorkspace.None then None else workdir
+                profile = m.profile
+                role_prompt = m.role_prompt
+                provider = m.provider
+                model = m.model
+                reasoning_effort = m.reasoning_effort
+            }
 
     let memberSpec workdir member_ = withWorkdir member_ (Some workdir)
 
@@ -437,7 +464,8 @@ module GroupPreset =
         result {
             let! _ = RequestChecks.profileName "$.name" preset.name
 
-            let! _ = GroupRequest.validate (GroupRequest.Create(preset.title, List.map (memberSpec "/") preset.members))
+            let! _ =
+                GroupRequest.validate (GroupRequest.Create(preset.title, List.map (memberSpec "/") preset.members))
 
             return preset
         }
@@ -492,19 +520,21 @@ type WorktreeStatus =
             WireValues.tryParse<WorktreeStatus> value |> ofOption "Unknown WorktreeStatus."
 
 type WorktreeSnapshot =
-    { id: string
-      owner_session: string option
-      owner_title: string option
-      repo_root: string
-      path: string
-      base_commit: string
-      state: SnapshotWorktreeState
-      status: WorktreeStatus
-      ahead_commits: int option
-      borrowers: int
-      diff_summary: string option
-      created_at: int64
-      updated_at: int64 }
+    {
+        id: string
+        owner_session: string option
+        owner_title: string option
+        repo_root: string
+        path: string
+        base_commit: string
+        state: SnapshotWorktreeState
+        status: WorktreeStatus
+        ahead_commits: int option
+        borrowers: int
+        diff_summary: string option
+        created_at: int64
+        updated_at: int64
+    }
 
 [<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
 type WorktreeRequest =

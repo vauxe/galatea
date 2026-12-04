@@ -13,11 +13,13 @@ open System.Threading
 open Galatea.Terminal
 
 type internal WorkerCamera =
-    { Description: string
-      IsSoftware: bool
-      Face: Vector3
-      Height: float32
-      Bounds: Vector3 array }
+    {
+        Description: string
+        IsSoftware: bool
+        Face: Vector3
+        Height: float32
+        Bounds: Vector3 array
+    }
 
 /// Private, length-prefixed messages. Only one frame request may be outstanding.
 module internal WorkerProtocol =
@@ -169,18 +171,22 @@ module internal WorkerProtocol =
     let private presences = [| AvatarPresence.Awake; AvatarPresence.Sleeping |]
 
     let private expressions =
-        [| Expression.Neutral
-           Expression.Happy
-           Expression.Surprise
-           Expression.Shy
-           Expression.Troubled |]
+        [|
+            Expression.Neutral
+            Expression.Happy
+            Expression.Surprise
+            Expression.Shy
+            Expression.Troubled
+        |]
 
     let private renderModes =
-        [| (AvatarRenderMode.Cell CellDisplay.Chars)
-           (AvatarRenderMode.Cell CellDisplay.Braille)
-           AvatarRenderMode.Graphics
-           AvatarRenderMode.Sixel
-           AvatarRenderMode.Cell CellDisplay.Pixel |]
+        [|
+            (AvatarRenderMode.Cell CellDisplay.Chars)
+            (AvatarRenderMode.Cell CellDisplay.Braille)
+            AvatarRenderMode.Graphics
+            AvatarRenderMode.Sixel
+            AvatarRenderMode.Cell CellDisplay.Pixel
+        |]
 
     let validDimensions columns rows =
         columns >= 1
@@ -349,25 +355,27 @@ module internal WorkerProtocol =
             | _ -> raise (InvalidDataException "Invalid avatar stage color mode.")
 
         let state =
-            { Time = time
-              Yaw = yaw
-              Pitch = pitch
-              Zoom = zoom
-              Pan = pan
-              Composition = composition
-              Action = action
-              ActionStart = actionStart
-              Presence = presence
-              PresenceStart = presenceStart
-              PresenceFrom = presenceFrom
-              Expression = expression
-              SpeakingUntil = speakingUntil
-              Fatigue = fatigue
-              Gaze = gaze
-              Mode = mode
-              Color = color
-              BackdropColor = rgb (cursor.UInt32())
-              ForegroundColor = rgb (cursor.UInt32()) }
+            {
+                Time = time
+                Yaw = yaw
+                Pitch = pitch
+                Zoom = zoom
+                Pan = pan
+                Composition = composition
+                Action = action
+                ActionStart = actionStart
+                Presence = presence
+                PresenceStart = presenceStart
+                PresenceFrom = presenceFrom
+                Expression = expression
+                SpeakingUntil = speakingUntil
+                Fatigue = fatigue
+                Gaze = gaze
+                Mode = mode
+                Color = color
+                BackdropColor = rgb (cursor.UInt32())
+                ForegroundColor = rgb (cursor.UInt32())
+            }
 
         dimensions columns rows |> ignore
 
@@ -387,12 +395,14 @@ module internal WorkerProtocol =
 
         for _ in 1 .. (body.Length - requestHeaderSize) / scrimSize do
             let scrim =
-                { Column = cursor.Int32()
-                  Row = cursor.Int32()
-                  Columns = cursor.Int32()
-                  Rows = cursor.Int32()
-                  Tint = struct (cursor.Byte(), cursor.Byte(), cursor.Byte())
-                  Amount = cursor.Double() }
+                {
+                    Column = cursor.Int32()
+                    Row = cursor.Int32()
+                    Columns = cursor.Int32()
+                    Rows = cursor.Int32()
+                    Tint = struct (cursor.Byte(), cursor.Byte(), cursor.Byte())
+                    Amount = cursor.Double()
+                }
 
             checkScrim columns rows scrim
             scrims <- scrim :: scrims
@@ -441,11 +451,13 @@ module internal WorkerProtocol =
         if height <= 0.f then
             raise (InvalidDataException "Invalid avatar height.")
 
-        { Description = description
-          IsSoftware = isSoftware
-          Face = face
-          Height = height
-          Bounds = bounds }
+        {
+            Description = description
+            IsSoftware = isSoftware
+            Face = face
+            Height = height
+            Bounds = bounds
+        }
 
     let private copyCellsLittleEndian (value: CellFrame) (cellBytes: int) (dest: Span<byte>) =
         if BitConverter.IsLittleEndian then
@@ -467,7 +479,7 @@ module internal WorkerProtocol =
             if cellBytes + 4 + utf8Len > maximumGraphicsFrameBytes then
                 raise (InvalidDataException "Avatar graphics frame exceeds its size limit.")
 
-            let bytes = Array.zeroCreate<byte> (cellBytes + 4 + utf8Len)
+            let bytes = Array.zeroCreate<byte>(cellBytes + 4 + utf8Len)
             copyCellsLittleEndian value cellBytes (bytes.AsSpan(0, cellBytes))
             BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(cellBytes, 4), utf8Len)
             ReadOnlySpan<byte>(utf8Buf, 0, utf8Len).CopyTo(bytes.AsSpan(cellBytes + 4, utf8Len))
@@ -484,7 +496,7 @@ module internal WorkerProtocol =
                 if cellBytes + 4 + payloadBytes.Length > maximumGraphicsFrameBytes then
                     raise (InvalidDataException "Avatar graphics frame exceeds its size limit.")
 
-                let bytes = Array.zeroCreate<byte> (cellBytes + 4 + payloadBytes.Length)
+                let bytes = Array.zeroCreate<byte>(cellBytes + 4 + payloadBytes.Length)
                 copyCellsLittleEndian value cellBytes (bytes.AsSpan(0, cellBytes))
                 BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(cellBytes, 4), payloadBytes.Length)
                 payloadBytes.CopyTo(bytes.AsSpan(cellBytes + 4))

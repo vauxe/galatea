@@ -48,18 +48,20 @@ type TerminalCapabilities =
     }
 
     static member Unknown =
-        { Background = None
-          Foreground = None
-          KeyboardFlags = None
-          ColorUpdateMode = None
-          SynchronizedOutput = false
-          RemoteSession = false
-          Multiplexed = false
-          KittyGraphics = false
-          Sixel = false
-          CellPixels = None
-          Name = ""
-          Output = OutputOptions.Conservative }
+        {
+            Background = None
+            Foreground = None
+            KeyboardFlags = None
+            ColorUpdateMode = None
+            SynchronizedOutput = false
+            RemoteSession = false
+            Multiplexed = false
+            KittyGraphics = false
+            Sixel = false
+            CellPixels = None
+            Name = ""
+            Output = OutputOptions.Conservative
+        }
 
 [<RequireQualifiedAccess>]
 type NotificationProtocol =
@@ -214,10 +216,12 @@ module TerminalCapabilities =
             else
                 Palette256
 
-        { ColorDepth = depth
-          SynchronizedOutput = synchronized
-          Hyperlinks = term <> "linux" && term <> "dumb" && program <> "Apple_Terminal"
-          StyledUnderlines = modern && not multiplexed }
+        {
+            ColorDepth = depth
+            SynchronizedOutput = synchronized
+            Hyperlinks = term <> "linux" && term <> "dumb" && program <> "Apple_Terminal"
+            StyledUnderlines = modern && not multiplexed
+        }
 
     let withGraphics (environment: string -> string option) (capabilities: TerminalCapabilities) =
         let value name =
@@ -231,12 +235,14 @@ module TerminalCapabilities =
                 Multiplexed = isMultiplexed value term
                 RemoteSession =
                     [ "SSH_TTY"; "SSH_CONNECTION"; "SSH_CLIENT"; "MOSH_IP" ]
-                    |> List.exists (fun name -> not (String.IsNullOrWhiteSpace(value name))) }
+                    |> List.exists (fun name -> not (String.IsNullOrWhiteSpace(value name)))
+            }
 
         if capabilities.Multiplexed then
             { capabilities with
                 KittyGraphics = false
-                Sixel = false }
+                Sixel = false
+            }
         else
             let inWsl = value "WSL_DISTRO_NAME" <> "" || value "WSL_INTEROP" <> ""
 
@@ -262,7 +268,8 @@ module TerminalCapabilities =
 
             { capabilities with
                 KittyGraphics = kitty
-                Sixel = sixel }
+                Sixel = sixel
+            }
 
     let internal resolveOutput environment (capabilities: TerminalCapabilities) =
         let options = output environment capabilities.SynchronizedOutput capabilities.Name
@@ -356,23 +363,29 @@ module TerminalCapabilities =
                 current
         | ColorReport(TerminalColor.Background, r, g, b) ->
             { current with
-                Background = Some(r, g, b) }
+                Background = Some(r, g, b)
+            }
         | ColorReport(TerminalColor.Foreground, r, g, b) ->
             { current with
-                Foreground = Some(r, g, b) }
+                Foreground = Some(r, g, b)
+            }
         | KeyboardFlags flags ->
             { current with
-                KeyboardFlags = Some flags }
+                KeyboardFlags = Some flags
+            }
         | ModeReport(2031, setting) ->
             { current with
-                ColorUpdateMode = Some setting }
+                ColorUpdateMode = Some setting
+            }
         | ModeReport(2026, setting) ->
             { current with
-                SynchronizedOutput = setting = ModeSetting.Enabled || setting = ModeSetting.Disabled }
+                SynchronizedOutput = setting = ModeSetting.Enabled || setting = ModeSetting.Disabled
+            }
         | TerminalName name -> { current with Name = name }
         | CellPixelSize(width, height) ->
             { current with
-                CellPixels = Some(width, height) }
+                CellPixels = Some(width, height)
+            }
         | KittyGraphicsSupported -> { current with KittyGraphics = true }
         | _ -> current
 

@@ -23,15 +23,17 @@ module internal StoreWorktrees =
         | value -> raise (InvalidDataException $"Invalid worktree state '%s{value}'.")
 
     let read (r: SqliteDataReader) =
-        { id = r.GetString 0
-          ownerSession = text r 1 |> Option.map SessionId
-          repoRoot = r.GetString 2
-          path = r.GetString 3
-          baseCommit = r.GetString 4
-          state = state (r.GetString 5)
-          diffSummary = text r 6
-          createdAt = ofUnix (r.GetInt64 7)
-          updatedAt = ofUnix (r.GetInt64 8) }
+        {
+            id = r.GetString 0
+            ownerSession = text r 1 |> Option.map SessionId
+            repoRoot = r.GetString 2
+            path = r.GetString 3
+            baseCommit = r.GetString 4
+            state = state (r.GetString 5)
+            diffSummary = text r 6
+            createdAt = ofUnix (r.GetInt64 7)
+            updatedAt = ofUnix (r.GetInt64 8)
+        }
 
     let select =
         "SELECT id,owner_session_id,repo_root,path,base_commit,state,diff_summary,created_at,updated_at FROM worktrees"
@@ -61,7 +63,7 @@ module internal StoreWorktrees =
             then
                 None
             else
-                match (Json.read<Settings> (r.GetString 1)).workspace with
+                match (Json.read<Settings>(r.GetString 1)).workspace with
                 | Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) when wt.id = worktreeId -> Some id
                 | Workspace.Dir(path, _) when tree |> Option.exists (fun wt -> overlaps path wt.path) -> Some id
                 | _ -> None)
@@ -111,12 +113,14 @@ module internal StoreWorktrees =
                     tx
                     """INSERT INTO worktrees(id,owner_session_id,repo_root,path,base_commit,state,created_at,updated_at)
                                VALUES(@id,@owner,@repo,@path,@base,'creating',@now,@now) ON CONFLICT DO NOTHING"""
-                    [ "@id", box wt.id
-                      "@owner", optional (owner |> Option.map (fun (SessionId id) -> id))
-                      "@repo", box wt.repoRoot
-                      "@path", box wt.path
-                      "@base", box wt.baseCommit
-                      "@now", box (toUnix now) ]
+                    [
+                        "@id", box wt.id
+                        "@owner", optional (owner |> Option.map (fun (SessionId id) -> id))
+                        "@repo", box wt.repoRoot
+                        "@path", box wt.path
+                        "@base", box wt.baseCommit
+                        "@now", box (toUnix now)
+                    ]
 
             if count = 1 then
                 Ok()
@@ -128,11 +132,13 @@ module internal StoreWorktrees =
             execute
                 tx
                 "UPDATE worktrees SET state=@next,diff_summary=CASE WHEN @next='sealed' THEN @summary ELSE diff_summary END,updated_at=@now WHERE id=@id AND state=@expected"
-                [ "@id", box id
-                  "@expected", box (key expected)
-                  "@next", box (key next)
-                  "@summary", optional (summary: string option)
-                  "@now", box (toUnix now) ]
+                [
+                    "@id", box id
+                    "@expected", box (key expected)
+                    "@next", box (key next)
+                    "@summary", optional (summary: string option)
+                    "@now", box (toUnix now)
+                ]
 
         if changed = 1 then
             Ok()
@@ -145,12 +151,14 @@ module internal StoreWorktrees =
                 tx
                 """UPDATE worktrees SET owner_session_id=@owner,updated_at=@now
                             WHERE id=@id AND repo_root=@repo AND path=@path AND base_commit=@base AND state='active' AND owner_session_id IS NULL"""
-                [ "@owner", box session
-                  "@now", box (toUnix now)
-                  "@id", box wt.id
-                  "@repo", box wt.repoRoot
-                  "@path", box wt.path
-                  "@base", box wt.baseCommit ]
+                [
+                    "@owner", box session
+                    "@now", box (toUnix now)
+                    "@id", box wt.id
+                    "@repo", box wt.repoRoot
+                    "@path", box wt.path
+                    "@base", box wt.baseCommit
+                ]
 
         if changed = 1 then
             Ok()

@@ -8,8 +8,10 @@ module internal Tools =
 
     let initialize refresh (state: ClientSnapshot) =
         match state.panel with
-        | Some { state = PanelPage.Tools local
-                 owner = owner } when state.connected && owner = state.selected ->
+        | Some {
+                   state = PanelPage.Tools local
+                   owner = owner
+               } when state.connected && owner = state.selected ->
             let view = conversation state
             let query = local.filter.Text.Trim()
 
@@ -69,7 +71,8 @@ module internal Tools =
                             ControlRequest.Bind(
                                 session,
                                 { BindingRequest.empty with
-                                    tools = Some tools }
+                                    tools = Some tools
+                                }
                             ))
                         state
                 | _ -> state, []

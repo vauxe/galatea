@@ -69,7 +69,8 @@ module internal TranscriptPane =
                 let next, effects = ClientState.selectSession state.groupReturn.IsNone id state
 
                 { next with
-                    groupReturn = state.groupReturn },
+                    groupReturn = state.groupReturn
+                },
                 effects
             | _ -> state, []
 
@@ -104,24 +105,26 @@ module internal TranscriptPane =
         let button color key label action =
             ClientChrome.clickChip color key label (fun () -> dispatch action)
 
-        [ yield button palette.SecondaryAccent "strip.hub" "Hub" (ClientAction.OpenPanel PanelKind.Hub)
-          for parentId in Option.toList parent do
-              yield button palette.Accent "strip.parent" "↑ Parent" (ClientAction.SelectSession parentId)
-          for (child: SessionSnapshot) in children do
-              let color =
-                  match child.state with
-                  | SessionRunState.Running -> palette.Accent
-                  | SessionRunState.Waiting -> palette.Attention
-                  | _ -> palette.Foreground
+        [
+            yield button palette.SecondaryAccent "strip.hub" "Hub" (ClientAction.OpenPanel PanelKind.Hub)
+            for parentId in Option.toList parent do
+                yield button palette.Accent "strip.parent" "↑ Parent" (ClientAction.SelectSession parentId)
+            for (child: SessionSnapshot) in children do
+                let color =
+                    match child.state with
+                    | SessionRunState.Running -> palette.Accent
+                    | SessionRunState.Waiting -> palette.Attention
+                    | _ -> palette.Foreground
 
-              let title = ClientChrome.abbreviate 16 (safe (SessionDisplay.snapshot child))
+                let title = ClientChrome.abbreviate 16 (safe (SessionDisplay.snapshot child))
 
-              yield
-                  button
-                      color
-                      ("strip.child:" + child.session)
-                      (title + " · " + child.state.key)
-                      (ClientAction.SelectSession child.session) ]
+                yield
+                    button
+                        color
+                        ("strip.child:" + child.session)
+                        (title + " · " + child.state.key)
+                        (ClientAction.SelectSession child.session)
+        ]
         |> ClientChrome.fitRow width
         |> Ui.horizontal
         |> Ui.key "subagents.strip"
@@ -139,40 +142,44 @@ module internal TranscriptPane =
         let approvals = ClientAction.OpenPanel PanelKind.Question
 
         let fixedControls =
-            [ yield chip palette.SecondaryAccent "strip.hub" "Hub" ClientAction.OpenHubGroups
-              yield chip palette.SecondaryAccent "strip.manage" "Manage" manage
-              if pending > 0 then
-                  yield chip palette.Attention "group:pending" (sprintf "▲ %d pending" pending) approvals ]
+            [
+                yield chip palette.SecondaryAccent "strip.hub" "Hub" ClientAction.OpenHubGroups
+                yield chip palette.SecondaryAccent "strip.manage" "Manage" manage
+                if pending > 0 then
+                    yield chip palette.Attention "group:pending" (sprintf "▲ %d pending" pending) approvals
+            ]
 
         let badges =
-            [ for index, member_ in List.indexed members do
-                  let hue = palette.GroupColors[index % palette.GroupColors.Length]
+            [
+                for index, member_ in List.indexed members do
+                    let hue = palette.GroupColors[index % palette.GroupColors.Length]
 
-                  let marker, color =
-                      if member_.question.IsSome then
-                          "▲ ", palette.Attention
-                      elif member_.muted then
-                          "", palette.Muted
-                      elif member_.state = Some SessionRunState.Running then
-                          "● ", hue
-                      elif member_.pending_wakes > 0 then
-                          "◌ ", hue
-                      else
-                          "", hue
+                    let marker, color =
+                        if member_.question.IsSome then
+                            "▲ ", palette.Attention
+                        elif member_.muted then
+                            "", palette.Muted
+                        elif member_.state = Some SessionRunState.Running then
+                            "● ", hue
+                        elif member_.pending_wakes > 0 then
+                            "◌ ", hue
+                        else
+                            "", hue
 
-                  let badge =
-                      chip
-                          color
-                          ("group:member:" + member_.session_id)
-                          (marker
-                           + ClientChrome.abbreviate 14 (safe ("@" + member_.handle))
-                           + GroupForms.memberLabel member_.is_coordinator member_.workspace)
-                          (if member_.question.IsSome then
-                               ClientAction.OpenGroupQuestion member_.session_id
-                           else
-                               ClientAction.OpenGroupSession member_.session_id)
+                    let badge =
+                        chip
+                            color
+                            ("group:member:" + member_.session_id)
+                            (marker
+                             + ClientChrome.abbreviate 14 (safe ("@" + member_.handle))
+                             + GroupForms.memberLabel member_.is_coordinator member_.workspace)
+                            (if member_.question.IsSome then
+                                 ClientAction.OpenGroupQuestion member_.session_id
+                             else
+                                 ClientAction.OpenGroupSession member_.session_id)
 
-                  yield badge, member_.question.IsSome ]
+                    yield badge, member_.question.IsSome
+            ]
 
         let available = width - List.sumBy UiMeasure.width fixedControls
 
@@ -289,8 +296,10 @@ module internal TranscriptPane =
         let spineTip =
             transcriptTip reader snapshot
             |> Option.map (fun description ->
-                [ Ui.span ("  " + pulse + " ") (TerminalTheme.foreground palette.Accent)
-                  Ui.span description (TerminalTheme.foreground palette.Muted) ])
+                [
+                    Ui.span ("  " + pulse + " ") (TerminalTheme.foreground palette.Accent)
+                    Ui.span description (TerminalTheme.foreground palette.Muted)
+                ])
 
         ConversationView.elementWithChrome
             "conversation"
@@ -332,7 +341,6 @@ module internal TranscriptPane =
             workspace
         else
             match System.IO.Path.GetFileName trimmed with
-            | null
             | "" -> trimmed
             | name -> name
 
@@ -350,68 +358,83 @@ module internal TranscriptPane =
         let separator = span palette.Muted " · "
 
         let lines =
-            [ [ span palette.Accent "◇ Galatea" ]
-              [ span
-                    palette.Muted
-                    (workspaceName view.workdir
-                     + (ClientState.gitBranch snapshot
-                        |> Option.map (fun branch -> " · ⌥ " + branch)
-                        |> Option.defaultValue "")) ]
-              match model with
-              | Some model ->
-                  [ span palette.Foreground model
-                    match effort with
-                    | Some value when not (String.IsNullOrWhiteSpace value) ->
-                        separator
-                        Ui.span value (TerminalTheme.reasoningEffortStyle palette value)
-                    | _ -> ()
-                    separator
-                    span palette.Foreground (ClientState.permissionMode None snapshot).key ]
-              | None when ClientState.modelUnconfigured snapshot ->
-                  [ span palette.Attention "No model configured. …standing by." ]
-                  [ span palette.Muted "Press Enter or /setup (or edit ~/.galatea/config.json)." ]
-              | None ->
-                  [ span
+            [
+                [ span palette.Accent "◇ Galatea" ]
+                [
+                    span
                         palette.Muted
-                        (if not snapshot.connected then
-                             "Offline · reconnect to load settings"
-                         elif
-                             snapshot.pending
-                             |> Map.exists (fun _ pending ->
-                                 pending.target = snapshot.selected
-                                 && pending.context = RequestContext.Configuration
-                                 && ClientState.currentDefaults pending snapshot)
-                         then
-                             "Loading model settings…"
-                         else
-                             "Model settings unavailable · /config or /setup") ]
-              if model.IsNone then
-                  [ span palette.Muted "/ commands · @ files · ! shell · ? shortcuts" ] ]
+                        (workspaceName view.workdir
+                         + (ClientState.gitBranch snapshot
+                            |> Option.map (fun branch -> " · ⌥ " + branch)
+                            |> Option.defaultValue ""))
+                ]
+                match model with
+                | Some model ->
+                    [
+                        span palette.Foreground model
+                        match effort with
+                        | Some value when not (String.IsNullOrWhiteSpace value) ->
+                            separator
+                            Ui.span value (TerminalTheme.reasoningEffortStyle palette value)
+                        | _ -> ()
+                        separator
+                        span palette.Foreground (ClientState.permissionMode None snapshot).key
+                    ]
+                | None when ClientState.modelUnconfigured snapshot ->
+                    [ span palette.Attention "No model configured. …standing by." ]
+                    [ span palette.Muted "Press Enter or /setup (or edit ~/.galatea/config.json)." ]
+                | None ->
+                    [
+                        span
+                            palette.Muted
+                            (if not snapshot.connected then
+                                 "Offline · reconnect to load settings"
+                             elif
+                                 snapshot.pending
+                                 |> Map.exists (fun _ pending ->
+                                     pending.target = snapshot.selected
+                                     && pending.context = RequestContext.Configuration
+                                     && ClientState.currentDefaults pending snapshot)
+                             then
+                                 "Loading model settings…"
+                             else
+                                 "Model settings unavailable · /config or /setup")
+                    ]
+                if model.IsNone then
+                    [ span palette.Muted "/ commands · @ files · ! shell · ? shortcuts" ]
+            ]
 
         Ui.canvas
-            { Focusable = focusable
-              Measure = fun _ -> lines.Length
-              Draw =
-                fun painter ->
-                    let canvas = TerminalTheme.canvasStyle palette painter
+            {
+                Focusable = focusable
+                Measure = fun _ -> lines.Length
+                Draw =
+                    fun painter ->
+                        let canvas = TerminalTheme.canvasStyle palette painter
 
-                    if canvas.Background <> Color.Default then
-                        painter.FillAll canvas
+                        if canvas.Background <> Color.Default then
+                            painter.FillAll canvas
 
-                    let x =
-                        if painter.Width >= 60 then
-                            max 2 ((painter.Width - 64) / 2)
-                        else
-                            1
+                        let x =
+                            if painter.Width >= 60 then
+                                max 2 ((painter.Width - 64) / 2)
+                            else
+                                1
 
-                    let y = max 0 ((painter.Height - lines.Length) / 2)
+                        let y = max 0 ((painter.Height - lines.Length) / 2)
 
-                    for index, line in List.indexed lines do
-                        let mutable column = x
+                        for index, line in List.indexed lines do
+                            let mutable column = x
 
-                        for part in line do
-                            column <-
-                                painter.Write(column, y + index, DisplayText.sanitize true None part.Text, part.Style) }
+                            for part in line do
+                                column <-
+                                    painter.Write(
+                                        column,
+                                        y + index,
+                                        DisplayText.sanitize true None part.Text,
+                                        part.Style
+                                    )
+            }
 
     let private landing palette snapshot showHero setupEnterEligible onBlankClick =
         let focusable = not setupEnterEligible
@@ -420,14 +443,16 @@ module internal TranscriptPane =
             landingHero palette snapshot focusable
         else
             Ui.canvas
-                { Focusable = focusable
-                  Measure = fun _ -> 0
-                  Draw =
-                    fun painter ->
-                        let canvas = TerminalTheme.canvasStyle palette painter
+                {
+                    Focusable = focusable
+                    Measure = fun _ -> 0
+                    Draw =
+                        fun painter ->
+                            let canvas = TerminalTheme.canvasStyle palette painter
 
-                        if canvas.Background <> Color.Default then
-                            painter.FillAll canvas }
+                            if canvas.Background <> Color.Default then
+                                painter.FillAll canvas
+                }
         |> Ui.key "conversation"
         |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> onBlankClick ()))
         |> Ui.inRegion FocusRegion.Conversation
@@ -448,14 +473,16 @@ module internal TranscriptPane =
             match snapshot.activeGroup with
             | Some view when view.snapshot.latest_seq = 0L && reader.Entries.IsEmpty ->
                 Ui.vertical
-                    [ Ui.wrapped (
-                          if view.snapshot.members.IsEmpty then
-                              "Use Manage to add members."
-                          else
-                              "No messages yet."
-                      )
-                      for tip in Option.toList (transcriptTip reader snapshot) do
-                          Ui.text (ClientChrome.pulseGlyph pulse + " " + tip) ]
+                    [
+                        Ui.wrapped (
+                            if view.snapshot.members.IsEmpty then
+                                "Use Manage to add members."
+                            else
+                                "No messages yet."
+                        )
+                        for tip in Option.toList (transcriptTip reader snapshot) do
+                            Ui.text (ClientChrome.pulseGlyph pulse + " " + tip)
+                    ]
                 |> Ui.key "conversation"
             | _ when showsLanding snapshot ->
                 let hero =
@@ -472,16 +499,23 @@ module internal TranscriptPane =
                             "@ files  ·  / commands"
 
                     Ui.vertical
-                        [ hero
-                          Ui.vertical
-                              [ Ui.wrapped keys
-                                Ui.button Composer.starterPrompt (fun () ->
-                                    dispatch (
-                                        ClientAction.AppendToComposer(snapshot.active.target, Composer.starterPrompt)
-                                    ))
-                                |> Ui.key "conversation:starter"
-                                |> Ui.inRegion FocusRegion.Conversation ]
-                          |> (if backdropActive then scrim else id) ]
+                        [
+                            hero
+                            Ui.vertical
+                                [
+                                    Ui.wrapped keys
+                                    Ui.button Composer.starterPrompt (fun () ->
+                                        dispatch (
+                                            ClientAction.AppendToComposer(
+                                                snapshot.active.target,
+                                                Composer.starterPrompt
+                                            )
+                                        ))
+                                    |> Ui.key "conversation:starter"
+                                    |> Ui.inRegion FocusRegion.Conversation
+                                ]
+                            |> (if backdropActive then scrim else id)
+                        ]
                     |> Ui.fill
                 else
                     hero
@@ -504,44 +538,50 @@ module internal TranscriptPane =
         let occupied = not (snapshot.interaction.reader snapshot.readerKey).Entries.IsEmpty
 
         Ui.vertical
-            [ for strip in Option.toList strip do
-                  let row = strip |> Ui.pad 1 1 0 0 |> Ui.fixedHeight 1
-                  yield row
-              match snapshot.activeGroup with
-              | Some group ->
-                  let cid = group.snapshot.group_id
+            [
+                for strip in Option.toList strip do
+                    let row = strip |> Ui.pad 1 1 0 0 |> Ui.fixedHeight 1
+                    yield row
+                match snapshot.activeGroup with
+                | Some group ->
+                    let cid = group.snapshot.group_id
 
-                  if group.historyRequest.IsSome then
-                      yield Ui.text "Loading group messages…"
-                  else
-                      match ClientGroups.historyFailure cid snapshot with
-                      | Some condition ->
-                          yield
-                              Ui.horizontal
-                                  [ Ui.text ("Group history unavailable. " + ClientChrome.singleLine condition.text)
-                                    |> Ui.fillWidth
-                                    if snapshot.connected then
-                                        ClientChrome.hintControl
-                                            palette
-                                            "group.retry-history"
-                                            "Retry history"
-                                            (fun () -> dispatch (ClientAction.RetryGroupHistory cid)) ]
-                      | None -> ()
+                    if group.historyRequest.IsSome then
+                        yield Ui.text "Loading group messages…"
+                    else
+                        match ClientGroups.historyFailure cid snapshot with
+                        | Some condition ->
+                            yield
+                                Ui.horizontal
+                                    [
+                                        Ui.text ("Group history unavailable. " + ClientChrome.singleLine condition.text)
+                                        |> Ui.fillWidth
+                                        if snapshot.connected then
+                                            ClientChrome.hintControl
+                                                palette
+                                                "group.retry-history"
+                                                "Retry history"
+                                                (fun () -> dispatch (ClientAction.RetryGroupHistory cid))
+                                    ]
+                        | None -> ()
 
-                  if ClientGroups.sendingPost cid snapshot then
-                      yield Ui.text "Sending…"
-              | None -> ()
-              yield padded ]
+                    if ClientGroups.sendingPost cid snapshot then
+                        yield Ui.text "Sending…"
+                | None -> ()
+                yield padded
+            ]
         |> Ui.fill
         |> (if occupied then scrim else id)
 
     let bindNavigation dispatch (snapshot: ClientSnapshot) bindings =
         if ClientState.canNavigateHub snapshot then
             for key, direction in
-                [ KeyActionId.SpaceBack, SpatialNavigation.Back
-                  KeyActionId.SpaceForward, SpatialNavigation.Forward
-                  KeyActionId.SpacePrevious, SpatialNavigation.Previous
-                  KeyActionId.SpaceNext, SpatialNavigation.Next ] do
+                [
+                    KeyActionId.SpaceBack, SpatialNavigation.Back
+                    KeyActionId.SpaceForward, SpatialNavigation.Forward
+                    KeyActionId.SpacePrevious, SpatialNavigation.Previous
+                    KeyActionId.SpaceNext, SpatialNavigation.Next
+                ] do
                 bindAction bindings key (fun () -> dispatch (ClientAction.Navigate direction))
         elif snapshot.panel |> Option.exists (fun panel -> panel.name = PanelKind.Hub) then
             bindAction bindings KeyActionId.SpaceBack (fun () ->

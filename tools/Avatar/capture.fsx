@@ -1,5 +1,4 @@
 // Build avatar-native and the Debug App before running this opt-in hardware tool.
-#I "../../src/Galatea.App/bin/Debug/net10.0"
 #r "Galatea.App.dll"
 #r "StbImageSharp.dll"
 #r "Wcwidth.dll"
@@ -22,17 +21,19 @@ if arguments.Length % 2 <> 0 then
 
 let supported =
     set
-        [ "--model"
-          "--output"
-          "--profile"
-          "--motion-profile"
-          "--motion-action"
-          "--motion-view"
-          "--glyphs"
-          "--gpu"
-          "--columns"
-          "--rows"
-          "--motion-frames" ]
+        [
+            "--model"
+            "--output"
+            "--profile"
+            "--motion-profile"
+            "--motion-action"
+            "--motion-view"
+            "--glyphs"
+            "--gpu"
+            "--columns"
+            "--rows"
+            "--motion-frames"
+        ]
 
 let options = System.Collections.Generic.Dictionary<string, string>()
 
@@ -214,55 +215,63 @@ let sources =
         |> List.contains (Path.GetExtension p))
     |> Seq.sort
     |> Seq.map (fun p ->
-        {| path = Path.GetRelativePath(repository, p)
-           sha256 = hashFile p |})
+        {|
+            path = Path.GetRelativePath(repository, p)
+            sha256 = hashFile p
+        |})
     |> Seq.toArray
 
 let textures =
     model.Textures
     |> Array.mapi (fun index t ->
-        {| index = index
-           width = t.Width
-           height = t.Height
-           decodedRgbaSha256 = Convert.ToHexString(SHA256.HashData(t.Rgba)) |})
+        {|
+            index = index
+            width = t.Width
+            height = t.Height
+            decodedRgbaSha256 = Convert.ToHexString(SHA256.HashData(t.Rgba))
+        |})
 
 let binaryFiles =
-    [| yield Path.Combine(NativeLibraries.Directory, "Galatea.App.dll")
-       yield!
-           Directory.GetFiles(NativeLibraries.AssetDirectory)
-           |> Array.filter (fun p -> [ ".so"; ".dll"; ".dylib" ] |> List.contains (Path.GetExtension p))
-       yield! Directory.GetFiles(Path.Combine(NativeLibraries.AssetDirectory, "shaders")) |]
+    [|
+        yield Path.Combine(NativeLibraries.Directory, "Galatea.App.dll")
+        yield!
+            Directory.GetFiles(NativeLibraries.AssetDirectory)
+            |> Array.filter (fun p -> [ ".so"; ".dll"; ".dylib" ] |> List.contains (Path.GetExtension p))
+        yield! Directory.GetFiles(Path.Combine(NativeLibraries.AssetDirectory, "shaders"))
+    |]
     |> Array.map (fun p -> {| path = p; sha256 = hashFile p |})
 
 writeJson
     "manifest.json"
-    {| capturedUtc = DateTimeOffset.UtcNow
-       model = modelPath
-       modelSha256 = hashFile modelPath
-       modelName = model.Name
-       renderer = renderer.Description
-       runtime = RuntimeInformation.FrameworkDescription
-       operatingSystem = RuntimeInformation.OSDescription
-       columns = columns
-       rows = rows
-       sampleWidth = width
-       sampleHeight = height
-       atlasSha256 = hashFile atlasPath
-       profile = optional "--profile"
-       profileSha256 = optional "--profile" |> Option.map hashFile
-       motionProfile = optional "--motion-profile"
-       motionProfileSha256 =
-        optional "--motion-profile"
-        |> Option.bind (fun p ->
-            if String.Equals(p, "authored", StringComparison.OrdinalIgnoreCase) then
-                None
-            else
-                Some(hashFile p))
-       textures = textures
-       sources = sources
-       binaries = binaryFiles
-       motionSampleRate = 10
-       terminalScreenshot = "Not captured. Reconstructed coverage and ANSI are not a terminal screenshot." |}
+    {|
+        capturedUtc = DateTimeOffset.UtcNow
+        model = modelPath
+        modelSha256 = hashFile modelPath
+        modelName = model.Name
+        renderer = renderer.Description
+        runtime = RuntimeInformation.FrameworkDescription
+        operatingSystem = RuntimeInformation.OSDescription
+        columns = columns
+        rows = rows
+        sampleWidth = width
+        sampleHeight = height
+        atlasSha256 = hashFile atlasPath
+        profile = optional "--profile"
+        profileSha256 = optional "--profile" |> Option.map hashFile
+        motionProfile = optional "--motion-profile"
+        motionProfileSha256 =
+            optional "--motion-profile"
+            |> Option.bind (fun p ->
+                if String.Equals(p, "authored", StringComparison.OrdinalIgnoreCase) then
+                    None
+                else
+                    Some(hashFile p))
+        textures = textures
+        sources = sources
+        binaries = binaryFiles
+        motionSampleRate = 10
+        terminalScreenshot = "Not captured. Reconstructed coverage and ANSI are not a terminal screenshot."
+    |}
 
 let reports = ResizeArray<obj>()
 
@@ -270,12 +279,13 @@ let capture name (state: SceneState) =
     let frame =
         renderer.CaptureFrame(
             { state with
-                Mode = AvatarRenderMode.Cell glyphMode },
+                Mode = AvatarRenderMode.Cell glyphMode
+            },
             columns,
             rows
         )
 
-    let source = Array.zeroCreate<byte> (width * height * 3)
+    let source = Array.zeroCreate<byte>(width * height * 3)
     let reconstructed = Array.zeroCreate<byte> source.Length
     let mutable squaredError = 0.
     let mutable occupied = 0
@@ -334,34 +344,39 @@ let capture name (state: SceneState) =
 
     reports.Add(
         box
-            {| name = name
-               time = state.Time
-               yaw = state.Yaw
-               pitch = state.Pitch
-               zoom = state.Zoom
-               composition = string state.Composition
-               action = string state.Action
-               actionStart = state.ActionStart
-               expression = string state.Expression
-               speakingUntil = state.SpeakingUntil
-               pan = [| state.Pan.X; state.Pan.Y; state.Pan.Z |]
-               gaze = [| state.Gaze.X; state.Gaze.Y |]
-               occupiedSamples = occupied
-               modelRgbRmse = sqrt (squaredError / float (occupied * 3)) |}
+            {|
+                name = name
+                time = state.Time
+                yaw = state.Yaw
+                pitch = state.Pitch
+                zoom = state.Zoom
+                composition = string state.Composition
+                action = string state.Action
+                actionStart = state.ActionStart
+                expression = string state.Expression
+                speakingUntil = state.SpeakingUntil
+                pan = [| state.Pan.X; state.Pan.Y; state.Pan.Z |]
+                gaze = [| state.Gaze.X; state.Gaze.Y |]
+                occupiedSamples = occupied
+                modelRgbRmse = sqrt (squaredError / float (occupied * 3))
+            |}
     )
 
     printfn "Captured %s" name
 
 try
     for name, state in
-        [ "front", Scene.initial
-          "close",
-          { Scene.initial with
-              Composition = Composition.Close }
-          "left", { Scene.initial with Yaw = -0.75f }
-          "right", { Scene.initial with Yaw = 0.75f }
-          "side", { Scene.initial with Yaw = 1.5f }
-          "full", Scene.fullView Scene.initial ] do
+        [
+            "front", Scene.initial
+            "close",
+            { Scene.initial with
+                Composition = Composition.Close
+            }
+            "left", { Scene.initial with Yaw = -0.75f }
+            "right", { Scene.initial with Yaw = 0.75f }
+            "side", { Scene.initial with Yaw = 1.5f }
+            "full", Scene.fullView Scene.initial
+        ] do
         renderer.Reset()
 
         let settled =
@@ -390,7 +405,8 @@ try
                 Action = motionAction
                 Gaze = Vector2(0.8f * sin (float32 time), 0.3f * sin (float32 time * 0.6f))
                 Expression = Expression.Happy
-                SpeakingUntil = 10. }
+                SpeakingUntil = 10.
+            }
 
     writeJson "frames.json" (reports.ToArray())
     renderer.Reset()
@@ -399,7 +415,8 @@ try
         use frame =
             renderer.RenderFrame(
                 { Scene.initial with
-                    Mode = AvatarRenderMode.Cell glyphMode },
+                    Mode = AvatarRenderMode.Cell glyphMode
+                },
                 columns,
                 rows
             )
@@ -414,7 +431,8 @@ try
                 renderer.RenderFrame(
                     { Scene.initial with
                         Mode = AvatarRenderMode.Cell glyphMode
-                        Time = float i / 30. },
+                        Time = float i / 30.
+                    },
                     columns,
                     rows
                 )
@@ -425,15 +443,17 @@ try
 
     writeJson
         "timing.json"
-        {| captureEnabled = false
-           warmupFrames = 5
-           samples = timings.Length
-           medianMilliseconds = sorted[sorted.Length / 2]
-           p95Milliseconds = sorted[int (ceil (float sorted.Length * 0.95)) - 1]
-           maximumMilliseconds = Array.max sorted
-           frameMilliseconds = timings
-           scope =
-            "Managed RenderFrame through GPU readback; excludes worker pipe, terminal output, and physical presentation." |}
+        {|
+            captureEnabled = false
+            warmupFrames = 5
+            samples = timings.Length
+            medianMilliseconds = sorted[sorted.Length / 2]
+            p95Milliseconds = sorted[int (ceil (float sorted.Length * 0.95)) - 1]
+            maximumMilliseconds = Array.max sorted
+            frameMilliseconds = timings
+            scope =
+                "Managed RenderFrame through GPU readback; excludes worker pipe, terminal output, and physical presentation."
+        |}
 
     printfn "Renderer: %s; warm P95 %.2f ms" renderer.Description sorted[56]
 
@@ -449,7 +469,8 @@ try
                 renderer.RenderPixels(
                     { Scene.initial with
                         Mode = AvatarRenderMode.Cell glyphMode
-                        Time = float i / 30. },
+                        Time = float i / 30.
+                    },
                     width,
                     height
                 )
@@ -460,16 +481,18 @@ try
 
     writeJson
         "pixel-timing.json"
-        {| captureEnabled = false
-           warmupFrames = 5
-           samples = pixelTimings.Length
-           width = width
-           height = height
-           medianMilliseconds = pixelSorted[pixelSorted.Length / 2]
-           p95Milliseconds = pixelSorted[int (ceil (float pixelSorted.Length * 0.95)) - 1]
-           maximumMilliseconds = Array.max pixelSorted
-           frameMilliseconds = pixelTimings
-           scope =
-            "Managed RenderPixels through GPU readback; excludes window upload, display scheduling, and physical presentation." |}
+        {|
+            captureEnabled = false
+            warmupFrames = 5
+            samples = pixelTimings.Length
+            width = width
+            height = height
+            medianMilliseconds = pixelSorted[pixelSorted.Length / 2]
+            p95Milliseconds = pixelSorted[int (ceil (float pixelSorted.Length * 0.95)) - 1]
+            maximumMilliseconds = Array.max pixelSorted
+            frameMilliseconds = pixelTimings
+            scope =
+                "Managed RenderPixels through GPU readback; excludes window upload, display scheduling, and physical presentation."
+        |}
 finally
     (renderer :> IDisposable).Dispose()

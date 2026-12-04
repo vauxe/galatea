@@ -4,11 +4,13 @@ open System
 open Galatea.App.Common.ResultWorkflow
 
 type CapabilityEntry =
-    { name: string
-      description: string
-      description_truncated: bool option
-      source: string
-      selected: bool }
+    {
+        name: string
+        description: string
+        description_truncated: bool option
+        source: string
+        selected: bool
+    }
 
 module internal CapabilityEntry =
     let sourceLabel tool source =
@@ -31,10 +33,12 @@ module internal CapabilityEntry =
         || contains (sourceLabel name source)
 
 type CapabilityPage =
-    { session_id: string option
-      entries: CapabilityEntry list
-      cursor: string option
-      inherited_tools: string list option }
+    {
+        session_id: string option
+        entries: CapabilityEntry list
+        cursor: string option
+        inherited_tools: string list option
+    }
 
 module internal CapabilityPage =
     let validate page =

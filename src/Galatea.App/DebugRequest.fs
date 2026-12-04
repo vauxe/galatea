@@ -88,8 +88,10 @@ let run session json (output: TextWriter) cancellation connection =
             let query =
                 Request.ReadHistory(
                     CliRequest.id (),
-                    { session = session
-                      view = HistoryReadView.RequestPreview offset }
+                    {
+                        session = session
+                        view = HistoryReadView.RequestPreview offset
+                    }
                 )
 
             match! CliRequest.send connection cancellation query with
@@ -113,7 +115,8 @@ let run session json (output: TextWriter) cancellation connection =
                                 tools = ordered |> List.collect _.tools
                                 messages = ordered |> List.collect _.messages
                                 queued = ordered |> List.collect _.queued
-                                cache_turns = ordered |> List.collect _.cache_turns }
+                                cache_turns = ordered |> List.collect _.cache_turns
+                            }
 
                         if json then
                             output.WriteLine(HostJson.serialize preview)

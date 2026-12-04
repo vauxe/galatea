@@ -16,7 +16,8 @@ let runProcess (start: ProcessStartInfo) (timeout: TimeSpan) (log: string) =
 
     use _cleanup =
         { new IDisposable with
-            member _.Dispose() = owner.close () }
+            member _.Dispose() = owner.close ()
+        }
 
     owner.child.StandardInput.Close()
 
@@ -37,9 +38,11 @@ let runProcess (start: ProcessStartInfo) (timeout: TimeSpan) (log: string) =
     try
         Task
             .WhenAll(
-                [| copy owner.child.StandardOutput :> Task
-                   copy owner.child.StandardError :> Task
-                   owner.completion.WaitAsync(deadline.Token) :> Task |]
+                [|
+                    copy owner.child.StandardOutput :> Task
+                    copy owner.child.StandardError :> Task
+                    owner.completion.WaitAsync(deadline.Token) :> Task
+                |]
             )
             .GetAwaiter()
             .GetResult()
@@ -52,17 +55,27 @@ let runProcess (start: ProcessStartInfo) (timeout: TimeSpan) (log: string) =
         else
             reraise ()
 
-let private invoke repo (project: string) arguments timeout log =
+let private targetPath repo project log =
+    let query = ProcessStartInfo("dotnet", WorkingDirectory = repo)
+
+    for arg in [ "msbuild"; project; "-nologo"; "-getProperty:TargetPath" ] do
+        query.ArgumentList.Add arg
+
+    if runProcess query (TimeSpan.FromSeconds 30.) log <> 0 then
+        failwithf "Could not resolve TargetPath for %s: %s" project (File.ReadAllText log)
+
+    let path = (File.ReadAllText log).Trim()
+
+    if not (Path.IsPathFullyQualified path && File.Exists path) then
+        failwithf "Missing TargetPath for %s: %s" project path
+
+    path
+
+let private invoke environment repo assembly arguments timeout log =
     let start = ProcessStartInfo("dotnet", WorkingDirectory = repo)
 
-    let assembly =
-        Path.Combine(
-            Path.GetDirectoryName project |> nonNull,
-            "bin",
-            "Debug",
-            "net10.0",
-            (Path.GetFileNameWithoutExtension project |> nonNull) + ".dll"
-        )
+    for key, value in environment do
+        start.Environment[key] <- value
 
     for argument in assembly :: arguments do
         start.ArgumentList.Add argument
@@ -78,6 +91,13 @@ let private reportFailure log =
 
         eprintfn "Full test log: %s" log)
 
+type Suite =
+    {
+        Project: string
+        Assembly: string
+        Kinds: Set<string>
+    }
+
 let discover repo (projects: string list) =
     let directory = Path.Combine(repo, "artifacts", "test-results")
     Directory.CreateDirectory directory |> ignore
@@ -88,8 +108,10 @@ let discover repo (projects: string list) =
             Path.Combine(directory, $"{Path.GetFileNameWithoutExtension project}-discovery.log")
 
         try
+            let assembly = targetPath repo project log
+
             let code =
-                invoke repo project [ "--list-test-kinds" ] (TimeSpan.FromSeconds 30.) log
+                invoke [] repo assembly [ "--list-test-kinds" ] (TimeSpan.FromSeconds 30.) log
 
             if code <> 0 then
                 failwithf "Test discovery failed for %s (exit %d)." project code
@@ -102,7 +124,11 @@ let discover repo (projects: string list) =
             if Set.isEmpty kinds then
                 failwithf "No test kinds were discovered for %s." project
 
-            project, kinds
+            {
+                Project = project
+                Assembly = assembly
+                Kinds = kinds
+            }
         with _ ->
             reportFailure log
             reraise ())
@@ -128,45 +154,61 @@ let internal checkReport requireExecuted (path: string) =
 
     executed, skipped, failures, errors
 
-let terminalDevice repo =
+let private filteredTerminal repo label filter environment timeout =
     let directory = Path.Combine(repo, "artifacts", "test-results")
     Directory.CreateDirectory directory |> ignore
 
     let project =
         Path.Combine(repo, "tests", "Galatea.Terminal.Tests", "Galatea.Terminal.Tests.fsproj")
 
-    let report = Path.Combine(directory, "Galatea.Terminal.Tests-device.xml")
-    let log = Path.ChangeExtension(report, ".log") |> nonNull
+    let report = Path.Combine(directory, $"Galatea.Terminal.Tests-{label}.xml")
+    let log = Path.ChangeExtension(report, ".log")
     File.Delete report
 
     try
         let code =
             invoke
+                environment
                 repo
-                project
-                [ "--filter"; "Galatea.Terminal.terminal device"; "--junit-summary"; report ]
-                (TimeSpan.FromSeconds 60.)
+                (targetPath repo project log)
+                [ "--filter"; filter; "--junit-summary"; report ]
+                timeout
                 log
 
         if code <> 0 then
-            failwithf "Terminal device tests exited with %d." code
+            failwithf "Terminal %s tests exited with %d." label code
 
         let executed, _, failures, errors = checkReport true report
-        printfn "Terminal device results: %d executed, %d failures, %d errors" executed failures errors
+        printfn "Terminal %s results: %d executed, %d failures, %d errors" label executed failures errors
     with _ ->
         reportFailure log
         reraise ()
 
+let terminalDevice repo =
+    filteredTerminal repo "device" "Galatea.Terminal.terminal device" [] (TimeSpan.FromSeconds 60.)
+
+let terminalLifecycle repo =
+    filteredTerminal
+        repo
+        "single-worker"
+        "Galatea.Terminal.ui app.integration.lifecycle"
+        [
+            "DOTNET_PROCESSOR_COUNT", "1"
+            "DOTNET_ThreadPool_ForceMinWorkerThreads", "1"
+            "DOTNET_ThreadPool_ForceMaxWorkerThreads", "1"
+        ]
+        (TimeSpan.FromSeconds 30.)
+
 let internal maxParallelism processorCount = max 1 (min 4 (processorCount / 2))
 
-let internal runWith invoke repo (projects: (string * Set<string>) list) (kinds: string list) =
+let internal runWith invoke repo (projects: Suite list) (kinds: string list) =
     let directory = Path.Combine(repo, "artifacts", "test-results")
     Directory.CreateDirectory directory |> ignore
     lock consoleLock (fun () -> printfn "Test reports and logs: %s" directory)
 
     let failures = ResizeArray<string>()
 
-    let projects = projects |> List.sortBy fst |> List.toArray
+    let projects = projects |> List.sortBy _.Project |> List.toArray
 
     let options =
         ParallelOptions(MaxDegreeOfParallelism = maxParallelism Environment.ProcessorCount)
@@ -179,8 +221,8 @@ let internal runWith invoke repo (projects: (string * Set<string>) list) (kinds:
             projects.Length,
             options,
             fun index ->
-                let project, available = projects[index]
-                let label = $"{Path.GetFileNameWithoutExtension project}-{kind}"
+                let suite = projects[index]
+                let label = $"{Path.GetFileNameWithoutExtension suite.Project}-{kind}"
                 let report = Path.Combine(directory, label + ".xml")
                 let log = Path.Combine(directory, label + ".log")
 
@@ -188,14 +230,14 @@ let internal runWith invoke repo (projects: (string * Set<string>) list) (kinds:
                     File.Delete report
                     File.Delete log
 
-                    if Set.contains kind available then
+                    if Set.contains kind suite.Kinds then
                         lock consoleLock (fun () -> printfn "Running %s..." label)
                         let timer = Stopwatch.StartNew()
 
                         let code =
                             invoke
                                 repo
-                                project
+                                suite.Assembly
                                 [ "--filter-test-list"; kind; "--junit-summary"; report ]
                                 (TimeSpan.FromMinutes 10.)
                                 log
@@ -225,4 +267,4 @@ let internal runWith invoke repo (projects: (string * Set<string>) list) (kinds:
         let summary = String.concat Environment.NewLine failures
         failwith $"Failed test suites:{Environment.NewLine}{summary}"
 
-let run repo projects kinds = runWith invoke repo projects kinds
+let run repo projects kinds = runWith (invoke []) repo projects kinds

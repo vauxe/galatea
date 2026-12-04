@@ -26,10 +26,12 @@ module internal ClientHandlers =
         task {
             let problem code text =
                 Notification.Problem
-                    { id = Some(Request.id request)
-                      session = None
-                      code = code
-                      text = text }
+                    {
+                        id = Some(Request.id request)
+                        session = None
+                        code = code
+                        text = text
+                    }
 
             try
                 match! handle request cancellation with
@@ -65,14 +67,16 @@ type internal SideQuestionRequests() =
 
     static member Busy request =
         Notification.Problem
-            { id = Some(Request.id request)
-              session = None
-              code = ProblemCode.Unavailable
-              text =
-                match request with
-                | Request.Settings(_, SettingsRequest.AvailableModels _) ->
-                    "This connection has too many pending requests."
-                | _ -> "This connection has too many pending side questions." }
+            {
+                id = Some(Request.id request)
+                session = None
+                code = ProblemCode.Unavailable
+                text =
+                    match request with
+                    | Request.Settings(_, SettingsRequest.AvailableModels _) ->
+                        "This connection has too many pending requests."
+                    | _ -> "This connection has too many pending side questions."
+            }
 
 type internal ClientTransport =
     inherit IDisposable
@@ -123,10 +127,12 @@ module internal NotificationLine =
 
             Protocol.encode (
                 Notification.Problem
-                    { id = id
-                      session = None
-                      code = ProblemCode.TooLarge
-                      text = "Notification exceeds the client line limit; narrow or page the query." }
+                    {
+                        id = id
+                        session = None
+                        code = ProblemCode.TooLarge
+                        text = "Notification exceeds the client line limit; narrow or page the query."
+                    }
             )
 
 // Only this writer touches the connection's output. Producers never wait for

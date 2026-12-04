@@ -8,12 +8,14 @@ open System.Globalization
 /// empty. `Text` never contains a control character.
 [<Struct>]
 type Cell =
-    { Text: string
-      Width: int
-      Style: Style
-      NoSelect: bool
-      BlankLine: bool
-      SoftWrap: struct (int * int) voption }
+    {
+        Text: string
+        Width: int
+        Style: Style
+        NoSelect: bool
+        BlankLine: bool
+        SoftWrap: struct (int * int) voption
+    }
 
     member this.SoftWrapped = this.SoftWrap.IsSome
 
@@ -22,12 +24,14 @@ type Cell =
 
 module Cell =
     let blank =
-        { Text = " "
-          Width = 1
-          Style = Style.Default
-          NoSelect = false
-          BlankLine = false
-          SoftWrap = ValueNone }
+        {
+            Text = " "
+            Width = 1
+            Style = Style.Default
+            NoSelect = false
+            BlankLine = false
+            SoftWrap = ValueNone
+        }
 
     let space style = { blank with Style = style }
 
@@ -59,22 +63,26 @@ type GraphicsFormat =
 /// Optional pixel graphics placement anchored to an unclipped cell rectangle.
 [<Struct>]
 type GraphicsPlacement =
-    { Id: int
-      Format: GraphicsFormat
-      Column: int
-      Row: int
-      Columns: int
-      Rows: int
-      Payload: string }
+    {
+        Id: int
+        Format: GraphicsFormat
+        Column: int
+        Row: int
+        Columns: int
+        Rows: int
+        Payload: string
+    }
 
 [<Struct>]
 type GraphicsScrim =
-    { Column: int
-      Row: int
-      Columns: int
-      Rows: int
-      Tint: struct (byte * byte * byte)
-      Amount: float }
+    {
+        Column: int
+        Row: int
+        Columns: int
+        Rows: int
+        Tint: struct (byte * byte * byte)
+        Amount: float
+    }
 
 /// A grid of cells for one frame, indexed by column and row from the top left.
 /// Writes outside the grid are ignored. A wide character is never split: a
@@ -125,7 +133,8 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
 
     let erase (cell: Cell) =
         { Cell.space cell.Style with
-            NoSelect = cell.NoSelect }
+            NoSelect = cell.NoSelect
+        }
 
     /// Replace the other half of any wide character overlapping (x, y).
     let releaseAt idx x =
@@ -149,7 +158,8 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
 
             let cell =
                 { cell with
-                    Style = Style.withBackground background cell.Style }
+                    Style = Style.withBackground background cell.Style
+                }
 
             if current.Width <> 1 then
                 releaseAt idx x
@@ -167,7 +177,8 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                         { cell with
                             Text = ""
                             Width = 0
-                            SoftWrap = ValueNone }
+                            SoftWrap = ValueNone
+                        }
                 else
                     cells[idx] <- erase cell
             else
@@ -228,7 +239,8 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                 y
                 { Cell.space style with
                     Text = glyph.Text
-                    Width = glyph.Width }
+                    Width = glyph.Width
+                }
 
     /// Fill a rectangle with spaces in `style`, typically to paint a surface.
     member private _.FillArea(x, y, columns, rows, style: Style, backgroundOnly) =
@@ -240,7 +252,8 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
         if x0 <= x1 && y0 <= y1 then
             let spaceCell =
                 { Cell.space style with
-                    NoSelect = backgroundOnly }
+                    NoSelect = backgroundOnly
+                }
 
             for row = y0 to y1 do
                 let rowBase = row * width
@@ -270,7 +283,8 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
 
                             cells[i] <-
                                 { spaceCell with
-                                    Style = Style.withBackground background style }
+                                    Style = Style.withBackground background style
+                                }
                     else
                         Array.Copy(backdrop, leftIdx, cells, leftIdx, length)
 
@@ -292,7 +306,8 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
             columns,
             rows,
             { style with
-                Attributes = TextAttributes.None },
+                Attributes = TextAttributes.None
+            },
             true
         )
 
@@ -326,18 +341,22 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                         Foreground = dimColor style.Foreground
                         Background = dimColor style.Background
                         UnderlineColor = dimColor style.UnderlineColor
-                        Attributes = attrs } }
+                        Attributes = attrs
+                    }
+            }
 
         if factor > 0. && x0 <= x1 && y0 <= y1 then
             match tint with
             | Rgb(r, g, b) when hasBackdrop || graphics.IsSome ->
                 scrims.Add
-                    { Column = x0
-                      Row = y0
-                      Columns = x1 - x0 + 1
-                      Rows = y1 - y0 + 1
-                      Tint = struct (r, g, b)
-                      Amount = factor }
+                    {
+                        Column = x0
+                        Row = y0
+                        Columns = x1 - x0 + 1
+                        Rows = y1 - y0 + 1
+                        Tint = struct (r, g, b)
+                        Amount = factor
+                    }
             | _ -> ()
 
             for row = y0 to y1 do
@@ -384,7 +403,8 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                 match remaining with
                 | (offset, _, highlight) :: _ when offset < start + length ->
                     { highlight with
-                        Attributes = highlight.Attributes ||| style.Attributes }
+                        Attributes = highlight.Attributes ||| style.Attributes
+                    }
                 | _ -> style
 
             if columns > 0 then
@@ -406,7 +426,8 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
                         { Cell.space style with
                             Text = TextWidth.display text start length
                             Width = columns
-                            NoSelect = noSelect }
+                            NoSelect = noSelect
+                        }
 
                     column <- column + columns
 
@@ -440,23 +461,28 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
 
         cells[i] <-
             { cells[i] with
-                SoftWrap = ValueSome(struct (indent, spaces)) }
+                SoftWrap = ValueSome(struct (indent, spaces))
+            }
 
 [<Struct>]
 type private SelectableCell =
-    { Text: string
-      Width: int
-      NoSelect: bool
-      BlankLine: bool
-      SoftWrap: struct (int * int) voption }
+    {
+        Text: string
+        Width: int
+        NoSelect: bool
+        BlankLine: bool
+        SoftWrap: struct (int * int) voption
+    }
 
 module internal CellSelection =
     let private project (cell: Cell) =
-        { Text = cell.Text
-          Width = cell.Width
-          NoSelect = cell.NoSelect
-          BlankLine = cell.BlankLine
-          SoftWrap = cell.SoftWrap }
+        {
+            Text = cell.Text
+            Width = cell.Width
+            NoSelect = cell.NoSelect
+            BlankLine = cell.BlankLine
+            SoftWrap = cell.SoftWrap
+        }
 
     type Snapshot internal (buffer: CellBuffer) =
         let width, height = buffer.Width, buffer.Height
@@ -601,7 +627,8 @@ module internal CellSelection =
 
                                     target[i] <-
                                         { cell with
-                                            Style = selectionStyle cell.Style }
+                                            Style = selectionStyle cell.Style
+                                        }
                 )
 
         member _.WordAt(struct (x, y) as position) =

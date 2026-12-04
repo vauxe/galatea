@@ -8,20 +8,24 @@ open System.Threading.Tasks
 /// Monotonic timestamps for one completed UI frame; output completion is not display presentation.
 [<Struct>]
 type UiFrameTiming =
-    { StartedAt: int64
-      ComposedAt: int64
-      WrittenAt: int64
-      OutputCharacters: int }
+    {
+        StartedAt: int64
+        ComposedAt: int64
+        WrittenAt: int64
+        OutputCharacters: int
+    }
 
 type internal PreparedTerminalFrame<'Layout> =
-    { Frame: Frame
-      Layout: 'Layout
-      Generation: int64
-      EffectiveCursorColor: Color
-      BaselineVersion: int64
-      Text: string
-      StartedAt: int64
-      ComposedAt: int64 }
+    {
+        Frame: Frame
+        Layout: 'Layout
+        Generation: int64
+        EffectiveCursorColor: Color
+        BaselineVersion: int64
+        Text: string
+        StartedAt: int64
+        ComposedAt: int64
+    }
 
 type private PresentationOutput<'Layout> =
     | Frame of PreparedTerminalFrame<'Layout>
@@ -29,8 +33,10 @@ type private PresentationOutput<'Layout> =
     | Clipboard of settle: (Result<unit, string> -> unit) * recover: (unit -> unit)
 
 type private PresentationWrite<'Layout> =
-    { Completion: Task<int64>
-      Output: PresentationOutput<'Layout> }
+    {
+        Completion: Task<int64>
+        Output: PresentationOutput<'Layout>
+    }
 
 /// UI-owned output state. Transport completion and displayed metadata stay paired.
 type internal TerminalPresentation<'Layout>() =
@@ -56,10 +62,12 @@ type internal TerminalPresentation<'Layout>() =
         baselineVersion <- baselineVersion + 1L
         displayed <- Some(frame.Generation, frame.Frame, frame.Layout)
 
-        { StartedAt = frame.StartedAt
-          ComposedAt = frame.ComposedAt
-          WrittenAt = writtenAt
-          OutputCharacters = frame.Text.Length }
+        {
+            StartedAt = frame.StartedAt
+            ComposedAt = frame.ComposedAt
+            WrittenAt = writtenAt
+            OutputCharacters = frame.Text.Length
+        }
 
     let submit (writer: TerminalWriter) text output cancellation notify =
         requireIdle ()
@@ -67,8 +75,10 @@ type internal TerminalPresentation<'Layout>() =
 
         writing <-
             Some
-                { Completion = pending
-                  Output = output }
+                {
+                    Completion = pending
+                    Output = output
+                }
 
         pending.ContinueWith(
             (fun (_: Task<int64>) -> notify ()),
@@ -129,18 +139,20 @@ type internal TerminalPresentation<'Layout>() =
 
         let text = FrameOutput.renderFrom options baseline cursorColor staleGraphics frame
 
-        { Frame = frame
-          Layout = layout
-          Generation = generation
-          EffectiveCursorColor =
-            match options.ColorDepth, frame.CursorColor with
-            | Palette16, _
-            | _, Indexed _ -> cursorColor
-            | _, color -> color
-          BaselineVersion = baselineVersion
-          Text = text
-          StartedAt = startedAt
-          ComposedAt = Stopwatch.GetTimestamp() }
+        {
+            Frame = frame
+            Layout = layout
+            Generation = generation
+            EffectiveCursorColor =
+                match options.ColorDepth, frame.CursorColor with
+                | Palette16, _
+                | _, Indexed _ -> cursorColor
+                | _, color -> color
+            BaselineVersion = baselineVersion
+            Text = text
+            StartedAt = startedAt
+            ComposedAt = Stopwatch.GetTimestamp()
+        }
 
     member _.SubmitFrame(writer, frame, cancellation, notify) =
         requireIdle ()

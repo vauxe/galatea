@@ -7,31 +7,34 @@ open System.Threading.Tasks
 
 module Scene =
     let initial =
-        { Time = 0.
-          Yaw = 0.f
-          Pitch = 0.f
-          Zoom = 1.f
-          Pan = Vector3.Zero
-          Composition = Composition.UpperBody
-          Action = Action.Idle
-          ActionStart = 0.
-          Presence = AvatarPresence.Awake
-          PresenceStart = 0.
-          PresenceFrom = 0.f
-          Expression = Expression.Neutral
-          SpeakingUntil = 0.
-          Gaze = Vector2.Zero
-          Fatigue = 0.f
-          Mode = AvatarRenderMode.Cell CellDisplay.Chars
-          Color = StageColor.Color
-          BackdropColor = 0x070B10u
-          ForegroundColor = 0xE8F6F5u }
+        {
+            Time = 0.
+            Yaw = 0.f
+            Pitch = 0.f
+            Zoom = 1.f
+            Pan = Vector3.Zero
+            Composition = Composition.UpperBody
+            Action = Action.Idle
+            ActionStart = 0.
+            Presence = AvatarPresence.Awake
+            PresenceStart = 0.
+            PresenceFrom = 0.f
+            Expression = Expression.Neutral
+            SpeakingUntil = 0.
+            Gaze = Vector2.Zero
+            Fatigue = 0.f
+            Mode = AvatarRenderMode.Cell CellDisplay.Chars
+            Color = StageColor.Color
+            BackdropColor = 0x070B10u
+            ForegroundColor = 0xE8F6F5u
+        }
 
     let fullView (state: SceneState) =
         { state with
             Composition = Composition.Full
             Zoom = 1.f
-            Pan = Vector3.Zero }
+            Pan = Vector3.Zero
+        }
 
     /// Compute min/max posed AABB directly without allocating an intermediate full-mesh Vector3 array.
     let internal positionBounds (model: Model) (state: SceneState) =

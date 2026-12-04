@@ -12,35 +12,45 @@ type ConversationSegment =
     | Queued
 
 type ConversationAnchor =
-    { message: MessageId
-      segment: ConversationSegment }
+    {
+        message: MessageId
+        segment: ConversationSegment
+    }
 
 type ConversationPosition =
-    { tip: MessageId option
-      watermark: int64
-      before: ConversationAnchor }
+    {
+        tip: MessageId option
+        watermark: int64
+        before: ConversationAnchor
+    }
 
 type ConversationWindow =
-    { tip: MessageId option
-      watermark: int64
-      newestFirst: StoredMessage list }
+    {
+        tip: MessageId option
+        watermark: int64
+        newestFirst: StoredMessage list
+    }
 
 module internal StoreMessages =
     let readMessage (reader: SqliteDataReader) : Message =
-        { id = MessageId(reader.GetString 0)
-          session = SessionId(reader.GetString 1)
-          parent = text reader 2 |> Option.map MessageId
-          at = ofUnix (reader.GetInt64 3)
-          body = Json.read<MessageBody> (reader.GetString 4) }
+        {
+            id = MessageId(reader.GetString 0)
+            session = SessionId(reader.GetString 1)
+            parent = text reader 2 |> Option.map MessageId
+            at = ofUnix (reader.GetInt64 3)
+            body = Json.read<MessageBody>(reader.GetString 4)
+        }
 
     let messageColumns = "id, session_id, parent_id, created_at, body"
 
     let storedMessageColumns = messageColumns + ", seq, queued"
 
     let readStoredMessage (reader: SqliteDataReader) =
-        { sequence = reader.GetInt64 5
-          queued = reader.GetInt64 6 <> 0L
-          message = readMessage reader }
+        {
+            sequence = reader.GetInt64 5
+            queued = reader.GetInt64 6 <> 0L
+            message = readMessage reader
+        }
 
     let logIn transaction (SessionId id) =
         query
@@ -97,27 +107,29 @@ module internal StoreMessages =
                        @background,
                        CASE WHEN @todo AND @queued = 0 THEN @id
                             ELSE (SELECT last_todo_id FROM messages WHERE id = @parent) END) RETURNING seq;"""
-                [ "@id", box id
-                  "@session", box session
-                  "@parent", optional (parent |> Option.map (fun (MessageId p) -> p))
-                  "@client", optional (client |> Option.map _.id)
-                  "@digest", optional (client |> Option.map _.digest)
-                  "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
-                  "@queued", box queued
-                  "@preview",
-                  box (
-                      indexPreview
-                      && (match body with
-                          | MessageBody.Input(Source.User, _) -> true
-                          | MessageBody.Input(Source.Peer(PeerOrigin.Session _), _) -> Option.isSome origin
-                          | _ -> false)
-                  )
-                  "@kind", box (MessageKind.name kind)
-                  "@background", optional (backgroundTaskId body)
-                  "@todo", box (StoredTodo.ofBody body).IsSome
-                  "@error", box (MessageClassification.hasError body)
-                  "@body", box (Json.write body)
-                  "@at", box (toUnix at) ]
+                [
+                    "@id", box id
+                    "@session", box session
+                    "@parent", optional (parent |> Option.map (fun (MessageId p) -> p))
+                    "@client", optional (client |> Option.map _.id)
+                    "@digest", optional (client |> Option.map _.digest)
+                    "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
+                    "@queued", box queued
+                    "@preview",
+                    box (
+                        indexPreview
+                        && (match body with
+                            | MessageBody.Input(Source.User, _) -> true
+                            | MessageBody.Input(Source.Peer(PeerOrigin.Session _), _) -> Option.isSome origin
+                            | _ -> false)
+                    )
+                    "@kind", box (MessageKind.name kind)
+                    "@background", optional (backgroundTaskId body)
+                    "@todo", box (StoredTodo.ofBody body).IsSome
+                    "@error", box (MessageClassification.hasError body)
+                    "@body", box (Json.write body)
+                    "@at", box (toUnix at)
+                ]
                 (fun reader -> reader.GetInt64 0)
             |> List.exactlyOne
 
@@ -127,14 +139,18 @@ module internal StoreMessages =
             [ "@seq", box sequence; "@bodyText", box (Transcript.formatBody body) ]
         |> ignore
 
-        { sequence = sequence
-          queued = queued <> 0L
-          message =
-            { id = MessageId id
-              session = SessionId session
-              parent = parent
-              at = at
-              body = body } }
+        {
+            sequence = sequence
+            queued = queued <> 0L
+            message =
+                {
+                    id = MessageId id
+                    session = SessionId session
+                    parent = parent
+                    at = at
+                    body = body
+                }
+        }
 
     let insertMessage transaction session parent queued client origin body at =
         insertMessageWithId true (MessageId(newId ())) transaction session parent queued client origin body at
@@ -147,10 +163,12 @@ module internal StoreMessages =
             """UPDATE sessions SET head_id = @head, last_activity_at = @at,
                    first_user_id = (SELECT first_user_id FROM messages WHERE id = @head),
                    needs_recovery = max(needs_recovery, @dirty) WHERE id = @id;"""
-            [ "@head", box head
-              "@at", box (toUnix message.at)
-              "@dirty", box (if dirty then 1L else 0L)
-              "@id", box session ]
+            [
+                "@head", box head
+                "@at", box (toUnix message.at)
+                "@dirty", box (if dirty then 1L else 0L)
+                "@id", box session
+            ]
         |> ignore
 
     let queueMessage transaction (SessionId id as session) queued client origin body now =
@@ -160,9 +178,11 @@ module internal StoreMessages =
             transaction
             """UPDATE sessions SET last_activity_at = @at,
                    needs_recovery = max(needs_recovery, @dirty) WHERE id = @id;"""
-            [ "@at", box (toUnix now)
-              "@dirty", box (if needsRecovery body then 1L else 0L)
-              "@id", box id ]
+            [
+                "@at", box (toUnix now)
+                "@dirty", box (if needsRecovery body then 1L else 0L)
+                "@id", box id
+            ]
         |> ignore
 
         stored
@@ -216,9 +236,11 @@ module internal StoreMessages =
                        WHEN @head IS NOT NULL AND (head_id IS NOT @head OR @detached = 1) THEN 1
                        ELSE needs_recovery END
                WHERE id = @id;"""
-            [ "@head", optional (head |> Option.map (fun (MessageId message) -> message))
-              "@detached", box (if List.isEmpty detached then 0L else 1L)
-              "@id", box id ]
+            [
+                "@head", optional (head |> Option.map (fun (MessageId message) -> message))
+                "@detached", box (if List.isEmpty detached then 0L else 1L)
+                "@id", box id
+            ]
         |> ignore
 
     let forkFiles (messages: Message list) =
@@ -302,23 +324,25 @@ module internal StoreMessages =
         let mutable dirty = false
 
         let appended =
-            [ for body, origin, now in bodies do
-                  let message =
-                      insertMessageWithId
-                          indexPreview
-                          (MessageId(newId ()))
-                          transaction
-                          session
-                          head
-                          0L
-                          None
-                          origin
-                          body
-                          now
+            [
+                for body, origin, now in bodies do
+                    let message =
+                        insertMessageWithId
+                            indexPreview
+                            (MessageId(newId ()))
+                            transaction
+                            session
+                            head
+                            0L
+                            None
+                            origin
+                            body
+                            now
 
-                  head <- Some message.message.id
-                  dirty <- dirty || needsRecovery body
-                  yield message ]
+                    head <- Some message.message.id
+                    dirty <- dirty || needsRecovery body
+                    yield message
+            ]
 
         appended
         |> List.tryLast
@@ -348,10 +372,12 @@ module internal StoreMessages =
     let branch = branchThrough ""
 
     let branchParameters (SessionId id) head throughSummary active =
-        [ "@session", box id
-          "@head", optional (head |> Option.map (fun (MessageId message) -> message))
-          "@through_summary", box (if throughSummary then 1L else 0L)
-          "@active", box (if active then 1L else 0L) ]
+        [
+            "@session", box id
+            "@head", optional (head |> Option.map (fun (MessageId message) -> message))
+            "@through_summary", box (if throughSummary then 1L else 0L)
+            "@active", box (if active then 1L else 0L)
+        ]
 
     let private readPath transaction chain parameters =
         query
@@ -461,12 +487,14 @@ module internal StoreMessages =
             |> List.exactlyOne
 
     let pageAnchor (stored: StoredMessage) =
-        { message = stored.message.id
-          segment =
-            if stored.queued then
-                ConversationSegment.Queued
-            else
-                ConversationSegment.Attached }
+        {
+            message = stored.message.id
+            segment =
+                if stored.queued then
+                    ConversationSegment.Queued
+                else
+                    ConversationSegment.Attached
+        }
 
     let private anchorRow transaction (SessionId session) (MessageId message) =
         query
@@ -526,8 +554,10 @@ module internal StoreMessages =
                 ([ "@targetSeq", box seq; "@take", box (half + 1) ]
                  @ pageBounds session after watermark)
                 (fun reader ->
-                    { message = MessageId(reader.GetString 0)
-                      segment = ConversationSegment.Queued })
+                    {
+                        message = MessageId(reader.GetString 0)
+                        segment = ConversationSegment.Queued
+                    })
             |> List.tryLast
         | Some(_, seq, 0L) when withinBounds seq ->
             query
@@ -544,17 +574,21 @@ module internal StoreMessages =
                     SELECT id, segment FROM ranked
                     WHERE rank = max(1, (SELECT rank FROM ranked WHERE id = @target) - @half);""")
                 (branchParameters session tip true false
-                 @ [ "@after", box after
+                 @ [
+                     "@after", box after
                      "@watermark", box watermark
                      "@target", box target
-                     "@half", box half ])
+                     "@half", box half
+                 ])
                 (fun reader ->
-                    { message = MessageId(reader.GetString 0)
-                      segment =
-                        if reader.GetInt64 1 = 0L then
-                            ConversationSegment.Queued
-                        else
-                            ConversationSegment.Attached })
+                    {
+                        message = MessageId(reader.GetString 0)
+                        segment =
+                            if reader.GetInt64 1 = 0L then
+                                ConversationSegment.Queued
+                            else
+                                ConversationSegment.Attached
+                    })
             |> List.tryHead
         | _ -> None
 
@@ -608,12 +642,16 @@ module internal StoreMessages =
         let read start inclusive take =
             let queuedLimit, head =
                 match start with
-                | Some { message = id
-                         segment = ConversationSegment.Attached } ->
+                | Some {
+                           message = id
+                           segment = ConversationSegment.Attached
+                       } ->
                     let parent, _, _ = (anchorRow transaction session.id id).Value
                     None, (if inclusive then Some id else parent)
-                | Some { message = id
-                         segment = ConversationSegment.Queued } ->
+                | Some {
+                           message = id
+                           segment = ConversationSegment.Queued
+                       } ->
                     let _, seq, _ = (anchorRow transaction session.id id).Value
                     Some(if inclusive then seq else seq - 1L), tip
                 | None -> Some watermark, tip
@@ -688,9 +726,11 @@ module internal StoreMessages =
                 | None, Some target -> centeredSearch pageSize target selected
                 | None, None -> selected |> Seq.truncate (pageSize + 1) |> Seq.toList
 
-        { tip = tip
-          watermark = watermark
-          newestFirst = newestFirst }
+        {
+            tip = tip
+            watermark = watermark
+            newestFirst = newestFirst
+        }
 
     let attachQueued transaction (SessionId id as session) =
         let queued =
@@ -706,28 +746,33 @@ module internal StoreMessages =
             let mutable head = (StoreSessions.sessionIn transaction session |> Option.get).head
 
             let attached =
-                [ for stored in queued do
-                      let (MessageId message) = stored.message.id
+                [
+                    for stored in queued do
+                        let (MessageId message) = stored.message.id
 
-                      execute
-                          transaction
-                          """UPDATE messages SET queued = 0, parent_id = @parent,
+                        execute
+                            transaction
+                            """UPDATE messages SET queued = 0, parent_id = @parent,
                                  first_user_id = coalesce((SELECT first_user_id FROM messages WHERE id = @parent), first_user_id),
                                  last_background_id = coalesce(last_background_id,
                                      (SELECT last_background_id FROM messages WHERE id = @parent)),
                                  last_todo_id = (SELECT last_todo_id FROM messages WHERE id = @parent)
                              WHERE id = @id;"""
-                          [ "@parent", optional (head |> Option.map (fun (MessageId p) -> p))
-                            "@id", box message ]
-                      |> ignore
+                            [
+                                "@parent", optional (head |> Option.map (fun (MessageId p) -> p))
+                                "@id", box message
+                            ]
+                        |> ignore
 
-                      let parent = head
-                      head <- Some stored.message.id
+                        let parent = head
+                        head <- Some stored.message.id
 
-                      yield
-                          { stored with
-                              queued = false
-                              message = { stored.message with parent = parent } } ]
+                        yield
+                            { stored with
+                                queued = false
+                                message = { stored.message with parent = parent }
+                            }
+                ]
 
             let last = List.last attached
 

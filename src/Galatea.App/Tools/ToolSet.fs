@@ -28,16 +28,18 @@ type internal ToolSetOptions =
 
 /// The host's tool adapters and the owner of their live resources (MCP connections).
 type internal ToolSet =
-    { snapshot: unit -> ToolSnapshot
-      getNotices: unit -> string list
-      fileTracker: FileTracker
-      reload:
-          McpMountOptions list
-              -> (ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task)
-              -> CancellationToken
-              -> Task<Result<string list, string>>
-      refreshShell: (ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task) -> CancellationToken -> Task<unit>
-      close: unit -> Task }
+    {
+        snapshot: unit -> ToolSnapshot
+        getNotices: unit -> string list
+        fileTracker: FileTracker
+        reload:
+            McpMountOptions list
+                -> (ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task)
+                -> CancellationToken
+                -> Task<Result<string list, string>>
+        refreshShell: (ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task) -> CancellationToken -> Task<unit>
+        close: unit -> Task
+    }
 
     member this.notices = this.getNotices ()
 
@@ -46,11 +48,13 @@ type internal ToolSet =
 
 module internal ToolSet =
     type private Active =
-        { build: bool -> ToolSnapshot
-          allowUnsandboxed: bool
-          snapshot: ToolSnapshot
-          mounts: Map<McpMountOptions, McpToolAdapters.Mount>
-          notices: string list }
+        {
+            build: bool -> ToolSnapshot
+            allowUnsandboxed: bool
+            snapshot: ToolSnapshot
+            mounts: Map<McpMountOptions, McpToolAdapters.Mount>
+            notices: string list
+        }
 
     let private closeAll mounts =
         mounts
@@ -86,19 +90,23 @@ module internal ToolSet =
                             else
                                 HookRunner.decorate (options.hooks ()) adapter
 
-                        active.run context arguments cancellation }
+                        active.run context arguments cancellation
+            }
 
         let build skills external offered =
-            { adapters = files @ [ web ] @ skills @ external |> List.map decorate
-              shell =
-                Some(fun caps ->
-                    ShellTool.forSession
-                        options.shell
-                        options.shellEnvironment
-                        options.allowUnsandboxed
-                        { caps with
-                            allowUnsandboxed = offered && caps.allowUnsandboxed }
-                    |> decorate) }
+            {
+                adapters = files @ [ web ] @ skills @ external |> List.map decorate
+                shell =
+                    Some(fun caps ->
+                        ShellTool.forSession
+                            options.shell
+                            options.shellEnvironment
+                            options.allowUnsandboxed
+                            { caps with
+                                allowUnsandboxed = offered && caps.allowUnsandboxed
+                            }
+                        |> decorate)
+            }
 
         let validate next =
             (next.snapshot.adapters |> List.map (_.spec >> _.name))
@@ -111,11 +119,13 @@ module internal ToolSet =
                 | None -> Ok next
 
         let mutable active =
-            { build = build [] []
-              allowUnsandboxed = false
-              snapshot = ToolSnapshot.defaults []
-              mounts = Map.empty
-              notices = [] }
+            {
+                build = build [] []
+                allowUnsandboxed = false
+                snapshot = ToolSnapshot.defaults []
+                mounts = Map.empty
+                notices = []
+            }
 
         let read () = Volatile.Read(&active)
         let reloadGate = AsyncResourceGate(CancellationToken.None)
@@ -126,12 +136,14 @@ module internal ToolSet =
         let retiring = ResizeArray<Task<string list>>()
 
         let completedRetirements () =
-            [ for index in retiring.Count - 1 .. -1 .. 0 do
-                  let retirement = retiring[index]
+            [
+                for index in retiring.Count - 1 .. -1 .. 0 do
+                    let retirement = retiring[index]
 
-                  if retirement.IsCompleted then
-                      retiring.RemoveAt index
-                      yield! retirement.GetAwaiter().GetResult() ]
+                    if retirement.IsCompleted then
+                        retiring.RemoveAt index
+                        yield! retirement.GetAwaiter().GetResult()
+            ]
 
         let reload next (publish: ToolSpec list -> ToolSnapshot -> (unit -> unit) -> Task) cancellation =
             reloadGate.Run(
@@ -188,11 +200,13 @@ module internal ToolSet =
                                             let offered = options.allowUnsandboxed ()
 
                                             validate
-                                                { snapshot = rebuild offered
-                                                  allowUnsandboxed = offered
-                                                  build = rebuild
-                                                  mounts = Map.ofList mounts
-                                                  notices = skillNotices @ mcpNotices })
+                                                {
+                                                    snapshot = rebuild offered
+                                                    allowUnsandboxed = offered
+                                                    build = rebuild
+                                                    mounts = Map.ofList mounts
+                                                    notices = skillNotices @ mcpNotices
+                                                })
                             }
 
                         let! outcome =
@@ -258,7 +272,8 @@ module internal ToolSet =
                             let next =
                                 { previous with
                                     snapshot = previous.build offered
-                                    allowUnsandboxed = offered }
+                                    allowUnsandboxed = offered
+                                }
 
                             do! publish [] next.snapshot (fun () -> Volatile.Write(&active, next))
                     }
@@ -304,10 +319,12 @@ module internal ToolSet =
             | Ok _ ->
                 return
                     Ok
-                        { snapshot = fun () -> (read ()).snapshot
-                          getNotices = fun () -> (read ()).notices
-                          fileTracker = tracker
-                          reload = reload
-                          refreshShell = refreshShell
-                          close = fun () -> closing.Value }
+                        {
+                            snapshot = fun () -> (read ()).snapshot
+                            getNotices = fun () -> (read ()).notices
+                            fileTracker = tracker
+                            reload = reload
+                            refreshShell = refreshShell
+                            close = fun () -> closing.Value
+                        }
         }

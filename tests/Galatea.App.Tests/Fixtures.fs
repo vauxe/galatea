@@ -24,13 +24,15 @@ let originFor (store: Store) parent =
             (store.Append(
                 id,
                 MessageBody.Assistant
-                    { model = "fixture"
-                      parts = []
-                      calls = []
-                      stop = StopReason.Natural
-                      usage = Usage.zero
-                      reasoning = None
-                      native = None },
+                    {
+                        model = "fixture"
+                        parts = []
+                        calls = []
+                        stop = StopReason.Natural
+                        usage = Usage.zero
+                        reasoning = None
+                        native = None
+                    },
                 DateTimeOffset.UtcNow
             ))
                 .message.id))
@@ -139,7 +141,7 @@ let internal connectSocket (path: string) (cancellation: CancellationToken) =
 
 let internal leaveStaleSocket directory =
     let path = sharedSocketPath directory
-    let previous = Path.ChangeExtension(path, ".old") |> nonNull
+    let previous = Path.ChangeExtension(path, ".old")
 
     use socket =
         new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
@@ -168,32 +170,39 @@ let internal services: ServiceFactory =
                     { services with
                         model =
                             fun _ settings ->
-                                { stream =
-                                    fun request onDelta _ ->
-                                        let parts =
-                                            match request.messages |> List.tryLast with
-                                            | Some { body = MessageBody.Input(Source.User, parts) } ->
-                                                parts
-                                                |> List.choose (function
-                                                    | Part.Text value -> Some value
-                                                    | _ -> None)
-                                            | _ -> []
+                                {
+                                    stream =
+                                        fun request onDelta _ ->
+                                            let parts =
+                                                match request.messages |> List.tryLast with
+                                                | Some {
+                                                           body = MessageBody.Input(Source.User, parts)
+                                                       } ->
+                                                    parts
+                                                    |> List.choose (function
+                                                        | Part.Text value -> Some value
+                                                        | _ -> None)
+                                                | _ -> []
 
-                                        let text = String.concat "" parts
+                                            let text = String.concat "" parts
 
-                                        if text <> "" then
-                                            onDelta false text
+                                            if text <> "" then
+                                                onDelta false text
 
-                                        Task.FromResult(
-                                            Ok
-                                                { model = settings.model
-                                                  parts = if text = "" then [] else [ Part.Text text ]
-                                                  calls = []
-                                                  reasoning = None
-                                                  native = None
-                                                  usage = Usage.zero
-                                                  stop = StopReason.Natural }
-                                        ) } })
+                                            Task.FromResult(
+                                                Ok
+                                                    {
+                                                        model = settings.model
+                                                        parts = if text = "" then [] else [ Part.Text text ]
+                                                        calls = []
+                                                        reasoning = None
+                                                        native = None
+                                                        usage = Usage.zero
+                                                        stop = StopReason.Natural
+                                                    }
+                                            )
+                                }
+                    })
         }
 
 let internal startApp dataDirectory work arguments =

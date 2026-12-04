@@ -73,10 +73,12 @@ module ReasoningSummary =
         function
         | ProviderKind.OpenAi
         | ProviderKind.ChatGpt ->
-            [ ReasoningSummary.Auto
-              ReasoningSummary.Concise
-              ReasoningSummary.Detailed
-              ReasoningSummary.None ]
+            [
+                ReasoningSummary.Auto
+                ReasoningSummary.Concise
+                ReasoningSummary.Detailed
+                ReasoningSummary.None
+            ]
         | ProviderKind.Anthropic -> [ ReasoningSummary.Summarized; ReasoningSummary.Omitted ]
         | ProviderKind.OpenAiCompat -> []
 

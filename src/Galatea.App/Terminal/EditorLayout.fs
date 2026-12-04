@@ -11,9 +11,11 @@ type EditorRow = { Start: int; Finish: int }
 
 [<Struct>]
 type internal EditorBoundary =
-    { Offset: int
-      Measured: int
-      Cells: int }
+    {
+        Offset: int
+        Measured: int
+        Cells: int
+    }
 
 type internal EditorGeometry =
     {
@@ -65,9 +67,11 @@ module EditorLayout =
                 let mutable cells = 0
 
                 boundaries.Add
-                    { Offset = position
-                      Measured = 0
-                      Cells = 0 }
+                    {
+                        Offset = position
+                        Measured = 0
+                        Cells = 0
+                    }
 
                 while position < lineEnd do
                     let length =
@@ -79,9 +83,11 @@ module EditorLayout =
                     position <- position + length
 
                     boundaries.Add
-                        { Offset = position
-                          Measured = measured
-                          Cells = cells }
+                        {
+                            Offset = position
+                            Measured = measured
+                            Cells = cells
+                        }
 
                 lineColumns.Add(ImmutableArray.CreateRange boundaries)
             else
@@ -111,13 +117,15 @@ module EditorLayout =
 
             lineStart <- lineEnd + 1
 
-        { Rows = ImmutableArray.CreateRange result
-          Masked = masked
-          Columns =
-            if wrap then
-                None
-            else
-                Some(ImmutableArray.CreateRange lineColumns) }
+        {
+            Rows = ImmutableArray.CreateRange result
+            Masked = masked
+            Columns =
+                if wrap then
+                    None
+                else
+                    Some(ImmutableArray.CreateRange lineColumns)
+        }
 
     let internal geometryFor (text: string) (columns: int) wrap masked =
         let columns = max 1 columns

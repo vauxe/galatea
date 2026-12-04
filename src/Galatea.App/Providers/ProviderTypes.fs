@@ -58,9 +58,11 @@ type ProviderAuth =
     | ChatGptAuthFile of string
 
 type ProviderDefinition =
-    { kind: ProviderKind
-      baseUrl: string
-      auth: ProviderAuth }
+    {
+        kind: ProviderKind
+        baseUrl: string
+        auth: ProviderAuth
+    }
 
 [<RequireQualifiedAccess>]
 type ContextWindow =
@@ -73,14 +75,16 @@ type ContextWindow =
         | ContextWindow.Automatic n -> n
 
 type ProviderConfiguration =
-    { provider: string
-      definition: ProviderDefinition
-      model: string
-      maxOutputTokens: int64
-      window: ContextWindow
-      reasoningEffort: string option
-      reasoningSummary: ReasoningSummary option
-      maxResponseBytes: int }
+    {
+        provider: string
+        definition: ProviderDefinition
+        model: string
+        maxOutputTokens: int64
+        window: ContextWindow
+        reasoningEffort: string option
+        reasoningSummary: ReasoningSummary option
+        maxResponseBytes: int
+    }
 
     member this.contextWindow = this.window.value
     member this.kind = this.definition.kind
@@ -168,8 +172,7 @@ module internal ProviderJson =
 
         value
 
-    let text value : JsonNode =
-        (JsonValue.Create(value: string) |> nonNull) :> JsonNode
+    let text value : JsonNode = JsonValue.Create(value: string)
 
     let number value : JsonNode = JsonValue.Create(value: int64)
     let boolean value : JsonNode = JsonValue.Create(value: bool)
@@ -192,40 +195,46 @@ module internal ProviderJson =
 
     let private strictKeywords =
         set
-            [ "type"
-              "properties"
-              "required"
-              "additionalProperties"
-              "items"
-              "anyOf"
-              "enum"
-              "const"
-              "title"
-              "description"
-              "format"
-              "minItems" ]
+            [
+                "type"
+                "properties"
+                "required"
+                "additionalProperties"
+                "items"
+                "anyOf"
+                "enum"
+                "const"
+                "title"
+                "description"
+                "format"
+                "minItems"
+            ]
 
     let private strictOpenAiKeywords =
         set
-            [ "pattern"
-              "minimum"
-              "maximum"
-              "exclusiveMinimum"
-              "exclusiveMaximum"
-              "multipleOf"
-              "maxItems" ]
+            [
+                "pattern"
+                "minimum"
+                "maximum"
+                "exclusiveMinimum"
+                "exclusiveMaximum"
+                "multipleOf"
+                "maxItems"
+            ]
 
     let private strictFormats =
         set
-            [ "date-time"
-              "time"
-              "date"
-              "duration"
-              "email"
-              "hostname"
-              "ipv4"
-              "ipv6"
-              "uuid" ]
+            [
+                "date-time"
+                "time"
+                "date"
+                "duration"
+                "email"
+                "hostname"
+                "ipv4"
+                "ipv6"
+                "uuid"
+            ]
 
     let tryString (node: JsonNode | null) =
         match node with

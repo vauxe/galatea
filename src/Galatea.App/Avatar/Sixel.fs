@@ -309,7 +309,7 @@ module internal SixelCodec =
 
             // Pass 3: Sparse active-color band RLE into pooled UTF-8/ASCII buffer.
             if planes.Length < paletteCount * dstW then
-                planes <- Array.zeroCreate<byte> (paletteCount * dstW)
+                planes <- Array.zeroCreate<byte>(paletteCount * dstW)
 
             let initialCap = max 8192 (totalPixels / 3 + 8192)
             let mutable outBuf = ArrayPool<byte>.Shared.Rent initialCap

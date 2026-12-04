@@ -31,15 +31,17 @@ module internal AvatarDirectorBridge =
             |> Option.forall (fun id -> not ((staleCalls snapshot.signals.connection).Contains id)))
 
     let private streams (snapshot: Galatea.Tui.DirectorInput) (items: ClientItem list) =
-        [ for item in items do
-              if
-                  item.kind = ItemKind.Assistant
-                  && item.state = ItemState.Streaming
-                  && live snapshot item
-              then
-                  yield item.id, ClientText.length item.textContent
-          if connected snapshot then
-              yield! Map.toList snapshot.groupStreams ]
+        [
+            for item in items do
+                if
+                    item.kind = ItemKind.Assistant
+                    && item.state = ItemState.Streaming
+                    && live snapshot item
+                then
+                    yield item.id, ClientText.length item.textContent
+            if connected snapshot then
+                yield! Map.toList snapshot.groupStreams
+        ]
         |> Map.ofList
 
     let private modelActive
@@ -93,12 +95,14 @@ module internal AvatarDirectorBridge =
         let previousItems = previous |> Option.map _.items |> Option.defaultValue []
 
         let retainedCalls =
-            [ for call in snapshot.calls do
-                  if call.state = CallRunState.Running then
-                      yield call.call
-              for item in items do
-                  if item.state = ItemState.Running || item.state = ItemState.Streaming then
-                      yield! Option.toList item.call ]
+            [
+                for call in snapshot.calls do
+                    if call.state = CallRunState.Running then
+                        yield call.call
+                for item in items do
+                    if item.state = ItemState.Running || item.state = ItemState.Streaming then
+                        yield! Option.toList item.call
+            ]
             |> Set.ofList
 
         let connection =
@@ -124,7 +128,9 @@ module internal AvatarDirectorBridge =
                 signals =
                     { memory with
                         connection = connection
-                        session = sessionId } }
+                        session = sessionId
+                    }
+            }
 
         let current = connected observed
         let continuing = previous |> Option.exists connected
@@ -186,38 +192,44 @@ module internal AvatarDirectorBridge =
             if stepping || wasStepping then
                 let prior =
                     if starting then
-                        { startedMs =
-                            if snapshot.transitionMs > 0L then
-                                snapshot.transitionMs
-                            else
-                                nowMs
-                          tools = Set.empty
-                          failed = false
-                          answered = false
-                          boundaryKnown = not (if continuing then previousItems else items).IsEmpty }
+                        {
+                            startedMs =
+                                if snapshot.transitionMs > 0L then
+                                    snapshot.transitionMs
+                                else
+                                    nowMs
+                            tools = Set.empty
+                            failed = false
+                            answered = false
+                            boundaryKnown = not (if continuing then previousItems else items).IsEmpty
+                        }
                     else
                         memory.turn
                         |> Option.defaultValue
-                            { startedMs = nowMs
-                              tools = Set.empty
-                              failed = false
-                              answered = false
-                              boundaryKnown = not previousItems.IsEmpty }
+                            {
+                                startedMs = nowMs
+                                tools = Set.empty
+                                failed = false
+                                answered = false
+                                boundaryKnown = not previousItems.IsEmpty
+                            }
 
                 let tools =
-                    [ for item in changed do
-                          if
-                              (item.kind = ItemKind.Tool || item.kind = ItemKind.Shell)
-                              && (live observed item || prior.boundaryKnown)
-                          then
-                              yield defaultArg item.call item.id
-                      for call in calls observed do
-                          if
-                              not call.target.isModel
-                              && (call.state = CallRunState.Running
-                                  || (priorPosition |> Option.exists (fun position -> call.sequence > position)))
-                          then
-                              yield call.call ]
+                    [
+                        for item in changed do
+                            if
+                                (item.kind = ItemKind.Tool || item.kind = ItemKind.Shell)
+                                && (live observed item || prior.boundaryKnown)
+                            then
+                                yield defaultArg item.call item.id
+                        for call in calls observed do
+                            if
+                                not call.target.isModel
+                                && (call.state = CallRunState.Running
+                                    || (priorPosition |> Option.exists (fun position -> call.sequence > position)))
+                            then
+                                yield call.call
+                    ]
                     |> Set.ofList
 
                 Some
@@ -228,7 +240,8 @@ module internal AvatarDirectorBridge =
                             prior.answered
                             || (changed
                                 |> List.exists (fun item ->
-                                    item.kind = ItemKind.Assistant && item.state = ItemState.Complete)) }
+                                    item.kind = ItemKind.Assistant && item.state = ItemState.Complete))
+                    }
             else
                 memory.turn
 
@@ -244,8 +257,10 @@ module internal AvatarDirectorBridge =
             if compactStarting then
                 request
                 |> Option.map (fun request ->
-                    { requestId = request
-                      afterPosition = position items })
+                    {
+                        requestId = request
+                        afterPosition = position items
+                    })
             else
                 memory.compaction
 
@@ -311,33 +326,35 @@ module internal AvatarDirectorBridge =
             else
                 memory.lastModelActivityMs
 
-        { session = sessionId
-          connection = connection
-          turn = turn
-          compaction = compact
-          hasError = outcomeError && not completed
-          streamingChunks = memory.streamingChunks + chunks
-          completedTurns = memory.completedTurns + (if completed then 1 else 0)
-          completedCompactions = memory.completedCompactions + (if compacted then 1 else 0)
-          lastTurnDurationSeconds =
-            if completed then
-                float (
-                    (if snapshot.transitionMs > 0L then
-                         snapshot.transitionMs
-                     else
-                         nowMs)
-                    - turn.Value.startedMs
-                )
-                / 1000.
-                |> max 0.
-            else
-                memory.lastTurnDurationSeconds
-          lastTurnToolCount =
-            if completed then
-                turn.Value.tools.Count
-            else
-                memory.lastTurnToolCount
-          lastModelActivityMs = lastActivity }
+        {
+            session = sessionId
+            connection = connection
+            turn = turn
+            compaction = compact
+            hasError = outcomeError && not completed
+            streamingChunks = memory.streamingChunks + chunks
+            completedTurns = memory.completedTurns + (if completed then 1 else 0)
+            completedCompactions = memory.completedCompactions + (if compacted then 1 else 0)
+            lastTurnDurationSeconds =
+                if completed then
+                    float (
+                        (if snapshot.transitionMs > 0L then
+                             snapshot.transitionMs
+                         else
+                             nowMs)
+                        - turn.Value.startedMs
+                    )
+                    / 1000.
+                    |> max 0.
+                else
+                    memory.lastTurnDurationSeconds
+            lastTurnToolCount =
+                if completed then
+                    turn.Value.tools.Count
+                else
+                    memory.lastTurnToolCount
+            lastModelActivityMs = lastActivity
+        }
 
     let observe nowMs now clickRevision inactivitySeconds sleepSeconds (snapshot: Galatea.Tui.DirectorInput) =
         let session = snapshot.session
@@ -345,13 +362,15 @@ module internal AvatarDirectorBridge =
         let streaming = streams snapshot items
 
         let tools =
-            [ for call in calls snapshot do
-                  match call.target with
-                  | CallTargetView.Tool identity when call.state = CallRunState.Running -> yield identity
-                  | _ -> ()
-              for item in items do
-                  if item.kind = ItemKind.Tool && live snapshot item then
-                      yield! Option.toList item.toolIdentity ]
+            [
+                for call in calls snapshot do
+                    match call.target with
+                    | CallTargetView.Tool identity when call.state = CallRunState.Running -> yield identity
+                    | _ -> ()
+                for item in items do
+                    if item.kind = ItemKind.Tool && live snapshot item then
+                        yield! Option.toList item.toolIdentity
+            ]
 
         let runningTool = snapshot.shellRunning || not tools.IsEmpty
         let active = modelActive snapshot session items
@@ -367,56 +386,58 @@ module internal AvatarDirectorBridge =
                         0.f))
             |> Option.defaultValue 0.f
 
-        { NowSeconds = now
-          Connected = snapshot.transportConnected
-          HasError =
-            not snapshot.transportConnected
-            || snapshot.conditionError
-            || snapshot.signals.hasError
-          HasDestructiveConfirm = snapshot.hasDestructiveConfirm
-          HasQuestion = snapshot.hasQuestion
-          HasSetupPrompt = snapshot.hasSetupPrompt
-          SetupCue =
-            match snapshot.setupReaction with
-            | Some SetupWizard.Reaction.Waiting -> Some SetupCue.Waiting
-            | Some SetupWizard.Reaction.Error -> Some SetupCue.Error
-            | Some SetupWizard.Reaction.Idle -> None
-            | None ->
-                snapshot.setupCompletedAt
-                |> Option.map (fun completed -> 2.5 - float (max 0L (nowMs - completed)) / 1000.)
-                |> Option.filter (fun remaining -> remaining > 0.)
-                |> Option.map SetupCue.Completed
-          IsThinking =
-            ((connected snapshot && (session |> Option.exists _.stepping))
-             || snapshot.signals.compaction.IsSome)
-            && streaming.IsEmpty
-            && not runningTool
-          IsRunningTool = runningTool
-          IsExploringWebOrMcp =
-            tools
-            |> List.exists (function
-                | ToolIdentity.FetchWeb
-                | ToolIdentity.Mcp _ -> true
-                | _ -> false)
-          IsStreaming = not streaming.IsEmpty
-          StreamingChunkCount = snapshot.signals.streamingChunks
-          IsTypingComposer = snapshot.typingComposer
-          IsBrowsingPanel = snapshot.browsing
-          ContextPressure = pressure
-          LastTurnDurationSeconds = snapshot.signals.lastTurnDurationSeconds
-          LastTurnToolCount = snapshot.signals.lastTurnToolCount
-          CompletedTurnRevision = snapshot.signals.completedTurns
-          CompactCompletedRevision = snapshot.signals.completedCompactions
-          ClickRevision = clickRevision
-          InactivitySeconds = inactivitySeconds
-          CacheAgeSeconds =
-            if active || snapshot.sending then
-                None
-            else
-                snapshot.signals.lastModelActivityMs
-                |> Option.map (fun last -> float (nowMs - last) / 1000.)
-          CacheWarnSeconds = min 240. (sleepSeconds * 0.8)
-          InactivitySleepSeconds = sleepSeconds }
+        {
+            NowSeconds = now
+            Connected = snapshot.transportConnected
+            HasError =
+                not snapshot.transportConnected
+                || snapshot.conditionError
+                || snapshot.signals.hasError
+            HasDestructiveConfirm = snapshot.hasDestructiveConfirm
+            HasQuestion = snapshot.hasQuestion
+            HasSetupPrompt = snapshot.hasSetupPrompt
+            SetupCue =
+                match snapshot.setupReaction with
+                | Some SetupWizard.Reaction.Waiting -> Some SetupCue.Waiting
+                | Some SetupWizard.Reaction.Error -> Some SetupCue.Error
+                | Some SetupWizard.Reaction.Idle -> None
+                | None ->
+                    snapshot.setupCompletedAt
+                    |> Option.map (fun completed -> 2.5 - float (max 0L (nowMs - completed)) / 1000.)
+                    |> Option.filter (fun remaining -> remaining > 0.)
+                    |> Option.map SetupCue.Completed
+            IsThinking =
+                ((connected snapshot && (session |> Option.exists _.stepping))
+                 || snapshot.signals.compaction.IsSome)
+                && streaming.IsEmpty
+                && not runningTool
+            IsRunningTool = runningTool
+            IsExploringWebOrMcp =
+                tools
+                |> List.exists (function
+                    | ToolIdentity.FetchWeb
+                    | ToolIdentity.Mcp _ -> true
+                    | _ -> false)
+            IsStreaming = not streaming.IsEmpty
+            StreamingChunkCount = snapshot.signals.streamingChunks
+            IsTypingComposer = snapshot.typingComposer
+            IsBrowsingPanel = snapshot.browsing
+            ContextPressure = pressure
+            LastTurnDurationSeconds = snapshot.signals.lastTurnDurationSeconds
+            LastTurnToolCount = snapshot.signals.lastTurnToolCount
+            CompletedTurnRevision = snapshot.signals.completedTurns
+            CompactCompletedRevision = snapshot.signals.completedCompactions
+            ClickRevision = clickRevision
+            InactivitySeconds = inactivitySeconds
+            CacheAgeSeconds =
+                if active || snapshot.sending then
+                    None
+                else
+                    snapshot.signals.lastModelActivityMs
+                    |> Option.map (fun last -> float (nowMs - last) / 1000.)
+            CacheWarnSeconds = min 240. (sleepSeconds * 0.8)
+            InactivitySleepSeconds = sleepSeconds
+        }
 
 /// Owns animation time and user activity; semantic signals arrive in the client snapshot.
 type internal AvatarDirectorRunner(sleepSeconds, ?getTimestamp: unit -> int64) =
@@ -474,7 +495,8 @@ type internal AvatarDirectorRunner(sleepSeconds, ?getTimestamp: unit -> int64) =
 
         let input =
             { observation with
-                InactivitySeconds = now - clock.Snapshot.At lastActive }
+                InactivitySeconds = now - clock.Snapshot.At lastActive
+            }
 
         let output, next = AvatarDirector.step input director
         identity <- Some nextIdentity

@@ -1,16 +1,20 @@
 namespace Galatea.Tui
 
 type ChoiceValue =
-    { key: string
-      label: string
-      description: string }
+    {
+        key: string
+        label: string
+        description: string
+    }
 
 type ChoicePickerState =
-    { title: string
-      colorEffortLevels: bool
-      options: ChoiceValue list
-      selected: string option
-      saveDefault: bool option }
+    {
+        title: string
+        colorEffortLevels: bool
+        options: ChoiceValue list
+        selected: string option
+        saveDefault: bool option
+    }
 
 [<RequireQualifiedAccess>]
 type ChoicePickerAction =
@@ -26,11 +30,13 @@ type ChoiceOutcome =
 
 module internal ChoicePicker =
     let init title options selected saveDefault colorEffortLevels =
-        { title = title
-          colorEffortLevels = colorEffortLevels
-          options = options
-          selected = selected
-          saveDefault = saveDefault }
+        {
+            title = title
+            colorEffortLevels = colorEffortLevels
+            options = options
+            selected = selected
+            saveDefault = saveDefault
+        }
 
     let update action picker =
         let find key =
@@ -40,7 +46,8 @@ module internal ChoicePicker =
         | ChoicePickerAction.Select key when (find key).IsSome -> { picker with selected = Some key }, None
         | ChoicePickerAction.ToggleDefault ->
             { picker with
-                saveDefault = Option.map not picker.saveDefault },
+                saveDefault = Option.map not picker.saveDefault
+            },
             None
         | ChoicePickerAction.Confirm key ->
             picker,

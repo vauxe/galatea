@@ -123,15 +123,18 @@ module ConversationView =
         { row with
             Foreground = foreground
             Attributes = attributes
-            Link = link }
+            Link = link
+        }
 
     type internal Viewport =
-        { reader: TranscriptState
-          active: string option
-          previousUser: TranscriptEntry option
-          height: int
-          topInset: int
-          bottomTip: bool }
+        {
+            reader: TranscriptState
+            active: string option
+            previousUser: TranscriptEntry option
+            height: int
+            topInset: int
+            bottomTip: bool
+        }
 
     let internal layout showPreviousUser hasTip width height (reader: TranscriptState) =
         let stickyLayout =
@@ -143,12 +146,14 @@ module ConversationView =
 
         match stickyLayout with
         | Some(shown, entry) ->
-            { reader = shown
-              active = None
-              previousUser = Some entry
-              height = height - 1
-              topInset = 1
-              bottomTip = false }
+            {
+                reader = shown
+                active = None
+                previousUser = Some entry
+                height = height - 1
+                topInset = 1
+                bottomTip = false
+            }
         | None ->
             let laidOut = reader.Layout(width, height)
 
@@ -167,12 +172,14 @@ module ConversationView =
             let bottomTip = hasTip && laidOut.Follow && active.IsNone && height > 1
             let lines = if bottomTip then height - 1 else height
 
-            { reader = laidOut.Layout(width, lines)
-              active = active
-              previousUser = None
-              height = lines
-              topInset = 0
-              bottomTip = bottomTip }
+            {
+                reader = laidOut.Layout(width, lines)
+                active = active
+                previousUser = None
+                height = lines
+                topInset = 0
+                bottomTip = bottomTip
+            }
 
     let private draw
         (palette: TerminalPalette)
@@ -299,7 +306,8 @@ module ConversationView =
                             | _ -> canvas.Background
                         else
                             canvas.Background
-                    Attributes = attributes }
+                    Attributes = attributes
+                }
 
             painter.Fill(
                 0,
@@ -307,7 +315,8 @@ module ConversationView =
                 painter.Width,
                 1,
                 { rowStyle with
-                    Attributes = TextAttributes.None }
+                    Attributes = TextAttributes.None
+                }
             )
 
             let left = if row.horizontal then state.HorizontalOffset else 0
@@ -350,34 +359,42 @@ module ConversationView =
                             match row.style, cell.role with
                             | _, CellRole.TableSeparator ->
                                 { normal with
-                                    Foreground = if muted then palette.Muted else palette.TableBorder }
+                                    Foreground = if muted then palette.Muted else palette.TableBorder
+                                }
                             | _, CellRole.ListMarker ->
                                 { normal with
-                                    Foreground = if muted then palette.Muted else palette.ListMarker }
+                                    Foreground = if muted then palette.Muted else palette.ListMarker
+                                }
                             | (AlertHeader kind | AlertBody kind), CellRole.QuoteRail _ ->
                                 { normal with
-                                    Foreground = if muted then palette.Muted else alertColor palette kind }
+                                    Foreground = if muted then palette.Muted else alertColor palette kind
+                                }
                             | _, CellRole.QuoteRail depth ->
                                 { normal with
                                     Foreground =
                                         if muted then
                                             palette.Muted
                                         else
-                                            palette.IndentGuides[depth % palette.IndentGuides.Length] }
+                                            palette.IndentGuides[depth % palette.IndentGuides.Length]
+                                }
                             | DetailHeader, _ when cell.role = CellRole.DetailSuccess ->
                                 { normal with
-                                    Foreground = palette.Added }
+                                    Foreground = palette.Added
+                                }
                             | DetailHeader, _ when
                                 blockHovered || (active = Some row.entryId && cell.role = CellRole.Disclosure)
                                 ->
                                 { normal with
-                                    Foreground = palette.Accent }
+                                    Foreground = palette.Accent
+                                }
                             | DetailHeader, _ when semantic && not muted && cell.emphasis.HasFlag InlineStyle.Strong ->
                                 { normal with
-                                    Foreground = palette.Accent }
+                                    Foreground = palette.Accent
+                                }
                             | _ when cell.role = CellRole.DetailRail ->
                                 { normal with
-                                    Foreground = if blockHovered then palette.Accent else palette.Hairline }
+                                    Foreground = if blockHovered then palette.Accent else palette.Hairline
+                                }
                             | _ when
                                 row.kind = Reasoning
                                 && cell.token = Plain
@@ -385,7 +402,8 @@ module ConversationView =
                                 && cell.sourceStart >= 0
                                 ->
                                 { normal with
-                                    Foreground = if blockHovered then palette.Foreground else palette.Muted }
+                                    Foreground = if blockHovered then palette.Foreground else palette.Muted
+                                }
                             | _ when
                                 toolPreview
                                 && not blockHovered
@@ -402,30 +420,36 @@ module ConversationView =
                                 && not (cell.emphasis.HasFlag InlineStyle.TaskUnchecked)
                                 ->
                                 { normal with
-                                    Foreground = palette.Muted }
+                                    Foreground = palette.Muted
+                                }
                             | DetailHeader, _ when row.kind = Message && cell.sourceStart < 0 ->
                                 { normal with
-                                    Foreground = palette.SecondaryAccent }
+                                    Foreground = palette.SecondaryAccent
+                                }
                             | DetailHeader, _ when row.kind = Compacted && cell.sourceStart < 0 ->
                                 { normal with
                                     Foreground =
                                         if cell.role = CellRole.CompactionEmblem then
                                             palette.Accent
                                         else
-                                            palette.CheckpointRule }
+                                            palette.CheckpointRule
+                                }
                             | _ when cell.role = CellRole.UserBeam && not isRewindGhosted ->
                                 { normal with
-                                    Foreground = palette.SecondaryAccent }
+                                    Foreground = palette.SecondaryAccent
+                                }
                             | DetailHeader, _ when secondary && cell.sourceStart < 0 && x < 3 ->
                                 { normal with
                                     Foreground =
                                         if failed then palette.Error
                                         elif policy.needsAttention then palette.Attention
                                         elif policy.active then palette.Accent
-                                        else palette.Hairline }
+                                        else palette.Hairline
+                                }
                             | _ when secondary && cell.sourceStart < 0 ->
                                 { normal with
-                                    Foreground = palette.Hairline }
+                                    Foreground = palette.Hairline
+                                }
                             | _ when
                                 blockHovered
                                 && not toolPreview
@@ -438,7 +462,8 @@ module ConversationView =
                                     || row.style = ReadFailure)
                                 ->
                                 { normal with
-                                    Foreground = palette.Foreground }
+                                    Foreground = palette.Foreground
+                                }
                             | _ -> normal
 
                         match statusRange with
@@ -453,7 +478,8 @@ module ConversationView =
                                         palette.Accent
                                     else
                                         normal.Foreground
-                                Attributes = normal.Attributes ||| TextAttributes.Bold }
+                                Attributes = normal.Attributes ||| TextAttributes.Bold
+                            }
                         | _ -> normal
 
                     let style =
@@ -461,7 +487,8 @@ module ConversationView =
                             TerminalTheme.selectionStyle palette drawn
                         elif cursor then
                             { drawn with
-                                Attributes = drawn.Attributes ||| TextAttributes.Reverse }
+                                Attributes = drawn.Attributes ||| TextAttributes.Reverse
+                            }
                         else
                             drawn
 
@@ -480,7 +507,8 @@ module ConversationView =
                                 else
                                     cell.text
                             Width = cell.width
-                            NoSelect = noSelect }
+                            NoSelect = noSelect
+                        }
                     )
 
             if
@@ -493,7 +521,8 @@ module ConversationView =
                         x,
                         y,
                         { Cell.space rowStyle with
-                            NoSelect = true }
+                            NoSelect = true
+                        }
                     )
 
             if
@@ -535,7 +564,8 @@ module ConversationView =
                     y,
                     copyCodeLabel,
                     { rowStyle with
-                        Foreground = palette.Accent },
+                        Foreground = palette.Accent
+                    },
                     noSelect = true
                 )
                 |> ignore
@@ -557,7 +587,8 @@ module ConversationView =
                     " ",
                     { Style.Default with
                         Foreground = rowColor
-                        Attributes = TextAttributes.Reverse },
+                        Attributes = TextAttributes.Reverse
+                    },
                     noSelect = true
                 )
                 |> ignore
@@ -578,15 +609,19 @@ module ConversationView =
                         if hovered then
                             TextAttributes.Underline
                         else
-                            TextAttributes.None }
+                            TextAttributes.None
+                }
 
             let spans =
-                [ Ui.span "↑ " style
-                  Ui.span
-                      "▐ "
-                      { style with
-                          Foreground = palette.SecondaryAccent }
-                  Ui.span summary style ]
+                [
+                    Ui.span "↑ " style
+                    Ui.span
+                        "▐ "
+                        { style with
+                            Foreground = palette.SecondaryAccent
+                        }
+                    Ui.span summary style
+                ]
 
             let mutable x = 0
 
@@ -672,12 +707,14 @@ module ConversationView =
                         | None -> PointerHit.Empty
 
         Ui.canvas
-            { Draw =
-                fun painter ->
-                    let viewport = layout painter.Width painter.Height
-                    draw palette spineTip viewport pulse rewindScrub painter
-              Measure = fun _ -> 0
-              Focusable = true }
+            {
+                Draw =
+                    fun painter ->
+                        let viewport = layout painter.Width painter.Height
+                        draw palette spineTip viewport pulse rewindScrub painter
+                Measure = fun _ -> 0
+                Focusable = true
+            }
         |> Ui.key key
         |> Ui.pointerHit hit
         |> Ui.hoverHit (fun bounds column row ->
@@ -691,13 +728,15 @@ module ConversationView =
             let displayed = viewport.reader
 
             let point (args: MouseArgs) =
-                { displayed = displayed
-                  column = args.LocalColumn
-                  row = args.LocalRow - viewport.topInset
-                  width = args.Bounds.Width
-                  height = args.Bounds.Height
-                  topInset = viewport.topInset
-                  screenPoint = struct (args.Column, args.Row) }
+                {
+                    displayed = displayed
+                    column = args.LocalColumn
+                    row = args.LocalRow - viewport.topInset
+                    width = args.Bounds.Width
+                    height = args.Bounds.Height
+                    topInset = viewport.topInset
+                    screenPoint = struct (args.Column, args.Row)
+                }
 
             let click action (args: MouseArgs) =
                 match viewport.previousUser with
@@ -718,11 +757,13 @@ module ConversationView =
                         dispatch (ReaderAction.BeginDrag origin)
 
                         Some
-                            { Move = fun moved -> dispatch (ReaderAction.Drag(origin, point moved))
-                              Wheel =
-                                Some(fun amount moved ->
-                                    dispatch (ReaderAction.ScrollDrag(amount, origin, point moved)))
-                              Finish = fun released -> dispatch (ReaderAction.FinishDrag(origin, point released)) })
+                            {
+                                Move = fun moved -> dispatch (ReaderAction.Drag(origin, point moved))
+                                Wheel =
+                                    Some(fun amount moved ->
+                                        dispatch (ReaderAction.ScrollDrag(amount, origin, point moved)))
+                                Finish = fun released -> dispatch (ReaderAction.FinishDrag(origin, point released))
+                            })
 
             configureKeys bindings)
 

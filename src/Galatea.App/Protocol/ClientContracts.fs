@@ -163,64 +163,74 @@ type HostTaskState =
             |> ResultWorkflow.ofOption "is not a known HostTaskState."
 
 type HostTaskStatus =
-    { task_id: string
-      name: string
-      state: HostTaskState
-      elapsed_ms: int64 option }
+    {
+        task_id: string
+        name: string
+        state: HostTaskState
+        elapsed_ms: int64 option
+    }
 
 type HostSessionStatus =
-    { session: string
-      selector: string
-      parent: string option
-      title: string option
-      workdir: string
-      model: string
-      state: SessionRunState
-      stepping: bool
-      turn_steps: int
-      consecutive_tool_failures: int
-      tokens_charged: int64
-      budget_limit: int64 option
-      last_activity: int64
-      tasks: HostTaskStatus list }
+    {
+        session: string
+        selector: string
+        parent: string option
+        title: string option
+        workdir: string
+        model: string
+        state: SessionRunState
+        stepping: bool
+        turn_steps: int
+        consecutive_tool_failures: int
+        tokens_charged: int64
+        budget_limit: int64 option
+        last_activity: int64
+        tasks: HostTaskStatus list
+    }
 
 type HostStatusSnapshot =
-    { instance: string
-      pid: int
-      uptime_ms: int64
-      connected_clients: int
-      db_bytes: int64
-      wal_bytes: int64
-      sessions_dir_bytes: int64
-      leaf_tasks_running: int
-      leaf_tasks_pending: int
-      leaf_tasks_limit: int
-      sessions: HostSessionStatus list }
+    {
+        instance: string
+        pid: int
+        uptime_ms: int64
+        connected_clients: int
+        db_bytes: int64
+        wal_bytes: int64
+        sessions_dir_bytes: int64
+        leaf_tasks_running: int
+        leaf_tasks_pending: int
+        leaf_tasks_limit: int
+        sessions: HostSessionStatus list
+    }
 
 /// Stable filters for an authorized, paged Session listing.
 [<WireContract("", "kind", "id")>]
 type SessionsQuery =
-    { session_id: string option
-      query: string option
-      directory: string option
-      state: SessionRunState option
-      [<WireField("include_ended=false!")>]
-      include_ended: bool
-      [<WireField("attention_only=false!")>]
-      attention_only: bool
-      cursor: string option
-      page_size: int option }
+    {
+        session_id: string option
+        query: string option
+        directory: string option
+        state: SessionRunState option
+        [<WireField("include_ended=false!")>]
+        include_ended: bool
+        [<WireField("attention_only=false!")>]
+        attention_only: bool
+        cursor: string option
+        page_size: int option
+    }
 
 module SessionsQuery =
     let empty =
-        { session_id = None
-          query = None
-          directory = None
-          state = None
-          include_ended = false
-          attention_only = false
-          cursor = None
-          page_size = None }
+        {
+            session_id = None
+            query = None
+            directory = None
+            state = None
+            include_ended = false
+            attention_only = false
+            cursor = None
+            page_size = None
+        }
 
     let validate (query: SessionsQuery) =
         result {
@@ -236,34 +246,42 @@ module SessionsQuery =
         HostJson.decode<SessionsQuery> root |> Result.bind validate
 
 type ToolSummary =
-    { action: string
-      subject: string option
-      outcome: string option }
+    {
+        action: string
+        subject: string option
+        outcome: string option
+    }
 
 /// Byte ranges and history queries are decoded before client or backend state handling.
 [<WireContract("")>]
 type HistoryRange =
-    { [<WireField("offset=0")>]
-      offset: int64
-      [<WireField("maximum_bytes=16384")>]
-      maximumBytes: int }
+    {
+        [<WireField("offset=0")>]
+        offset: int64
+        [<WireField("maximum_bytes=16384")>]
+        maximumBytes: int
+    }
 
 [<WireContract("")>]
 type ConversationQuery =
-    { query: string option
-      around: RecordId option
-      cursor: string option
-      after: int64 option
-      [<WireField("page_size=20")>]
-      pageSize: int }
+    {
+        query: string option
+        around: RecordId option
+        cursor: string option
+        after: int64 option
+        [<WireField("page_size=20")>]
+        pageSize: int
+    }
 
 module ConversationQuery =
     let empty =
-        { query = None
-          around = None
-          cursor = None
-          after = None
-          pageSize = 20 }
+        {
+            query = None
+            around = None
+            cursor = None
+            after = None
+            pageSize = 20
+        }
 
 [<RequireQualifiedAccess; WireContract("view", "kind", "id", "session_id")>]
 type HistoryReadView =
@@ -278,10 +296,12 @@ type HistoryReadView =
 
 [<WireContract("", "kind", "id")>]
 type HistoryRead =
-    { [<WireField("session_id")>]
-      session: string
-      [<WireField("")>]
-      view: HistoryReadView }
+    {
+        [<WireField("session_id")>]
+        session: string
+        [<WireField("")>]
+        view: HistoryReadView
+    }
 
 module HistoryRead =
     let validate (request: HistoryRead) =
@@ -296,7 +316,10 @@ module HistoryRead =
             | HistoryReadView.RecordText(record, _, range) ->
                 let! _ = RequestChecks.nonBlank "$.record" record.value
                 let! _ = RequestChecks.nonnegative "$.offset" (Some range.offset)
-                let! _ = RequestChecks.size "$.maximum_bytes" 16_384 16_384 (Some(int64 range.maximumBytes))
+
+                let! _ =
+                    RequestChecks.size "$.maximum_bytes" 16_384 16_384 (Some(int64 range.maximumBytes))
+
                 ()
             | HistoryReadView.Conversation query ->
                 let! _ =
@@ -317,29 +340,35 @@ module HistoryRead =
 
 [<WireContract("")>]
 type BindingRequest =
-    { provider: string option
-      model: string option
-      reasoning_effort: WirePatch<string>
-      workdir: string option
-      tools: string list option
-      permission_mode: SessionPermissionMode option }
+    {
+        provider: string option
+        model: string option
+        reasoning_effort: WirePatch<string>
+        workdir: string option
+        tools: string list option
+        permission_mode: SessionPermissionMode option
+    }
 
 module BindingRequest =
     let empty =
-        { provider = None
-          model = None
-          reasoning_effort = None
-          workdir = None
-          tools = None
-          permission_mode = None }
+        {
+            provider = None
+            model = None
+            reasoning_effort = None
+            workdir = None
+            tools = None
+            permission_mode = None
+        }
 
     let internal validate change =
         RequestChecks.modelOptions change.provider change.model (Option.flatten change.reasoning_effort)
 
 [<WireContract("")>]
 type IdleOverrides =
-    { binding: BindingRequest option
-      max_budget: int64 option }
+    {
+        binding: BindingRequest option
+        max_budget: int64 option
+    }
 
 [<RequireQualifiedAccess; WireContract("control", "kind", "id")>]
 type ControlRequest =
@@ -362,7 +391,9 @@ module ControlRequest =
                 let! _ = traverseOption (RequestChecks.identity "$.input") input
                 ()
             | ControlRequest.Compact(_, focus) ->
-                let! _ = traverseOption (RequestChecks.boundedText "$.focus" ClientLimits.maxFocusUtf8Bytes) focus
+                let! _ =
+                    traverseOption (RequestChecks.boundedText "$.focus" ClientLimits.maxFocusUtf8Bytes) focus
+
                 ()
             | ControlRequest.Bind(_, change) -> do! BindingRequest.validate change
             | _ -> ()

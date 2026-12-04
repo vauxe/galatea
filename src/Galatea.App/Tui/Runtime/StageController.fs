@@ -94,7 +94,8 @@ module internal StageController =
                 ({ TerminalTheme.avatarPalette with
                     CursorColor = palette.CursorColor
                     SelectionTint = palette.SelectionTint
-                    Surface = palette.Surface })
+                    Surface = palette.Surface
+                })
 
         let mutable lastCatalog = Map.empty
 
@@ -126,7 +127,8 @@ module internal StageController =
                              { TerminalTheme.avatarPalette with
                                  CursorColor = palette.CursorColor
                                  SelectionTint = palette.SelectionTint
-                                 Surface = palette.Surface })
+                                 Surface = palette.Surface
+                             })
             | _ -> ()
 
         let stagePalette backdropActive =
@@ -327,7 +329,8 @@ module internal StageController =
             let current =
                 if active then
                     { lifted.Value with
-                        Background = palette.Background }
+                        Background = palette.Background
+                    }
                 else
                     palette
 
@@ -371,8 +374,10 @@ module internal StageController =
             let nextCompanionCharacter =
                 match state.preferences.avatar, state.interaction.avatar with
                 | None,
-                  Some { uiHidden = true
-                         display = StageDisplay.Companion _ } -> companion.NextCharacter state
+                  Some {
+                           uiHidden = true
+                           display = StageDisplay.Companion _
+                       } -> companion.NextCharacter state
                 | _ -> None
 
             let terminalLink =

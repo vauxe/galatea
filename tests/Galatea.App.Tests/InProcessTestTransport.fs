@@ -169,7 +169,8 @@ module internal InProcessTransport =
                 member _.Reconnect _ =
                     Task.FromResult(Error "A standalone host has no separate connection to reopen.")
 
-                member _.Close() = complete () }
+                member _.Close() = complete ()
+            }
 
         interface TestTransport with
             member _.WaitForCompletion

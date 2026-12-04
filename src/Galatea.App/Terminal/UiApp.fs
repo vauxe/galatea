@@ -71,7 +71,8 @@ type UiApp
 
             if next.FocusedKey <> state.FocusedKey || next.FocusedRegion <> state.FocusedRegion then
                 { next with
-                    View = next.View.ClearManualScrolls() }
+                    View = next.View.ClearManualScrolls()
+                }
             else
                 next)
 
@@ -88,11 +89,13 @@ type UiApp
             cancellation.ThrowIfCancellationRequested()
 
             let run =
-                { Inbox = new UiMailbox()
-                  Cancellation = new CancellationTokenSource()
-                  Phase = UiRunPhase.Starting
-                  Suspension = None
-                  CancellationCompletion = Task.CompletedTask }
+                {
+                    Inbox = new UiMailbox()
+                    Cancellation = new CancellationTokenSource()
+                    Phase = UiRunPhase.Starting
+                    Suspension = None
+                    CancellationCompletion = Task.CompletedTask
+                }
 
             currentRun <- Some run
             run)
@@ -165,7 +168,8 @@ type UiApp
                 updateFocus (UiFocus.moveHorizontal delta targets)
 
             member _.Focus key =
-                updateFocus (fun state -> { state with FocusedKey = key }) }
+                updateFocus (fun state -> { state with FocusedKey = key })
+        }
 
     let bindingsFor (node: Arranged) =
         match bindings.TryGetValue node with
@@ -197,10 +201,12 @@ type UiApp
             let width, height = max 1 width, max 1 height
 
             let bounds =
-                { X = 0
-                  Y = 0
-                  Width = width
-                  Height = height }
+                {
+                    X = 0
+                    Y = 0
+                    Width = width
+                    Height = height
+                }
 
             let element = view ()
 
@@ -223,7 +229,8 @@ type UiApp
 
             updateInteraction (fun state ->
                 { state with
-                    View = UiPrepare.update state.View root })
+                    View = UiPrepare.update state.View root
+                })
 
             arranged <- Some root
 
@@ -272,9 +279,11 @@ type UiApp
             frameDrawn buffer
 
             let frame =
-                { Cells = buffer
-                  Cursor = cursor
-                  CursorColor = theme.CursorColor }
+                {
+                    Cells = buffer
+                    Cursor = cursor
+                    CursorColor = theme.CursorColor
+                }
 
             let options =
                 modes.Capabilities
@@ -286,17 +295,19 @@ type UiApp
             compositionSequence <- compositionSequence + 1L
 
             let layout =
-                { CompositionSequence = compositionSequence
-                  Root = root
-                  PointerRoot =
-                    if pointerScope.Modal.IsNone && scope.Element.FocusScope then
-                        scope
-                    else
-                        root
-                  Scope = pointerScope
-                  Targets = UiLayout.focusables scope ""
-                  FocusedKey = state.FocusedKey
-                  View = state.View }
+                {
+                    CompositionSequence = compositionSequence
+                    Root = root
+                    PointerRoot =
+                        if pointerScope.Modal.IsNone && scope.Element.FocusScope then
+                            scope
+                        else
+                            root
+                    Scope = pointerScope
+                    Targets = UiLayout.focusables scope ""
+                    FocusedKey = state.FocusedKey
+                    View = state.View
+                }
 
             bindings.Clear()
             presentation.Prepare(options, frame, layout, startedAt))
@@ -434,7 +445,8 @@ type UiApp
                 if mouse.Action = Drag || mouse.Action = Move then
                     updateInteraction (fun state ->
                         { state with
-                            Hover = ValueSome(struct (mouse.Column, mouse.Row)) })
+                            Hover = ValueSome(struct (mouse.Column, mouse.Row))
+                        })
             finally
                 pointerView <- None
         | Reply(ColorSchemeChanged _) ->
@@ -509,27 +521,29 @@ type UiApp
             frameInterval,
             modes,
             presentation,
-            { Starting =
-                fun () ->
-                    pointer.ClearSelection()
+            {
+                Starting =
+                    fun () ->
+                        pointer.ClearSelection()
 
-                    if not windowFocused then
-                        windowFocused <- true
-                        focusChanged true
-              Stopped = pointer.Reset
-              ClearSelection = pointer.ClearSelection
-              Render = render
-              PrepareLayout = fun () -> prepare () |> ignore
-              Dispatch = dispatch
-              AfterUpdate = fun () -> afterUpdate ()
-              FrameCompleted =
-                fun timing ->
-                    frameCompleted timing
+                        if not windowFocused then
+                            windowFocused <- true
+                            focusChanged true
+                Stopped = pointer.Reset
+                ClearSelection = pointer.ClearSelection
+                Render = render
+                PrepareLayout = fun () -> prepare () |> ignore
+                Dispatch = dispatch
+                AfterUpdate = fun () -> afterUpdate ()
+                FrameCompleted =
+                    fun timing ->
+                        frameCompleted timing
 
-                    match frameCommitted, presentation.Displayed with
-                    | Some observe, Some layout -> observe (timing, layout)
-                    | _ -> ()
-              CapabilitiesChanged = fun caps -> theme <- themeFor caps },
+                        match frameCommitted, presentation.Displayed with
+                        | Some observe, Some layout -> observe (timing, layout)
+                        | _ -> ()
+                CapabilitiesChanged = fun caps -> theme <- themeFor caps
+            },
             acquireRun,
             activateRun,
             requestStop,

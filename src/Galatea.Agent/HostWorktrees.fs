@@ -116,7 +116,8 @@ type internal HostWorktrees(store: Store, config: HostConfig) =
                 Ok
                     { new IDisposable with
                         member _.Dispose() =
-                            lock gate (fun () -> acquiring <- acquiring - 1) })
+                            lock gate (fun () -> acquiring <- acquiring - 1)
+                    })
 
     member _.HasPending() = lock gate (fun () -> active.Count > 0)
 

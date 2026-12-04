@@ -13,9 +13,11 @@ type McpAuth =
     | File of path: string
 
 type McpMountOptions =
-    { prefix: string
-      required: bool
-      auth: McpAuth option
-      discoveryTimeout: TimeSpan
-      callTimeout: TimeSpan
-      transport: McpMountTransport }
+    {
+        prefix: string
+        required: bool
+        auth: McpAuth option
+        discoveryTimeout: TimeSpan
+        callTimeout: TimeSpan
+        transport: McpMountTransport
+    }

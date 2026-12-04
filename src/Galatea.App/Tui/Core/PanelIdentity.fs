@@ -55,8 +55,10 @@ type PanelKind =
         | PanelKind.Rewind -> "rewind"
 
 type ListSelection =
-    { panel: PanelKind
-      slot: string }
+    {
+        panel: PanelKind
+        slot: string
+    }
 
     member this.terminalKey =
         let prefix = this.panel.key + ":list"

@@ -9,7 +9,8 @@ module internal StoreSessions =
     let sessionSettings parent (settings: Settings) =
         if Option.isSome parent then
             { settings with
-                tools = Set.difference settings.tools BuiltInTool.rootOnly }
+                tools = Set.difference settings.tools BuiltInTool.rootOnly
+            }
         else
             settings
 
@@ -27,17 +28,19 @@ module internal StoreSessions =
                 SessionLineage.Child(parent, turn)
             | _ -> raise (InvalidDataException "Invalid stored Session lineage.")
 
-        { id = id
-          lineage = lineage
-          title = text reader 3
-          head = text reader 4 |> Option.map MessageId
-          settings = Json.read<Settings> (reader.GetString 5) |> sessionSettings parent
-          spent = Json.read<Usage> (reader.GetString 6)
-          budget = integer reader 7
-          autoClose = reader.GetBoolean 12
-          activatedTools = Json.read<string list> (reader.GetString 13) |> Set.ofList
-          closed = reader.GetInt64 8 <> 0L
-          createdAt = ofUnix (reader.GetInt64 9) }
+        {
+            id = id
+            lineage = lineage
+            title = text reader 3
+            head = text reader 4 |> Option.map MessageId
+            settings = Json.read<Settings>(reader.GetString 5) |> sessionSettings parent
+            spent = Json.read<Usage>(reader.GetString 6)
+            budget = integer reader 7
+            autoClose = reader.GetBoolean 12
+            activatedTools = Json.read<string list>(reader.GetString 13) |> Set.ofList
+            closed = reader.GetInt64 8 <> 0L
+            createdAt = ofUnix (reader.GetInt64 9)
+        }
 
     let sessionColumns =
         "id, parent_id, root_id, title, head_id, settings, spent, budget, closed, created_at, selector, origin_turn_id, auto_close, activated_tools"
@@ -102,11 +105,13 @@ module internal StoreSessions =
         (text reader 16 |> readTodos)
 
     let metadata unfinishedTasks (session, lastActivityAt, firstUserParts, todos) : SessionSummaryRecord =
-        { session = session
-          firstUserParts = firstUserParts
-          lastActivityAt = lastActivityAt
-          unfinishedTasks = unfinishedTasks
-          todos = todos }
+        {
+            session = session
+            firstUserParts = firstUserParts
+            lastActivityAt = lastActivityAt
+            unfinishedTasks = unfinishedTasks
+            todos = todos
+        }
 
     let createSession
         transaction
@@ -166,18 +171,20 @@ module internal StoreSessions =
             execute
                 transaction
                 "INSERT INTO sessions(id, parent_id, root_id, title, selector, settings, spent, budget, created_at, last_activity_at, origin_turn_id, auto_close, activated_tools) VALUES (@id, @parent, @root, @title, @selector, @settings, @spent, @budget, @at, @at, @origin, @autoClose, @activated);"
-                [ "@id", box id
-                  "@parent", optional (parent |> Option.map (fun (SessionId p) -> p))
-                  "@root", box (root |> Option.map (fun (SessionId r) -> r) |> Option.defaultValue id)
-                  "@title", optional title
-                  "@selector", optional selector
-                  "@settings", box (Json.write (sessionSettings parent settings))
-                  "@spent", box (Json.write Usage.zero)
-                  "@budget", optional budget
-                  "@activated", box (Json.write (Set.toList activatedTools))
-                  "@autoClose", box autoClose
-                  "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
-                  "@at", box (toUnix now) ]
+                [
+                    "@id", box id
+                    "@parent", optional (parent |> Option.map (fun (SessionId p) -> p))
+                    "@root", box (root |> Option.map (fun (SessionId r) -> r) |> Option.defaultValue id)
+                    "@title", optional title
+                    "@selector", optional selector
+                    "@settings", box (Json.write (sessionSettings parent settings))
+                    "@spent", box (Json.write Usage.zero)
+                    "@budget", optional budget
+                    "@activated", box (Json.write (Set.toList activatedTools))
+                    "@autoClose", box autoClose
+                    "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
+                    "@at", box (toUnix now)
+                ]
             |> ignore
 
             sessionIn transaction (SessionId id) |> Option.get)

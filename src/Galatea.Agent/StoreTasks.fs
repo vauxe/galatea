@@ -7,17 +7,19 @@ open StoreSql
 
 module internal StoreTasks =
     let readTask (reader: SqliteDataReader) : TaskRecord =
-        { id = TaskId(reader.GetString 0)
-          session = SessionId(reader.GetString 1)
-          turn = MessageId(reader.GetString 9)
-          callId = reader.GetString 2
-          name = reader.GetString 3
-          arguments = reader.GetString 4
-          state = Json.read<TaskState> (reader.GetString 5)
-          facts = text reader 10 |> Option.map TaskFactsJson.read
-          output = FileRef(reader.GetString 6)
-          startedAt = integer reader 7 |> Option.map ofUnix
-          finishedAt = integer reader 8 |> Option.map ofUnix }
+        {
+            id = TaskId(reader.GetString 0)
+            session = SessionId(reader.GetString 1)
+            turn = MessageId(reader.GetString 9)
+            callId = reader.GetString 2
+            name = reader.GetString 3
+            arguments = reader.GetString 4
+            state = Json.read<TaskState>(reader.GetString 5)
+            facts = text reader 10 |> Option.map TaskFactsJson.read
+            output = FileRef(reader.GetString 6)
+            startedAt = integer reader 7 |> Option.map ofUnix
+            finishedAt = integer reader 8 |> Option.map ofUnix
+        }
 
     let taskColumns =
         "id, session_id, call_id, name, arguments, state, output, started_at, finished_at, turn_id, facts"
@@ -29,7 +31,7 @@ module internal StoreTasks =
 
     let taskStateIn transaction (TaskId id) =
         query transaction "SELECT state FROM tasks WHERE id = @id;" [ "@id", box id ] (fun reader ->
-            Json.read<TaskState> (reader.GetString 0))
+            Json.read<TaskState>(reader.GetString 0))
         |> List.tryHead
 
     let setTaskStateWithFacts transaction (TaskId id) state now (facts: TaskFacts option) =
@@ -41,12 +43,14 @@ module internal StoreTasks =
                    started_at = CASE WHEN @running = 1 AND started_at IS NULL THEN @now ELSE started_at END,
                    finished_at = CASE WHEN @done = 1 THEN @now ELSE finished_at END
                WHERE id = @id;"""
-            [ "@facts", optional (Option.map TaskFactsJson.write facts)
-              "@state", box (Json.write state)
-              "@running", box (if state = TaskState.Running then 1L else 0L)
-              "@done", box doneValue
-              "@now", box (toUnix now)
-              "@id", box id ]
+            [
+                "@facts", optional (Option.map TaskFactsJson.write facts)
+                "@state", box (Json.write state)
+                "@running", box (if state = TaskState.Running then 1L else 0L)
+                "@done", box doneValue
+                "@now", box (toUnix now)
+                "@id", box id
+            ]
         |> ignore
 
         if doneValue = 0L then
@@ -87,9 +91,11 @@ module internal StoreTasks =
                 $"SELECT %s{taskColumns} FROM tasks WHERE session_id = @session
                   AND (turn_id IN (SELECT value FROM json_each(@turns)) OR id IN (SELECT value FROM json_each(@tasks)))
                   ORDER BY rowid;"
-                [ "@session", box session
-                  "@turns", box (Json.write turns)
-                  "@tasks", box (Json.write explicitIds) ]
+                [
+                    "@session", box session
+                    "@turns", box (Json.write turns)
+                    "@tasks", box (Json.write explicitIds)
+                ]
                 readTask
 
     let unfinishedTasksIn transaction (SessionId id) =
@@ -132,15 +138,17 @@ module internal StoreTasks =
         execute
             transaction
             "INSERT INTO tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output) VALUES (@id, @session, @turn, @call, @name, @arguments, @state, @done, @output);"
-            [ "@id", box id
-              "@session", box sessionText
-              "@turn", box turnId
-              "@call", box call.id
-              "@name", box call.name
-              "@arguments", box call.arguments
-              "@state", box (Json.write state)
-              "@done", box doneValue
-              "@output", box outputText ]
+            [
+                "@id", box id
+                "@session", box sessionText
+                "@turn", box turnId
+                "@call", box call.id
+                "@name", box call.name
+                "@arguments", box call.arguments
+                "@state", box (Json.write state)
+                "@done", box doneValue
+                "@output", box outputText
+            ]
         |> ignore
 
         if doneValue = 0L then
@@ -150,14 +158,16 @@ module internal StoreTasks =
                 [ "@session", box sessionText ]
             |> ignore
 
-        { id = TaskId id
-          session = session
-          turn = turn
-          callId = call.id
-          name = call.name
-          arguments = call.arguments
-          state = state
-          facts = None
-          output = output
-          startedAt = None
-          finishedAt = None }
+        {
+            id = TaskId id
+            session = session
+            turn = turn
+            callId = call.id
+            name = call.name
+            arguments = call.arguments
+            state = state
+            facts = None
+            output = output
+            startedAt = None
+            finishedAt = None
+        }

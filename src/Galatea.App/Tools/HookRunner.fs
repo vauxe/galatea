@@ -11,14 +11,18 @@ open Galatea.Agent
 open Galatea.App.Common
 
 type HookCommand =
-    { matcher: string option
-      command: string
-      timeoutMs: int }
+    {
+        matcher: string option
+        command: string
+        timeoutMs: int
+    }
 
 type HooksConfiguration =
-    { preToolUse: HookCommand list
-      postToolUse: HookCommand list
-      stop: HookCommand list }
+    {
+        preToolUse: HookCommand list
+        postToolUse: HookCommand list
+        stop: HookCommand list
+    }
 
 [<RequireQualifiedAccess>]
 type internal HookEvent =
@@ -33,9 +37,11 @@ type internal HookOutcome =
 
 module HooksConfiguration =
     let empty =
-        { preToolUse = []
-          postToolUse = []
-          stop = [] }
+        {
+            preToolUse = []
+            postToolUse = []
+            stop = []
+        }
 
 module internal HookMatcher =
     let matches (matcher: string option) toolName =
@@ -116,7 +122,7 @@ module internal HookRunner =
                 reading <- count <> 0
 
             let decoder = Encoding.UTF8.GetDecoder()
-            let chars = Array.zeroCreate<char> (Encoding.UTF8.GetMaxCharCount length)
+            let chars = Array.zeroCreate<char>(Encoding.UTF8.GetMaxCharCount length)
 
             let count =
                 decoder.GetChars(retained, 0, length, chars, 0, (length < maximumOutputBytes))
@@ -146,13 +152,15 @@ module internal HookRunner =
 
                 let launched =
                     ShellProcess.launch
-                        { program = "/bin/sh"
-                          arguments = [ "-c"; hook.command ]
-                          hostWorkingDirectory = defaultArg workdir "/"
-                          keepEnvironment = None
-                          additionalEnvironment = []
-                          processGroup = false
-                          seccomp = None }
+                        {
+                            program = "/bin/sh"
+                            arguments = [ "-c"; hook.command ]
+                            hostWorkingDirectory = defaultArg workdir "/"
+                            keepEnvironment = None
+                            additionalEnvironment = []
+                            processGroup = false
+                            seccomp = None
+                        }
 
                 try
                     let output = capture launched.stdout deadline.Token
@@ -247,21 +255,25 @@ module internal HookRunner =
                 fun context arguments cancellation ->
                     task {
                         let call =
-                            { id = ""
-                              name = adapter.spec.name
-                              arguments = arguments }
+                            {
+                                id = ""
+                                name = adapter.spec.name
+                                arguments = arguments
+                            }
 
                         let run event = create config event cancellation
 
                         match! run (HookEvent.PreToolUse(context.session, context.directory, call)) with
                         | HookOutcome.Block reason ->
                             return
-                                { outcome = Outcome.Denied reason
-                                  facts =
-                                    if adapter.kind = ToolKind.Shell then
-                                        Some(TaskFacts.Shell(None, false))
-                                    else
-                                        None }
+                                {
+                                    outcome = Outcome.Denied reason
+                                    facts =
+                                        if adapter.kind = ToolKind.Shell then
+                                            Some(TaskFacts.Shell(None, false))
+                                        else
+                                            None
+                                }
                         | HookOutcome.Continue _ ->
                             cancellation.ThrowIfCancellationRequested()
                             let! outcome = adapter.run context arguments cancellation
@@ -280,9 +292,12 @@ module internal HookRunner =
                                 match text, outcome.outcome with
                                 | Some text, Outcome.Returned parts ->
                                     { outcome with
-                                        outcome = Outcome.Returned(parts @ [ Part.Text("\n[Hook feedback]\n" + text) ]) }
+                                        outcome = Outcome.Returned(parts @ [ Part.Text("\n[Hook feedback]\n" + text) ])
+                                    }
                                 | Some text, Outcome.Failed reason ->
                                     { outcome with
-                                        outcome = Outcome.Failed(reason + "\n[Hook feedback]\n" + text) }
+                                        outcome = Outcome.Failed(reason + "\n[Hook feedback]\n" + text)
+                                    }
                                 | _ -> outcome
-                    } }
+                    }
+        }

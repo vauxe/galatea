@@ -32,7 +32,9 @@ module internal ClientRuntimeEvents =
                 interaction =
                     { state.interaction with
                         readers = state.interaction.readers.Add(key, cleared)
-                        focusIntent = focus } },
+                        focusIntent = focus
+                    }
+            },
             []
         | None -> state, []
 
@@ -45,14 +47,18 @@ module internal ClientRuntimeEvents =
                 { state.interaction with
                     clipboardPending =
                         Some
-                            { operation = operation
-                              target = target
-                              selection = selection } }
+                            {
+                                operation = operation
+                                target = target
+                                selection = selection
+                            }
+                }
             feedback =
                 if target = state.active.target then
                     ClientFeedback.progress "Copying..." feedback
                 else
-                    feedback },
+                    feedback
+        },
         []
 
     let onClipboardFinished operation target result (state: ClientSnapshot) =
@@ -73,7 +79,8 @@ module internal ClientRuntimeEvents =
                 { state with
                     interaction =
                         { state.interaction with
-                            clipboardPending = None }
+                            clipboardPending = None
+                        }
                     feedback =
                         match result with
                         | Ok delivery when target = state.active.target ->
@@ -83,7 +90,8 @@ module internal ClientRuntimeEvents =
                                 | ClipboardDelivery.Terminal -> "Copy request sent to terminal."
 
                             ClientFeedback.confirm message feedback
-                        | _ -> feedback }
+                        | _ -> feedback
+                }
 
             match result, pending.selection with
             | Ok _, Some(key, snapshot) -> onSelectionCopied key snapshot next
@@ -101,7 +109,8 @@ module internal ClientRuntimeEvents =
                 (fun view ->
                     { view with
                         gitBranchCache = Some(directory, view.session, branch)
-                        gitBranchRequest = None })
+                        gitBranchRequest = None
+                    })
                 state,
             []
         | _ -> state, []
@@ -120,9 +129,11 @@ module internal ClientRuntimeEvents =
                         | _ -> None))
 
             let queued =
-                [ for KeyValue(target, view) in state.conversations do
-                      for message in view.queued do
-                          yield target, message ]
+                [
+                    for KeyValue(target, view) in state.conversations do
+                        for message in view.queued do
+                            yield target, message
+                ]
 
             let retained =
                 state.pending
@@ -163,11 +174,13 @@ module internal ClientRuntimeEvents =
                                             { capabilities with
                                                 status = CapabilityStatus.Unavailable
                                                 cursor = None
-                                                notice = Some "Reconnect to refresh tools." }) })
+                                                notice = Some "Reconnect to refresh tools."
+                                            })
+                                })
                     feedback =
                         ClientFeedback.report
                             FeedbackOwner.Connection
-                            (string<int64> (state.feedback.sequence + 1L))
+                            (string<int64>(state.feedback.sequence + 1L))
                             None
                             (if
                                  pendingMessages.IsEmpty
@@ -199,7 +212,8 @@ module internal ClientRuntimeEvents =
                                              "Connection dropped while loading chat details."
                                              feedback
                                      | _ -> feedback)
-                                 state.feedback) }
+                                 state.feedback)
+                }
 
             let views =
                 next.conversations
@@ -213,19 +227,23 @@ module internal ClientRuntimeEvents =
                             |> Map.map (fun _ item ->
                                 if item.state = ItemState.Sharing then
                                     { item with
-                                        state = ItemState.Unconfirmed }
+                                        state = ItemState.Unconfirmed
+                                    }
                                 elif item.state = ItemState.Streaming then
                                     { item with
                                         state = ItemState.Interrupted
                                         label = "Interrupted · output may be incomplete"
-                                        availability = Some ContentAvailability.Partial }
+                                        availability = Some ContentAvailability.Partial
+                                    }
                                 else
-                                    item) })
+                                    item)
+                    })
 
             let next =
                 { next with
                     conversations = views
-                    presentationUpdates = Set.union next.presentationUpdates (views |> Map.keys |> Set.ofSeq) }
+                    presentationUpdates = Set.union next.presentationUpdates (views |> Map.keys |> Set.ofSeq)
+                }
 
             let next =
                 (next, state.pending)
@@ -274,7 +292,8 @@ module internal ClientRuntimeEvents =
                             if panel.name = PanelKind.Btw && panel.request.IsSome then
                                 Some(PanelNotice.Attention "Connection dropped before the answer arrived.")
                             else
-                                panel.notice }
+                                panel.notice
+                    }
                     |> ClientPanel.withRequest (panel.requestId |> Option.filter retained.ContainsKey))
                 (ClientGroups.disconnected next),
             []
@@ -293,7 +312,8 @@ module internal ClientRuntimeEvents =
                 feedback =
                     ClientFeedback.confirm
                         ("Reconnected.")
-                        (ClientFeedback.resolve FeedbackOwner.Connection state.feedback) }
+                        (ClientFeedback.resolve FeedbackOwner.Connection state.feedback)
+            }
 
         let next, browser =
             ClientGroups.list (PanelRouter.mapStatus (fun local -> { local with snapshot = None }) next)
@@ -301,13 +321,19 @@ module internal ClientRuntimeEvents =
         let refreshed, effects =
             match next.panel with
             | Some { state = PanelPage.Hub _ } -> HubActions.search None next
-            | Some({ state = PanelPage.Settings _ | PanelPage.ModelPicker _ } as panel)
-            | Some({ state = PanelPage.SettingsDetail { detail = SettingsDetail.Collection _ } } as panel) ->
-                querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
+            | Some({
+                       state = PanelPage.Settings _ | PanelPage.ModelPicker _
+                   } as panel)
+            | Some({
+                       state = PanelPage.SettingsDetail { detail = SettingsDetail.Collection _ }
+                   } as panel) -> querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
             | Some { state = PanelPage.Context _ } -> requestContext next
             | Some { state = PanelPage.Tools _ } -> Tools.initialize true next
-            | Some { state = PanelPage.Profiles _ | PanelPage.SettingsDetail { detail = SettingsDetail.SessionProfile _ } } ->
-                listProfiles next
+            | Some {
+                       state = PanelPage.Profiles _ | PanelPage.SettingsDetail {
+                                                                                   detail = SettingsDetail.SessionProfile _
+                                                                               }
+                   } -> listProfiles next
             | Some panel -> initializePanel panel next
             | None -> next, []
 
@@ -322,7 +348,8 @@ module internal ClientRuntimeEvents =
                 (fun view ->
                     { view with
                         shellRunning = None
-                        shellPending = false })
+                        shellPending = false
+                    })
                 state
             |> add target entry
 

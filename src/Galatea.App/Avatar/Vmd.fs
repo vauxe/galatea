@@ -25,14 +25,18 @@ module Vmd =
     type BoneTrack = { Bone: int; Keys: BoneKeyframe array }
 
     type MorphTrack =
-        { Morph: int
-          Keys: MorphKeyframe array }
+        {
+            Morph: int
+            Keys: MorphKeyframe array
+        }
 
     type Clip =
-        { ModelName: string
-          MaxFrame: int
-          BoneTracks: BoneTrack array
-          MorphTracks: MorphTrack array }
+        {
+            ModelName: string
+            MaxFrame: int
+            BoneTracks: BoneTrack array
+            MorphTracks: MorphTrack array
+        }
 
     let private shiftJis =
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance)
@@ -258,11 +262,13 @@ module Vmd =
                         created
 
                 list.Add
-                    { Frame = frame
-                      Translation = trans
-                      Rotation = rot
-                      CurveLo = lo
-                      CurveHi = hi }
+                    {
+                        Frame = frame
+                        Translation = trans
+                        Rotation = rot
+                        CurveLo = lo
+                        CurveHi = hi
+                    }
             | _ -> ()
 
         let morphBuckets = Dictionary<int, ResizeArray<MorphKeyframe>>()
@@ -299,8 +305,10 @@ module Vmd =
                             created
 
                     list.Add
-                        { Frame = frame
-                          Weight = Math.Clamp(weight, 0.f, 2.f) }
+                        {
+                            Frame = frame
+                            Weight = Math.Clamp(weight, 0.f, 2.f)
+                        }
                 | _ -> ()
 
         let sortDedupBone (items: ResizeArray<BoneKeyframe>) =
@@ -333,22 +341,28 @@ module Vmd =
             boneBuckets
             |> Seq.sortBy _.Key
             |> Seq.map (fun kv ->
-                { Bone = kv.Key
-                  Keys = sortDedupBone kv.Value })
+                {
+                    Bone = kv.Key
+                    Keys = sortDedupBone kv.Value
+                })
             |> Seq.toArray
 
         let morphTracks =
             morphBuckets
             |> Seq.sortBy _.Key
             |> Seq.map (fun kv ->
-                { Morph = kv.Key
-                  Keys = sortDedupMorph kv.Value })
+                {
+                    Morph = kv.Key
+                    Keys = sortDedupMorph kv.Value
+                })
             |> Seq.toArray
 
-        { ModelName = authoredModelName
-          MaxFrame = maxFrame
-          BoneTracks = boneTracks
-          MorphTracks = morphTracks }
+        {
+            ModelName = authoredModelName
+            MaxFrame = maxFrame
+            BoneTracks = boneTracks
+            MorphTracks = morphTracks
+        }
 
     /// Evaluates bone translations/rotations and Morph weights at 30 FPS, looping smoothly when MaxFrame > 0.
     let evaluate

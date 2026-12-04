@@ -7,10 +7,12 @@ open Galatea.App.Common.ResultWorkflow
 open Galatea.Protocol
 
 type internal PreparedGroupMember =
-    { sessionId: SessionId
-      handle: string
-      isCoordinator: bool
-      acquire: unit -> Result<Galatea.Agent.GroupMemberEdit * WorktreeRef option, string> }
+    {
+        sessionId: SessionId
+        handle: string
+        isCoordinator: bool
+        acquire: unit -> Result<Galatea.Agent.GroupMemberEdit * WorktreeRef option, string>
+    }
 
 module internal GroupListing =
     let page cursor (load: string -> bool -> GroupSummary list) =
@@ -58,7 +60,8 @@ module internal GroupListing =
                             row
                         else
                             { row with
-                                handles = List.skip skipped row.handles }
+                                handles = List.skip skipped row.handles
+                            }
 
                     let size = (HostJson.serializeToUtf8Bytes row).Length + 1
 
@@ -95,18 +98,20 @@ module internal GroupProjection =
     let sessionKey = BackendProjection.sessionText
 
     let wireMessage (m: GroupMessageRecord) : GroupMessage =
-        { group_id = groupKey m.groupId
-          seq = m.seq
-          id = m.id
-          handle = m.handle
-          content = m.content
-          created_at = m.createdAt.ToUnixTimeMilliseconds()
-          session_id = Option.map sessionKey m.sessionId
-          sender_kind =
-            match m.senderKind with
-            | Galatea.Agent.GroupActorKind.User -> GroupActorKind.User
-            | Galatea.Agent.GroupActorKind.System -> GroupActorKind.System
-            | Galatea.Agent.GroupActorKind.Agent -> GroupActorKind.Agent }
+        {
+            group_id = groupKey m.groupId
+            seq = m.seq
+            id = m.id
+            handle = m.handle
+            content = m.content
+            created_at = m.createdAt.ToUnixTimeMilliseconds()
+            session_id = Option.map sessionKey m.sessionId
+            sender_kind =
+                match m.senderKind with
+                | Galatea.Agent.GroupActorKind.User -> GroupActorKind.User
+                | Galatea.Agent.GroupActorKind.System -> GroupActorKind.System
+                | Galatea.Agent.GroupActorKind.Agent -> GroupActorKind.Agent
+        }
 
     let previewQuestion (question: QuestionSnapshot) =
         // JSON escaping can expand a UTF-8 byte to six bytes. Keep group previews small even at that rate.
@@ -116,7 +121,8 @@ module internal GroupProjection =
             question
         else
             { question with
-                text = prefix + "\n[…] See the Session for the full question." }
+                text = prefix + "\n[…] See the Session for the full question."
+            }
 
     let snapshot (host: Host) (store: Store) question (row: GroupRecord) : GroupSnapshot =
         let pending =
@@ -125,36 +131,42 @@ module internal GroupProjection =
             |> List.countBy _.sessionId
             |> Map.ofList
 
-        { group_id = groupKey row.id
-          title = row.title
-          archived = row.archived
-          created_at = row.createdAt.ToUnixTimeMilliseconds()
-          updated_at = row.updatedAt.ToUnixTimeMilliseconds()
-          latest_seq = row.latestSeq
-          members =
-            [ for m in row.members do
-                  let workspace =
-                      store.Session m.sessionId
-                      |> Option.map _.settings.workspace
-                      |> Option.defaultValue Workspace.None
+        {
+            group_id = groupKey row.id
+            title = row.title
+            archived = row.archived
+            created_at = row.createdAt.ToUnixTimeMilliseconds()
+            updated_at = row.updatedAt.ToUnixTimeMilliseconds()
+            latest_seq = row.latestSeq
+            members =
+                [
+                    for m in row.members do
+                        let workspace =
+                            store.Session m.sessionId
+                            |> Option.map _.settings.workspace
+                            |> Option.defaultValue Workspace.None
 
-                  let active = host.IsGroupTurnActive m.sessionId
+                        let active = host.IsGroupTurnActive m.sessionId
 
-                  yield
-                      { session_id = sessionKey m.sessionId
-                        handle = m.handle
-                        is_coordinator = m.isCoordinator
-                        workspace = BackendProjection.groupWorkspace workspace
-                        worktree_id = Workspace.worktreeRef workspace |> Option.map _.id
-                        muted = m.muted
-                        state = host.State m.sessionId |> Option.map BackendProjection.runState
-                        pending_wakes = defaultArg (pending.TryFind m.sessionId) 0
-                        turn_active = Some active
-                        question =
-                          if active then
-                              question m.sessionId |> Option.map previewQuestion
-                          else
-                              None } ] }
+                        yield
+                            {
+                                session_id = sessionKey m.sessionId
+                                handle = m.handle
+                                is_coordinator = m.isCoordinator
+                                workspace = BackendProjection.groupWorkspace workspace
+                                worktree_id = Workspace.worktreeRef workspace |> Option.map _.id
+                                muted = m.muted
+                                state = host.State m.sessionId |> Option.map BackendProjection.runState
+                                pending_wakes = defaultArg (pending.TryFind m.sessionId) 0
+                                turn_active = Some active
+                                question =
+                                    if active then
+                                        question m.sessionId |> Option.map previewQuestion
+                                    else
+                                        None
+                            }
+                ]
+        }
 
     let private coreOrder =
         function
@@ -211,10 +223,12 @@ module internal GroupProjection =
                 finally
                     if not committed then
                         let failures =
-                            [ for wt in acquired do
-                                  match discard wt with
-                                  | Ok() -> ()
-                                  | Error reason -> yield wt.path + ": " + reason ]
+                            [
+                                for wt in acquired do
+                                    match discard wt with
+                                    | Ok() -> ()
+                                    | Error reason -> yield wt.path + ": " + reason
+                            ]
 
                         if not failures.IsEmpty then
                             raise (IO.IOException(String.concat "\n" failures))
@@ -260,21 +274,25 @@ module internal GroupProjection =
                 save retained changes.additions (fun additions ->
                     host.EditGroup(
                         GroupId group,
-                        { title = changes.title
-                          archived = changes.archived
-                          clearCoordinator = changes.clear_coordinator
-                          members = edits @ additions }
+                        {
+                            title = changes.title
+                            archived = changes.archived
+                            clearCoordinator = changes.clear_coordinator
+                            members = edits @ additions
+                        }
                     )))
         | GroupRequest.List cursor ->
             GroupListing.page cursor (fun start inclusive ->
                 host.GroupSummariesFrom(start, inclusive, 128)
                 |> List.map (fun row ->
-                    { group_id = groupKey row.id
-                      title = row.title
-                      archived = row.archived
-                      coordinator = row.coordinator
-                      handles = row.handles
-                      updated_at = row.updatedAt.ToUnixTimeMilliseconds() }))
+                    {
+                        group_id = groupKey row.id
+                        title = row.title
+                        archived = row.archived
+                        coordinator = row.coordinator
+                        handles = row.handles
+                        updated_at = row.updatedAt.ToUnixTimeMilliseconds()
+                    }))
         | GroupRequest.Subscribe group ->
             traverseOption (get >> Result.map snapshot) group
             |> Result.map GroupReply.Subscribed
@@ -299,10 +317,12 @@ module internal GroupProjection =
                 let messages = List.truncate limit rows
 
                 GroupReply.History
-                    { group_id = group
-                      messages = messages
-                      next_after =
-                        if rows.Length > limit then
-                            Some((List.last messages).seq)
-                        else
-                            None })
+                    {
+                        group_id = group
+                        messages = messages
+                        next_after =
+                            if rows.Length > limit then
+                                Some((List.last messages).seq)
+                            else
+                                None
+                    })

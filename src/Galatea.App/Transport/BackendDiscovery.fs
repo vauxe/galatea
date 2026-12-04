@@ -55,7 +55,7 @@ module internal BackendDiscovery =
                 raise (PlatformNotSupportedException "Unix host discovery requires Linux or macOS.")
 
         if code = 0 then
-            Some(owner, int mode &&& 0xF000, enum<UnixFileMode> (int mode &&& 0xFFF), inode)
+            Some(owner, int mode &&& 0xF000, enum<UnixFileMode>(int mode &&& 0xFFF), inode)
         elif Marshal.GetLastPInvokeError() = 2 then
             None
         else
@@ -215,7 +215,9 @@ module internal BackendDiscovery =
 
     let private privateSocket directory entry =
         result {
-            let! parent = inspect directory |> ofOption "The application directory does not exist."
+            let! parent =
+                inspect directory |> ofOption "The application directory does not exist."
+
             do! requireDirectory parent
             do! requirePrivate directoryMode parent
             return! requirePrivate fileMode entry
@@ -252,7 +254,10 @@ module internal BackendDiscovery =
                 | Some entry ->
                     do! requireSocket entry
                     do! requireOwner entry
-                    let! parent = inspect directory |> ofOption "The application directory does not exist."
+
+                    let! parent =
+                        inspect directory |> ofOption "The application directory does not exist."
+
                     do! requirePrivate directoryMode parent
 
                     try

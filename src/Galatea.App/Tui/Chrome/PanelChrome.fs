@@ -6,18 +6,20 @@ module internal PanelChrome =
     let bodyWidth width = min 96 (max 1 (width - 4))
 
     let statusStrip (scope: PanelKeyScope) width height spans =
-        [ if not (List.isEmpty spans) then
-              let strip = Ui.spans Wrap [ spans ] |> Ui.pad 2 2 0 0
-              let maxRows = max 1 (height / 4)
+        [
+            if not (List.isEmpty spans) then
+                let strip = Ui.spans Wrap [ spans ] |> Ui.pad 2 2 0 0
+                let maxRows = max 1 (height / 4)
 
-              if UiMeasure.height strip width <= maxRows then
-                  strip
-              else
-                  strip
-                  |> Ui.scroll
-                  |> Ui.key (scope.key "heading-status")
-                  |> Ui.focusable
-                  |> Ui.fixedHeight maxRows ]
+                if UiMeasure.height strip width <= maxRows then
+                    strip
+                else
+                    strip
+                    |> Ui.scroll
+                    |> Ui.key (scope.key "heading-status")
+                    |> Ui.focusable
+                    |> Ui.fixedHeight maxRows
+        ]
 
     let render
         (scope: PanelKeyScope)
@@ -55,7 +57,8 @@ module internal PanelChrome =
         let measuredBounds =
             { Rect.Empty with
                 Width = bodyWidth
-                Height = max 1 (height - 2) }
+                Height = max 1 (height - 2)
+            }
 
         let metadata =
             UiLayout.arrange
@@ -67,13 +70,15 @@ module internal PanelChrome =
             |> UiLayout.controlMetadata view
 
         let selections =
-            [ for key, text in snd metadata do
-                  yield key, fun () -> copyText text
-              for KeyValue(key, reader) in presentation.readers do
-                  match key with
-                  | ReaderKey.Panel(_, _, _, Some slot) when reader.Selection.IsSome && reader.SelectedText <> "" ->
-                      yield scope.key (PanelWidgets.readerKey slot), fun () -> copyReader key
-                  | _ -> () ]
+            [
+                for key, text in snd metadata do
+                    yield key, fun () -> copyText text
+                for KeyValue(key, reader) in presentation.readers do
+                    match key with
+                    | ReaderKey.Panel(_, _, _, Some slot) when reader.Selection.IsSome && reader.SelectedText <> "" ->
+                        yield scope.key (PanelWidgets.readerKey slot), fun () -> copyReader key
+                    | _ -> ()
+            ]
 
         let copy =
             selections
@@ -82,10 +87,12 @@ module internal PanelChrome =
             |> Option.map (fun (_, copy) -> hintButton "copy-selection" "Copy selection" copy)
 
         let controls =
-            [ yield hintButton "escape" dismissLabel dismiss
-              yield! Option.toList copy
-              for retry in Option.toList retry do
-                  yield hintButton "retry-copy" "Retry copy" retry ]
+            [
+                yield hintButton "escape" dismissLabel dismiss
+                yield! Option.toList copy
+                for retry in Option.toList retry do
+                    yield hintButton "retry-copy" "Retry copy" retry
+            ]
 
         let reserved = List.sumBy UiMeasure.width controls
         let wrappedControls = Ui.flow controls
@@ -123,10 +130,12 @@ module internal PanelChrome =
             elif visibleActions = 0 then
                 []
             else
-                [ Ui.vertical actions
-                  |> Ui.scroll
-                  |> Ui.key (scope.key "action-scroll")
-                  |> Ui.fixedHeight visibleActions ]
+                [
+                    Ui.vertical actions
+                    |> Ui.scroll
+                    |> Ui.key (scope.key "action-scroll")
+                    |> Ui.fixedHeight visibleActions
+                ]
 
         let configure (bindings: Bindings) =
             TerminalKeys.configureNavigation bindings
@@ -147,7 +156,8 @@ module internal PanelChrome =
                 let bounds =
                     { Rect.Empty with
                         Width = width
-                        Height = bodyHeight }
+                        Height = bodyHeight
+                    }
 
                 let arranged = UiLayout.arrange view focused content bounds bounds
                 let top = arranged.Bounds.Y - arranged.Children.Head.Bounds.Y
@@ -171,16 +181,20 @@ module internal PanelChrome =
                 let columns = width - reserved - TextWidth.measure status
 
                 Ui.horizontal
-                    [ yield rule columns presentation.hint "" |> Ui.fillWidth
-                      if status <> "" then
-                          yield Ui.text status |> Ui.fixedWidth (TextWidth.measure status)
-                      yield! controls ]
+                    [
+                        yield rule columns presentation.hint "" |> Ui.fillWidth
+                        if status <> "" then
+                            yield Ui.text status |> Ui.fixedWidth (TextWidth.measure status)
+                        yield! controls
+                    ]
 
         Ui.vertical
-            [ yield heading
-              yield content
-              yield! actions
-              yield keybar |> Ui.key (scope.key "keybar") |> Ui.fixedHeight keybarHeight ]
+            [
+                yield heading
+                yield content
+                yield! actions
+                yield keybar |> Ui.key (scope.key "keybar") |> Ui.fixedHeight keybarHeight
+            ]
         |> Ui.fixedHeight height
         |> Ui.inRegion FocusRegion.Panel
         |> Ui.focusScope

@@ -7,7 +7,7 @@
 [English](../../README.md) · **简体中文** · [日本語](README.ja.md) · [한국어](README.ko.md)
 
 [![CI](https://github.com/vauxe/galatea/actions/workflows/ci.yml/badge.svg)](https://github.com/vauxe/galatea/actions/workflows/ci.yml)
-![.NET 10 / F#](https://img.shields.io/badge/.NET%2010-F%23-512BD4?style=flat)
+![.NET 11 / F#](https://img.shields.io/badge/.NET%2011-F%23-512BD4?style=flat)
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20WSL2%20%7C%20macOS-0969da?style=flat)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?style=flat)](../../LICENSE)
 
@@ -17,7 +17,7 @@
 
 ## 快速开始
 
-目前仅支持从源码运行。需要 Linux / WSL2 / macOS、[global.json](../../global.json) 指定的 .NET 10.0 SDK（10.0.300+），Linux/WSL2 另需 `bubblewrap`。Linux 下本地剪贴板与贴图可选装 `wl-clipboard` 或 `xclip`；3D 形象渲染另需 `cmake` 与 C/C++ 编译器（[说明](../avatar.md)）。
+目前仅支持从源码运行。需要 Linux / WSL2 / macOS、[global.json](../../global.json) 指定的 .NET 11 SDK（11.0.100+），Linux/WSL2 另需 `bubblewrap`。Linux 下本地剪贴板与贴图可选装 `wl-clipboard` 或 `xclip`；3D 形象渲染另需 `cmake` 与 C/C++ 编译器（[说明](../avatar.md)）。
 
 ```sh
 dotnet restore galatea.slnx --locked-mode

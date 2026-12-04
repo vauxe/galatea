@@ -78,21 +78,26 @@ module internal ClientReads =
                             (state.pending, matching)
                             ||> List.fold (fun pending (id, request, _) ->
                                 pending.Add(id, { request with current = false }))
-                        recordProgress = state.recordProgress.Remove(target, read.source, read.field) }
+                        recordProgress = state.recordProgress.Remove(target, read.source, read.field)
+                    }
 
             let id, state = requestId state
 
             let request =
                 Request.ReadHistory(
                     id,
-                    { session = session
-                      view =
-                        HistoryReadView.RecordText(
-                            read.source.record,
-                            read.field,
-                            { offset = read.offset
-                              maximumBytes = 16384 }
-                        ) }
+                    {
+                        session = session
+                        view =
+                            HistoryReadView.RecordText(
+                                read.source.record,
+                                read.field,
+                                {
+                                    offset = read.offset
+                                    maximumBytes = 16384
+                                }
+                            )
+                    }
                 )
 
             let context =
@@ -129,13 +134,16 @@ module internal ClientReads =
                 false
                 true
                 target
-                { source = source
-                  field = field
-                  offset = offset }
+                {
+                    source = source
+                    field = field
+                    offset = offset
+                }
                 state
         | Some(_, None) ->
             { state with
-                feedback = localFeedback ClientOperation.RecordText "No saved text is available for this item." state },
+                feedback = localFeedback ClientOperation.RecordText "No saved text is available for this item." state
+            },
             []
 
     let copyItem displayId field (state: ClientSnapshot) =
@@ -176,17 +184,21 @@ module internal ClientReads =
             | Error problem ->
                 { state with
                     pendingCopy = None
-                    feedback = localFeedback ClientOperation.Copy problem state },
+                    feedback = localFeedback ClientOperation.Copy problem state
+                },
                 []
         | None, _, Some source when state.connected ->
             let loading =
                 { state with
                     pendingCopy =
                         Some
-                            { target = state.selected
-                              source = source
-                              field = field }
-                    feedback = ClientFeedback.progress "Loading text to copy…" state.feedback }
+                            {
+                                target = state.selected
+                                source = source
+                                field = field
+                            }
+                    feedback = ClientFeedback.progress "Loading text to copy…" state.feedback
+                }
 
             loadText displayId sourceField loading
         | _ ->
@@ -199,7 +211,8 @@ module internal ClientReads =
                              "Full text is unavailable."
                          else
                              "Reconnect to copy the full text.")
-                        state },
+                        state
+            },
             []
 
     let private currentItem (pending: PendingRequest) (read: RecordRead) (state: ClientSnapshot) =
@@ -236,7 +249,8 @@ module internal ClientReads =
                 target
                 (mapItem id (fun item ->
                     { item with
-                        availability = Some ContentAvailability.Chunked }))
+                        availability = Some ContentAvailability.Chunked
+                    }))
                 state
         | _ -> state
 
@@ -256,7 +270,8 @@ module internal ClientReads =
                         else
                             { next with
                                 pending = next.pending.Add(id, { request with current = false })
-                                recordProgress = next.recordProgress.Remove(request.target, read.source, read.field) }
+                                recordProgress = next.recordProgress.Remove(request.target, read.source, read.field)
+                            }
                     | _ -> next)
 
             let restart =
@@ -303,9 +318,11 @@ module internal ClientReads =
                                     && ClientItem.fieldAvailability field item = Some ContentAvailability.Chunked
                                     ->
                                     Some
-                                        { source = source
-                                          field = field
-                                          offset = 0L }
+                                        {
+                                            source = source
+                                            field = field
+                                            offset = 0L
+                                        }
                                 | _ -> None)
                         else
                             seq {
@@ -316,9 +333,11 @@ module internal ClientReads =
                                     match item.retained, ClientItem.missingBodyField item with
                                     | Some source, Some field when not (loading.Contains(source, field)) ->
                                         yield
-                                            { source = source
-                                              field = field
-                                              offset = 0L }
+                                            {
+                                                source = source
+                                                field = field
+                                                offset = 0L
+                                            }
                                     | _ -> ()
                             })
                     |> Seq.truncate (capacity - active)
@@ -335,7 +354,8 @@ module internal ClientReads =
 
         let updated =
             { item with
-                fullText = item.fullText.Add(field, combined) }
+                fullText = item.fullText.Add(field, combined)
+            }
 
         let exact =
             if body then
@@ -373,7 +393,8 @@ module internal ClientReads =
                 if exact then
                     Some ContentAvailability.Exact
                 else
-                    item.availability }
+                    item.availability
+        }
         |> fun updated ->
             if field = RecordField.Arguments then
                 ClientItem.arguments (Some combined) updated
@@ -405,7 +426,8 @@ module internal ClientReads =
                     if copying then
                         requestFeedback pending id "The copied item changed before its text loaded." next
                     else
-                        next.feedback },
+                        next.feedback
+            },
             []
         elif
             slice.record <> read.source.record
@@ -427,7 +449,8 @@ module internal ClientReads =
                     if automatic pending && not copying then
                         next.feedback
                     else
-                        requestFeedback pending id "Record text response did not match the requested range." next },
+                        requestFeedback pending id "Record text response did not match the requested range." next
+            },
             []
         else
             let accumulated = ClientText.append slice.text previous
@@ -443,7 +466,8 @@ module internal ClientReads =
                                 { next.feedback with progress = None }
                             else
                                 next.feedback
-                        recordProgress = next.recordProgress.Remove key }
+                        recordProgress = next.recordProgress.Remove key
+                    }
 
                 let completed =
                     change pending.target (mapItem displayId (completeText field combined)) doneState
@@ -456,17 +480,20 @@ module internal ClientReads =
                         | Ok copied -> completed, [ ClientEffect.Copy(pending.target, copied) ]
                         | Error problem ->
                             { completed with
-                                feedback = requestFeedback pending id problem completed },
+                                feedback = requestFeedback pending id problem completed
+                            },
                             []
                     | None ->
                         { completed with
-                            feedback = requestFeedback pending id ("The copied item is no longer available.") completed },
+                            feedback = requestFeedback pending id ("The copied item is no longer available.") completed
+                        },
                         []
                 | _ -> completed, []
             else
                 let continuing =
                     { next with
-                        recordProgress = next.recordProgress.Add(key, (slice.range_end, accumulated)) }
+                        recordProgress = next.recordProgress.Add(key, (slice.range_end, accumulated))
+                    }
 
                 loadRecordText
                     (automatic pending)
@@ -490,7 +517,8 @@ module internal ClientReads =
 
             { next with
                 pendingCopy = if copying then None else next.pendingCopy
-                recordProgress = next.recordProgress.Remove(request.target, read.source, read.field) }
+                recordProgress = next.recordProgress.Remove(request.target, read.source, read.field)
+            }
 
     let silentFailure (pending: PendingRequest) state =
         pending.recordRead

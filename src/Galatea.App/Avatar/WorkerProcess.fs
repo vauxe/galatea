@@ -21,18 +21,22 @@ type internal IWorkerRenderer =
     abstract Render: SceneState * int * int * int * int * GraphicsScrim list -> CellFrame
 
 type internal WorkerDeadlines =
-    { Startup: TimeSpan
-      Frame: TimeSpan
-      Shutdown: TimeSpan }
+    {
+        Startup: TimeSpan
+        Frame: TimeSpan
+        Shutdown: TimeSpan
+    }
 
 module internal WorkerProcess =
     let argument = "--avatar-worker"
     let pipeOptions = PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly
 
     let deadlines =
-        { Startup = TimeSpan.FromSeconds 30.
-          Frame = TimeSpan.FromSeconds 10.
-          Shutdown = TimeSpan.FromSeconds 2. }
+        {
+            Startup = TimeSpan.FromSeconds 30.
+            Frame = TimeSpan.FromSeconds 10.
+            Shutdown = TimeSpan.FromSeconds 2.
+        }
 
     let observe (work: Task) =
         work.ContinueWith((fun (finished: Task) -> finished.Exception |> ignore), TaskContinuationOptions.OnlyOnFaulted)
@@ -364,11 +368,13 @@ module internal WorkerProcess =
             new StageRenderer.Renderer(model, motionProfile = "authored", bounds = bounds)
 
         let camera =
-            { Description = renderer.Description
-              IsSoftware = renderer.IsSoftware
-              Face = face
-              Height = height
-              Bounds = bounds }
+            {
+                Description = renderer.Description
+                IsSoftware = renderer.IsSoftware
+                Face = face
+                Height = height
+                Bounds = bounds
+            }
 
         { new IWorkerRenderer with
             member _.Camera = camera
@@ -401,7 +407,8 @@ module internal WorkerProcess =
 
             member _.Dispose() =
                 (pngScratch :> IDisposable).Dispose()
-                (renderer :> IDisposable).Dispose() }
+                (renderer :> IDisposable).Dispose()
+        }
 
     let tryRun arguments =
         match arguments with
@@ -426,7 +433,10 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
         defaultArg launch (fun pipe -> HelperProcess.startInfo [ WorkerProcess.argument; pipe ])
 
     let lifecycle = obj ()
+
+    [<VolatileField>]
     let mutable metadata: WorkerCamera option = None
+
     let mutable pipe: NamedPipeServerStream option = None
     let mutable child: Process option = None
     let mutable cleanup: Task option = None
@@ -494,7 +504,8 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
     let receive (connection: Stream) expected limit token =
         task {
-            let! kind, body = WorkerProtocol.read connection limit token (fun kind body -> kind, body.ToArray())
+            let! kind, body =
+                WorkerProtocol.read connection limit token (fun kind body -> kind, body.ToArray())
 
             if kind = WorkerProtocol.error then
                 raise (IOException("Avatar worker: " + Encoding.UTF8.GetString body))
@@ -567,28 +578,28 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                     invalidOp "Avatar options exceed the worker message limit."
 
                 do! WorkerProtocol.write connection WorkerProtocol.initialize body timeout.Token
-                let! body = receive connection WorkerProtocol.camera WorkerProtocol.controlLimit timeout.Token
+
+                let! body =
+                    receive connection WorkerProtocol.camera WorkerProtocol.controlLimit timeout.Token
+
                 let camera = WorkerProtocol.decodeCamera body
 
                 lock lifecycle (fun () ->
                     requireOpen ()
-                    Volatile.Write(&metadata, Some camera))
+                    metadata <- Some camera)
             with :? OperationCanceledException when not token.IsCancellationRequested ->
                 raise (TimeoutException "Avatar worker initialization timed out.")
         }
 
     member _.Description =
-        Volatile.Read(&metadata)
-        |> Option.map _.Description
-        |> Option.defaultValue "Starting renderer"
+        metadata |> Option.map _.Description |> Option.defaultValue "Starting renderer"
 
-    member _.IsSoftware = Volatile.Read(&metadata) |> Option.exists _.IsSoftware
+    member _.IsSoftware = metadata |> Option.exists _.IsSoftware
 
-    member _.ModelHeight =
-        Volatile.Read(&metadata) |> Option.map _.Height |> Option.defaultValue 0.f
+    member _.ModelHeight = metadata |> Option.map _.Height |> Option.defaultValue 0.f
 
     member _.Pan(width, height, dx, dy, state) =
-        match Volatile.Read(&metadata) with
+        match metadata with
         | Some camera -> Camera.pan camera.Face camera.Height camera.Bounds width height dx dy state
         | None -> state
 
@@ -606,7 +617,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                 try
                     token.ThrowIfCancellationRequested()
 
-                    if (Volatile.Read(&metadata)).IsNone then
+                    if metadata.IsNone then
                         do! start token
 
                     let connection =

@@ -44,10 +44,14 @@ module internal AlertsPanel =
                 yield
                     Ui.spans
                         Clip
-                        [ [ TerminalTheme.fieldLabelSpan context.palette "Delivery: "
-                            Ui.span
-                                (safeDisplay recovered.admission.label)
-                                (TerminalTheme.foreground context.palette.Foreground) ] ]
+                        [
+                            [
+                                TerminalTheme.fieldLabelSpan context.palette "Delivery: "
+                                Ui.span
+                                    (safeDisplay recovered.admission.label)
+                                    (TerminalTheme.foreground context.palette.Foreground)
+                            ]
+                        ]
 
                 yield button ("restore-recovered:" + id) "Restore to empty composer" (AlertsMsg.RestoreDraft id)
 

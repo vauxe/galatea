@@ -57,8 +57,10 @@ module internal HubActions =
         | DetailAction.CancelHubConfirmation when panel.request.IsNone ->
             PanelRouter.applyFocus
                 (PanelOutcome.Focus
-                    { scope = panel.keyScope
-                      local = HubModel.listKey })
+                    {
+                        scope = panel.keyScope
+                        local = HubModel.listKey
+                    })
                 (setConfirmation None state),
             []
         | _ when panel.request.IsSome -> state, []
@@ -87,8 +89,10 @@ module internal HubActions =
             | Some _ ->
                 PanelRouter.applyFocus
                     (PanelOutcome.Focus
-                        { scope = panel.keyScope
-                          local = HubModel.cancelKey })
+                        {
+                            scope = panel.keyScope
+                            local = HubModel.cancelKey
+                        })
                     (setConfirmation confirmation state),
                 []
             | None -> state, []
@@ -118,10 +122,13 @@ module internal HubActions =
             { panel with
                 state = PanelPage.Hub { hub with confirmation = None }
                 request = None
-                notice = Some(PanelNotice.Info message) },
+                notice = Some(PanelNotice.Info message)
+            },
             PanelOutcome.Focus
-                { scope = panel.keyScope
-                  local = HubModel.listKey }
+                {
+                    scope = panel.keyScope
+                    local = HubModel.listKey
+                }
         | _ -> panel, PanelOutcome.Stay
 
     let refuse (problem: ProtocolProblem) (pending: PendingRequest) (panel: ClientPanel) =
@@ -130,17 +137,22 @@ module internal HubActions =
             ClientPanel.updateSessions
                 (fun browser ->
                     { browser with
-                        confirmation = Some(HubConfirmation.ForceSubtree session) })
+                        confirmation = Some(HubConfirmation.ForceSubtree session)
+                    })
                 panel,
             PanelOutcome.Focus
-                { scope = panel.keyScope
-                  local = HubModel.cancelKey }
+                {
+                    scope = panel.keyScope
+                    local = HubModel.cancelKey
+                }
         | Request.Control(_, ControlRequest.Close _), PanelPage.Hub _
         | Request.Worktree(_, (WorktreeRequest.Apply _ | WorktreeRequest.Reclaim _)), PanelPage.Hub _ ->
             ClientPanel.updateSessions (fun browser -> { browser with confirmation = None }) panel,
             PanelOutcome.Focus
-                { scope = panel.keyScope
-                  local = HubModel.listKey }
+                {
+                    scope = panel.keyScope
+                    local = HubModel.listKey
+                }
         | _ -> panel, PanelOutcome.Stay
 
     let private querySessions query (state: ClientSnapshot) =
@@ -156,7 +168,8 @@ module internal HubActions =
             ->
             querySessions
                 { HubModel.query browser with
-                    cursor = cursor }
+                    cursor = cursor
+                }
                 state
         | _ -> state, []
 

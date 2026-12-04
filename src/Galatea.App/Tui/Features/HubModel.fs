@@ -26,22 +26,26 @@ type HubStart =
     | Sessions
 
 type HubModel =
-    { filter: TextEditor
-      page: (string * SessionPage) option
-      expandedSessions: Set<string>
-      focusedRow: HubRowId option
-      hubStart: HubStart
-      attentionOnly: bool
-      confirmation: HubConfirmation option }
+    {
+        filter: TextEditor
+        page: (string * SessionPage) option
+        expandedSessions: Set<string>
+        focusedRow: HubRowId option
+        hubStart: HubStart
+        attentionOnly: bool
+        confirmation: HubConfirmation option
+    }
 
     static member Empty =
-        { filter = EmptyEditor.value
-          page = None
-          expandedSessions = Set.empty
-          focusedRow = None
-          hubStart = HubStart.Relevant
-          attentionOnly = false
-          confirmation = None }
+        {
+            filter = EmptyEditor.value
+            page = None
+            expandedSessions = Set.empty
+            focusedRow = None
+            hubStart = HubStart.Relevant
+            attentionOnly = false
+            confirmation = None
+        }
 
 module HubModel =
     let listKey = "hub:list"
@@ -51,7 +55,8 @@ module HubModel =
         { SessionsQuery.empty with
             include_ended = true
             attention_only = model.attentionOnly
-            query = Some(model.filter.Text.Trim()) }
+            query = Some(model.filter.Text.Trim())
+        }
 
     let cursor pending (model: HubModel) =
         match model.page with
@@ -103,7 +108,8 @@ module HubModel =
         { browser with
             focusedRow = focusedRow
             expandedSessions = expanded
-            page = Some(defaultArg query.query "", { page with entries = entries }) }
+            page = Some(defaultArg query.query "", { page with entries = entries })
+        }
 
     let remove ids model =
         let keep id = not (Set.contains id ids)
@@ -114,7 +120,8 @@ module HubModel =
                 |> Option.map (fun (query, page) ->
                     query,
                     { page with
-                        entries = List.filter (fun entry -> keep entry.snapshot.session) page.entries })
+                        entries = List.filter (fun entry -> keep entry.snapshot.session) page.entries
+                    })
             expandedSessions = Set.difference model.expandedSessions ids
             confirmation =
                 model.confirmation
@@ -123,4 +130,5 @@ module HubModel =
                     | HubConfirmation.ApplyWorktree(id, _, _)
                     | HubConfirmation.DeleteSession(id, _)
                     | HubConfirmation.ReclaimWorktree(id, _)
-                    | HubConfirmation.ForceSubtree id -> keep id) }
+                    | HubConfirmation.ForceSubtree id -> keep id)
+        }

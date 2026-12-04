@@ -37,7 +37,9 @@ module internal Profiles =
                     ""
                     (standardListHeight frame)
                     (Some empty)
-                    [ for name in names -> name, name, fun () -> action frame (DetailAction.OpenProfile name) ]
+                    [
+                        for name in names -> name, name, fun () -> action frame (DetailAction.OpenProfile name)
+                    ]
                 |> Ui.bind (fun bindings ->
                     bindListFilter frame FormField.ProfileFilter bindings
 
@@ -78,9 +80,11 @@ module internal Profiles =
                 mutedNote frame ("Delete profile " + name + "?")
 
                 buttons
-                    [ command frame "detail:confirm-delete" "Delete profile" DetailAction.DeleteProfile
-                      renderButton frame "detail:cancel-delete" "Cancel" (fun () ->
-                          renderDispatch frame ClientAction.Escape) ]
+                    [
+                        command frame "detail:confirm-delete" "Delete profile" DetailAction.DeleteProfile
+                        renderButton frame "detail:cancel-delete" "Cancel" (fun () ->
+                            renderDispatch frame ClientAction.Escape)
+                    ]
 
                 renderMenuHint frame "Tab switch · Enter confirm focused · Esc cancel"
             }
@@ -88,10 +92,12 @@ module internal Profiles =
             let isNew = detail = ProfileDetail.New
 
             let actions =
-                [ if not isNew then
-                      command frame "detail:start" "Start Session" (DetailAction.StartProfile false)
-                      command frame "detail:start-directory" "Choose directory…" (DetailAction.StartProfile true)
-                      command frame "detail:delete" "Delete" DetailAction.ConfirmProfileDelete ]
+                [
+                    if not isNew then
+                        command frame "detail:start" "Start Session" (DetailAction.StartProfile false)
+                        command frame "detail:start-directory" "Choose directory…" (DetailAction.StartProfile true)
+                        command frame "detail:delete" "Delete" DetailAction.ConfirmProfileDelete
+                ]
 
             ConfigFormView.form
                 frame

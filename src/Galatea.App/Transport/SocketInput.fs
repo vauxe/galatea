@@ -131,10 +131,12 @@ module internal SocketInput =
                 let problem code id text =
                     send (
                         Notification.Problem
-                            { id = id
-                              session = None
-                              code = code
-                              text = text }
+                            {
+                                id = id
+                                session = None
+                                code = code
+                                text = text
+                            }
                     )
 
                 let unavailable request =
@@ -314,10 +316,12 @@ module internal SocketInput =
 
                 let reject =
                     Notification.Problem
-                        { id = None
-                          session = None
-                          code = ProblemCode.Unavailable
-                          text = "The shared host has too many clients." }
+                        {
+                            id = None
+                            session = None
+                            code = ProblemCode.Unavailable
+                            text = "The shared host has too many clients."
+                        }
                     |> NotificationLine.encode
                     |> fun line -> Utf8.encode (line + "\n")
 

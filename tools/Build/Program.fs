@@ -12,7 +12,7 @@ let private solution = "galatea.slnx"
 let private dotnet arguments =
     TestProcess.runCommand repo "dotnet" arguments
 
-let private projects prefix =
+let private projects (prefix: string) =
     let paths =
         XDocument.Load(Path.Combine(repo, solution)).Descendants(XName.Get "Project")
         |> Seq.map (fun project -> (project.Attribute(XName.Get "Path") |> nonNull).Value.Replace('\\', '/'))
@@ -31,99 +31,147 @@ let private tests kinds =
 
 let private audit () =
     dotnet
-        [ "list"
-          solution
-          "package"
-          "--vulnerable"
-          "--include-transitive"
-          "--no-restore" ]
+        [
+            "list"
+            solution
+            "package"
+            "--vulnerable"
+            "--include-transitive"
+            "--no-restore"
+        ]
 
     dotnet
-        [ "list"
-          "tools/Build/Build.fsproj"
-          "package"
-          "--vulnerable"
-          "--include-transitive"
-          "--no-restore" ]
+        [
+            "list"
+            "tools/Build/Build.fsproj"
+            "package"
+            "--vulnerable"
+            "--include-transitive"
+            "--no-restore"
+        ]
 
 type private TargetSpec =
-    { Name: string
-      Description: string
-      Dependencies: string list
-      Action: unit -> unit }
+    {
+        Name: string
+        Description: string
+        Dependencies: string list
+        Action: unit -> unit
+    }
 
 let private fullKinds = [ "integration"; "e2e" ]
 
 let private targets =
-    [ { Name = "restore"
-        Description = "Locked NuGet restore for the solution"
-        Dependencies = []
-        Action = fun () -> dotnet [ "restore"; solution; "--locked-mode" ] }
-      { Name = "tools"
-        Description = "Restore Fantomas"
-        Dependencies = []
-        Action = fun () -> dotnet [ "tool"; "restore" ] }
-      { Name = "source-check"
-        Description =
-          "Verify module boundaries, exception handlers, and string comparisons across src/ and tools/Build/"
-        Dependencies = []
-        Action = fun () -> Galatea.Build.SourceChecks.checkRepository repo }
-      { Name = "doc-check"
-        Description = "Verify local Markdown links and heading anchors"
-        Dependencies = []
-        Action = fun () -> Galatea.Build.DocChecks.checkRepository repo }
-      { Name = "format"
-        Description = "Format src, tests, and tools with Fantomas"
-        Dependencies = [ "tools" ]
-        Action = fun () -> dotnet [ "fantomas"; "src"; "tests"; "tools" ] }
-      { Name = "format-check"
-        Description = "Check Fantomas formatting for src, tests, and tools"
-        Dependencies = [ "tools" ]
-        Action = fun () -> dotnet [ "fantomas"; "--check"; "src"; "tests"; "tools" ] }
-      { Name = "audit"
-        Description = "Check solution and build project packages for vulnerabilities"
-        Dependencies = [ "restore" ]
-        Action = audit }
-      { Name = "lint"
-        Description = "Run source-check, doc-check, format-check, and audit"
-        Dependencies = [ "source-check"; "doc-check"; "format-check"; "audit" ]
-        Action = ignore }
-      { Name = "build"
-        Description = "Build the solution without restoring"
-        Dependencies = [ "restore" ]
-        Action = fun () -> dotnet [ "build"; solution; "--no-restore"; "-v"; "quiet"; "-graphBuild" ] }
-      { Name = "install"
-        Description = "Publish Release and install galatea under ~/.local"
-        Dependencies = [ "restore" ]
-        Action = fun () -> Galatea.Build.LocalInstall.run repo }
-      { Name = "avatar-glyphs"
-        Description = "Reproduce the bundled avatar glyph atlas"
-        Dependencies = []
-        Action = fun () -> AvatarGlyphs.export repo }
-      { Name = "avatar-native"
-        Description = "Build the native wgpu avatar renderer"
-        Dependencies = []
-        Action = fun () -> AvatarNative.build repo }
-      { Name = "unit"
-        Description = "Build and run unit test suites"
-        Dependencies = [ "build" ]
-        Action = fun () -> tests [ "unit" ] }
-      { Name = "terminal-device"
-        Description = "Build and run terminal device integration tests"
-        Dependencies = [ "build" ]
-        Action = fun () -> TestSuites.terminalDevice repo }
-      { Name = "full"
-        Description = "Build and run integration and end-to-end test suites"
-        Dependencies = [ "build" ]
-        Action = fun () -> tests fullKinds }
-      { Name = "quick"
-        Description = "Run local source, documentation, formatting, and unit checks"
-        Dependencies = [ "source-check"; "doc-check"; "format-check"; "unit" ]
-        Action = ignore }
-      { Name = "check"
-        Description = "Run lint, unit, and full checks"
-        Dependencies = [ "lint"; "build" ]
-        Action = fun () -> tests ("unit" :: fullKinds) } ]
+    [
+        {
+            Name = "restore"
+            Description = "Locked NuGet restore for the solution"
+            Dependencies = []
+            Action = fun () -> dotnet [ "restore"; solution; "--locked-mode" ]
+        }
+        {
+            Name = "tools"
+            Description = "Restore Fantomas"
+            Dependencies = []
+            Action = fun () -> dotnet [ "tool"; "restore" ]
+        }
+        {
+            Name = "source-check"
+            Description =
+                "Verify module boundaries, exception handlers, and string comparisons across src/ and tools/Build/"
+            Dependencies = []
+            Action = fun () -> Galatea.Build.SourceChecks.checkRepository repo
+        }
+        {
+            Name = "doc-check"
+            Description = "Verify local Markdown links and heading anchors"
+            Dependencies = []
+            Action = fun () -> Galatea.Build.DocChecks.checkRepository repo
+        }
+        {
+            Name = "format"
+            Description = "Format src, tests, and tools with Fantomas"
+            Dependencies = [ "tools" ]
+            Action = fun () -> dotnet [ "fantomas"; "src"; "tests"; "tools" ]
+        }
+        {
+            Name = "format-check"
+            Description = "Check Fantomas formatting for src, tests, and tools"
+            Dependencies = [ "tools" ]
+            Action = fun () -> dotnet [ "fantomas"; "--check"; "src"; "tests"; "tools" ]
+        }
+        {
+            Name = "audit"
+            Description = "Check solution and build project packages for vulnerabilities"
+            Dependencies = [ "restore" ]
+            Action = audit
+        }
+        {
+            Name = "lint"
+            Description = "Run source-check, doc-check, format-check, and audit"
+            Dependencies = [ "source-check"; "doc-check"; "format-check"; "audit" ]
+            Action = ignore
+        }
+        {
+            Name = "build"
+            Description = "Build the solution without restoring"
+            Dependencies = [ "restore" ]
+            Action = fun () -> dotnet [ "build"; solution; "--no-restore"; "-v"; "quiet"; "-graphBuild" ]
+        }
+        {
+            Name = "install"
+            Description = "Publish Release and install galatea under ~/.local"
+            Dependencies = [ "restore" ]
+            Action = fun () -> Galatea.Build.LocalInstall.run repo
+        }
+        {
+            Name = "avatar-glyphs"
+            Description = "Reproduce the bundled avatar glyph atlas"
+            Dependencies = []
+            Action = fun () -> AvatarGlyphs.export repo
+        }
+        {
+            Name = "avatar-native"
+            Description = "Build the native wgpu avatar renderer"
+            Dependencies = []
+            Action = fun () -> AvatarNative.build repo
+        }
+        {
+            Name = "unit"
+            Description = "Build and run unit test suites"
+            Dependencies = [ "build" ]
+            Action = fun () -> tests [ "unit" ]
+        }
+        {
+            Name = "terminal-device"
+            Description = "Build and run terminal device integration tests"
+            Dependencies = [ "build" ]
+            Action = fun () -> TestSuites.terminalDevice repo
+        }
+        {
+            Name = "terminal-lifecycle"
+            Description = "Run terminal lifecycle integration tests with one thread-pool worker"
+            Dependencies = [ "build" ]
+            Action = fun () -> TestSuites.terminalLifecycle repo
+        }
+        {
+            Name = "full"
+            Description = "Build and run integration and end-to-end test suites"
+            Dependencies = [ "build" ]
+            Action = fun () -> tests fullKinds
+        }
+        {
+            Name = "quick"
+            Description = "Run local source, documentation, formatting, and unit checks"
+            Dependencies = [ "source-check"; "doc-check"; "format-check"; "unit" ]
+            Action = ignore
+        }
+        {
+            Name = "check"
+            Description = "Run lint, unit, and full checks"
+            Dependencies = [ "lint"; "build" ]
+            Action = fun () -> tests ("unit" :: fullKinds)
+        }
+    ]
 
 let private targetsByName =
     targets |> List.map (fun target -> target.Name, target) |> dict
@@ -139,7 +187,7 @@ let private printList () =
 
         printfn "%-14s %s%s" target.Name target.Description deps
 
-let private execute name =
+let private execute names =
     let completed = HashSet<string>(StringComparer.Ordinal)
     let active = HashSet<string>(StringComparer.Ordinal)
     let timings = ResizeArray<string * TimeSpan>()
@@ -166,7 +214,7 @@ let private execute name =
             active.Remove targetName |> ignore
             completed.Add targetName |> ignore
 
-    run name
+    List.iter run names
     total.Stop()
     printfn ""
     printfn "Target summary:"
@@ -181,7 +229,7 @@ let main argv =
     try
         match Array.toList argv with
         | [] ->
-            execute "check"
+            execute [ "check" ]
             0
         | [ "--list" ]
         | [ "-l" ] ->
@@ -189,16 +237,18 @@ let main argv =
             0
         | [ "--help" ]
         | [ "-h" ] ->
-            printfn "Usage: dotnet run --project tools/Build -- [--target <name> | --list]"
+            printfn "Usage: dotnet run --project tools/Build -- [--target <name>... | --list]"
             printList ()
             0
-        | [ "--target"; name ]
-        | [ "-t"; name ]
+        | "--target" :: (_ :: _ as names)
+        | "-t" :: (_ :: _ as names) ->
+            execute names
+            0
         | [ name ] when not (name.StartsWith("-", StringComparison.Ordinal)) ->
-            execute name
+            execute [ name ]
             0
         | _ ->
-            eprintfn "Usage: dotnet run --project tools/Build -- [--target <name> | --list]"
+            eprintfn "Usage: dotnet run --project tools/Build -- [--target <name>... | --list]"
             1
     with error ->
         // boundary: Report the failed build target and return a nonzero process exit code.

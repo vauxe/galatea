@@ -10,9 +10,11 @@ open Galatea.App.Common.ResultWorkflow
 
 /// Bytes a client selected or attached, before they belong to a Session.
 type internal SelectedContent =
-    { name: string
-      media: string
-      bytes: byte array }
+    {
+        name: string
+        media: string
+        bytes: byte array
+    }
 
 /// How one attachment enters a message.
 [<RequireQualifiedAccess>]
@@ -53,7 +55,8 @@ module internal BackendContent =
                                 AttachmentPlan.Image
                                     { content with
                                         bytes = image.bytes
-                                        media = image.mediaType })
+                                        media = image.mediaType
+                                    })
                     else
                         match decode content.bytes with
                         | Some text -> Ok(AttachmentPlan.Text(content, text))
@@ -131,9 +134,11 @@ module internal BackendFiles =
                         |> Result.mapError _.Message
 
                     return
-                        { name = Path.GetFileName path |> Option.ofObj |> Option.defaultValue supplied
-                          media = ContentMedia.detect bytes (BackendContent.decode bytes)
-                          bytes = bytes }
+                        {
+                            name = Path.GetFileName path
+                            media = ContentMedia.detect bytes (BackendContent.decode bytes)
+                            bytes = bytes
+                        }
                 }
 
             let! contents, _ =
@@ -197,8 +202,10 @@ module internal BackendFiles =
                 let total = input.Length
                 do! check (offset <= total) "Record text offset exceeds its length."
                 input.Position <- offset
+                // On .NET 11, exposing the handle synchronizes the O_NONBLOCK descriptor with Position.
+                input.SafeFileHandle |> ignore
 
-                let bytes = Array.zeroCreate<byte> (int (min (total - offset) (int64 count)))
+                let bytes = Array.zeroCreate<byte>(int (min (total - offset) (int64 count)))
                 input.ReadExactly(bytes.AsSpan())
                 return total, bytes
             with
@@ -269,4 +276,4 @@ module internal BackendFiles =
                 Directory.CreateDirectory into |> ignore
 
                 for file in Directory.EnumerateFiles from do
-                    File.Copy(file, Path.Combine(into, Path.GetFileName file |> nonNull), true)
+                    File.Copy(file, Path.Combine(into, Path.GetFileName file), true)

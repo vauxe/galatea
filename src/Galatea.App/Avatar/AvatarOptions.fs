@@ -14,14 +14,18 @@ type AvatarDisplay =
     | Sixel
 
 type AvatarOptions =
-    { Model: string
-      Display: AvatarDisplay
-      Color: StageColor }
+    {
+        Model: string
+        Display: AvatarDisplay
+        Color: StageColor
+    }
 
 type AvatarDto =
-    { model: string
-      display: string option
-      color: string option }
+    {
+        model: string
+        display: string option
+        color: string option
+    }
 
 module AvatarOptions =
     open ResultWorkflow
@@ -48,10 +52,12 @@ module AvatarOptions =
         }
 
     let displays =
-        [ AvatarDisplay.Auto
-          yield! CellDisplay.Ordered |> List.map AvatarDisplay.Cell
-          AvatarDisplay.Kitty
-          AvatarDisplay.Sixel ]
+        [
+            AvatarDisplay.Auto
+            yield! CellDisplay.Ordered |> List.map AvatarDisplay.Cell
+            AvatarDisplay.Kitty
+            AvatarDisplay.Sixel
+        ]
 
     let displayKey =
         function
@@ -81,9 +87,11 @@ module AvatarOptions =
 
                 let! valid =
                     tryValidate
-                        { Model = dto.model
-                          Display = display
-                          Color = color }
+                        {
+                            Model = dto.model
+                            Display = display
+                            Color = color
+                        }
 
                 return Some valid
             }
@@ -97,15 +105,17 @@ module AvatarOptions =
         | None -> JsonSerializer.SerializeToElement(null: obj | null)
         | Some options ->
             let dto: AvatarDto =
-                { model = options.Model
-                  display =
-                    match options.Display with
-                    | AvatarDisplay.Auto -> None
-                    | display -> Some(displayKey display)
-                  color =
-                    if options.Color = StageColor.Color then
-                        None
-                    else
-                        Some options.Color.Key }
+                {
+                    model = options.Model
+                    display =
+                        match options.Display with
+                        | AvatarDisplay.Auto -> None
+                        | display -> Some(displayKey display)
+                    color =
+                        if options.Color = StageColor.Color then
+                            None
+                        else
+                            Some options.Color.Key
+                }
 
             JsonSerializer.SerializeToElement(dto, jsonOptions)

@@ -8,21 +8,24 @@ open System.Threading
 open System.Threading.Tasks
 
 type internal HostBuiltInsPorts =
-    { store: Store
-      config: HostConfig
-      runtime: HostRuntime
-      worktrees: HostWorktrees
-      catalog: ToolCatalog
-      announcePost: GroupMessageRecord * GroupPostChange -> GroupMessageRecord
-      applyChildWorktree: string -> string -> bool -> CancellationToken -> Task<Result<WorktreeRecord * string, string>>
-      closeChild: (unit -> bool) -> SessionId -> Task<Result<WorktreeRecord option, string>>
-      bindChild: (unit -> bool) -> SessionId -> ModelBindingRequest -> Result<Settings, string>
-      wake: SessionId -> unit
-      stopSession: SessionId -> unit
-      prepareStopTask: TaskRecord -> bool -> (unit -> unit)
-      belongsTo: SessionId -> Session -> bool
-      onBranch: SessionId -> MessageId -> bool
-      isOpen: SessionId -> bool }
+    {
+        store: Store
+        config: HostConfig
+        runtime: HostRuntime
+        worktrees: HostWorktrees
+        catalog: ToolCatalog
+        announcePost: GroupMessageRecord * GroupPostChange -> GroupMessageRecord
+        applyChildWorktree:
+            string -> string -> bool -> CancellationToken -> Task<Result<WorktreeRecord * string, string>>
+        closeChild: (unit -> bool) -> SessionId -> Task<Result<WorktreeRecord option, string>>
+        bindChild: (unit -> bool) -> SessionId -> ModelBindingRequest -> Result<Settings, string>
+        wake: SessionId -> unit
+        stopSession: SessionId -> unit
+        prepareStopTask: TaskRecord -> bool -> (unit -> unit)
+        belongsTo: SessionId -> Session -> bool
+        onBranch: SessionId -> MessageId -> bool
+        isOpen: SessionId -> bool
+    }
 
 module internal HostBuiltIns =
     let todo arguments =
@@ -136,7 +139,8 @@ module internal HostBuiltIns =
                 let settings =
                     { resolved with
                         workspace = workspace
-                        mode = mode }
+                        mode = mode
+                    }
 
                 let childBuiltIns = Set.difference HostTools.builtInNames BuiltInTool.rootOnly
 
@@ -145,11 +149,13 @@ module internal HostBuiltIns =
 
                 let tools =
                     Set.intersectMany
-                        [ ports.catalog.Adapters parent |> names
-                          ports.catalog.NewChildAdapters(settings) |> names
-                          parent.settings.tools
-                          resolved.tools
-                          defaultArg request.tools parent.settings.tools ]
+                        [
+                            ports.catalog.Adapters parent |> names
+                            ports.catalog.NewChildAdapters(settings) |> names
+                            parent.settings.tools
+                            resolved.tools
+                            defaultArg request.tools parent.settings.tools
+                        ]
 
                 ports.store.SpawnChildSession(
                     { settings with tools = tools },
@@ -253,10 +259,12 @@ module internal HostBuiltIns =
 
                         let text =
                             Json.write
-                                {| session_id = sid
-                                   auto_close = child.autoClose
-                                   worktree_id = wt |> Option.map _.id
-                                   base_commit = wt |> Option.map _.baseCommit |}
+                                {|
+                                    session_id = sid
+                                    auto_close = child.autoClose
+                                    worktree_id = wt |> Option.map _.id
+                                    base_commit = wt |> Option.map _.baseCommit
+                                |}
 
                         return ToolResult.ofOutcome (Outcome.Returned [ Part.Text text ])
         }
@@ -337,9 +345,11 @@ module internal HostBuiltIns =
                     |> Result.toOption
                     |> Option.map (fun effort ->
                         Bind
-                            { provider = field "provider"
-                              model = field "model"
-                              effort = effort })
+                            {
+                                provider = field "provider"
+                                model = field "model"
+                                effort = effort
+                            })
                 | _ -> None
 
             match field "session", action with
@@ -383,10 +393,12 @@ module internal HostBuiltIns =
                         ports.bindChild authorized child request
                         |> Result.map (fun s ->
                             Json.write
-                                {| session_id = sid
-                                   provider = s.providerProfile
-                                   model = s.model
-                                   reasoning_effort = s.effort |})
+                                {|
+                                    session_id = sid
+                                    provider = s.providerProfile
+                                    model = s.model
+                                    reasoning_effort = s.effort
+                                |})
                         |> Task.FromResult
                     | Apply reclaim ->
                         ports.runtime.Close(fun () ->
@@ -412,12 +424,14 @@ module internal HostBuiltIns =
                                                 applied
                                                 |> Result.map (fun (row, stat) ->
                                                     Json.write
-                                                        {| session_id = sid
-                                                           worktree_id = wt.id
-                                                           applied = true
-                                                           target_dir = dir
-                                                           worktree_state = StoreWorktrees.key row.state
-                                                           stat = stat |})
+                                                        {|
+                                                            session_id = sid
+                                                            worktree_id = wt.id
+                                                            applied = true
+                                                            target_dir = dir
+                                                            worktree_state = StoreWorktrees.key row.state
+                                                            stat = stat
+                                                        |})
                                         }
                                     | _, None -> Task.FromResult(Error "The child must own a managed worktree.")
                                     | _ ->
@@ -434,11 +448,13 @@ module internal HostBuiltIns =
                                 closed
                                 |> Result.map (fun wt ->
                                     Json.write
-                                        {| session_id = sid
-                                           closed = true
-                                           worktree_id = wt |> Option.map _.id
-                                           worktree_state = wt |> Option.map (_.state >> StoreWorktrees.key)
-                                           diff_summary = wt |> Option.bind _.diffSummary |})
+                                        {|
+                                            session_id = sid
+                                            closed = true
+                                            worktree_id = wt |> Option.map _.id
+                                            worktree_state = wt |> Option.map (_.state >> StoreWorktrees.key)
+                                            diff_summary = wt |> Option.bind _.diffSummary
+                                        |})
                         }
 
                 return
@@ -615,19 +631,25 @@ module internal HostBuiltIns =
                         let rows =
                             loaded
                             |> List.map (fun a ->
-                                {| name = a.spec.name
-                                   server = ToolSearch.server a
-                                   description = a.spec.description
-                                   already_loaded = current.activatedTools.Contains a.spec.name |})
+                                {|
+                                    name = a.spec.name
+                                    server = ToolSearch.server a
+                                    description = a.spec.description
+                                    already_loaded = current.activatedTools.Contains a.spec.name
+                                |})
 
                         Outcome.Returned
-                            [ Part.Text(
-                                  Json.write
-                                      {| loaded = rows
-                                         total_matches = total
-                                         truncated = total > loaded.Length
-                                         not_found = missing |}
-                              ) ]
+                            [
+                                Part.Text(
+                                    Json.write
+                                        {|
+                                            loaded = rows
+                                            total_matches = total
+                                            truncated = total > loaded.Length
+                                            not_found = missing
+                                        |}
+                                )
+                            ]
 
     let runTool
         (ports: HostBuiltInsPorts)
@@ -691,7 +713,9 @@ module internal HostBuiltIns =
                         { current with
                             settings =
                                 { current.settings with
-                                    workspace = workspace } }
+                                    workspace = workspace
+                                }
+                        }
 
                     let context =
                         HostTools.context

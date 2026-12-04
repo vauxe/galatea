@@ -19,7 +19,9 @@ module Transcript =
         | MessageBody.Input(_, values) -> parts values
         | MessageBody.Assistant turn ->
             parts turn.parts
-            @ [ for call in turn.calls -> $"[tool_call %s{call.id}: %s{call.name} %s{call.arguments}]" ]
+            @ [
+                for call in turn.calls -> $"[tool_call %s{call.id}: %s{call.name} %s{call.arguments}]"
+            ]
         | MessageBody.Result(callId, reply) ->
             $"[tool_result %s{callId}]"
             :: (match reply with

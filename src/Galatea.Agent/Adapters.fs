@@ -89,8 +89,10 @@ type ToolSource =
         | ToolSource.External(group, _) -> Some group
 
 type ToolResult =
-    { outcome: Outcome
-      facts: TaskFacts option }
+    {
+        outcome: Outcome
+        facts: TaskFacts option
+    }
 
 module ToolResult =
     let ofOutcome outcome = { outcome = outcome; facts = None }
@@ -119,10 +121,12 @@ type Verdict =
     | Block
 
 type ClassifyRequest =
-    { settings: Settings
-      userMessages: string list
-      call: ToolCall
-      subject: Subject }
+    {
+        settings: Settings
+        userMessages: string list
+        call: ToolCall
+        subject: Subject
+    }
 
 /// `Auto` mode: decides calls no rule decides. An error or block opens a permission prompt.
 type Classifier = ClassifyRequest -> CancellationToken -> Task<Result<Verdict * Usage, string>>
@@ -134,6 +138,7 @@ type Event =
     | TaskChanged of TaskRecord
     | PermissionRequested of TaskRecord
     | Retry of SessionId * attempt: int * delay: TimeSpan * reason: string
+    | SessionFault of SessionId * reason: string
     | SessionChanged of SessionId
     | TurnFinished of SessionId * input: MessageId
 
@@ -143,22 +148,28 @@ type Event =
     | GroupDeleted of GroupId
 
 type SessionCapabilities =
-    { isChild: bool
-      mode: PermissionMode
-      workspace: Workspace
-      allowUnsandboxed: bool }
+    {
+        isChild: bool
+        mode: PermissionMode
+        workspace: Workspace
+        allowUnsandboxed: bool
+    }
 
 type ToolSnapshot =
-    { adapters: ToolAdapter list
-      shell: (SessionCapabilities -> ToolAdapter) option }
+    {
+        adapters: ToolAdapter list
+        shell: (SessionCapabilities -> ToolAdapter) option
+    }
 
 module ToolSnapshot =
     let defaults tools = { adapters = tools; shell = None }
 
 type ModelBindingRequest =
-    { provider: string option
-      model: string option
-      effort: string option option }
+    {
+        provider: string option
+        model: string option
+        effort: string option option
+    }
 
 [<RequireQualifiedAccess>]
 type SpawnWorkspace =
@@ -178,18 +189,20 @@ module SpawnWorkspace =
         | _ -> None
 
 type SpawnRequest =
-    { parent: Settings
-      prompt: string
-      instructions: string option
-      effort: string option option
-      context: SpawnContext
-      wait: bool
-      autoClose: bool
-      workspace: SpawnWorkspace
-      provider: string option
-      model: string option
-      profile: string option
-      tools: Set<string> option }
+    {
+        parent: Settings
+        prompt: string
+        instructions: string option
+        effort: string option option
+        context: SpawnContext
+        wait: bool
+        autoClose: bool
+        workspace: SpawnWorkspace
+        provider: string option
+        model: string option
+        profile: string option
+        tools: Set<string> option
+    }
 
 type HostConfig =
     {
@@ -239,48 +252,52 @@ module HostConfig =
     let defaults (store: Store) model tools =
         let snapshot = ToolSnapshot.defaults tools
 
-        { model = model
-          retainedResult = fun _ -> None
-          retentionHeading = "Pinned tool results:"
-          toolSnapshot = fun () -> snapshot
-          resolveSpawn =
-            fun request ->
-                Ok
-                    { request.parent with
-                        instructions = Option.orElse request.parent.instructions request.instructions
-                        effort = request.effort |> Option.defaultValue request.parent.effort
-                        providerProfile = Option.orElse request.parent.providerProfile request.provider
-                        model = defaultArg request.model request.parent.model
-                        profile = Option.orElse request.parent.profile request.profile }
-          acquireWorktree = fun _ _ _ -> Task.FromResult(Error "Managed worktrees are unavailable.")
-          applyWorktree = fun _ _ _ -> Task.FromResult(Error "Applying managed worktrees is unavailable.")
-          canReadWorktree = store.CanReadWorktree(fun _ _ -> true)
-          discardWorktree = fun _ -> Ok()
-          sealWorktree = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = false })
-          reclaimWorktree = fun _ _ -> Task.FromResult(Ok())
-          instructions = fun _ _ -> ""
-          stop = fun _ _ _ -> Task.FromResult(Ok())
-          permissionScope = fun _ -> Ok
-          resolveBindModel =
-            fun s request ->
-                Ok
-                    { s with
-                        providerProfile = Option.orElse s.providerProfile request.provider
-                        model = defaultArg request.model s.model
-                        effort = request.effort |> Option.defaultValue s.effort }
-          allowUnsandboxed = fun () -> true
-          rules = fun () -> Permissions.empty
-          classifier = None
-          contextWindow = fun _ -> 200_000L
-          reservedOutput = fun _ -> 32_000L
-          maxTasks = 16
-          deferredMcpThreshold = Some 10
-          maxActiveWorktrees = Some 16
-          maxGroupAutoHops = Some 24
-          inlineChars = 30_000
-          retryDelays = [ 1.; 2.; 4.; 8.; 16. ] |> List.map TimeSpan.FromSeconds
-          classifierTimeout = TimeSpan.FromSeconds 30.
-          clock = fun () -> DateTimeOffset.UtcNow
-          home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
-          publish = ignore
-          onSessionCleared = ignore }
+        {
+            model = model
+            retainedResult = fun _ -> None
+            retentionHeading = "Pinned tool results:"
+            toolSnapshot = fun () -> snapshot
+            resolveSpawn =
+                fun request ->
+                    Ok
+                        { request.parent with
+                            instructions = Option.orElse request.parent.instructions request.instructions
+                            effort = request.effort |> Option.defaultValue request.parent.effort
+                            providerProfile = Option.orElse request.parent.providerProfile request.provider
+                            model = defaultArg request.model request.parent.model
+                            profile = Option.orElse request.parent.profile request.profile
+                        }
+            acquireWorktree = fun _ _ _ -> Task.FromResult(Error "Managed worktrees are unavailable.")
+            applyWorktree = fun _ _ _ -> Task.FromResult(Error "Applying managed worktrees is unavailable.")
+            canReadWorktree = store.CanReadWorktree(fun _ _ -> true)
+            discardWorktree = fun _ -> Ok()
+            sealWorktree = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = false })
+            reclaimWorktree = fun _ _ -> Task.FromResult(Ok())
+            instructions = fun _ _ -> ""
+            stop = fun _ _ _ -> Task.FromResult(Ok())
+            permissionScope = fun _ -> Ok
+            resolveBindModel =
+                fun s request ->
+                    Ok
+                        { s with
+                            providerProfile = Option.orElse s.providerProfile request.provider
+                            model = defaultArg request.model s.model
+                            effort = request.effort |> Option.defaultValue s.effort
+                        }
+            allowUnsandboxed = fun () -> true
+            rules = fun () -> Permissions.empty
+            classifier = None
+            contextWindow = fun _ -> 200_000L
+            reservedOutput = fun _ -> 32_000L
+            maxTasks = 16
+            deferredMcpThreshold = Some 10
+            maxActiveWorktrees = Some 16
+            maxGroupAutoHops = Some 24
+            inlineChars = 30_000
+            retryDelays = [ 1.; 2.; 4.; 8.; 16. ] |> List.map TimeSpan.FromSeconds
+            classifierTimeout = TimeSpan.FromSeconds 30.
+            clock = fun () -> DateTimeOffset.UtcNow
+            home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
+            publish = ignore
+            onSessionCleared = ignore
+        }

@@ -10,9 +10,11 @@ type PathPickerKind =
     | File of extensions: string list
 
 type PathPickerOptions =
-    { label: string
-      kind: PathPickerKind
-      clearable: bool }
+    {
+        label: string
+        kind: PathPickerKind
+        clearable: bool
+    }
 
 [<RequireQualifiedAccess>]
 type PathPickerOutcome =
@@ -27,15 +29,19 @@ type PathEntryKind =
     | File
 
 type PathEntry =
-    { path: string
-      name: string
-      kind: PathEntryKind
-      hidden: bool }
+    {
+        path: string
+        name: string
+        kind: PathEntryKind
+        hidden: bool
+    }
 
 type PathListing =
-    { directory: string
-      entries: PathEntry list
-      truncated: bool }
+    {
+        directory: string
+        entries: PathEntry list
+        truncated: bool
+    }
 
 [<RequireQualifiedAccess>]
 type PathPickerRead =
@@ -59,22 +65,26 @@ type PathTravel =
     | Expand of directory: string
 
 type PathPickerLocation =
-    { directory: string
-      highlighted: string option }
+    {
+        directory: string
+        highlighted: string option
+    }
 
 type PathPickerState =
-    { start: PathPickerRead
-      options: PathPickerOptions
-      filter: TextEditor
-      selectedPath: string option
-      notice: string option
-      root: PathListing option
-      back: PathPickerLocation list
-      forward: PathPickerLocation list
-      expanded: Map<string, PathListing>
-      reading: (string * PathTravel * string) option
-      showHidden: bool
-      showAllFiles: bool }
+    {
+        start: PathPickerRead
+        options: PathPickerOptions
+        filter: TextEditor
+        selectedPath: string option
+        notice: string option
+        root: PathListing option
+        back: PathPickerLocation list
+        forward: PathPickerLocation list
+        expanded: Map<string, PathListing>
+        reading: (string * PathTravel * string) option
+        showHidden: bool
+        showAllFiles: bool
+    }
 
 [<RequireQualifiedAccess>]
 type PathPickerAction =
@@ -97,10 +107,12 @@ type PathPickerAction =
     | Select of string
 
 type PathTreeRow =
-    { entry: PathEntry
-      ancestorsContinue: bool list
-      last: bool
-      expanded: bool }
+    {
+        entry: PathEntry
+        ancestorsContinue: bool list
+        last: bool
+        expanded: bool
+    }
 
 [<RequireQualifiedAccess>]
 type PathTreeItem =
@@ -118,8 +130,10 @@ module internal PathPicker =
     let maximumEntries = 512
 
     let listKey =
-        { panel = PanelKind.PathPicker
-          slot = "" }
+        {
+            panel = PanelKind.PathPicker
+            slot = ""
+        }
 
     let matchesFile kind path =
         match kind with
@@ -133,18 +147,20 @@ module internal PathPicker =
                 extensions
 
     let init (options: PathPickerOptions) current workdir =
-        { start = PathPickerRead.Start(options.kind, current, workdir)
-          options = options
-          filter = EmptyEditor.value
-          selectedPath = None
-          notice = None
-          root = None
-          back = []
-          forward = []
-          expanded = Map.empty
-          reading = None
-          showHidden = false
-          showAllFiles = false }
+        {
+            start = PathPickerRead.Start(options.kind, current, workdir)
+            options = options
+            filter = EmptyEditor.value
+            selectedPath = None
+            notice = None
+            root = None
+            back = []
+            forward = []
+            expanded = Map.empty
+            reading = None
+            showHidden = false
+            showAllFiles = false
+        }
 
     let filterKey = PanelKeys.entry PanelKind.PathPicker FormField.PathFilter
 
@@ -179,51 +195,62 @@ module internal PathPicker =
 
         let rec branches (listing: PathListing) =
             let filtered =
-                [ for entry in listing.entries do
-                      if visible entry then
-                          let children = picker.expanded.TryFind entry.path
-                          let descendants = children |> Option.map branches |> Option.defaultValue []
+                [
+                    for entry in listing.entries do
+                        if visible entry then
+                            let children = picker.expanded.TryFind entry.path
+                            let descendants = children |> Option.map branches |> Option.defaultValue []
 
-                          if
-                              query = ""
-                              || entry.name.Contains(query, StringComparison.OrdinalIgnoreCase)
-                              || not descendants.IsEmpty
-                          then
-                              yield entry, descendants, children.IsSome ]
+                            if
+                                query = ""
+                                || entry.name.Contains(query, StringComparison.OrdinalIgnoreCase)
+                                || not descendants.IsEmpty
+                            then
+                                yield entry, descendants, children.IsSome
+                ]
 
-            [ for index, (entry, descendants, expanded) in List.indexed filtered do
-                  let last = index = filtered.Length - 1
+            [
+                for index, (entry, descendants, expanded) in List.indexed filtered do
+                    let last = index = filtered.Length - 1
 
-                  yield
-                      { entry = entry
-                        ancestorsContinue = []
-                        last = last
-                        expanded = expanded }
+                    yield
+                        {
+                            entry = entry
+                            ancestorsContinue = []
+                            last = last
+                            expanded = expanded
+                        }
 
-                  for row in descendants do
-                      yield
-                          { row with
-                              ancestorsContinue = not last :: row.ancestorsContinue } ]
+                    for row in descendants do
+                        yield
+                            { row with
+                                ancestorsContinue = not last :: row.ancestorsContinue
+                            }
+            ]
 
         picker.root |> Option.map branches |> Option.defaultValue []
 
     let tree input picker =
-        [ if filter input = "" && (parentDirectory picker).IsSome then
-              yield PathTreeItem.Parent
+        [
+            if filter input = "" && (parentDirectory picker).IsSome then
+                yield PathTreeItem.Parent
 
-          yield! rows input picker |> List.map PathTreeItem.Entry ]
+            yield! rows input picker |> List.map PathTreeItem.Entry
+        ]
 
     let beginRead id intent picker =
         { picker with
             reading = Some(id, intent, picker.filter.Text)
-            notice = None }
+            notice = None
+        }
 
     let suspend picker = { picker with reading = None }
 
     let clearFilter picker =
         let picker =
             { picker with
-                filter = picker.filter.Replace "" }
+                filter = picker.filter.Replace ""
+            }
 
         match picker.reading with
         | Some(_, PathTravel.Submit, _) -> suspend picker
@@ -252,11 +279,13 @@ module internal PathPicker =
         | PathPickerAction.ToggleHidden ->
             stay
                 { picker with
-                    showHidden = not picker.showHidden }
+                    showHidden = not picker.showHidden
+                }
         | PathPickerAction.ToggleAllFiles when picker.options.kind <> PathPickerKind.Folder ->
             stay
                 { picker with
-                    showAllFiles = not picker.showAllFiles }
+                    showAllFiles = not picker.showAllFiles
+                }
         | PathPickerAction.Clear when picker.options.clearable -> complete PathPickerOutcome.Cleared
         | PathPickerAction.Cancel -> complete PathPickerOutcome.Cancelled
         | PathPickerAction.Home -> read (PathTravel.Open None) PathPickerRead.Home
@@ -288,9 +317,13 @@ module internal PathPicker =
             | None -> stay picker
         | PathPickerAction.Activate path ->
             match entry path with
-            | Some { entry = { kind = PathEntryKind.File } } when matchesFile picker.options.kind path ->
+            | Some {
+                       entry = { kind = PathEntryKind.File }
+                   } when matchesFile picker.options.kind path ->
                 read (PathTravel.Open None) (PathPickerRead.Resolve(path, picker.options.kind))
-            | Some { entry = { kind = PathEntryKind.File } } ->
+            | Some {
+                       entry = { kind = PathEntryKind.File }
+                   } ->
                 let message =
                     match picker.options.kind with
                     | PathPickerKind.File extensions ->
@@ -302,12 +335,15 @@ module internal PathPicker =
             | None -> stay picker
         | PathPickerAction.Expand path ->
             match entry path with
-            | Some { entry = { kind = PathEntryKind.Directory }
-                     expanded = false } ->
+            | Some {
+                       entry = { kind = PathEntryKind.Directory }
+                       expanded = false
+                   } ->
                 if picker.expanded.Count >= 12 then
                     stay
                         { picker with
-                            notice = Some "Collapse a branch before expanding another folder." }
+                            notice = Some "Collapse a branch before expanding another folder."
+                        }
                 else
                     directory (PathTravel.Expand path) path
             | _ -> stay picker
@@ -324,7 +360,8 @@ module internal PathPicker =
                     { picker with
                         expanded = remove path picker.expanded
                         selectedPath = Some path
-                        notice = None }
+                        notice = None
+                    }
             else
                 stay picker
         | _ -> stay picker
@@ -334,13 +371,16 @@ module internal PathPicker =
         | PathTravel.Expand directory ->
             { picker with
                 expanded = picker.expanded.Add(directory, listing)
-                notice = None }
+                notice = None
+            }
         | _ ->
             let prior =
                 picker.root
                 |> Option.map (fun root ->
-                    { directory = root.directory
-                      highlighted = picker.selectedPath })
+                    {
+                        directory = root.directory
+                        highlighted = picker.selectedPath
+                    })
 
             let push history =
                 (Option.toList prior @ history) |> List.truncate 64
@@ -372,7 +412,8 @@ module internal PathPicker =
                     back = back
                     forward = forward
                     expanded = Map.empty
-                    showHidden = showHidden }
+                    showHidden = showHidden
+                }
 
             let filter =
                 if ready.filter.Text = input then
@@ -391,7 +432,8 @@ module internal PathPicker =
             { ready with
                 filter = filter
                 selectedPath = selected |> Option.map treeKey
-                notice = None }
+                notice = None
+            }
 
     let received id result (picker: PathPickerState) =
         match picker.reading with

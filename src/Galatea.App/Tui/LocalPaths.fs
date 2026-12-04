@@ -46,7 +46,7 @@ module internal LocalPaths =
             for entry in entries do
                 if results.Count < maximumResults then
                     cancellation.ThrowIfCancellationRequested()
-                    let name = Path.GetFileName entry |> Option.ofObj |> Option.defaultValue ""
+                    let name = Path.GetFileName entry
                     let isDirectory = Directory.Exists entry
                     let path = relative entry + (if isDirectory then "/" else "")
 
@@ -116,10 +116,12 @@ module internal PathPickerIO =
                                 PathEntryKind.Directory
 
                         Some
-                            { path = path
-                              name = name
-                              kind = kind
-                              hidden = name.StartsWith('.') || attributes.HasFlag FileAttributes.Hidden }
+                            {
+                                path = path
+                                name = name
+                                kind = kind
+                                hidden = name.StartsWith('.') || attributes.HasFlag FileAttributes.Hidden
+                            }
                     else
                         None
                 with
@@ -165,9 +167,11 @@ module internal PathPickerIO =
                 (if entry.kind = PathEntryKind.File then 1 else 0), entry.name.ToUpperInvariant(), entry.name
 
             let listing =
-                { directory = directory
-                  entries = List.ofSeq found |> List.sortBy sort
-                  truncated = visited > PathPicker.maximumEntries }
+                {
+                    directory = directory
+                    entries = List.ofSeq found |> List.sortBy sort
+                    truncated = visited > PathPicker.maximumEntries
+                }
 
             PathPickerReadResult.Directory(listing, highlighted))
 
@@ -217,16 +221,18 @@ module internal PathPickerIO =
                     None
 
             let candidates =
-                [ if Path.IsPathFullyQualified current then
-                      match kind with
-                      | PathPickerKind.Folder -> yield current, None
-                      | PathPickerKind.File _ ->
-                          for directory in Option.toList (parent current) do
-                              let highlighted = attempt (fun () -> Path.GetFullPath current) |> Result.toOption
-                              yield directory, highlighted
+                [
+                    if Path.IsPathFullyQualified current then
+                        match kind with
+                        | PathPickerKind.Folder -> yield current, None
+                        | PathPickerKind.File _ ->
+                            for directory in Option.toList (parent current) do
+                                let highlighted = attempt (fun () -> Path.GetFullPath current) |> Result.toOption
+                                yield directory, highlighted
 
-                  yield workdir, None
-                  yield "~", None ]
+                    yield workdir, None
+                    yield "~", None
+                ]
 
             let rec start =
                 function

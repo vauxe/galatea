@@ -23,9 +23,11 @@ module Camera =
     let fullBounds model =
         let struct (low, high) = Scene.positionBounds model Scene.initial
 
-        [| for x in [ low.X; high.X ] do
-               for y in [ low.Y; high.Y ] do
-                   for z in [ low.Z; high.Z ] -> Vector3(x, y, z) |]
+        [|
+            for x in [ low.X; high.X ] do
+                for y in [ low.Y; high.Y ] do
+                    for z in [ low.Z; high.Z ] -> Vector3(x, y, z)
+        |]
 
     let private baseFraming face height (bounds: Vector3 array) (state: SceneState) width rows pixelAspect =
         match state.Composition with
@@ -65,7 +67,8 @@ module Camera =
         { state with
             Pan =
                 state.Pan - right * (float32 deltaColumns * 0.5f * unitsPerRow)
-                + up * (float32 deltaRows * unitsPerRow) }
+                + up * (float32 deltaRows * unitsPerRow)
+        }
 
     let projection face height bounds (state: SceneState) width rows pixelAspect =
         let target, distance =

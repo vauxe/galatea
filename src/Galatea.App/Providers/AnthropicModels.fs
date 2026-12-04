@@ -14,11 +14,13 @@ module internal AnthropicModels =
             | None -> Error "Missing Anthropic model ID."
             | Some slug ->
                 Ok
-                    { slug = slug
-                      display_name = ProviderJson.peekText "display_name" item |> Option.defaultValue slug
-                      reasoning_levels = ProviderJson.effortLevels [ "low"; "medium"; "high"; "xhigh"; "max" ] item
-                      context_window = ProviderJson.totalWindow item
-                      default_reasoning_level = None }
+                    {
+                        slug = slug
+                        display_name = ProviderJson.peekText "display_name" item |> Option.defaultValue slug
+                        reasoning_levels = ProviderJson.effortLevels [ "low"; "medium"; "high"; "xhigh"; "max" ] item
+                        context_window = ProviderJson.totalWindow item
+                        default_reasoning_level = None
+                    }
 
         match ProviderJson.field "data" root with
         | Some items when items.ValueKind = JsonValueKind.Array ->
@@ -33,7 +35,9 @@ module internal AnthropicModels =
             use request = new HttpRequestMessage(HttpMethod.Get, url)
             request.Headers.Add("x-api-key", apiKey)
             request.Headers.Add("anthropic-version", "2023-06-01")
-            use! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
+
+            use! response =
+                client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
 
             if response.IsSuccessStatusCode then
                 let! body = HttpBody.readUtf8 remaining response.Content cancellation

@@ -33,28 +33,34 @@ type UnderlineStyle =
 /// How one cell is drawn. `Link` is a hyperlink target, or empty for none.
 [<Struct>]
 type Style =
-    { Foreground: Color
-      Background: Color
-      Attributes: TextAttributes
-      Underline: UnderlineStyle
-      UnderlineColor: Color
-      Link: string }
+    {
+        Foreground: Color
+        Background: Color
+        Attributes: TextAttributes
+        Underline: UnderlineStyle
+        UnderlineColor: Color
+        Link: string
+    }
 
     static member Default =
-        { Foreground = Default
-          Background = Default
-          Attributes = TextAttributes.None
-          Underline = UnderlineStyle.Single
-          UnderlineColor = Default
-          Link = "" }
+        {
+            Foreground = Default
+            Background = Default
+            Attributes = TextAttributes.None
+            Underline = UnderlineStyle.Single
+            UnderlineColor = Default
+            Link = ""
+        }
 
 module Style =
     let foreground color =
         { Style.Default with
-            Foreground = color }
+            Foreground = color
+        }
 
     let withBackground color (style: Style) = { style with Background = color }
 
     let withAttributes attributes (style: Style) =
         { style with
-            Attributes = style.Attributes ||| attributes }
+            Attributes = style.Attributes ||| attributes
+        }

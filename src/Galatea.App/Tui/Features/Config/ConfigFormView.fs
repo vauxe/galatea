@@ -19,15 +19,17 @@ module internal ConfigFormView =
             false
             frame
             browse
-            { key = key
-              value = DetailForms.read frame.panel field.id
-              placeholder =
-                match field.id with
-                | ConfigFieldId.Provider ProviderField.AuthFile ->
-                    Galatea.App.Common.AgentDirectory.defaultChatGptAuthPath ()
-                | _ -> ""
-              accept = accept
-              choose = fun _ next -> renderChangePage frame (PanelAction.SetFieldText(key, next)) }
+            {
+                key = key
+                value = DetailForms.read frame.panel field.id
+                placeholder =
+                    match field.id with
+                    | ConfigFieldId.Provider ProviderField.AuthFile ->
+                        Galatea.App.Common.AgentDirectory.defaultChatGptAuthPath ()
+                    | _ -> ""
+                accept = accept
+                choose = fun _ next -> renderChangePage frame (PanelAction.SetFieldText(key, next))
+            }
             field
 
     let private renderForm (frame: PanelRenderFrame) visible (fields: FieldSpec<ConfigFieldId> list) actions =
@@ -51,29 +53,32 @@ module internal ConfigFormView =
 
             yield
                 buttons (
-                    [ command frame "detail:save" "Save" DetailAction.Save
-                      for field in multiline do
-                          let key, label =
-                              if multiline.Length = 1 then
-                                  "detail:external-editor", "Edit in $EDITOR"
-                              else
-                                  let label =
-                                      match field.id with
-                                      | ConfigFieldId.Mount MountField.Arguments -> "Args"
-                                      | ConfigFieldId.Mount MountField.Environment -> "Env"
-                                      | ConfigFieldId.Rules group -> group.key + " rules"
-                                      | _ -> field.label
+                    [
+                        command frame "detail:save" "Save" DetailAction.Save
+                        for field in multiline do
+                            let key, label =
+                                if multiline.Length = 1 then
+                                    "detail:external-editor", "Edit in $EDITOR"
+                                else
+                                    let label =
+                                        match field.id with
+                                        | ConfigFieldId.Mount MountField.Arguments -> "Args"
+                                        | ConfigFieldId.Mount MountField.Environment -> "Env"
+                                        | ConfigFieldId.Rules group -> group.key + " rules"
+                                        | _ -> field.label
 
-                                  ("detail:external-editor:" + field.id.key), "Edit " + label + " in $EDITOR"
+                                    ("detail:external-editor:" + field.id.key), "Edit " + label + " in $EDITOR"
 
-                          renderButton frame key label (fun () ->
-                              renderDispatch frame (ClientAction.OpenPanelExternalEditor(FormField.Detail field.id)))
-                      cancel frame ]
+                            renderButton frame key label (fun () ->
+                                renderDispatch frame (ClientAction.OpenPanelExternalEditor(FormField.Detail field.id)))
+                        cancel frame
+                    ]
                     @ actions
                 )
                 |> fun bar ->
                     { PanelContent.empty with
-                        footer = [ bar ] }
+                        footer = [ bar ]
+                    }
 
             yield
                 renderMenuHint

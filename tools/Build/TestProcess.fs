@@ -8,10 +8,12 @@ open System.Runtime.InteropServices
 open Galatea.App.Common
 
 type Running =
-    { child: Process
-      completion: Task<int>
-      stop: unit -> unit
-      close: unit -> unit }
+    {
+        child: Process
+        completion: Task<int>
+        stop: unit -> unit
+        close: unit -> unit
+    }
 
 [<DllImport("libc", SetLastError = true)>]
 extern int private kill(int pid, int signal)
@@ -89,16 +91,18 @@ let start (info: ProcessStartInfo) =
         | None when not child.HasExited -> killChild ()
         | None -> ()
 
-    { child = child
-      completion = completion
-      stop = stop
-      close =
-        fun () ->
-            try
-                stop ()
-                child.WaitForExit(5000) |> ignore
-            finally
-                child.Dispose() }
+    {
+        child = child
+        completion = completion
+        stop = stop
+        close =
+            fun () ->
+                try
+                    stop ()
+                    child.WaitForExit(5000) |> ignore
+                finally
+                    child.Dispose()
+    }
 
 let runCommand (workingDirectory: string) (fileName: string) (arguments: string list) =
     let info =

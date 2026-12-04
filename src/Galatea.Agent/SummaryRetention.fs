@@ -77,8 +77,10 @@ module internal SummaryRetention =
                 let json =
                     items
                     |> List.map (fun (item: TodoItem) ->
-                        {| title = item.title
-                           status = TodoStatus.key item.status |})
+                        {|
+                            title = item.title
+                            status = TodoStatus.key item.status
+                        |})
                     |> Json.write
 
                 "\n\nCurrent todo list:\n" + json
@@ -89,40 +91,42 @@ module internal SummaryRetention =
             "\n\nQuery earlier messages with session_query SQL, including rows before this summary."
 
         let entries =
-            [ match exchange with
-              | [] -> ()
-              | passages ->
-                  yield "\n\nNewest completed exchange:", "", ""
+            [
+                match exchange with
+                | [] -> ()
+                | passages ->
+                    yield "\n\nNewest completed exchange:", "", ""
 
-                  for role, text in passages do
-                      yield "\n" + role, text, "[Passage omitted. Query messages with session_query.]"
+                    for role, text in passages do
+                        yield "\n" + role, text, "[Passage omitted. Query messages with session_query.]"
 
-              if not retained.IsEmpty then
-                  yield "\n\n" + heading, "", ""
+                if not retained.IsEmpty then
+                    yield "\n\n" + heading, "", ""
 
-              for name, call, parts in retained do
-                  let saved =
-                      parts
-                      |> List.tryPick (function
-                          | Part.Saved(FileRef path, _) -> Some path
-                          | _ -> None)
+                for name, call, parts in retained do
+                    let saved =
+                        parts
+                        |> List.tryPick (function
+                            | Part.Saved(FileRef path, _) -> Some path
+                            | _ -> None)
 
-                  let pointer =
-                      match saved with
-                      | Some path -> $"Saved at %s{path}"
-                      | None ->
-                          let literal = call.Replace("'", "''")
-                          $"Use session_query on the active branch from sessions.head_id through messages.parent_id. Filter result rows by json_extract(m.body, '%s{StorePath.resultCallId}') = '%s{literal}'."
+                    let pointer =
+                        match saved with
+                        | Some path -> $"Saved at %s{path}"
+                        | None ->
+                            let literal = call.Replace("'", "''")
+                            $"Use session_query on the active branch from sessions.head_id through messages.parent_id. Filter result rows by json_extract(m.body, '%s{StorePath.resultCallId}') = '%s{literal}'."
 
-                  let content =
-                      parts
-                      |> List.choose (function
-                          | Part.Text text -> Some text
-                          | Part.Saved(FileRef path, _) -> Some("Saved at " + path)
-                          | _ -> None)
-                      |> String.concat "\n"
+                    let content =
+                        parts
+                        |> List.choose (function
+                            | Part.Text text -> Some text
+                            | Part.Saved(FileRef path, _) -> Some("Saved at " + path)
+                            | _ -> None)
+                        |> String.concat "\n"
 
-                  yield "\n" + name + ": ", content, pointer ]
+                    yield "\n" + name + ": ", content, pointer
+            ]
 
         let minimum =
             entries
@@ -137,13 +141,15 @@ module internal SummaryRetention =
             let mutable remaining = available - int64 summary.Length
 
             let retained =
-                [ for label, content, pointer in entries do
-                      let extra = max 0L (int64 content.Length - int64 pointer.Length)
+                [
+                    for label, content, pointer in entries do
+                        let extra = max 0L (int64 content.Length - int64 pointer.Length)
 
-                      if extra <= remaining then
-                          remaining <- remaining - extra
-                          yield label + content
-                      else
-                          yield label + pointer ]
+                        if extra <= remaining then
+                            remaining <- remaining - extra
+                            yield label + content
+                        else
+                            yield label + pointer
+                ]
 
             Ok(summary + checklist + String.concat "" retained + history)

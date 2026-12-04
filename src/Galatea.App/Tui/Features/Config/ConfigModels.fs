@@ -68,53 +68,67 @@ type ProfileDetail =
     | ConfirmDelete of name: string
 
 type SettingsModel =
-    { fields: Map<FormField, TextEditor>
-      settings: SettingsSnapshot option
-      filter: TextEditor
-      selected: string option
-      pendingPick: (PanelId * FormField) option }
+    {
+        fields: Map<FormField, TextEditor>
+        settings: SettingsSnapshot option
+        filter: TextEditor
+        selected: string option
+        pendingPick: (PanelId * FormField) option
+    }
 
     static member Empty =
-        { fields = Map.empty
-          settings = None
-          filter = EmptyEditor.value
-          selected = None
-          pendingPick = None }
+        {
+            fields = Map.empty
+            settings = None
+            filter = EmptyEditor.value
+            selected = None
+            pendingPick = None
+        }
 
 type ConfigDetailModel =
-    { detail: SettingsDetail
-      settings: SettingsSnapshot option
-      fields: Map<FormField, TextEditor>
-      pendingPathField: (PanelId * ConfigFieldId) option }
+    {
+        detail: SettingsDetail
+        settings: SettingsSnapshot option
+        fields: Map<FormField, TextEditor>
+        pendingPathField: (PanelId * ConfigFieldId) option
+    }
 
     static member Create(detail, settings) =
-        { detail = detail
-          settings = settings
-          fields = Map.empty
-          pendingPathField = None }
+        {
+            detail = detail
+            settings = settings
+            fields = Map.empty
+            pendingPathField = None
+        }
 
 type ModelPickerModel =
-    { settings: SettingsSnapshot option
-      effort: string option
-      customModel: (string option * TextEditor) option
-      saveDefault: bool
-      selected: string option
-      filter: TextEditor
-      availableModels: Map<string option, AvailableModelState> }
+    {
+        settings: SettingsSnapshot option
+        effort: string option
+        customModel: (string option * TextEditor) option
+        saveDefault: bool
+        selected: string option
+        filter: TextEditor
+        availableModels: Map<string option, AvailableModelState>
+    }
 
     static member Create settings =
-        { settings = settings
-          effort = None
-          customModel = None
-          saveDefault = true
-          selected = None
-          filter = EmptyEditor.value
-          availableModels = Map.empty }
+        {
+            settings = settings
+            effort = None
+            customModel = None
+            saveDefault = true
+            selected = None
+            filter = EmptyEditor.value
+            availableModels = Map.empty
+        }
 
 module internal ModelPickerModel =
     let listKey =
-        { panel = PanelKind.ModelPicker
-          slot = "" }
+        {
+            panel = PanelKind.ModelPicker
+            slot = ""
+        }
 
     let modelKey provider model =
         defaultArg provider "" + ":model:" + model
@@ -180,37 +194,50 @@ module internal ModelPickerModel =
 
         { model with
             selected = selected
-            availableModels = model.availableModels.Add(provider, outcome) }
+            availableModels = model.availableModels.Add(provider, outcome)
+        }
 
 type ProfilesModel =
-    { names: string list
-      filter: TextEditor
-      selected: string option
-      pendingPick: (PanelId * string) option }
+    {
+        names: string list
+        filter: TextEditor
+        selected: string option
+        pendingPick: (PanelId * string) option
+    }
 
     static member Create names =
-        { names = names
-          filter = EmptyEditor.value
-          selected = None
-          pendingPick = None }
+        {
+            names = names
+            filter = EmptyEditor.value
+            selected = None
+            pendingPick = None
+        }
 
 type ProfileForm =
-    { mode: ProfileDetail
-      fields: Map<FormField, TextEditor>
-      pendingPick: (PanelId * string) option }
+    {
+        mode: ProfileDetail
+        fields: Map<FormField, TextEditor>
+        pendingPick: (PanelId * string) option
+    }
 
     static member Create mode =
-        { mode = mode
-          fields = Map.empty
-          pendingPick = None }
+        {
+            mode = mode
+            fields = Map.empty
+            pendingPick = None
+        }
 
 type ToolsModel =
-    { filter: TextEditor
-      selected: string option }
+    {
+        filter: TextEditor
+        selected: string option
+    }
 
     static member Empty =
-        { filter = EmptyEditor.value
-          selected = None }
+        {
+            filter = EmptyEditor.value
+            selected = None
+        }
 
 [<RequireQualifiedAccess>]
 type DetailSaveDestination =

@@ -5,10 +5,12 @@ open System.Text.Json
 
 module internal ToolSearch =
     let spec =
-        { name = BuiltInTool.ToolSearch
-          description = "Search and load deferred MCP tool schemas by keyword query or exact names."
-          schema =
-            """{"type":"object","additionalProperties":false,"properties":{"query":{"type":"string"},"names":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer","minimum":1,"maximum":20}}}""" }
+        {
+            name = BuiltInTool.ToolSearch
+            description = "Search and load deferred MCP tool schemas by keyword query or exact names."
+            schema =
+                """{"type":"object","additionalProperties":false,"properties":{"query":{"type":"string"},"names":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer","minimum":1,"maximum":20}}}"""
+        }
 
     let unavailable = "No deferred MCP tools are available for this Session."
 
@@ -37,7 +39,8 @@ module internal ToolSearch =
             |> String.concat ", "
 
         { spec with
-            description = spec.description + " Deferred MCP servers: " + servers + "." }
+            description = spec.description + " Deferred MCP servers: " + servers + "."
+        }
 
     let parse arguments =
         let decode (root: JsonElement) =

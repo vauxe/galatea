@@ -18,12 +18,14 @@ module internal ChatGptLogin =
     // A local handoff keeps retained ID-token hints out of terminal output and logs.
     // Only the random handoff URL is displayed; the browser receives the authorization URL.
     type Services =
-        { hostId: CancellationToken -> Task<string>
-          openBrowser: string -> unit
-          grant: (string * string) list -> CancellationToken -> Task<GrantResult>
-          signingKeys:
-              CancellationToken
-                  -> Task<Result<System.Text.Json.JsonElement, Galatea.Agent.ProviderError * string option>> }
+        {
+            hostId: CancellationToken -> Task<string>
+            openBrowser: string -> unit
+            grant: (string * string) list -> CancellationToken -> Task<GrantResult>
+            signingKeys:
+                CancellationToken
+                    -> Task<Result<System.Text.Json.JsonElement, Galatea.Agent.ProviderError * string option>>
+        }
 
     let internal receiveCallback
         attempt
@@ -42,7 +44,7 @@ module internal ChatGptLogin =
 
                 connectionDeadline.CancelAfter(TimeSpan.FromSeconds 5.0)
                 let ct = connectionDeadline.Token
-                let buffer = Array.zeroCreate<byte> (16 * 1024)
+                let buffer = Array.zeroCreate<byte>(16 * 1024)
                 let terminator = "\r\n\r\n"B
                 let mutable length = 0
                 let mutable headerEnd = -1
@@ -127,10 +129,12 @@ module internal ChatGptLogin =
             else
                 Ok(
                     Some
-                        { clientId = pending
-                          subject = ""
-                          email = None
-                          tokens = None }
+                        {
+                            clientId = pending
+                            subject = ""
+                            email = None
+                            tokens = None
+                        }
                 )
 
     let private receiveAuthorization services host consent existing cancellation =
@@ -153,7 +157,10 @@ module internal ChatGptLogin =
             while received.IsNone do
                 use! client = listener.AcceptTcpClientAsync deadline.Token
                 use stream = client.GetStream()
-                let! callback = receiveCallback attempt authority handoff authorization stream deadline.Token
+
+                let! callback =
+                    receiveCallback attempt authority handoff authorization stream deadline.Token
+
                 received <- callback
 
             return
@@ -169,12 +176,14 @@ module internal ChatGptLogin =
 
             match!
                 services.grant
-                    [ "grant_type", "authorization_code"
-                      "client_id", clientId
-                      "code", code
-                      "code_verifier", attempt.verifier
-                      "redirect_uri", attempt.redirectUri
-                      "resource", resource ]
+                    [
+                        "grant_type", "authorization_code"
+                        "client_id", clientId
+                        "code", code
+                        "code_verifier", attempt.verifier
+                        "redirect_uri", attempt.redirectUri
+                        "resource", resource
+                    ]
                     deadline.Token
             with
             | Rejected(error, code) ->
@@ -182,7 +191,8 @@ module internal ChatGptLogin =
                     Error(
                         { error with
                             started = false
-                            message = "ChatGPT sign-in was rejected. " + error.message },
+                            message = "ChatGPT sign-in was rejected. " + error.message
+                        },
                         code
                     )
             | InvalidReply reason -> return Error(localError reason)
@@ -204,10 +214,12 @@ module internal ChatGptLogin =
                             verified
                             |> Result.mapError localError
                             |> Result.map (fun identity ->
-                                { clientId = clientId
-                                  subject = identity.subject
-                                  email = identity.email
-                                  tokens = Some credentials })
+                                {
+                                    clientId = clientId
+                                    subject = identity.subject
+                                    email = identity.email
+                                    tokens = Some credentials
+                                })
         }
 
     let private signIn services host path consent cancellation =
@@ -268,14 +280,16 @@ module internal ChatGptLogin =
             let manualLogin () =
                 let port = Uri(url).Port
 
-                [ "For a remote server, use the computer with your browser:"
-                  "1. Open another terminal and run:"
-                  $"   ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:%d{port}:127.0.0.1:%d{port} user@server"
-                  "   Replace user@server with your SSH destination. Keep the SSH connection open."
-                  "2. Open the complete URL above in that computer's browser."
-                  "3. After login completes here, press Ctrl+C in the forwarding terminal."
-                  "If Galatea runs on your own computer, open the URL directly in its browser."
-                  "If login expires, rerun the login command and use its new port and URL." ]
+                [
+                    "For a remote server, use the computer with your browser:"
+                    "1. Open another terminal and run:"
+                    $"   ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:%d{port}:127.0.0.1:%d{port} user@server"
+                    "   Replace user@server with your SSH destination. Keep the SSH connection open."
+                    "2. Open the complete URL above in that computer's browser."
+                    "3. After login completes here, press Ctrl+C in the forwarding terminal."
+                    "If Galatea runs on your own computer, open the URL directly in its browser."
+                    "If login expires, rerun the login command and use its new port and URL."
+                ]
                 |> List.iter (eprintfn "%s")
 
             let hasEnv name =
@@ -296,18 +310,22 @@ module internal ChatGptLogin =
                     manualLogin ()
 
         loginWith
-            { hostId = ChatGptCredentials.hostId
-              openBrowser = openBrowser
-              grant = grant
-              signingKeys = signingKeys }
+            {
+                hostId = ChatGptCredentials.hostId
+                openBrowser = openBrowser
+                grant = grant
+                signingKeys = signingKeys
+            }
             path
             consent
             cancellation
 
     type internal LoginPrompt =
-        { url: string
-          sshCommand: string option
-          browserOpened: bool }
+        {
+            url: string
+            sshCommand: string option
+            browserOpened: bool
+        }
 
     let private resolveOpener () =
         if OperatingSystem.IsLinux() then
@@ -326,10 +344,12 @@ module internal ChatGptLogin =
         if remote then
             let port = Uri(url).Port
 
-            { url = url
-              sshCommand =
-                Some $"ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:%d{port}:127.0.0.1:%d{port} user@server"
-              browserOpened = false }
+            {
+                url = url
+                sshCommand =
+                    Some $"ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:%d{port}:127.0.0.1:%d{port} user@server"
+                browserOpened = false
+            }
         else
             let opened =
                 try
@@ -374,9 +394,11 @@ module internal ChatGptLogin =
                 | :? UnauthorizedAccessException
                 | :? OperationCanceledException -> false
 
-            { url = url
-              sshCommand = None
-              browserOpened = opened }
+            {
+                url = url
+                sshCommand = None
+                browserOpened = opened
+            }
 
     let loginInteractive (onPrompt: LoginPrompt -> unit) path consent cancellation =
         let hasEnv name =
@@ -390,10 +412,12 @@ module internal ChatGptLogin =
             openBrowserInteractiveWith remote resolveOpener Process.Start url |> onPrompt
 
         loginWith
-            { hostId = ChatGptCredentials.hostId
-              openBrowser = openBrowser
-              grant = grant
-              signingKeys = signingKeys }
+            {
+                hostId = ChatGptCredentials.hostId
+                openBrowser = openBrowser
+                grant = grant
+                signingKeys = signingKeys
+            }
             path
             consent
             cancellation
@@ -428,7 +452,8 @@ module internal ChatGptLogin =
                 attempts <- attempts + 1
 
                 try
-                    let! discovery = getJson (issuer + "/.well-known/openid-configuration") deadline.Token
+                    let! discovery =
+                        getJson (issuer + "/.well-known/openid-configuration") deadline.Token
 
                     match discovery |> Result.bind (revocationEndpoint >> Result.mapError localError) with
                     | Error _ -> retry <- false
@@ -439,9 +464,11 @@ module internal ChatGptLogin =
                                 endpoint,
                                 Content =
                                     form
-                                        [ "token", refresh
-                                          "token_type_hint", "refresh_token"
-                                          "client_id", registration.clientId ]
+                                        [
+                                            "token", refresh
+                                            "token_type_hint", "refresh_token"
+                                            "client_id", registration.clientId
+                                        ]
                             )
 
                         use! response =
@@ -507,11 +534,13 @@ module internal ChatGptLogin =
 
                             return
                                 Some
-                                    { slug = slug
-                                      display_name = name
-                                      reasoning_levels = ProviderJson.advertisedLevels model
-                                      context_window = ProviderJson.totalWindow model
-                                      default_reasoning_level = ProviderJson.defaultLevel model }
+                                    {
+                                        slug = slug
+                                        display_name = name
+                                        reasoning_levels = ProviderJson.advertisedLevels model
+                                        context_window = ProviderJson.totalWindow model
+                                        default_reasoning_level = ProviderJson.defaultLevel model
+                                    }
                         else
                             return None
                     })

@@ -50,10 +50,12 @@ type private PtyScreen() =
     member _.Cell(x, y) =
         let cell = terminal[x, y]
 
-        { Text = cell.Text
-          Foreground = color cell.Style.Foreground
-          Background = color cell.Style.Background
-          Attributes = cell.Style.Attributes }
+        {
+            Text = cell.Text
+            Foreground = color cell.Style.Foreground
+            Background = color cell.Style.Background
+            Attributes = cell.Style.Attributes
+        }
 
     interface IDisposable with
         member _.Dispose() = ()
@@ -94,10 +96,12 @@ type private WindowSize =
     val mutable yPixels: uint16
 
     new(rows, columns) =
-        { rows = rows
-          columns = columns
-          xPixels = 0us
-          yPixels = 0us }
+        {
+            rows = rows
+            columns = columns
+            xPixels = 0us
+            yPixels = 0us
+        }
 
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type private PollDescriptor =
@@ -194,28 +198,34 @@ type private PtyBackend(directory: string) =
     let pending = ConcurrentDictionary<string, TaskCompletionSource<Notification>>()
 
     let handlers =
-        { request =
-            fun request cancellation ->
-                match request with
-                | Request.Subscribe(id, target) ->
-                    subscriptions.Enqueue target
-                    Task.FromResult(Notification.Subscribed(id, target))
-                | _ ->
-                    let reply =
-                        TaskCompletionSource<Notification>(TaskCreationOptions.RunContinuationsAsynchronously)
+        {
+            request =
+                fun request cancellation ->
+                    match request with
+                    | Request.Subscribe(id, target) ->
+                        subscriptions.Enqueue target
+                        Task.FromResult(Notification.Subscribed(id, target))
+                    | _ ->
+                        let reply =
+                            TaskCompletionSource<Notification>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                    let id = Request.id request
-                    Expect.isTrue (pending.TryAdd(id, reply)) "request IDs are unique"
-                    use document = JsonDocument.Parse(ClientProtocol.encode request)
-                    requests.Enqueue(document.RootElement.Clone())
-                    reply.Task.WaitAsync cancellation
-          failed = fun error -> errors.Enqueue(error.ToString())
-          stop = ignore
-          snapshots =
-            fun () ->
-                [ Notification.Host
-                      { instance = "00112233445566778899aabbccddeeff"
-                        mode = HostMode.Shared } ] }
+                        let id = Request.id request
+                        Expect.isTrue (pending.TryAdd(id, reply)) "request IDs are unique"
+                        use document = JsonDocument.Parse(ClientProtocol.encode request)
+                        requests.Enqueue(document.RootElement.Clone())
+                        reply.Task.WaitAsync cancellation
+            failed = fun error -> errors.Enqueue(error.ToString())
+            stop = ignore
+            snapshots =
+                fun () ->
+                    [
+                        Notification.Host
+                            {
+                                instance = "00112233445566778899aabbccddeeff"
+                                mode = HostMode.Shared
+                            }
+                    ]
+        }
 
     let running = transport.Run(handlers, CancellationToken.None)
 
@@ -432,8 +442,6 @@ let private run setupOnly () =
 
             let directoryName =
                 Path.GetFileName(repository.TrimEnd(Path.DirectorySeparatorChar))
-                |> Option.ofObj
-                |> Option.defaultWith (fun () -> failtest "Repository path has no directory name.")
                 |> ClientChrome.abbreviate 18
 
             Expect.isGreaterThan backgroundSearch 0 "the real console adapter queried its host background"
@@ -476,7 +484,8 @@ let private run setupOnly () =
                     let snapshot = settings.Get None |> Result.defaultWith failtest
 
                     { snapshot with
-                        preset_env_present = [ "OPENAI_API_KEY" ] }
+                        preset_env_present = [ "OPENAI_API_KEY" ]
+                    }
 
                 let first = nextRequest ()
                 Expect.equal (requireText first "kind") "settings" "first launch reads host metadata"
@@ -645,8 +654,11 @@ let private run setupOnly () =
                                     binding = { snapshot.binding with model = "fake" }
                                     workspace = WorkspaceSnapshot.Dir(repository, SnapshotAccess.ReadWrite)
                                     context =
-                                        { estimated_tokens = Some 10L
-                                          window_tokens = 1000L } }
+                                        {
+                                            estimated_tokens = Some 10L
+                                            window_tokens = 1000L
+                                        }
+                                }
                         )
                     )
 
@@ -866,10 +878,12 @@ let private run setupOnly () =
 
                 do!
                     Notification.Problem
-                        { id = Some(requireText refused "id")
-                          session = None
-                          code = ProblemCode.Refused
-                          text = "creation refused" }
+                        {
+                            id = Some(requireText refused "id")
+                            session = None
+                            code = ProblemCode.Refused
+                            text = "creation refused"
+                        }
                     |> Protocol.encode
                     |> emit
 
@@ -996,19 +1010,21 @@ let private runKeyboardWorkflow remoteClipboard () =
 
         let environment =
             Map.ofList
-                [ "PATH", helperDirectory + ":" + inheritedPath
-                  "WSL_DISTRO_NAME", ""
-                  "WSL_INTEROP", ""
-                  "WAYLAND_DISPLAY", "galatea-test"
-                  "DISPLAY", ""
-                  "SSH_TTY", (if remoteClipboard then "/dev/pts/test" else "")
-                  "SSH_CONNECTION", ""
-                  "SSH_CLIENT", ""
-                  "MOSH_IP", ""
-                  "TERM_PROGRAM", ""
-                  "TMUX", ""
-                  "STY", ""
-                  "GALATEA_TEST_CLIPBOARD", clipboard ]
+                [
+                    "PATH", helperDirectory + ":" + inheritedPath
+                    "WSL_DISTRO_NAME", ""
+                    "WSL_INTEROP", ""
+                    "WAYLAND_DISPLAY", "galatea-test"
+                    "DISPLAY", ""
+                    "SSH_TTY", (if remoteClipboard then "/dev/pts/test" else "")
+                    "SSH_CONNECTION", ""
+                    "SSH_CLIENT", ""
+                    "MOSH_IP", ""
+                    "TERM_PROGRAM", ""
+                    "TMUX", ""
+                    "STY", ""
+                    "GALATEA_TEST_CLIPBOARD", clipboard
+                ]
 
         let mutable master = -1
         let mutable pid = 0
@@ -1195,19 +1211,25 @@ let private runKeyboardWorkflow remoteClipboard () =
                             && text "provider" request = "openai")
 
                     let models =
-                        [ for slug in [ "fake"; "custom-model" ] ->
-                              { slug = slug
-                                display_name = "Gateway " + slug
-                                reasoning_levels = None
-                                context_window = None
-                                default_reasoning_level = None } ]
+                        [
+                            for slug in [ "fake"; "custom-model" ] ->
+                                {
+                                    slug = slug
+                                    display_name = "Gateway " + slug
+                                    reasoning_levels = None
+                                    context_window = None
+                                    default_reasoning_level = None
+                                }
+                        ]
 
                     do!
                         send (
                             Notification.AvailableModels(
                                 text "id" request,
-                                { provider = Some "openai"
-                                  models = models }
+                                {
+                                    provider = Some "openai"
+                                    models = models
+                                }
                             )
                         )
                 }
@@ -1225,7 +1247,10 @@ let private runKeyboardWorkflow remoteClipboard () =
             Expect.equal (startupComposerY + 1) 23 "supporting status follows input directly"
             Expect.stringContains startupRows[23] "? keys" "PTY idle footer keeps command discovery"
             Expect.isTrue (startupRows[23].Contains "─") "PTY idle datum closes on the final row"
-            let! startupSettings = expectRequest "startup settings" (fun request -> text "kind" request = "settings")
+
+            let! startupSettings =
+                expectRequest "startup settings" (fun request -> text "kind" request = "settings")
+
             do! respond "settings" (text "id" startupSettings) settings
             write "/new session\r"
             settle ()
@@ -1268,7 +1293,9 @@ let private runKeyboardWorkflow remoteClipboard () =
             write "\u001bv"
             settle ()
             write "review this note\r"
-            let! first = expectRequest "first message" (fun request -> text "kind" request = "message")
+
+            let! first =
+                expectRequest "first message" (fun request -> text "kind" request = "message")
 
             Expect.equal
                 (text "text" first)
@@ -1281,38 +1308,45 @@ let private runKeyboardWorkflow remoteClipboard () =
             do! send (Notification.Accepted(text "id" first, "workflow-session", "first-input", 1L))
 
             let snapshot =
-                { group_id = None
-                  session = "workflow-session"
-                  selector = selector
-                  title = None
-                  preview = ""
-                  parent = None
-                  state = SessionRunState.Idle
-                  stepping = false
-                  binding =
-                    { provider = None
-                      model = "custom-model"
-                      reasoning_effort = None
-                      tools = []
-                      permission_mode = SessionPermissionMode.Ask }
-                  todos = None
-                  question = None
-                  root = "workflow-session"
-                  profile = None
-                  workspace = WorkspaceSnapshot.Dir(workspace, SnapshotAccess.ReadWrite)
-                  head = None
-                  budget_limit = None
-                  instance = "00112233445566778899aabbccddeeff"
-                  tokens_charged = 0L
-                  context =
-                    { estimated_tokens = None
-                      window_tokens = 10000L } }
+                {
+                    group_id = None
+                    session = "workflow-session"
+                    selector = selector
+                    title = None
+                    preview = ""
+                    parent = None
+                    state = SessionRunState.Idle
+                    stepping = false
+                    binding =
+                        {
+                            provider = None
+                            model = "custom-model"
+                            reasoning_effort = None
+                            tools = []
+                            permission_mode = SessionPermissionMode.Ask
+                        }
+                    todos = None
+                    question = None
+                    root = "workflow-session"
+                    profile = None
+                    workspace = WorkspaceSnapshot.Dir(workspace, SnapshotAccess.ReadWrite)
+                    head = None
+                    budget_limit = None
+                    instance = "00112233445566778899aabbccddeeff"
+                    tokens_charged = 0L
+                    context =
+                        {
+                            estimated_tokens = None
+                            window_tokens = 10000L
+                        }
+                }
 
             do!
                 send (
                     Notification.Session
                         { snapshot with
-                            head = Some "first-input" }
+                            head = Some "first-input"
+                        }
                 )
 
             let! initialHistory =
@@ -1330,17 +1364,24 @@ let private runKeyboardWorkflow remoteClipboard () =
             until (fun () -> screen.Contains "reply selection marker") "visible reply"
 
             let checklist =
-                [ { title = "Check terminal"
-                    status = "in_progress" }
-                  { title = "Verify 中文 truncation"
-                    status = "pending" } ]
+                [
+                    {
+                        title = "Check terminal"
+                        status = "in_progress"
+                    }
+                    {
+                        title = "Verify 中文 truncation"
+                        status = "pending"
+                    }
+                ]
 
             do!
                 send (
                     Notification.Session
                         { snapshot with
                             head = Some "reply-call"
-                            todos = Some checklist }
+                            todos = Some checklist
+                        }
                 )
 
             until (fun () -> screen.Contains "▸ 0/2 · Check terminal") "collapsed todo"
@@ -1356,7 +1397,8 @@ let private runKeyboardWorkflow remoteClipboard () =
                 send (
                     Notification.Session
                         { snapshot with
-                            head = Some "reply-call" }
+                            head = Some "reply-call"
+                        }
                 )
 
             until (fun () -> not (screen.Contains "▸ 0/2 · Check terminal")) "clear removes the todo strip"
@@ -1442,7 +1484,8 @@ let private runKeyboardWorkflow remoteClipboard () =
                         Notification.Session
                             { snapshot with
                                 head = Some "m-reply-call"
-                                budget_limit = Some 1000L }
+                                budget_limit = Some 1000L
+                            }
                     )
 
                 until (fun () -> screen.Contains "Token budget: 1000.") "session update replaced the old copy notice"
@@ -1491,26 +1534,38 @@ let private runKeyboardWorkflow remoteClipboard () =
                     session = "child-id"
                     selector = "child"
                     title = Some "Child analysis"
-                    parent = Some "workflow-session" }
+                    parent = Some "workflow-session"
+                }
 
             do! send (Notification.Session child)
             write "/resume\r"
-            let! sessionList = expectRequest "session list" (fun request -> text "kind" request = "sessions")
+
+            let! sessionList =
+                expectRequest "session list" (fun request -> text "kind" request = "sessions")
 
             let sessionsBody =
                 HostJson.serialize (
-                    { entries =
-                        [ { snapshot =
-                              { snapshot with
-                                  title = Some "Root analysis" }
-                            activity = "Idle"
-                            priority = 2L
-                            last_activity = 2L }
-                          { snapshot = child
-                            activity = "Idle"
-                            priority = 2L
-                            last_activity = 3L } ]
-                      cursor = None }
+                    {
+                        entries =
+                            [
+                                {
+                                    snapshot =
+                                        { snapshot with
+                                            title = Some "Root analysis"
+                                        }
+                                    activity = "Idle"
+                                    priority = 2L
+                                    last_activity = 2L
+                                }
+                                {
+                                    snapshot = child
+                                    activity = "Idle"
+                                    priority = 2L
+                                    last_activity = 3L
+                                }
+                            ]
+                        cursor = None
+                    }
                     : SessionPage
                 )
 
@@ -1541,7 +1596,9 @@ let private runKeyboardWorkflow remoteClipboard () =
                             None
                             4L
                             ""
-                            [ HistoryResponseFixtures.call "tool-call" "demo.inspect" "inspection argument marker" ]
+                            [
+                                HistoryResponseFixtures.call "tool-call" "demo.inspect" "inspection argument marker"
+                            ]
                     )
                 )
 
@@ -1571,7 +1628,9 @@ let private runKeyboardWorkflow remoteClipboard () =
                             head = Some "a1"
                             binding =
                                 { child.binding with
-                                    permission_mode = SessionPermissionMode.Plan } }
+                                    permission_mode = SessionPermissionMode.Plan
+                                }
+                        }
                 )
 
             do! send (Notification.Accepted(permissionCycleId, child.session, "control-" + permissionCycleId, 4L))
@@ -1587,10 +1646,12 @@ let private runKeyboardWorkflow remoteClipboard () =
             let mutable modeColors = []
 
             for mode, label in
-                [ SessionPermissionMode.Auto, "auto"
-                  SessionPermissionMode.Ask, "ask"
-                  SessionPermissionMode.Bypass, "bypass"
-                  SessionPermissionMode.Plan, "plan" ] do
+                [
+                    SessionPermissionMode.Auto, "auto"
+                    SessionPermissionMode.Ask, "ask"
+                    SessionPermissionMode.Bypass, "bypass"
+                    SessionPermissionMode.Plan, "plan"
+                ] do
                 do!
                     send (
                         Notification.Session
@@ -1598,7 +1659,9 @@ let private runKeyboardWorkflow remoteClipboard () =
                                 head = Some "a1"
                                 binding =
                                     { child.binding with
-                                        permission_mode = mode } }
+                                        permission_mode = mode
+                                    }
+                            }
                     )
 
                 untilStable
@@ -1644,7 +1707,10 @@ let private runKeyboardWorkflow remoteClipboard () =
             write "\u001b"
             settle ()
             write "\u0010settings\r"
-            let! settingsQuery = expectRequest "session settings" (fun request -> text "kind" request = "settings")
+
+            let! settingsQuery =
+                expectRequest "session settings" (fun request -> text "kind" request = "settings")
+
             do! respond "settings" (text "id" settingsQuery) settings
             settle ()
             until (fun () -> screen.Contains "◇ Config") "independent Config sheet"
@@ -1782,7 +1848,8 @@ let private runKeyboardWorkflow remoteClipboard () =
             until (fun () -> not (screen.Contains "◇ Config")) "Config closes"
             write "/status\r"
 
-            let! status = expectRequest "independent host status" (fun request -> text "kind" request = "host_status")
+            let! status =
+                expectRequest "independent host status" (fun request -> text "kind" request = "host_status")
 
             do! send (Notification.HostStatus(text "id" status, QueryResponseFixtures.hostStatus))
             until (fun () -> screen.Contains "◇ Status" && screen.Contains "Connection") "status inspector"
@@ -1797,7 +1864,8 @@ let private runKeyboardWorkflow remoteClipboard () =
 
                     let breakdown =
                         { QueryResponseFixtures.context with
-                            cache_audit = audit }
+                            cache_audit = audit
+                        }
 
                     do! send (Notification.History(text "id" query, HistoryReply.Context breakdown))
 
@@ -1842,13 +1910,15 @@ let private runKeyboardWorkflow remoteClipboard () =
             do!
                 contextReply (
                     Some
-                        { recorded_turns = 2
-                          comparable_pairs = 1
-                          latest_hit_rate = Some 0.75
-                          overall_hit_rate = Some 0.5
-                          total_usage = QueryResponseFixtures.context.spent
-                          estimated_prior_input_shortfall = 2048L
-                          notable_shortfalls = 1 }
+                        {
+                            recorded_turns = 2
+                            comparable_pairs = 1
+                            latest_hit_rate = Some 0.75
+                            overall_hit_rate = Some 0.5
+                            total_usage = QueryResponseFixtures.context.spent
+                            estimated_prior_input_shortfall = 2048L
+                            notable_shortfalls = 1
+                        }
                 )
 
             Expect.isTrue (screen.Contains "cache 75%") "latest turn hit fraction"
@@ -1876,7 +1946,8 @@ let private runKeyboardWorkflow remoteClipboard () =
             let malformed =
                 { QueryResponseFixtures.context with
                     estimated_input = -420L
-                    mcp_tools_tokens = 0L }
+                    mcp_tools_tokens = 0L
+                }
 
             do! send (Notification.History(text "id" refreshed, HistoryReply.Context malformed))
 
@@ -1892,7 +1963,10 @@ let private runKeyboardWorkflow remoteClipboard () =
             write "/compact preserve file paths"
             write "\u001b[13;2u"
             write "/src/app.fs\r"
-            let! focused = expectRequest "focused compaction" (fun r -> text "control" r = "compact")
+
+            let! focused =
+                expectRequest "focused compaction" (fun r -> text "control" r = "compact")
+
             Expect.equal (text "focus" focused) "preserve file paths\n/src/app.fs" "slash argument remains intact"
             do! send (Notification.Accepted(text "id" focused, text "session" focused, "compact", 0L))
 
@@ -1920,7 +1994,10 @@ let private runKeyboardWorkflow remoteClipboard () =
                 "Esc dismisses without transcript content"
 
             write "\u001b[200~/btw pasted whole\u001b[201~\r"
-            let! pasted = expectRequest "whole-command paste" (fun r -> text "kind" r = "message")
+
+            let! pasted =
+                expectRequest "whole-command paste" (fun r -> text "kind" r = "message")
+
             Expect.equal (text "text" pasted) "/btw pasted whole" "whole-command paste stays literal"
             do! send (Notification.Accepted(text "id" pasted, text "session_id" side, "pasted-input", 9L))
 
@@ -1929,7 +2006,10 @@ let private runKeyboardWorkflow remoteClipboard () =
             write "\u001b"
             settle ()
             write "\r"
-            let! literal = expectRequest "literal slash input" (fun r -> text "kind" r = "message")
+
+            let! literal =
+                expectRequest "literal slash input" (fun r -> text "kind" r = "message")
+
             Expect.equal (text "text" literal) "/btw literal words" "Escape bypasses slash dispatch"
             do! send (Notification.Accepted(text "id" literal, text "session_id" side, "literal-input", 10L))
             let commandFile = Path.Combine(data, "command.txt")
@@ -1989,11 +2069,17 @@ let private runProviderWorkflow () =
             File.WriteAllText(
                 Path.Combine(data, "config.json"),
                 JsonSerializer.Serialize
-                    {| providers = provider.Providers
-                       model = provider.ModelConfig
-                       mcp =
-                        [ {| prefix = "startup_probe"
-                             command = Path.Combine(root, "missing-helper") |} ] |}
+                    {|
+                        providers = provider.Providers
+                        model = provider.ModelConfig
+                        mcp =
+                            [
+                                {|
+                                    prefix = "startup_probe"
+                                    command = Path.Combine(root, "missing-helper")
+                                |}
+                            ]
+                    |}
             )
 
             use host = Fixtures.startApp data root [ "host" ]
@@ -2069,14 +2155,16 @@ printf 'edited PTY draft' > "$1"
                                 task {
                                     let env =
                                         Map.ofList
-                                            [ "EDITOR", "/bin/sh -e '" + editor + "'"
-                                              "VISUAL", ""
-                                              "TMPDIR", editorTemp.FullName
-                                              "PATH", root + ":" + inheritedPath
-                                              "WSL_DISTRO_NAME", ""
-                                              "WSL_INTEROP", ""
-                                              "WAYLAND_DISPLAY", "fixture"
-                                              "GALATEA_TEST_CLIPBOARD_URI", selection ]
+                                            [
+                                                "EDITOR", "/bin/sh -e '" + editor + "'"
+                                                "VISUAL", ""
+                                                "TMPDIR", editorTemp.FullName
+                                                "PATH", root + ":" + inheritedPath
+                                                "WSL_DISTRO_NAME", ""
+                                                "WSL_INTEROP", ""
+                                                "WAYLAND_DISPLAY", "fixture"
+                                                "GALATEA_TEST_CLIPBOARD_URI", selection
+                                            ]
 
                                     let pid, master = startClientWith arguments root data env
                                     use screen = new PtyScreen()
@@ -2349,7 +2437,8 @@ printf 'edited PTY draft' > "$1"
 let private spatialSessions =
     let root =
         { QueryResponseFixtures.snapshot "root" with
-            title = Some "Spatial root" }
+            title = Some "Spatial root"
+        }
 
     let child id title =
         { root with
@@ -2358,49 +2447,60 @@ let private spatialSessions =
             parent = Some root.session
             root = root.session
             title = Some title
-            state = SessionRunState.Running }
+            state = SessionRunState.Running
+        }
 
     root, child "child-a" "Spatial alpha", child "child-b" "Spatial bravo"
 
 let private spatialGroup =
     let member_ (handle: string) prompt : GroupMember =
-        { session_id = "group-" + handle
-          handle = handle
-          workspace = GroupWorkspace.DirRw
-          is_coordinator = if handle = "alpha" then true else false
-          worktree_id = None
-          muted = false
-          pending_wakes = 0
-          state = Some SessionRunState.Waiting
-          turn_active = Some true
-          question =
-            Some
-                { id = handle + "-approval"
-                  kind = QuestionKind.Approval
-                  text = prompt
-                  options = [ "Approve once"; "Deny" ] } }
+        {
+            session_id = "group-" + handle
+            handle = handle
+            workspace = GroupWorkspace.DirRw
+            is_coordinator = if handle = "alpha" then true else false
+            worktree_id = None
+            muted = false
+            pending_wakes = 0
+            state = Some SessionRunState.Waiting
+            turn_active = Some true
+            question =
+                Some
+                    {
+                        id = handle + "-approval"
+                        kind = QuestionKind.Approval
+                        text = prompt
+                        options = [ "Approve once"; "Deny" ]
+                    }
+        }
 
-    { group_id = "spatial-group"
-      title = "Spatial review"
+    {
+        group_id = "spatial-group"
+        title = "Spatial review"
 
-      archived = false
-      created_at = 0L
-      updated_at = 0L
-      latest_seq = 1L
-      members =
-        [ member_ "alpha" "Approve the alpha plan?"
-          member_ "bravo" "Approve the bravo plan?" ] }
+        archived = false
+        created_at = 0L
+        updated_at = 0L
+        latest_seq = 1L
+        members =
+            [
+                member_ "alpha" "Approve the alpha plan?"
+                member_ "bravo" "Approve the bravo plan?"
+            ]
+    }
 
 let private spatialGroupPost =
-    { group_id = spatialGroup.group_id
-      id = "spatial-post"
-      seq = 1L
-      sender_kind = GroupActorKind.User
+    {
+        group_id = spatialGroup.group_id
+        id = "spatial-post"
+        seq = 1L
+        sender_kind = GroupActorKind.User
 
-      session_id = None
-      handle = "You"
-      content = "Spatial group transcript"
-      created_at = 0L }
+        session_id = None
+        handle = "You"
+        content = "Spatial group transcript"
+        created_at = 0L
+    }
 
 let tryRunSpatialChild (argv: string array) =
     task {
@@ -2425,7 +2525,9 @@ let tryRunSpatialChild (argv: string array) =
                         title = Some("Private " + member_.handle)
                         binding =
                             { snapshot.binding with
-                                model = "private-" + member_.handle } })
+                                model = "private-" + member_.handle
+                            }
+                    })
 
             let sessions =
                 if groupJourney then
@@ -2437,14 +2539,20 @@ let tryRunSpatialChild (argv: string array) =
                 do! peer.Notify(Notification.Session session, token)
 
             let page =
-                { entries =
-                    [ for snapshot in sessions do
-                          yield
-                              { snapshot = snapshot
-                                activity = ""
-                                priority = 2L
-                                last_activity = 0L } ]
-                  cursor = None }
+                {
+                    entries =
+                        [
+                            for snapshot in sessions do
+                                yield
+                                    {
+                                        snapshot = snapshot
+                                        activity = ""
+                                        priority = 2L
+                                        last_activity = 0L
+                                    }
+                        ]
+                    cursor = None
+                }
 
             let reply () =
                 task {
@@ -2473,9 +2581,11 @@ let tryRunSpatialChild (argv: string array) =
                                 Notification.Group(
                                     id,
                                     GroupReply.History
-                                        { group_id = spatialGroup.group_id
-                                          messages = [ spatialGroupPost ]
-                                          next_after = None }
+                                        {
+                                            group_id = spatialGroup.group_id
+                                            messages = [ spatialGroupPost ]
+                                            next_after = None
+                                        }
                                 )
                             | Request.ReadHistory(id, _) ->
                                 Notification.History(id, HistoryResponseFixtures.page [] [] None)
@@ -2509,10 +2619,12 @@ let private runSpatialNavigation groupJourney () =
         let pid, master =
             startPty
                 typeof<WindowSize>.Assembly.Location
-                [ if groupJourney then
-                      "--group-pty-child"
-                  else
-                      "--hub-pty-child" ]
+                [
+                    if groupJourney then
+                        "--group-pty-child"
+                    else
+                        "--hub-pty-child"
+                ]
                 directory
                 directory
                 Map.empty
@@ -2690,125 +2802,135 @@ let private runPty (scenario: unit -> Task<unit>) =
 let tests =
     testList
         "terminal PTY"
-        [ testList
-              "integration"
-              [ testCaseTask "standalone setup reads and saves settings on the running host"
-                <| fun () ->
-                    Fixtures.withDirectory "setup-host" (fun directory ->
+        [
+            testList
+                "integration"
+                [
+                    testCaseTask "standalone setup reads and saves settings on the running host"
+                    <| fun () ->
+                        Fixtures.withDirectory "setup-host" (fun directory ->
+                            task {
+                                use backend = new PtyBackend(directory)
+                                use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                                let setup = SetupCommand.standaloneServices directory |> Result.defaultWith failtest
+
+                                let snapshot =
+                                    { SettingsFixtures.unconfigured with
+                                        preset_env_present = [ "ANTHROPIC_API_KEY" ]
+                                    }
+
+                                let reply (operation: Task<_>) settings =
+                                    task {
+                                        do!
+                                            Fixtures.eventually 4. "setup settings request" (fun () ->
+                                                operation.IsCompleted || not backend.Requests.IsEmpty)
+
+                                        if backend.Requests.IsEmpty then
+                                            let! unexpected = operation
+                                            failtestf "Setup finished without contacting the host: %A" unexpected
+
+                                        let ok, request = backend.Requests.TryDequeue()
+                                        Expect.isTrue ok "host received the request"
+
+                                        do!
+                                            Notification.Settings(requireText request "id", settings)
+                                            |> Protocol.encode
+                                            |> backend.Emit
+
+                                        return Protocol.decode ClientLimits.maxObjectUtf8Bytes (request.GetRawText())
+                                    }
+
+                                let reading = setup.settings stop.Token
+
+                                match! reply reading snapshot with
+                                | Ok(Request.Settings(_, SettingsRequest.Get None)) -> ()
+                                | other -> failtestf "Expected settings read: %A" other
+
+                                let! read = reading
+                                Expect.equal read (Ok snapshot) "host owns initial preset readiness"
+
+                                let saved =
+                                    { snapshot with
+                                        provider_readiness =
+                                            Map.ofList
+                                                [
+                                                    "test",
+                                                    {
+                                                        credential_present = false
+                                                        status = "host credential missing"
+                                                    }
+                                                ]
+                                    }
+
+                                let edits = [ ConfigurationSection.Model None ]
+                                let saving = setup.save snapshot.version edits stop.Token
+
+                                match! reply saving saved with
+                                | Ok(Request.Settings(_, SettingsRequest.Update(version, sections))) ->
+                                    Expect.equal
+                                        (version, sections)
+                                        (snapshot.version, edits)
+                                        "versioned update on same host"
+                                | other -> failtestf "Expected host settings update: %A" other
+
+                                let! result = saving
+                                Expect.equal result (Ok saved) "updated host readiness is preserved"
+                            })
+                    testCaseTask "Hub spatial shortcuts route real PTY escape bytes"
+                    <| fun () ->
                         task {
-                            use backend = new PtyBackend(directory)
-                            use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                            let setup = SetupCommand.standaloneServices directory |> Result.defaultWith failtest
+                            if not (OperatingSystem.IsLinux()) then
+                                skiptest "Linux PTY required"
 
-                            let snapshot =
-                                { SettingsFixtures.unconfigured with
-                                    preset_env_present = [ "ANTHROPIC_API_KEY" ] }
+                            do! runPty (runSpatialNavigation false)
+                        }
+                    testCaseTask "group member navigation, selection, history and approval focus work in a real PTY"
+                    <| fun () ->
+                        task {
+                            if not (OperatingSystem.IsLinux()) then
+                                skiptest "Linux PTY required"
 
-                            let reply (operation: Task<_>) settings =
-                                task {
-                                    do!
-                                        Fixtures.eventually 4. "setup settings request" (fun () ->
-                                            operation.IsCompleted || not backend.Requests.IsEmpty)
+                            do! runPty (runSpatialNavigation true)
+                        }
+                    testCaseTask "real client preserves input across streaming, resize, and creation refusal"
+                    <| fun () ->
+                        task {
+                            if not (OperatingSystem.IsLinux()) then
+                                skiptest "Linux PTY required"
 
-                                    if backend.Requests.IsEmpty then
-                                        let! unexpected = operation
-                                        failtestf "Setup finished without contacting the host: %A" unexpected
+                            do! runPty (run false)
+                        }
+                    testCaseTask "first launch, Setup, and read-only sheets work through a real PTY"
+                    <| fun () ->
+                        task {
+                            if not (OperatingSystem.IsLinux()) then
+                                skiptest "Linux PTY required"
 
-                                    let ok, request = backend.Requests.TryDequeue()
-                                    Expect.isTrue ok "host received the request"
+                            do! runPty (run true)
+                        }
+                    testCaseTask "one interactive workflow runs in a real PTY"
+                    <| fun () ->
+                        task {
+                            if not (OperatingSystem.IsLinux()) then
+                                skiptest "Linux PTY required"
 
-                                    do!
-                                        Notification.Settings(requireText request "id", settings)
-                                        |> Protocol.encode
-                                        |> backend.Emit
+                            do! runPty (runKeyboardWorkflow false)
+                        }
+                    testCaseTask "SSH PTY copies the reply and selection through OSC 52"
+                    <| fun () ->
+                        task {
+                            if not (OperatingSystem.IsLinux()) then
+                                skiptest "Linux PTY required"
 
-                                    return Protocol.decode ClientLimits.maxObjectUtf8Bytes (request.GetRawText())
-                                }
+                            do! runPty (runKeyboardWorkflow true)
+                        }
+                    testCaseTask "the terminal receives a reply through a real host and local Responses SSE"
+                    <| fun () ->
+                        task {
+                            if not (OperatingSystem.IsLinux()) then
+                                skiptest "Linux PTY required"
 
-                            let reading = setup.settings stop.Token
-
-                            match! reply reading snapshot with
-                            | Ok(Request.Settings(_, SettingsRequest.Get None)) -> ()
-                            | other -> failtestf "Expected settings read: %A" other
-
-                            let! read = reading
-                            Expect.equal read (Ok snapshot) "host owns initial preset readiness"
-
-                            let saved =
-                                { snapshot with
-                                    provider_readiness =
-                                        Map.ofList
-                                            [ "test",
-                                              { credential_present = false
-                                                status = "host credential missing" } ] }
-
-                            let edits = [ ConfigurationSection.Model None ]
-                            let saving = setup.save snapshot.version edits stop.Token
-
-                            match! reply saving saved with
-                            | Ok(Request.Settings(_, SettingsRequest.Update(version, sections))) ->
-                                Expect.equal
-                                    (version, sections)
-                                    (snapshot.version, edits)
-                                    "versioned update on same host"
-                            | other -> failtestf "Expected host settings update: %A" other
-
-                            let! result = saving
-                            Expect.equal result (Ok saved) "updated host readiness is preserved"
-                        })
-                testCaseTask "Hub spatial shortcuts route real PTY escape bytes"
-                <| fun () ->
-                    task {
-                        if not (OperatingSystem.IsLinux()) then
-                            skiptest "Linux PTY required"
-
-                        do! runPty (runSpatialNavigation false)
-                    }
-                testCaseTask "group member navigation, selection, history and approval focus work in a real PTY"
-                <| fun () ->
-                    task {
-                        if not (OperatingSystem.IsLinux()) then
-                            skiptest "Linux PTY required"
-
-                        do! runPty (runSpatialNavigation true)
-                    }
-                testCaseTask "real client preserves input across streaming, resize, and creation refusal"
-                <| fun () ->
-                    task {
-                        if not (OperatingSystem.IsLinux()) then
-                            skiptest "Linux PTY required"
-
-                        do! runPty (run false)
-                    }
-                testCaseTask "first launch, Setup, and read-only sheets work through a real PTY"
-                <| fun () ->
-                    task {
-                        if not (OperatingSystem.IsLinux()) then
-                            skiptest "Linux PTY required"
-
-                        do! runPty (run true)
-                    }
-                testCaseTask "one interactive workflow runs in a real PTY"
-                <| fun () ->
-                    task {
-                        if not (OperatingSystem.IsLinux()) then
-                            skiptest "Linux PTY required"
-
-                        do! runPty (runKeyboardWorkflow false)
-                    }
-                testCaseTask "SSH PTY copies the reply and selection through OSC 52"
-                <| fun () ->
-                    task {
-                        if not (OperatingSystem.IsLinux()) then
-                            skiptest "Linux PTY required"
-
-                        do! runPty (runKeyboardWorkflow true)
-                    }
-                testCaseTask "the terminal receives a reply through a real host and local Responses SSE"
-                <| fun () ->
-                    task {
-                        if not (OperatingSystem.IsLinux()) then
-                            skiptest "Linux PTY required"
-
-                        do! runProviderWorkflow ()
-                    } ] ]
+                            do! runProviderWorkflow ()
+                        }
+                ]
+        ]

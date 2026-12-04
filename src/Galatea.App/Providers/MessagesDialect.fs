@@ -46,9 +46,11 @@ module internal MessagesDialect =
         | _ -> 0, 0
 
     type private StrictBudget =
-        { tools: int
-          unions: int
-          optional: int }
+        {
+            tools: int
+            unions: int
+            optional: int
+        }
 
     /// Strict mode in declaration order within the request limits; others keep their schema non-strict.
     let private tools defaultEndpoint (request: ModelRequest) =
@@ -67,18 +69,22 @@ module internal MessagesDialect =
 
                 let tool =
                     node
-                        [ "name", text declaration.name
-                          "description", text declaration.description
-                          "input_schema", schema
-                          if strict then
-                              "strict", boolean true ]
+                        [
+                            "name", text declaration.name
+                            "description", text declaration.description
+                            "input_schema", schema
+                            if strict then
+                                "strict", boolean true
+                        ]
                     :> JsonNode
 
                 tool,
                 if strict then
-                    { tools = budget.tools + 1
-                      unions = budget.unions + unions
-                      optional = budget.optional + optional }
+                    {
+                        tools = budget.tools + 1
+                        unions = budget.unions + unions
+                        optional = budget.optional + optional
+                    }
                 else
                     budget)
             { tools = 0; unions = 0; optional = 0 }
@@ -89,12 +95,16 @@ module internal MessagesDialect =
         | Block.Text value -> node [ "type", text "text"; "text", text value ]
         | Block.Image(mediaType, data) ->
             node
-                [ "type", text "image"
-                  "source",
-                  node
-                      [ "type", text "base64"
-                        "media_type", text mediaType
-                        "data", text (Convert.ToBase64String data) ] ]
+                [
+                    "type", text "image"
+                    "source",
+                    node
+                        [
+                            "type", text "base64"
+                            "media_type", text mediaType
+                            "data", text (Convert.ToBase64String data)
+                        ]
+                ]
 
     /// Empty text blocks are rejected by the API and never rendered.
     let private nonEmptyText (value: JsonNode) =
@@ -123,13 +133,17 @@ module internal MessagesDialect =
                 |> List.map block
                 |> array
 
-            [ "user",
-              node
-                  [ "type", text "tool_result"
-                    "tool_use_id", text callId
-                    "content", content
-                    if Blocks.isError reply then
-                        "is_error", boolean true ] ]
+            [
+                "user",
+                node
+                    [
+                        "type", text "tool_result"
+                        "tool_use_id", text callId
+                        "content", content
+                        if Blocks.isError reply then
+                            "is_error", boolean true
+                    ]
+            ]
         | MessageBody.Assistant turn ->
             match Native.matching model turn.native with
             | Some(NativeData.MessagesContent saved) ->
@@ -139,19 +153,23 @@ module internal MessagesDialect =
                     block.Remove "cache_control" |> ignore
                     "assistant", block :> JsonNode)
             | _ ->
-                [ yield!
-                      turn.parts
-                      |> List.map (fun part -> "assistant", block (Block.Text(Presentation.assistantText [ part ])))
-                  yield!
-                      turn.calls
-                      |> List.map (fun call ->
-                          "assistant",
-                          node
-                              [ "type", text "tool_use"
-                                "id", text call.id
-                                "name", text call.name
-                                "input", Calls.objectNode call.arguments ]
-                          :> JsonNode) ]
+                [
+                    yield!
+                        turn.parts
+                        |> List.map (fun part -> "assistant", block (Block.Text(Presentation.assistantText [ part ])))
+                    yield!
+                        turn.calls
+                        |> List.map (fun call ->
+                            "assistant",
+                            node
+                                [
+                                    "type", text "tool_use"
+                                    "id", text call.id
+                                    "name", text call.name
+                                    "input", Calls.objectNode call.arguments
+                                ]
+                            :> JsonNode)
+                ]
 
     /// Consecutive blocks with the same role form one message, as the API requires alternating roles.
     let private group (entries: (string * JsonNode) list) =
@@ -228,33 +246,39 @@ module internal MessagesDialect =
             |> Option.iter (fun value -> value["cache_control"] <- node [ "type", text "ephemeral" ])
 
             node
-                [ if not declared.IsEmpty then
-                      "tools", array declared
-                  if not (String.IsNullOrEmpty request.instructions) then
-                      "system",
-                      array
-                          [ node
-                                [ "type", text "text"
-                                  "text", text request.instructions
-                                  "cache_control", node [ "type", text "ephemeral" ] ] ]
-                  "model", text model.model
-                  "max_tokens", number model.configuration.maxOutputTokens
-                  "messages",
-                  grouped
-                  |> List.map (fun (role, blocks) -> node [ "role", text role; "content", array blocks ] :> JsonNode)
-                  |> array
-                  "stream", boolean true
-                  for display in thinkingDisplay model |> Option.toList do
-                      "thinking", node [ "type", text "adaptive"; "display", text display ]
-                  match model.effort with
-                  | Some effort -> "output_config", node [ "effort", text effort ]
-                  | None when
-                      model.suppressThinking
-                      && model.configuration.isDefaultEndpoint
-                      && supportsAdaptiveThinking model.model
-                      ->
-                      "output_config", node [ "effort", text "low" ]
-                  | None -> () ]
+                [
+                    if not declared.IsEmpty then
+                        "tools", array declared
+                    if not (String.IsNullOrEmpty request.instructions) then
+                        "system",
+                        array
+                            [
+                                node
+                                    [
+                                        "type", text "text"
+                                        "text", text request.instructions
+                                        "cache_control", node [ "type", text "ephemeral" ]
+                                    ]
+                            ]
+                    "model", text model.model
+                    "max_tokens", number model.configuration.maxOutputTokens
+                    "messages",
+                    grouped
+                    |> List.map (fun (role, blocks) -> node [ "role", text role; "content", array blocks ] :> JsonNode)
+                    |> array
+                    "stream", boolean true
+                    for display in thinkingDisplay model |> Option.toList do
+                        "thinking", node [ "type", text "adaptive"; "display", text display ]
+                    match model.effort with
+                    | Some effort -> "output_config", node [ "effort", text effort ]
+                    | None when
+                        model.suppressThinking
+                        && model.configuration.isDefaultEndpoint
+                        && supportsAdaptiveThinking model.model
+                        ->
+                        "output_config", node [ "effort", text "low" ]
+                    | None -> ()
+                ]
             |> Ok
 
     /// Messages reports uncached input separately; `Usage.input` counts all input tokens.
@@ -262,10 +286,12 @@ module internal MessagesDialect =
         let cached = read "cache_read_input_tokens"
         let created = read "cache_creation_input_tokens"
 
-        { input = read "input_tokens" + cached + created
-          output = read "output_tokens"
-          cacheRead = cached
-          cacheWrite = created }
+        {
+            input = read "input_tokens" + cached + created
+            output = read "output_tokens"
+            cacheRead = cached
+            cacheWrite = created
+        }
 
     let usage root =
         tokenUsage (fun name ->
@@ -344,7 +370,8 @@ module internal MessagesDialect =
                 { turn with
                     parts =
                         turn.parts
-                        @ [ Part.Text(" [Provider refusal: " + Fault.bounded 300 value + "]") ] }
+                        @ [ Part.Text(" [Provider refusal: " + Fault.bounded 300 value + "]") ]
+                }
             | None -> turn
         else
             turn
@@ -360,27 +387,33 @@ module internal MessagesDialect =
 
     /// One streamed content block. Fragment lists are newest first.
     type OpenBlock =
-        { start: JsonElement
-          fragments: Map<string, string list>
-          arguments: string list
-          closed: bool }
+        {
+            start: JsonElement
+            fragments: Map<string, string list>
+            arguments: string list
+            closed: bool
+        }
 
     /// Stream state. `fields` and `usageFields` hold `message_delta` values over the `message_start` message.
     type State =
-        { message: JsonElement option
-          blocks: Map<int, OpenBlock>
-          fields: Map<string, JsonElement>
-          usageFields: Map<string, int64>
-          complete: AssistantTurn option
-          stopped: bool }
+        {
+            message: JsonElement option
+            blocks: Map<int, OpenBlock>
+            fields: Map<string, JsonElement>
+            usageFields: Map<string, int64>
+            complete: AssistantTurn option
+            stopped: bool
+        }
 
     let initial =
-        { message = None
-          blocks = Map.empty
-          fields = Map.empty
-          usageFields = Map.empty
-          complete = None
-          stopped = false }
+        {
+            message = None
+            blocks = Map.empty
+            fields = Map.empty
+            usageFields = Map.empty
+            complete = None
+            stopped = false
+        }
 
     let isTerminal state = state.stopped || state.complete.IsSome
 
@@ -424,7 +457,8 @@ module internal MessagesDialect =
                 { block with
                     fragments =
                         block.fragments
-                        |> Map.add name (fragment :: (block.fragments.TryFind name |> Option.defaultValue [])) }
+                        |> Map.add name (fragment :: (block.fragments.TryFind name |> Option.defaultValue []))
+                }
 
             let! next, deltas =
                 match kind with
@@ -441,13 +475,15 @@ module internal MessagesDialect =
                     Json.text "partial_json" value
                     |> Result.map (fun text ->
                         { block with
-                            arguments = text :: block.arguments },
+                            arguments = text :: block.arguments
+                        },
                         [])
                 | _ -> Ok(block, [])
 
             return
                 { state with
-                    blocks = state.blocks.Add(index, next) },
+                    blocks = state.blocks.Add(index, next)
+                },
                 deltas
         }
 
@@ -472,7 +508,8 @@ module internal MessagesDialect =
 
                 return
                     { state with
-                        message = Some(message.Clone()) },
+                        message = Some(message.Clone())
+                    },
                     []
             | "content_block_start" ->
                 do! Json.check state.message.IsSome "Messages stream has not started."
@@ -486,11 +523,14 @@ module internal MessagesDialect =
                         blocks =
                             state.blocks.Add(
                                 index,
-                                { start = start.Clone()
-                                  fragments = Map.empty
-                                  arguments = []
-                                  closed = false }
-                            ) },
+                                {
+                                    start = start.Clone()
+                                    fragments = Map.empty
+                                    arguments = []
+                                    closed = false
+                                }
+                            )
+                    },
                     []
             | "content_block_delta" ->
                 let! next, deltas = delta state event
@@ -504,7 +544,8 @@ module internal MessagesDialect =
 
                 return
                     { state with
-                        blocks = state.blocks.Add(index, { block with closed = true }) },
+                        blocks = state.blocks.Add(index, { block with closed = true })
+                    },
                     []
             | "message_delta" ->
                 do! Json.check state.message.IsSome "Messages stream has not started."
@@ -524,7 +565,8 @@ module internal MessagesDialect =
                 return
                     { state with
                         fields = merge state.fields (Some changes)
-                        usageFields = usageFields },
+                        usageFields = usageFields
+                    },
                     []
             | "message_stop" -> return { state with stopped = true }, []
             | "error" -> return! Error(Fault.malformed "Messages provider returned an error event.")

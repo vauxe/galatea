@@ -5,9 +5,11 @@ open Galatea.Terminal
 
 /// A conversation page as the client displays it: items derived from the page's messages and tasks.
 type HistoryPage =
-    { snapshot: int64 option
-      entries: ClientItem list
-      cursor: string option }
+    {
+        snapshot: int64 option
+        entries: ClientItem list
+        cursor: string option
+    }
 
 [<RequireQualifiedAccess>]
 type SearchMsg =
@@ -18,17 +20,21 @@ type SearchMsg =
     | Unavailable
 
 type SearchState =
-    { submittedQuery: string
-      query: TextEditor
-      page: HistoryPage option
-      selected: string option }
+    {
+        submittedQuery: string
+        query: TextEditor
+        page: HistoryPage option
+        selected: string option
+    }
 
 module internal SearchState =
     let init () =
-        { submittedQuery = ""
-          query = EmptyEditor.value
-          page = None
-          selected = None }
+        {
+            submittedQuery = ""
+            query = EmptyEditor.value
+            page = None
+            selected = None
+        }
 
     let moreCursor loading state =
         if loading || state.query.Text.Trim() <> state.submittedQuery then

@@ -89,41 +89,47 @@ module SkillTool =
                else
                    "")
 
-        { spec =
-            { name = "skill"
-              description =
-                "Load an available Skill's instructions by name, or list available Skills when no name is given. "
-                + "Load a Skill when the task matches its description. Available Skills:\n"
-                + listed
-              schema =
-                """{"type":"object","properties":{"name":{"type":"string","description":"The Skill to load. Omit to list available Skills."}},"additionalProperties":false}""" }
-          source = ToolSource.Local "Galatea"
-          kind = ToolKind.Harness
-          inlineWait = fun _ -> TimeSpan.FromSeconds 30.
-          target = fun _ arguments -> parse arguments |> Result.map (fun _ -> Target.Nothing)
-          run =
-            fun context arguments cancellation ->
-                task {
-                    cancellation.ThrowIfCancellationRequested()
-
-                    return
-                        match parse arguments with
-                        | Error reason -> Outcome.Failed reason
-                        | Ok None -> Outcome.Returned [ Part.Text(catalog skills) ]
-                        | Ok(Some name) ->
-                            let content =
-                                match skills |> List.tryFind (fun skill -> skill.name = name) with
-                                | Some { content = SkillContent.BuiltIn render } -> Ok(render context)
-                                | Some { content = SkillContent.File path } -> loadFile name path
-                                | None ->
-                                    Error
-                                        $"Unknown Skill '%s{name}'. Call skill without a name to list available Skills."
-
-                            match content with
-                            | Ok text -> Outcome.Returned [ Part.Text text ]
-                            | Error reason -> Outcome.Failed reason
+        {
+            spec =
+                {
+                    name = "skill"
+                    description =
+                        "Load an available Skill's instructions by name, or list available Skills when no name is given. "
+                        + "Load a Skill when the task matches its description. Available Skills:\n"
+                        + listed
+                    schema =
+                        """{"type":"object","properties":{"name":{"type":"string","description":"The Skill to load. Omit to list available Skills."}},"additionalProperties":false}"""
                 }
-                |> ToolResult.fromTask }
+            source = ToolSource.Local "Galatea"
+            kind = ToolKind.Harness
+            inlineWait = fun _ -> TimeSpan.FromSeconds 30.
+            target = fun _ arguments -> parse arguments |> Result.map (fun _ -> Target.Nothing)
+            run =
+                fun context arguments cancellation ->
+                    task {
+                        cancellation.ThrowIfCancellationRequested()
+
+                        return
+                            match parse arguments with
+                            | Error reason -> Outcome.Failed reason
+                            | Ok None -> Outcome.Returned [ Part.Text(catalog skills) ]
+                            | Ok(Some name) ->
+                                let content =
+                                    match skills |> List.tryFind (fun skill -> skill.name = name) with
+                                    | Some {
+                                               content = SkillContent.BuiltIn render
+                                           } -> Ok(render context)
+                                    | Some { content = SkillContent.File path } -> loadFile name path
+                                    | None ->
+                                        Error
+                                            $"Unknown Skill '%s{name}'. Call skill without a name to list available Skills."
+
+                                match content with
+                                | Ok text -> Outcome.Returned [ Part.Text text ]
+                                | Error reason -> Outcome.Failed reason
+                    }
+                    |> ToolResult.fromTask
+        }
 
     /// Discovers installed Skills and returns a tool when at least one is available.
     let create directories =
@@ -144,18 +150,23 @@ module SkillTool =
     let private queryText = bundledText "Galatea.galatea-query.md"
 
     let private recipe name description instructions : ActivatedSkill =
-        { name = name
-          description = description
-          content = SkillContent.BuiltIn(fun _ -> instructions) }
+        {
+            name = name
+            description = description
+            content = SkillContent.BuiltIn(fun _ -> instructions)
+        }
 
     let private recipes =
-        [ { name = "galatea-query"
-            description = "Full SQLite schema, JSON/FTS5/regex functions, and example queries for session_query."
-            content = SkillContent.BuiltIn(fun _ -> queryText.Value) }
-          recipe
-              "galatea-review"
-              "Independently review a sealed Worktree with fresh context and host-recorded test results."
-              """Read session_id, worktree_id and base_commit from the agent_spawn result. Close the completed writer with agent_manage(action="close") to seal its changes and record diff_summary.
+        [
+            {
+                name = "galatea-query"
+                description = "Full SQLite schema, JSON/FTS5/regex functions, and example queries for session_query."
+                content = SkillContent.BuiltIn(fun _ -> queryText.Value)
+            }
+            recipe
+                "galatea-review"
+                "Independently review a sealed Worktree with fresh context and host-recorded test results."
+                """Read session_id, worktree_id and base_commit from the agent_spawn result. Close the completed writer with agent_manage(action="close") to seal its changes and record diff_summary.
 Check the returned worktree_state. If it is "reclaimed", the candidate made zero changes and has no checkout to review. Only spawn a reviewer with context="fresh" and workspace="readonly_worktree" for a "sealed" candidate or a still "active" writer. Pass the candidate's worktree_id with wait: true and auto_close: true for a one-shot review.
 The borrowed mount stays read-only and closing the reviewer preserves the writer's checkout.
 Give the reviewer the user requirements, base commit and acceptance tests. Leave out the author's conclusions.
@@ -165,17 +176,18 @@ Query the relevant child session's shell tasks by its recorded ID. Inspect facts
 The client protocol calls these fields exit_code and timed_out. A timeout or absent exit code leaves that check unverified.
 When accepting a sealed candidate, use agent_manage(action="apply", session=<writer ID>) from the clean parent repository. Set reclaim=true to remove the checkout after applying.
 Report findings with locations and distinguish measured outcomes from the reviewer's judgment."""
-          recipe
-              "galatea-race"
-              "Compare independent Worktree candidates at the same Git baseline and integrate the selected changes."
-              """Agree on acceptance checks before starting. Record the repository HEAD and keep it fixed during spawning.
+            recipe
+                "galatea-race"
+                "Compare independent Worktree candidates at the same Git baseline and integrate the selected changes."
+                """Agree on acceptance checks before starting. Record the repository HEAD and keep it fixed during spawning.
 Issue independent agent_spawn calls in parallel with context="fresh", workspace="worktree", wait: true, auto_close: true and identical requirements.
 Record session_id, worktree_id and base_commit from each agent_spawn result. Let the one-shot writers report and close. Inspect state and diff_summary in the worktrees table via session_query.
 Compare only candidates with the same base_commit. Query tasks.facts for each child's shell exitCode and timedOut.
 In a Group, same-repository peers with an ordinary workspace can read the candidate checkouts.
 Inspect each sealed Worktree's full diff and untracked files, and apply the same acceptance checks.
 Apply the winner to the clean parent repository with agent_manage(action="apply", session=<winner ID>, reclaim=true). Inspect the unstaged changes and rerun the acceptance checks there.
-Identify each losing child Session and Worktree explicitly. Once cleanup is authorized, reclaim each losing checkout with galatea worktrees prune --id <id> to keep Session history.""" ]
+Identify each losing child Session and Worktree explicitly. Once cleanup is authorized, reclaim each losing checkout with galatea worktrees prune --id <id> to keep Session history."""
+        ]
 
     let internal withGuide providerName profileNames prefixes directories =
         let name = "galatea-guide"
@@ -197,24 +209,28 @@ Identify each losing child Session and Worktree explicitly. Once cleanup is auth
 
                 String.concat
                     "\n"
-                    [ guideText.Value
-                      ""
-                      "## Current Session"
-                      "Working directory: " + defaultArg context.directory "(none)"
-                      "Session storage directory: " + context.sessionDirectory
-                      "Model: " + settings.model
-                      "Provider profile: " + defaultArg (providerName settings) "(none)"
-                      $"Permission mode: %A{settings.mode}"
-                      "Enabled tools: " + names (Set.toList settings.tools)
-                      "Mounted MCP servers: " + names prefixes
-                      "Installed user Skills: "
-                      + names (files |> List.map (fun (skill: ActivatedSkill) -> skill.name))
-                      "Available Profiles: " + profiles ]
+                    [
+                        guideText.Value
+                        ""
+                        "## Current Session"
+                        "Working directory: " + defaultArg context.directory "(none)"
+                        "Session storage directory: " + context.sessionDirectory
+                        "Model: " + settings.model
+                        "Provider profile: " + defaultArg (providerName settings) "(none)"
+                        $"Permission mode: %A{settings.mode}"
+                        "Enabled tools: " + names (Set.toList settings.tools)
+                        "Mounted MCP servers: " + names prefixes
+                        "Installed user Skills: "
+                        + names (files |> List.map (fun (skill: ActivatedSkill) -> skill.name))
+                        "Available Profiles: " + profiles
+                    ]
 
             let guide =
-                { name = name
-                  description =
-                    "Explain Galatea commands, permissions, and this Session's runtime configuration offline."
-                  content = SkillContent.BuiltIn render }
+                {
+                    name = name
+                    description =
+                        "Explain Galatea commands, permissions, and this Session's runtime configuration offline."
+                    content = SkillContent.BuiltIn render
+                }
 
             adapter (guide :: recipes @ files), notices)

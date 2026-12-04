@@ -13,10 +13,14 @@ module ClientChrome =
 
         Ui.spans
             Clip
-            [ [ Ui.span
-                    label
-                    (TerminalTheme.foreground palette.KeycapForeground
-                     |> Style.withBackground palette.KeycapBackground) ] ]
+            [
+                [
+                    Ui.span
+                        label
+                        (TerminalTheme.foreground palette.KeycapForeground
+                         |> Style.withBackground palette.KeycapBackground)
+                ]
+            ]
         |> Ui.fixedWidth (TextWidth.measure label)
         |> Ui.fixedHeight 1
         |> Ui.key key
@@ -213,9 +217,11 @@ module ClientChrome =
         | Group of int
 
     type Activity =
-        { id: string
-          state: ActivityState
-          additional: int }
+        {
+            id: string
+            state: ActivityState
+            additional: int
+        }
 
         member this.description =
             let description =
@@ -241,14 +247,18 @@ module ClientChrome =
         match view.shellRunning with
         | _ when ClientState.hasPendingCancel state.selected state ->
             Some
-                { id = "stop:" + state.selected
-                  state = ActivityState.Stopping
-                  additional = 0 }
+                {
+                    id = "stop:" + state.selected
+                    state = ActivityState.Stopping
+                    additional = 0
+                }
         | Some id ->
             Some
-                { id = "shell:" + id
-                  state = ActivityState.Shell view.shellPending
-                  additional = 0 }
+                {
+                    id = "shell:" + id
+                    state = ActivityState.Shell view.shellPending
+                    additional = 0
+                }
         | None ->
             let active =
                 view.session
@@ -261,20 +271,24 @@ module ClientChrome =
             match active with
             | call :: _ ->
                 Some
-                    { id = call.call
-                      state =
-                        if call.target.isModel then
-                            ActivityState.WaitingForModel
-                        else
-                            ActivityState.Tool call.target.name
-                      additional = active.Length - 1 }
+                    {
+                        id = call.call
+                        state =
+                            if call.target.isModel then
+                                ActivityState.WaitingForModel
+                            else
+                                ActivityState.Tool call.target.name
+                        additional = active.Length - 1
+                    }
             | [] ->
                 match selected state with
                 | Some session when session.state = SessionRunState.Running ->
                     Some
-                        { id = "session:" + session.session
-                          state = ActivityState.Working
-                          additional = 0 }
+                        {
+                            id = "session:" + session.session
+                            state = ActivityState.Working
+                            additional = 0
+                        }
                 | _ -> None
 
     /// Keep the last path component recognizable without claiming the shortened value is exact.
@@ -318,9 +332,11 @@ module ClientChrome =
             | 0 -> None
             | running ->
                 Some
-                    { id = view.snapshot.group_id
-                      state = ActivityState.Group running
-                      additional = 0 }
+                    {
+                        id = view.snapshot.group_id
+                        state = ActivityState.Group running
+                        additional = 0
+                    }
         | None -> sessionActivity state
 
     let formatTokens (count: int64) =

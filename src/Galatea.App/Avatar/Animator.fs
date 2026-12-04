@@ -6,8 +6,10 @@ open System.Numerics
 
 /// Borrowed until the owning evaluator runs again. Upload before the next evaluation.
 type Pose =
-    { Matrices: Matrix4x4 array
-      MorphWeights: float32 array }
+    {
+        Matrices: Matrix4x4 array
+        MorphWeights: float32 array
+    }
 
 module Animator =
     let private clampEuler (lo: Vector3) (hi: Vector3) (q: Quaternion) =
@@ -106,8 +108,10 @@ module Animator =
                 || (b.TranslationSource >= 0 && b.TranslationWeight <> 0.f))
 
         let result =
-            { Matrices = skin
-              MorphWeights = weights }
+            {
+                Matrices = skin
+                MorphWeights = weights
+            }
 
         let order =
             let visited = Array.zeroCreate<byte> bones.Length

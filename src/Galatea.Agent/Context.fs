@@ -2,22 +2,28 @@ namespace Galatea.Agent
 
 /// A tool as the model sees it.
 type ToolSpec =
-    { name: string
-      description: string
-      schema: string }
+    {
+        name: string
+        description: string
+        schema: string
+    }
 
 /// Everything one model request needs. Instructions are supplied on every request,
 /// so compaction never removes them.
 type ModelRequest =
-    { settings: Settings
-      instructions: string
-      tools: ToolSpec list
-      messages: Message list }
+    {
+        settings: Settings
+        instructions: string
+        tools: ToolSpec list
+        messages: Message list
+    }
 
 type ContextConsumer =
-    { kind: string
-      label: string
-      estimatedTokens: int64 }
+    {
+        kind: string
+        label: string
+        estimatedTokens: int64
+    }
 
 [<RequireQualifiedAccess>]
 type CacheComparison =
@@ -28,20 +34,24 @@ type CacheComparison =
     | Comparable of priorInputShortfall: int64
 
 type CacheTurn =
-    { messageId: MessageId
-      model: string
-      usage: Usage
-      hitRate: float option
-      comparison: CacheComparison }
+    {
+        messageId: MessageId
+        model: string
+        usage: Usage
+        hitRate: float option
+        comparison: CacheComparison
+    }
 
 type CacheAuditSummary =
-    { recordedTurns: int
-      comparablePairs: int
-      latestHitRate: float option
-      overallHitRate: float option
-      totalUsage: Usage
-      estimatedShortfall: int64
-      notableShortfalls: int }
+    {
+        recordedTurns: int
+        comparablePairs: int
+        latestHitRate: float option
+        overallHitRate: float option
+        totalUsage: Usage
+        estimatedShortfall: int64
+        notableShortfalls: int
+    }
 
 [<RequireQualifiedAccess>]
 type internal CacheAuditEntry =
@@ -49,27 +59,31 @@ type internal CacheAuditEntry =
     | Assistant of MessageId * model: string * Usage
 
 type ContextBreakdown =
-    { contextWindow: int64
-      reservedOutput: int64
-      usableWindow: int64
-      estimatedInput: int64
-      anchoredToReported: bool
-      systemInstructionsTokens: int64
-      builtinToolsTokens: int64
-      mcpToolsTokens: int64
-      userTokens: int64
-      assistantTokens: int64
-      toolResultsTokens: int64
-      summaryAndNoticesTokens: int64
-      microcompactedResults: int
-      imageParts: int
-      cacheAudit: CacheAuditSummary
-      spent: Usage
-      topConsumers: ContextConsumer list }
+    {
+        contextWindow: int64
+        reservedOutput: int64
+        usableWindow: int64
+        estimatedInput: int64
+        anchoredToReported: bool
+        systemInstructionsTokens: int64
+        builtinToolsTokens: int64
+        mcpToolsTokens: int64
+        userTokens: int64
+        assistantTokens: int64
+        toolResultsTokens: int64
+        summaryAndNoticesTokens: int64
+        microcompactedResults: int
+        imageParts: int
+        cacheAudit: CacheAuditSummary
+        spent: Usage
+        topConsumers: ContextConsumer list
+    }
 
 type internal Microcompaction =
-    { cutoff: MessageId
-      cleared: Set<MessageId> }
+    {
+        cutoff: MessageId
+        cleared: Set<MessageId>
+    }
 
 [<RequireQualifiedAccess>]
 type internal ContextView =
@@ -89,20 +103,22 @@ type internal ContextView =
         | Microcompacted _ -> None
 
 type RequestPreview =
-    { session: Session
-      request: ModelRequest
-      frozen: bool
-      cutoff: MessageId option
-      cleared: Set<MessageId>
-      summaryBoundary: MessageId option
-      queuedInputs: Message list
-      suspended: bool
-      contextWindow: int64
-      reservedOutput: int64
-      estimatedInput: int64
-      anchored: bool
-      cacheSummary: CacheAuditSummary
-      cacheTurns: CacheTurn list }
+    {
+        session: Session
+        request: ModelRequest
+        frozen: bool
+        cutoff: MessageId option
+        cleared: Set<MessageId>
+        summaryBoundary: MessageId option
+        queuedInputs: Message list
+        suspended: bool
+        contextWindow: int64
+        reservedOutput: int64
+        estimatedInput: int64
+        anchored: bool
+        cacheSummary: CacheAuditSummary
+        cacheTurns: CacheTurn list
+    }
 
 module Context =
     let notableShortfallThreshold = 1024L
@@ -120,49 +136,55 @@ module Context =
         let mutable shortfall = 0L
 
         let turns =
-            [ for entry in entries do
-                  match entry with
-                  | CacheAuditEntry.Summary -> previous <- Error CacheComparison.Summary
-                  | CacheAuditEntry.Assistant(id, model, current) ->
-                      usage <- Usage.add usage current
+            [
+                for entry in entries do
+                    match entry with
+                    | CacheAuditEntry.Summary -> previous <- Error CacheComparison.Summary
+                    | CacheAuditEntry.Assistant(id, model, current) ->
+                        usage <- Usage.add usage current
 
-                      let comparison =
-                          if current.input <= 0L then
-                              previous <- Error CacheComparison.MissingInput
-                              CacheComparison.MissingInput
-                          else
-                              reportedInput <- reportedInput + current.input
-                              reportedRead <- reportedRead + current.cacheRead
-                              let prior = previous
-                              previous <- Ok(model, current.input)
+                        let comparison =
+                            if current.input <= 0L then
+                                previous <- Error CacheComparison.MissingInput
+                                CacheComparison.MissingInput
+                            else
+                                reportedInput <- reportedInput + current.input
+                                reportedRead <- reportedRead + current.cacheRead
+                                let prior = previous
+                                previous <- Ok(model, current.input)
 
-                              match prior with
-                              | Error reset -> reset
-                              | Ok(priorModel, _) when priorModel <> model -> CacheComparison.ModelChanged
-                              | Ok(_, input) ->
-                                  pairs <- pairs + 1
-                                  let gap = max 0L (min input current.input - current.cacheRead)
+                                match prior with
+                                | Error reset -> reset
+                                | Ok(priorModel, _) when priorModel <> model -> CacheComparison.ModelChanged
+                                | Ok(_, input) ->
+                                    pairs <- pairs + 1
+                                    let gap = max 0L (min input current.input - current.cacheRead)
 
-                                  if gap > notableShortfallThreshold then
-                                      notable <- notable + 1
-                                      shortfall <- shortfall + gap
+                                    if gap > notableShortfallThreshold then
+                                        notable <- notable + 1
+                                        shortfall <- shortfall + gap
 
-                                  CacheComparison.Comparable gap
+                                    CacheComparison.Comparable gap
 
-                      yield
-                          { messageId = id
-                            model = model
-                            usage = current
-                            hitRate = fraction current.cacheRead current.input
-                            comparison = comparison } ]
+                        yield
+                            {
+                                messageId = id
+                                model = model
+                                usage = current
+                                hitRate = fraction current.cacheRead current.input
+                                comparison = comparison
+                            }
+            ]
 
-        { recordedTurns = turns.Length
-          comparablePairs = pairs
-          latestHitRate = turns |> List.tryLast |> Option.bind _.hitRate
-          overallHitRate = fraction reportedRead reportedInput
-          totalUsage = usage
-          estimatedShortfall = shortfall
-          notableShortfalls = notable },
+        {
+            recordedTurns = turns.Length
+            comparablePairs = pairs
+            latestHitRate = turns |> List.tryLast |> Option.bind _.hitRate
+            overallHitRate = fraction reportedRead reportedInput
+            totalUsage = usage
+            estimatedShortfall = shortfall
+            notableShortfalls = notable
+        },
         turns
 
     let microcompactKeepRecent = 6
@@ -183,10 +205,12 @@ module Context =
         walk head []
 
     let build settings instructions tools path =
-        { settings = settings
-          instructions = instructions
-          tools = tools
-          messages = path }
+        {
+            settings = settings
+            instructions = instructions
+            tools = tools
+            messages = path
+        }
 
     let private partChars =
         function
@@ -222,14 +246,16 @@ module Context =
     let private namedResults retainedResult (path: Message list) =
         let mutable calls = Map.empty
 
-        [ for message in path do
-              match message.body with
-              | MessageBody.Assistant turn ->
-                  calls <- turn.calls |> List.map (fun call -> call.id, call) |> Map.ofList
-                  yield message, None
-              | MessageBody.Result(id, TaskReply.Finished(Outcome.Returned _)) ->
-                  yield message, calls.TryFind id |> Option.bind retainedResult
-              | _ -> yield message, None ]
+        [
+            for message in path do
+                match message.body with
+                | MessageBody.Assistant turn ->
+                    calls <- turn.calls |> List.map (fun call -> call.id, call) |> Map.ofList
+                    yield message, None
+                | MessageBody.Result(id, TaskReply.Finished(Outcome.Returned _)) ->
+                    yield message, calls.TryFind id |> Option.bind retainedResult
+                | _ -> yield message, None
+        ]
 
     let internal selectMicrocompaction retainedResult (previous: Microcompaction option) (path: Message list) =
         let eligible = List.truncate (max 0 (path.Length - microcompactKeepRecent)) path
@@ -269,8 +295,10 @@ module Context =
 
         if last > pinned then
             Some
-                { cutoff = eligible[last].id
-                  cleared = cleared }
+                {
+                    cutoff = eligible[last].id
+                    cleared = cleared
+                }
         else
             None
 
@@ -289,7 +317,8 @@ module Context =
                 match message.body with
                 | MessageBody.Result(callId, _) when Set.contains message.id plan.cleared ->
                     { message with
-                        body = clearedResult message.id callId }
+                        body = clearedResult message.id callId
+                    }
                 | _ -> message)
 
     let internal trimForCompaction (messages: Message list) : Message list option =
@@ -320,7 +349,8 @@ module Context =
                         MessageBody.Input(
                             Source.System "compaction",
                             [ Part.Text "Earlier conversation was omitted to fit the context window." ]
-                        ) }
+                        )
+                }
 
             Some(beginning :: kept)
         | _ -> Some kept
@@ -380,7 +410,8 @@ module Context =
     let internal summaryCapacity window reserved instructions tools (first: Message) trailing =
         let empty =
             { first with
-                body = MessageBody.Summary "" }
+                body = MessageBody.Summary ""
+            }
 
         let baseline =
             estimateInput None (String.length instructions) tools (empty :: trailing)
@@ -415,26 +446,28 @@ module Context =
 
         let summary, turns = cacheAudit branch
 
-        { session = current
-          request = request
-          frozen = frozen
-          cutoff = view.Cutoff
-          cleared = cleared
-          summaryBoundary =
-            path
-            |> List.tryHead
-            |> Option.bind (fun m ->
-                match m.body with
-                | MessageBody.Summary _ -> Some m.id
-                | _ -> None)
-          queuedInputs = queued
-          suspended = suspended
-          contextWindow = window
-          reservedOutput = reserved
-          estimatedInput = estimated
-          anchored = anchored
-          cacheSummary = summary
-          cacheTurns = turns }
+        {
+            session = current
+            request = request
+            frozen = frozen
+            cutoff = view.Cutoff
+            cleared = cleared
+            summaryBoundary =
+                path
+                |> List.tryHead
+                |> Option.bind (fun m ->
+                    match m.body with
+                    | MessageBody.Summary _ -> Some m.id
+                    | _ -> None)
+            queuedInputs = queued
+            suspended = suspended
+            contextWindow = window
+            reservedOutput = reserved
+            estimatedInput = estimated
+            anchored = anchored
+            cacheSummary = summary
+            cacheTurns = turns
+        }
 
     let internal breakdown mcpPrefix (preview: RequestPreview) =
         let mutable builtinChars = 0L
@@ -448,9 +481,11 @@ module Context =
 
         let includeConsumer kind label estimatedTokens =
             top <-
-                { kind = kind
-                  label = label
-                  estimatedTokens = estimatedTokens }
+                {
+                    kind = kind
+                    label = label
+                    estimatedTokens = estimatedTokens
+                }
                 :: top
                 |> List.sortByDescending _.estimatedTokens
                 |> List.truncate 5
@@ -500,23 +535,25 @@ module Context =
                 | Part.Saved(FileRef file, _) -> includeConsumer "attachment" file (charsToTokens (partChars part))
                 | _ -> ()
 
-        { contextWindow = preview.contextWindow
-          reservedOutput = preview.reservedOutput
-          usableWindow = max 0L (preview.contextWindow - preview.reservedOutput)
-          estimatedInput = preview.estimatedInput
-          anchoredToReported = preview.anchored
-          systemInstructionsTokens = charsToTokens (int64 preview.request.instructions.Length)
-          builtinToolsTokens = charsToTokens builtinChars
-          mcpToolsTokens = mcpChars |> Map.values |> Seq.sum |> charsToTokens
-          userTokens = user
-          assistantTokens = assistant
-          toolResultsTokens = results
-          summaryAndNoticesTokens = other
-          microcompactedResults = preview.cleared.Count
-          imageParts = images
-          cacheAudit = preview.cacheSummary
-          spent = preview.session.spent
-          topConsumers = top }
+        {
+            contextWindow = preview.contextWindow
+            reservedOutput = preview.reservedOutput
+            usableWindow = max 0L (preview.contextWindow - preview.reservedOutput)
+            estimatedInput = preview.estimatedInput
+            anchoredToReported = preview.anchored
+            systemInstructionsTokens = charsToTokens (int64 preview.request.instructions.Length)
+            builtinToolsTokens = charsToTokens builtinChars
+            mcpToolsTokens = mcpChars |> Map.values |> Seq.sum |> charsToTokens
+            userTokens = user
+            assistantTokens = assistant
+            toolResultsTokens = results
+            summaryAndNoticesTokens = other
+            microcompactedResults = preview.cleared.Count
+            imageParts = images
+            cacheAudit = preview.cacheSummary
+            spent = preview.session.spent
+            topConsumers = top
+        }
 
     /// Compact when the request plus the reserved output would reach the context window.
     let needsCompaction (window: int64) (reservedOutput: int64) (estimatedInput: int64) =

@@ -89,17 +89,19 @@ module internal Question =
                 if group then
                     yield
                         buttons
-                            [ if waiting.Length > 1 then
-                                  yield
-                                      button (("detail:previous-member:" + session)) "‹" (fun () ->
-                                          dispatch (ClientAction.GroupQuestion -1))
+                            [
+                                if waiting.Length > 1 then
+                                    yield
+                                        button (("detail:previous-member:" + session)) "‹" (fun () ->
+                                            dispatch (ClientAction.GroupQuestion -1))
 
-                                  yield
-                                      button (("detail:next-member:" + session)) "›" (fun () ->
-                                          dispatch (ClientAction.GroupQuestion 1))
-                              yield
-                                  button (("detail:open-member-session:" + session)) "Inspect Session" (fun () ->
-                                      dispatch (ClientAction.OpenGroupSession session)) ]
+                                    yield
+                                        button (("detail:next-member:" + session)) "›" (fun () ->
+                                            dispatch (ClientAction.GroupQuestion 1))
+                                yield
+                                    button (("detail:open-member-session:" + session)) "Inspect Session" (fun () ->
+                                        dispatch (ClientAction.OpenGroupSession session))
+                            ]
 
                 let choices =
                     question.options
@@ -162,8 +164,10 @@ module internal Question =
                                 (fun value -> dispatch (ClientAction.SelectGroupAnswer(session, question.id, value)))
                             else
                                 let key: ListSelection =
-                                    { panel = PanelKind.Question
-                                      slot = slot }
+                                    {
+                                        panel = PanelKind.Question
+                                        slot = slot
+                                    }
 
                                 frame.panel.selectedList key,
                                 (fun value -> renderChangePage frame (PanelAction.SelectList(key, value)))
@@ -190,7 +194,7 @@ module internal Question =
                                 question.options
                                 |> List.truncate 9
                                 |> List.iteri (fun index option ->
-                                    bindings.Bind(string<int> (index + 1), fun () -> submit option))
+                                    bindings.Bind(string<int>(index + 1), fun () -> submit option))
 
                                 if not approval then
                                     bindings.Text <-
@@ -229,8 +233,10 @@ module internal Question =
 
                     yield
                         Ui.horizontal
-                            [ entryElement |> Ui.fillWidth
-                              button (("submit-answer:" + session + ":" + question.id)) "Submit" submitAnswer ]
+                            [
+                                entryElement |> Ui.fillWidth
+                                button (("submit-answer:" + session + ":" + question.id)) "Submit" submitAnswer
+                            ]
                         |> Ui.fixedHeight 1
             | None when pendingDisplay.IsEmpty ->
                 yield
@@ -303,7 +309,8 @@ module internal Question =
                     if approval then
                         frame.palette.SecondaryAccent
                     else
-                        frame.palette.Attention }
+                        frame.palette.Attention
+            }
 
         let glyph = if approval then "✦ " else "◇ "
         let header = PanelHeader.FilterBar(rule palette width (glyph + title) "")

@@ -43,7 +43,8 @@ module internal SettingsActions =
                     state.selected
                     (fun v ->
                         ({ v with
-                            workdir = defaultArg workdir v.workdir }
+                            workdir = defaultArg workdir v.workdir
+                         }
                          |> ConversationState.providerChoice (choose v.providerChoice None)
                          |> ConversationState.modelChoice (choose v.modelChoice model)
                          |> ConversationState.effortChoice (
@@ -57,7 +58,8 @@ module internal SettingsActions =
                 match summary with
                 | Some msg ->
                     { next with
-                        feedback = ClientFeedback.confirm msg next.feedback }
+                        feedback = ClientFeedback.confirm msg next.feedback
+                    }
                 | None -> next
 
             if directoryChanged then
@@ -71,7 +73,8 @@ module internal SettingsActions =
                 { BindingRequest.empty with
                     workdir = workdir
                     model = model
-                    reasoning_effort = effort }
+                    reasoning_effort = effort
+                }
 
             sendControl (fun session -> ControlRequest.Bind(session, change)) state
 
@@ -107,14 +110,17 @@ module internal SettingsActions =
             | PreferenceSaveOrigin.Stage -> next
 
         let pending: PreferencesPending =
-            { operation = id
-              target = next.active.target
-              preferences = updated
-              origin = origin
-              queuedBackdropDim = None }
+            {
+                operation = id
+                target = next.active.target
+                preferences = updated
+                origin = origin
+                queuedBackdropDim = None
+            }
 
         { next with
-            preferencesPending = Some pending },
+            preferencesPending = Some pending
+        },
         [ ClientEffect.SavePreferences(id, updated) ]
 
     let private saveConfigPreferences updated state =
@@ -136,20 +142,25 @@ module internal SettingsActions =
                         avatar =
                             Some
                                 { options with
-                                    Display = AvatarInteraction.nextPmxDisplay current preferred } }
+                                    Display = AvatarInteraction.nextPmxDisplay current preferred
+                                }
+                    }
             | StageDisplay.Pmx _, Some options, StagePreferenceEdit.ToggleColor ->
                 save
                     { preferences with
                         avatar =
                             Some
                                 { options with
-                                    Color = options.Color.Next } }
+                                    Color = options.Color.Next
+                                }
+                    }
             | StageDisplay.Companion current, None, StagePreferenceEdit.SetCompanionDisplay display when
                 companion.Mode <> CompanionMode.Off && display <> current
                 ->
                 save
                     { preferences with
-                        companion = { companion with Display = display } }
+                        companion = { companion with Display = display }
+                    }
             | StageDisplay.Companion _, None, StagePreferenceEdit.SetCompanionCharacter id when
                 companion.Mode <> CompanionMode.Off
                 && CompanionValidation.validId id
@@ -159,13 +170,17 @@ module internal SettingsActions =
                     { preferences with
                         companion =
                             { companion with
-                                Mode = CompanionMode.Character id } }
+                                Mode = CompanionMode.Character id
+                            }
+                    }
             | StageDisplay.Companion _, None, StagePreferenceEdit.ToggleColor when companion.Mode <> CompanionMode.Off ->
                 save
                     { preferences with
                         companion =
                             { companion with
-                                Color = companion.Color.Next } }
+                                Color = companion.Color.Next
+                            }
+                    }
             | _ -> state, []
         | _ -> state, []
 
@@ -201,10 +216,13 @@ module internal SettingsActions =
                     state.setup
                     |> Option.map (fun wizard ->
                         { wizard with
-                            preferences = preferences })
+                            preferences = preferences
+                        })
                 interaction =
                     { state.interaction with
-                        avatar = avatar } },
+                        avatar = avatar
+                    }
+            },
             [ ClientEffect.ReloadThemes; ClientEffect.ReloadCompanionPacks ]
         | Error problem ->
             let next, effects =
@@ -223,7 +241,8 @@ module internal SettingsActions =
                     savePreferences
                         (PreferenceSaveOrigin.Config scope)
                         { next.preferences with
-                            backdropDim = value }
+                            backdropDim = value
+                        }
                         next
                 | _ -> next, []
 
@@ -242,11 +261,13 @@ module internal SettingsActions =
                     updateOrigin
                         (fun panel ->
                             { panel with
-                                notice = Some(PanelNotice.Attention reason) })
+                                notice = Some(PanelNotice.Attention reason)
+                            })
                         next
 
                 { next with
-                    feedback = localFeedbackFor pending.target ClientOperation.Preferences reason next },
+                    feedback = localFeedbackFor pending.target ClientOperation.Preferences reason next
+                },
                 queued
             | Ok saved ->
                 let themeEdit = saved.theme <> state.preferences.theme
@@ -298,7 +319,9 @@ module internal SettingsActions =
                         setup = next.setup |> Option.map (fun wizard -> { wizard with preferences = saved })
                         interaction =
                             { next.interaction with
-                                avatar = display } }
+                                avatar = display
+                            }
+                    }
                     |> resolveOperation ClientOperation.Preferences
                     |> (if avatarEdit || companionEdit then
                             resolveOperation ClientOperation.Avatar
@@ -307,7 +330,8 @@ module internal SettingsActions =
 
                 let next =
                     { next with
-                        feedback = ClientFeedback.confirm summary next.feedback }
+                        feedback = ClientFeedback.confirm summary next.feedback
+                    }
 
                 let next, closed =
                     match next.panel with
@@ -321,14 +345,16 @@ module internal SettingsActions =
                 let next, queued = drainBackdropDim next
 
                 next,
-                [ yield! closed
-                  yield! queued
-                  if configSave && (avatarEdit || avatarRetry) then
-                      ClientEffect.ApplyAvatar saved.avatar
-                  if not configSave && avatarEdit then
-                      yield! saved.avatar |> Option.map ClientEffect.RefreshAvatarOptions |> Option.toList
-                  if configSave && saved.companion.Mode <> state.preferences.companion.Mode then
-                      ClientEffect.ReloadCompanionPacks ]
+                [
+                    yield! closed
+                    yield! queued
+                    if configSave && (avatarEdit || avatarRetry) then
+                        ClientEffect.ApplyAvatar saved.avatar
+                    if not configSave && avatarEdit then
+                        yield! saved.avatar |> Option.map ClientEffect.RefreshAvatarOptions |> Option.toList
+                    if configSave && saved.companion.Mode <> state.preferences.companion.Mode then
+                        ClientEffect.ReloadCompanionPacks
+                ]
         | _ -> state, []
 
     let submitBudget (value: string) state =
@@ -367,7 +393,8 @@ module internal SettingsActions =
                 ConfigurationSection.Permissions(
                     Some
                         { permissions with
-                            mode = Some mode.key }
+                            mode = Some mode.key
+                        }
                 ))
 
         match selectedSession state with
@@ -386,7 +413,8 @@ module internal SettingsActions =
                             if current = SessionPermissionMode.Bypass then
                                 None
                             else
-                                Some current }
+                                Some current
+                    }
                 else
                     view
 
@@ -399,12 +427,14 @@ module internal SettingsActions =
                             remember view
                             |> ConversationState.setup
                                 { view.setup with
-                                    permissionMode = Some mode })
+                                    permissionMode = Some mode
+                                })
                         state
 
                 let next =
                     { next with
-                        feedback = ClientFeedback.permissionMode mode next.feedback }
+                        feedback = ClientFeedback.permissionMode mode next.feedback
+                    }
 
                 match section with
                 | Some(version, section) -> saveChatDefault state.selected true version section next
@@ -412,7 +442,8 @@ module internal SettingsActions =
             | Some session ->
                 let binding =
                     { BindingRequest.empty with
-                        permission_mode = Some mode }
+                        permission_mode = Some mode
+                    }
 
                 let control = ControlRequest.Bind(session, binding)
 
@@ -531,7 +562,8 @@ module internal SettingsActions =
         let saveCompanion update =
             save
                 { state.preferences with
-                    companion = update state.preferences.companion }
+                    companion = update state.preferences.companion
+                }
 
         match field, value with
         | FormField.Session SettingField.ReasoningEffort, SettingChoice.Effort value ->
@@ -554,7 +586,8 @@ module internal SettingsActions =
                     ConfigurationSection.Permissions(
                         Some
                             { permissions with
-                                allow_unsandboxed = Some enabled }
+                                allow_unsandboxed = Some enabled
+                            }
                     )
 
                 saveChatDefault state.selected false snapshot.version section state
@@ -563,19 +596,22 @@ module internal SettingsActions =
         | FormField.Notifications, SettingChoice.Notifications mode ->
             save
                 { state.preferences with
-                    notifications = mode }
+                    notifications = mode
+                }
         | FormField.Avatar AvatarSettingField.Display, SettingChoice.AvatarDisplay value ->
             save
                 { state.preferences with
                     avatar =
                         state.preferences.avatar
-                        |> Option.map (fun avatar -> { avatar with Display = value }) }
+                        |> Option.map (fun avatar -> { avatar with Display = value })
+                }
         | FormField.Avatar AvatarSettingField.Color, SettingChoice.Color value ->
             save
                 { state.preferences with
                     avatar =
                         state.preferences.avatar
-                        |> Option.map (fun avatar -> { avatar with Color = value }) }
+                        |> Option.map (fun avatar -> { avatar with Color = value })
+                }
         | FormField.Companion CompanionSettingField.Character, SettingChoice.CompanionMode mode ->
             saveCompanion (fun companion -> { companion with Mode = mode })
         | FormField.Companion CompanionSettingField.Display, SettingChoice.CompanionDisplay value ->
@@ -607,13 +643,16 @@ module internal SettingsActions =
                 preferencesPending =
                     Some
                         { pending with
-                            queuedBackdropDim = queued } },
+                            queuedBackdropDim = queued
+                        }
+            },
             effects
         | None when value = state.preferences.backdropDim -> closeEditor state
         | None ->
             saveConfigPreferences
                 { state.preferences with
-                    backdropDim = value }
+                    backdropDim = value
+                }
                 state
 
     let submitBackdropDim (state: ClientSnapshot) =
@@ -625,7 +664,8 @@ module internal SettingsActions =
                 PanelRouter.update
                     (fun panel ->
                         { panel with
-                            notice = Some(PanelNotice.Attention ClientPreferences.backdropDimError) })
+                            notice = Some(PanelNotice.Attention ClientPreferences.backdropDimError)
+                        })
                     state,
                 []
         | _ -> state, []
@@ -652,9 +692,11 @@ module internal SettingsActions =
         |> List.map (fun value ->
             let label, description = SettingChoices.describe state.customThemes value
 
-            { key = value.key
-              label = label
-              description = description })
+            {
+                key = value.key
+                label = label
+                description = description
+            })
 
     let themesDiscovered themes diagnostics (state: ClientSnapshot) =
         let catalog = VsCodeTheme.catalog themes
@@ -676,7 +718,8 @@ module internal SettingsActions =
             { state with
                 customThemes = catalog
                 themeDiagnostics = diagnostics
-                feedback = feedback }
+                feedback = feedback
+            }
 
         if catalog = state.customThemes then
             next, []
@@ -716,7 +759,9 @@ module internal SettingsActions =
                             PanelPage.ChoicePicker
                                 { picker with
                                     options = options
-                                    selected = selected } }
+                                    selected = selected
+                                }
+                    }
                 | _ -> panel
 
             PanelRouter.map refresh next, []
@@ -780,7 +825,7 @@ module internal SettingsActions =
     let openSettingChoice field (state: ClientSnapshot) =
         match state.panel with
         | Some { state = PanelPage.Settings _ } when field = FormField.BackdropDim ->
-            let text = string<int> (backdropDim state)
+            let text = string<int>(backdropDim state)
 
             PanelRouter.openPanel (PanelPage.BackdropDim(Galatea.Terminal.TextEditor text)) state, []
         | Some { state = PanelPage.Settings _ } ->
@@ -801,7 +846,9 @@ module internal SettingsActions =
                             state =
                                 PanelPage.Settings
                                     { local with
-                                        pendingPick = Some(scope, field) } }
+                                        pendingPick = Some(scope, field)
+                                    }
+                        }
                     | _ -> panel)
                 |> PanelRouter.openPanel (PanelPage.ChoicePicker picker))
         | _ -> state, []
@@ -816,7 +863,8 @@ module internal SettingsActions =
                     |> PanelRouter.openPanel (PanelPage.ChoicePicker picker)
 
                 { next with
-                    themePicker = next.panel |> Option.map _.scope })
+                    themePicker = next.panel |> Option.map _.scope
+                })
         | Some raw ->
             match VsCodeTheme.parseArgument state.customThemes raw with
             | Error reason -> reportValidation ClientOperation.Preferences reason state
@@ -830,7 +878,8 @@ module internal SettingsActions =
                             ("Theme is already "
                              + (SettingChoices.describeTheme state.customThemes theme |> fst)
                              + ".")
-                            next.feedback },
+                            next.feedback
+                },
                 []
             | Ok theme -> saveConfigPreferences { state.preferences with theme = theme } state
 
@@ -843,7 +892,8 @@ module internal SettingsActions =
                     match panel.state with
                     | PanelPage.Settings local ->
                         { panel with
-                            state = PanelPage.Settings { local with pendingPick = None } }
+                            state = PanelPage.Settings { local with pendingPick = None }
+                        }
                     | _ -> panel)
                 next,
             effects
@@ -903,7 +953,8 @@ module internal SettingsActions =
                             PanelRouter.update
                                 (fun panel ->
                                     { panel with
-                                        notice = Option.map PanelNotice.Attention notice })
+                                        notice = Option.map PanelNotice.Attention notice
+                                    })
                                 next,
                             []
                         else
@@ -913,14 +964,17 @@ module internal SettingsActions =
 
     let actChoicePicker action (state: ClientSnapshot) =
         match state.panel with
-        | Some { state = PanelPage.ChoicePicker picker } ->
+        | Some {
+                   state = PanelPage.ChoicePicker picker
+               } ->
             let next, outcome = ChoicePicker.update action picker
 
             let next =
                 PanelRouter.update
                     (fun panel ->
                         { panel with
-                            state = PanelPage.ChoicePicker next })
+                            state = PanelPage.ChoicePicker next
+                        })
                     state
 
             match outcome with

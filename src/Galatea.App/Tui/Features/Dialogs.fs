@@ -21,20 +21,24 @@ type LeaveMsg = Leave of stopTasks: bool
 type BtwMsg = Answer of string
 
 type BtwState =
-    { question: string
-      answer: string option }
+    {
+        question: string
+        answer: string option
+    }
 
 module internal Dialogs =
     let compact = PanelSurface.Dock(Some 7)
 
     let private presentation title hint body =
-        { surface = compact
-          header = PanelHeader.Title(title, "")
-          body = body
-          pinnedActions = []
-          readers = Map.empty
-          hint = hint
-          bindShortcuts = ignore }
+        {
+            surface = compact
+            header = PanelHeader.Title(title, "")
+            body = body
+            pinnedActions = []
+            readers = Map.empty
+            hint = hint
+            bindShortcuts = ignore
+        }
 
     let private button (context: PanelRenderContext<_>) key label message =
         Ui.button label (fun () -> context.dispatch message)
@@ -43,8 +47,10 @@ module internal Dialogs =
 
     module Rename =
         let init title =
-            { title = TextEditor title
-              edited = false }
+            {
+                title = TextEditor title
+                edited = false
+            }
 
         let syncTitle title state =
             if not state.edited && state.title.Text <> title then
@@ -57,8 +63,10 @@ module internal Dialogs =
         let update message state =
             match message with
             | RenameMsg.Edit editor ->
-                { title = editor
-                  edited = state.edited || editor.Version <> state.title.Version },
+                {
+                    title = editor
+                    edited = state.edited || editor.Version <> state.title.Version
+                },
                 PanelOutcome.Stay
             | RenameMsg.Submit -> state, PanelOutcome.Route(HostIntent.RenameSession state.title.Text)
             | RenameMsg.Copy text -> state, PanelOutcome.Route(HostIntent.Copy text)
@@ -72,16 +80,18 @@ module internal Dialogs =
 
             let entry =
                 Ui.editor
-                    { Editor = editor
-                      OnChange = edit
-                      Prompt = " ▸ "
-                      PromptStyle = TerminalTheme.foreground context.palette.Accent
-                      ShowPlaceholderWhenFocused = false
-                      Placeholder = ""
-                      Wrap = false
-                      Multiline = false
-                      MinimumRows = 1
-                      MaximumRows = 1 }
+                    {
+                        Editor = editor
+                        OnChange = edit
+                        Prompt = " ▸ "
+                        PromptStyle = TerminalTheme.foreground context.palette.Accent
+                        ShowPlaceholderWhenFocused = false
+                        Placeholder = ""
+                        Wrap = false
+                        Multiline = false
+                        MinimumRows = 1
+                        MaximumRows = 1
+                    }
                 |> Ui.key (context.scope.key "title")
                 |> Ui.fixedHeight 1
                 |> Ui.bind (fun bindings ->
@@ -109,24 +119,34 @@ module internal Dialogs =
             { presentation
                   "Rename"
                   "Enter rename"
-                  [ Ui.spans
-                        Clip
-                        [ [ TerminalTheme.fieldLabelSpan context.palette "Current Session: "
-                            Ui.span
-                                (DisplayText.sanitize true (Some '�') session)
-                                (TerminalTheme.foreground context.palette.Foreground) ] ]
-                    Ui.horizontal
-                        [ Ui.styled (TerminalTheme.fieldLabel context.palette) "Title"
-                          |> Ui.fixedWidth labelWidth
-                          entry |> TerminalTheme.inputWell context.palette |> Ui.fillWidth ]
-                    |> Ui.fixedHeight 1
-                    button context "rename" "Rename" RenameMsg.Submit ] with
-                bindShortcuts = fun bindings -> TerminalKeys.bind bindings "Ctrl+S" submit }
+                  [
+                      Ui.spans
+                          Clip
+                          [
+                              [
+                                  TerminalTheme.fieldLabelSpan context.palette "Current Session: "
+                                  Ui.span
+                                      (DisplayText.sanitize true (Some '�') session)
+                                      (TerminalTheme.foreground context.palette.Foreground)
+                              ]
+                          ]
+                      Ui.horizontal
+                          [
+                              Ui.styled (TerminalTheme.fieldLabel context.palette) "Title"
+                              |> Ui.fixedWidth labelWidth
+                              entry |> TerminalTheme.inputWell context.palette |> Ui.fillWidth
+                          ]
+                      |> Ui.fixedHeight 1
+                      button context "rename" "Rename" RenameMsg.Submit
+                  ] with
+                bindShortcuts = fun bindings -> TerminalKeys.bind bindings "Ctrl+S" submit
+            }
 
     module Close =
         let meta =
             { PanelMeta.standard with
-                destructive = true }
+                destructive = true
+            }
 
         let focusCandidates = [ "confirm" ]
 
@@ -140,26 +160,39 @@ module internal Dialogs =
             presentation
                 "Close session"
                 "Enter confirm"
-                [ Ui.horizontal
-                      [ Ui.spans Clip [ [ TerminalTheme.fieldLabelSpan context.palette "  Session" ] ]
-                        |> Ui.fixedWidth labelWidth
-                        Ui.spans
-                            Wrap
-                            [ [ Ui.span
-                                    (DisplayText.sanitize true (Some '�') session)
-                                    (TerminalTheme.foreground context.palette.Accent) ] ]
-                        |> Ui.fillWidth ]
-                  Ui.spans
-                      Wrap
-                      [ [ TerminalTheme.secondary
-                              context.palette
-                              "Stops active work and child Sessions; conversation history stays saved." ] ]
-                  button context "confirm" "Close Session" CloseMsg.Confirm ]
+                [
+                    Ui.horizontal
+                        [
+                            Ui.spans Clip [ [ TerminalTheme.fieldLabelSpan context.palette "  Session" ] ]
+                            |> Ui.fixedWidth labelWidth
+                            Ui.spans
+                                Wrap
+                                [
+                                    [
+                                        Ui.span
+                                            (DisplayText.sanitize true (Some '�') session)
+                                            (TerminalTheme.foreground context.palette.Accent)
+                                    ]
+                                ]
+                            |> Ui.fillWidth
+                        ]
+                    Ui.spans
+                        Wrap
+                        [
+                            [
+                                TerminalTheme.secondary
+                                    context.palette
+                                    "Stops active work and child Sessions; conversation history stays saved."
+                            ]
+                        ]
+                    button context "confirm" "Close Session" CloseMsg.Confirm
+                ]
 
     module Leave =
         let meta =
             { PanelMeta.standard with
-                destructive = true }
+                destructive = true
+            }
 
         let focusCandidates = [ "keep"; "stop" ]
 
@@ -170,12 +203,16 @@ module internal Dialogs =
             presentation
                 "Leave"
                 "Enter confirm"
-                [ Ui.wrapped "Background tasks are still running."
-                  Ui.wrapped "Reattach later with galatea attach."
-                  Ui.wrapped "Stopping tasks also stops the host and disconnects other windows."
-                  Ui.flow
-                      [ button context "keep" "Leave running" (LeaveMsg.Leave false)
-                        button context "stop" "Stop tasks & exit" (LeaveMsg.Leave true) ] ]
+                [
+                    Ui.wrapped "Background tasks are still running."
+                    Ui.wrapped "Reattach later with galatea attach."
+                    Ui.wrapped "Stopping tasks also stops the host and disconnects other windows."
+                    Ui.flow
+                        [
+                            button context "keep" "Leave running" (LeaveMsg.Leave false)
+                            button context "stop" "Stop tasks & exit" (LeaveMsg.Leave true)
+                        ]
+                ]
 
     module Btw =
         let surface = PanelSurface.Dock None
@@ -187,7 +224,10 @@ module internal Dialogs =
             { presentation
                   "Side question"
                   ""
-                  [ yield Ui.wrapped (DisplayText.sanitize true None state.question)
-                    for answer in Option.toList state.answer do
-                        yield Ui.wrapped (DisplayText.sanitize true None answer) ] with
-                surface = surface }
+                  [
+                      yield Ui.wrapped (DisplayText.sanitize true None state.question)
+                      for answer in Option.toList state.answer do
+                          yield Ui.wrapped (DisplayText.sanitize true None answer)
+                  ] with
+                surface = surface
+            }

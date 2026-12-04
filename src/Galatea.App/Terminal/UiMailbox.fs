@@ -30,9 +30,11 @@ type internal UiDelivery(message: UiMessage, release: unit -> unit) =
                 release ()
 
 type private ClipboardRequest =
-    { Receipt: TaskCompletionSource<Result<unit, string>>
-      Cancellation: CancellationToken
-      mutable Pending: string option }
+    {
+        Receipt: TaskCompletionSource<Result<unit, string>>
+        Cancellation: CancellationToken
+        mutable Pending: string option
+    }
 
 /// Ordered work with bounded admission; control notifications never enter this queue.
 type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: int) =
@@ -220,9 +222,11 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
                 Task.FromResult(Error "Terminal clipboard is busy.")
             else
                 let request =
-                    { Receipt = TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
-                      Cancellation = cancellation
-                      Pending = Some control }
+                    {
+                        Receipt = TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
+                        Cancellation = cancellation
+                        Pending = Some control
+                    }
 
                 clipboard <- Some request
                 signals <- signals ||| UiSignal.Clipboard

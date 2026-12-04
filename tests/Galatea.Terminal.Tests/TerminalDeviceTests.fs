@@ -222,87 +222,89 @@ let private verifyPty () =
 let tests =
     testList
         "terminal device.integration"
-        [ testCase "wake pipe descriptors are nonblocking and close on exec"
-          <| fun () ->
-              use pipe = new WakePipe()
-              let nonblocking = if OperatingSystem.IsMacOS() then 0x4 else 0x800
+        [
+            testCase "wake pipe descriptors are nonblocking and close on exec"
+            <| fun () ->
+                use pipe = new WakePipe()
+                let nonblocking = if OperatingSystem.IsMacOS() then 0x4 else 0x800
 
-              for descriptor in [ pipe.Descriptor; pipe.WriteDescriptor ] do
-                  let descriptorFlags = fcntlGet (descriptor, 1) // F_GETFD
-                  let statusFlags = fcntlGet (descriptor, 3) // F_GETFL
-                  Expect.isGreaterThanOrEqual descriptorFlags 0 "read descriptor flags"
-                  Expect.isGreaterThanOrEqual statusFlags 0 "read file status flags"
-                  Expect.equal (descriptorFlags &&& 1) 1 "FD_CLOEXEC is set"
-                  Expect.equal (statusFlags &&& nonblocking) nonblocking "O_NONBLOCK is set"
-          testCaseTask "a real PTY reports size, resizes, reads raw input and restores termios"
-          <| verifyPty
-          testCaseTask "wake pulses preserve a pending read and input arrives immediately"
-          <| fun () ->
-              task {
-                  use input = new InputPipe()
-                  use reader = new TerminalReader(input.Input)
-                  let pending = reader.Read CancellationToken.None
+                for descriptor in [ pipe.Descriptor; pipe.WriteDescriptor ] do
+                    let descriptorFlags = fcntlGet (descriptor, 1) // F_GETFD
+                    let statusFlags = fcntlGet (descriptor, 3) // F_GETFL
+                    Expect.isGreaterThanOrEqual descriptorFlags 0 "read descriptor flags"
+                    Expect.isGreaterThanOrEqual statusFlags 0 "read file status flags"
+                    Expect.equal (descriptorFlags &&& 1) 1 "FD_CLOEXEC is set"
+                    Expect.equal (statusFlags &&& nonblocking) nonblocking "O_NONBLOCK is set"
+            testCaseTask "a real PTY reports size, resizes, reads raw input and restores termios"
+            <| verifyPty
+            testCaseTask "wake pulses preserve a pending read and input arrives immediately"
+            <| fun () ->
+                task {
+                    use input = new InputPipe()
+                    use reader = new TerminalReader(input.Input)
+                    let pending = reader.Read CancellationToken.None
 
-                  for _ in 1..10000 do
-                      reader.Wake()
+                    for _ in 1..10000 do
+                        reader.Wake()
 
-                  do! Task.Delay 80
-                  Expect.isFalse pending.IsCompleted "resize wakeups are not EOF or synthetic input"
-                  input.Write "界👩‍💻"
-                  let! bytes = pending.WaitAsync(TimeSpan.FromSeconds 2.)
-                  Expect.equal (Encoding.UTF8.GetString bytes) "界👩‍💻" "input is unchanged"
-              }
-          testCaseTask "cancelling idle input allows a later read"
-          <| fun () ->
-              task {
-                  use input = new InputPipe()
-                  use reader = new TerminalReader(input.Input)
-                  use cancellation = new CancellationTokenSource()
-                  let pending = reader.Read cancellation.Token
-                  do! Task.Delay 80
-                  cancellation.Cancel()
-                  do! cancelled pending
-                  let next = reader.Read CancellationToken.None
-                  input.Write "next"
-                  let! bytes = next.WaitAsync(TimeSpan.FromSeconds 2.)
-                  Expect.equal (Encoding.UTF8.GetString bytes) "next" "cancelled reads do not steal later input"
-              }
-          testCaseTask "shutdown joins an idle native read and is idempotent"
-          <| fun () ->
-              task {
-                  use input = new InputPipe()
-                  use reader = new TerminalReader(input.Input)
-                  let pending = reader.Read CancellationToken.None
-                  do! Task.Delay 80
-                  do! Task.Run(Action(fun () -> (reader :> IDisposable).Dispose())).WaitAsync(TimeSpan.FromSeconds 2.)
-                  do! cancelled pending
-                  (reader :> IDisposable).Dispose()
-              }
-          testCaseTask "already cancelled reads leave waiting input untouched"
-          <| fun () ->
-              task {
-                  use input = new InputPipe()
-                  use reader = new TerminalReader(input.Input)
-                  input.Write "retained"
-                  do! cancelled (reader.Read(CancellationToken(true)))
-                  let! bytes = (reader.Read CancellationToken.None).WaitAsync(TimeSpan.FromSeconds 2.)
-                  Expect.equal (Encoding.UTF8.GetString bytes) "retained" "cancellation wins before consuming input"
-              }
-          testCaseTask "closing the input descriptor's peer reports EOF"
-          <| fun () ->
-              task {
-                  use input = new InputPipe()
-                  use reader = new TerminalReader(input.Input)
-                  let pending = reader.Read CancellationToken.None
-                  input.CloseOutput()
-                  let! bytes = pending.WaitAsync(TimeSpan.FromSeconds 2.)
-                  Expect.isEmpty bytes "real EOF completes the read"
-              }
-          testCase "a disposed device cannot restart"
-          <| fun () ->
-              use device = new UnixTerminalDevice()
-              (device :> IDisposable).Dispose()
+                    do! Task.Delay 80
+                    Expect.isFalse pending.IsCompleted "resize wakeups are not EOF or synthetic input"
+                    input.Write "界👩‍💻"
+                    let! bytes = pending.WaitAsync(TimeSpan.FromSeconds 2.)
+                    Expect.equal (Encoding.UTF8.GetString bytes) "界👩‍💻" "input is unchanged"
+                }
+            testCaseTask "cancelling idle input allows a later read"
+            <| fun () ->
+                task {
+                    use input = new InputPipe()
+                    use reader = new TerminalReader(input.Input)
+                    use cancellation = new CancellationTokenSource()
+                    let pending = reader.Read cancellation.Token
+                    do! Task.Delay 80
+                    cancellation.Cancel()
+                    do! cancelled pending
+                    let next = reader.Read CancellationToken.None
+                    input.Write "next"
+                    let! bytes = next.WaitAsync(TimeSpan.FromSeconds 2.)
+                    Expect.equal (Encoding.UTF8.GetString bytes) "next" "cancelled reads do not steal later input"
+                }
+            testCaseTask "shutdown joins an idle native read and is idempotent"
+            <| fun () ->
+                task {
+                    use input = new InputPipe()
+                    use reader = new TerminalReader(input.Input)
+                    let pending = reader.Read CancellationToken.None
+                    do! Task.Delay 80
+                    do! Task.Run(Action(fun () -> (reader :> IDisposable).Dispose())).WaitAsync(TimeSpan.FromSeconds 2.)
+                    do! cancelled pending
+                    (reader :> IDisposable).Dispose()
+                }
+            testCaseTask "already cancelled reads leave waiting input untouched"
+            <| fun () ->
+                task {
+                    use input = new InputPipe()
+                    use reader = new TerminalReader(input.Input)
+                    input.Write "retained"
+                    do! cancelled (reader.Read(CancellationToken(true)))
+                    let! bytes = (reader.Read CancellationToken.None).WaitAsync(TimeSpan.FromSeconds 2.)
+                    Expect.equal (Encoding.UTF8.GetString bytes) "retained" "cancellation wins before consuming input"
+                }
+            testCaseTask "closing the input descriptor's peer reports EOF"
+            <| fun () ->
+                task {
+                    use input = new InputPipe()
+                    use reader = new TerminalReader(input.Input)
+                    let pending = reader.Read CancellationToken.None
+                    input.CloseOutput()
+                    let! bytes = pending.WaitAsync(TimeSpan.FromSeconds 2.)
+                    Expect.isEmpty bytes "real EOF completes the read"
+                }
+            testCase "a disposed device cannot restart"
+            <| fun () ->
+                use device = new UnixTerminalDevice()
+                (device :> IDisposable).Dispose()
 
-              Expect.throwsT<ObjectDisposedException>
-                  (fun () -> (device :> ITerminalDevice).Start())
-                  "dispose ends ownership" ]
+                Expect.throwsT<ObjectDisposedException>
+                    (fun () -> (device :> ITerminalDevice).Start())
+                    "dispose ends ownership"
+        ]

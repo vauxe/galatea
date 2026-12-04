@@ -1,5 +1,5 @@
 // Run after building avatar-native and the Debug App. Uses the selected WebGPU adapter.
-#r "../../src/Galatea.App/bin/Debug/net10.0/Galatea.App.dll"
+#r "Galatea.App.dll"
 
 open System
 open System.Numerics
@@ -13,46 +13,56 @@ let check name condition =
     printfn "PASS: %s" name
 
 let textureImage width height (pixels: Rgba32 array) =
-    { Width = width
-      Height = height
-      Rgba = MemoryMarshal.AsBytes(ReadOnlySpan<Rgba32> pixels).ToArray() }
+    {
+        Width = width
+        Height = height
+        Rgba = MemoryMarshal.AsBytes(ReadOnlySpan<Rgba32> pixels).ToArray()
+    }
 
 let model doubleSided alpha reverse =
     let vertex x y =
-        { Position = Vector3(x, y, 0.f)
-          Normal = -Vector3.UnitZ
-          UV = Vector2.Zero
-          Bones = [| 0 |]
-          Weights = [| 1.f |]
-          Sdef = None
-          EdgeScale = 1.f }
+        {
+            Position = Vector3(x, y, 0.f)
+            Normal = -Vector3.UnitZ
+            UV = Vector2.Zero
+            Bones = [| 0 |]
+            Weights = [| 1.f |]
+            Sdef = None
+            EdgeScale = 1.f
+        }
 
-    { Name = "clockwise PMX triangle"
-      SourceSha256 = None
-      Vertices = [| vertex -1.f 0.f; vertex 0.f 2.f; vertex 1.f 0.f |]
-      Indices = if reverse then [| 2; 1; 0 |] else [| 0; 1; 2 |]
-      Textures = [||]
-      Materials =
-        [| { Name = "surface"
-             Diffuse = Vector4(0.8f, 0.5f, 0.3f, alpha)
-             Texture = -1
-             Specular = Vector3.Zero
-             Shininess = 0.f
-             Ambient = Vector3.Zero
-             SphereTexture = -1
-             SphereMode = 0
-             ToonTexture = -1
-             First = 0
-             Count = 3
-             DoubleSided = doubleSided
-             EdgeEnabled = false
-             EdgeSize = 0.f
-             EdgeColor = Vector4.Zero } |]
-      Bones = [| Bone.simple "root" Vector3.Zero -1 |]
-      Morphs = [||]
-      RigidBodies = [||]
-      Joints = [||]
-      Height = 2.f }
+    {
+        Name = "clockwise PMX triangle"
+        SourceSha256 = None
+        Vertices = [| vertex -1.f 0.f; vertex 0.f 2.f; vertex 1.f 0.f |]
+        Indices = if reverse then [| 2; 1; 0 |] else [| 0; 1; 2 |]
+        Textures = [||]
+        Materials =
+            [|
+                {
+                    Name = "surface"
+                    Diffuse = Vector4(0.8f, 0.5f, 0.3f, alpha)
+                    Texture = -1
+                    Specular = Vector3.Zero
+                    Shininess = 0.f
+                    Ambient = Vector3.Zero
+                    SphereTexture = -1
+                    SphereMode = 0
+                    ToonTexture = -1
+                    First = 0
+                    Count = 3
+                    DoubleSided = doubleSided
+                    EdgeEnabled = false
+                    EdgeSize = 0.f
+                    EdgeColor = Vector4.Zero
+                }
+            |]
+        Bones = [| Bone.simple "root" Vector3.Zero -1 |]
+        Morphs = [||]
+        RigidBodies = [||]
+        Joints = [||]
+        Height = 2.f
+    }
 
 let state = Scene.fullView Scene.initial
 
@@ -64,7 +74,8 @@ let checkAlphaBounds () =
         let textured =
             { source with
                 Textures = [| textureImage 1 1 [| Rgba32(255uy, 255uy, 255uy, alpha) |] |]
-                Materials = [| { source.Materials[0] with Texture = 0 } |] }
+                Materials = [| { source.Materials[0] with Texture = 0 } |]
+            }
 
         let picking scene =
             use renderer = new StageRenderer.Renderer(scene)
@@ -108,7 +119,8 @@ for alpha in [ 1.f; 0.5f ] do
     let flipped =
         render
             { reversed with
-                Vertices = reversed.Vertices |> Array.map (fun v -> { v with Normal = -v.Normal }) }
+                Vertices = reversed.Vertices |> Array.map (fun v -> { v with Normal = -v.Normal })
+            }
 
     check (sprintf "double-sided back lighting reverses the normal, alpha %g" alpha) (front = flipped)
 
@@ -116,21 +128,29 @@ let receiverScene doubleSided reverse hidden =
     let source = model doubleSided 1.f reverse
 
     let receiver =
-        [| for x, y in [ -3.f, -2.f; -3.f, 4.f; 3.f, 4.f; 3.f, -2.f ] ->
-               { source.Vertices[0] with
-                   Position = Vector3(x, y, 1.f) } |]
+        [|
+            for x, y in [ -3.f, -2.f; -3.f, 4.f; 3.f, 4.f; 3.f, -2.f ] ->
+                { source.Vertices[0] with
+                    Position = Vector3(x, y, 1.f)
+                }
+        |]
 
     { source with
         Vertices = Array.append source.Vertices receiver
         Indices = Array.append source.Indices [| 3; 4; 5; 3; 5; 6 |]
         Materials =
-            [| { source.Materials[0] with
-                   Count = if hidden then 0 else 3 }
-               { source.Materials[0] with
-                   First = 3
-                   Count = 6
-                   DoubleSided = false } |]
-        Height = 6.f }
+            [|
+                { source.Materials[0] with
+                    Count = if hidden then 0 else 3
+                }
+                { source.Materials[0] with
+                    First = 3
+                    Count = 6
+                    DoubleSided = false
+                }
+            |]
+        Height = 6.f
+    }
 
 let emptyShadow = render (receiverScene false false true)
 let backShadow = render (receiverScene false true false)
@@ -218,13 +238,15 @@ let checkVisualModes () =
     let palette =
         { state with
             BackdropColor = 0xf6f6f6u
-            ForegroundColor = 0x151515u }
+            ForegroundColor = 0x151515u
+        }
 
     let capture mode color =
         renderer.CaptureFrame(
             { palette with
                 Mode = mode
-                Color = color },
+                Color = color
+            },
             24,
             12
         )
@@ -333,30 +355,40 @@ let checkSlopedReceiver () =
                         |> Array.map (fun v ->
                             { v with
                                 Position = Vector3(v.Position.X, v.Position.Y, v.Position.X * slope)
-                                Normal = Vector3.Normalize(Vector3(0.3f, 0.1f, -1.f)) }) }
+                                Normal = Vector3.Normalize(Vector3(0.3f, 0.1f, -1.f))
+                            })
+                }
 
             let pixels shadow =
                 System.IO.File.WriteAllText(
                     profile,
                     System.Text.Json.JsonSerializer.Serialize
-                        {| model = source.Name
-                           modelSha256 = fingerprint
-                           lighting =
-                            {| direction = [| -0.35f; 0.45f; -0.82f |]
-                               key = 1.2f
-                               fill = 0.32f
-                               rim = 0.f
-                               shadow = shadow
-                               exposure = 1.f |}
-                           materials =
-                            [| {| index = 0
-                                  name = "surface"
-                                  role = "generic"
-                                  roughness = 0.6f
-                                  metalness = 0.f
-                                  reflectance = 0.03f
-                                  wrap = 0.f
-                                  authoredBlend = 0.f |} |] |}
+                        {|
+                            model = source.Name
+                            modelSha256 = fingerprint
+                            lighting =
+                                {|
+                                    direction = [| -0.35f; 0.45f; -0.82f |]
+                                    key = 1.2f
+                                    fill = 0.32f
+                                    rim = 0.f
+                                    shadow = shadow
+                                    exposure = 1.f
+                                |}
+                            materials =
+                                [|
+                                    {|
+                                        index = 0
+                                        name = "surface"
+                                        role = "generic"
+                                        roughness = 0.6f
+                                        metalness = 0.f
+                                        reflectance = 0.03f
+                                        wrap = 0.f
+                                        authoredBlend = 0.f
+                                    |}
+                                |]
+                        |}
                 )
 
                 use renderer = new StageRenderer.Renderer(source, materialProfile = profile)
@@ -376,7 +408,9 @@ let checkSlopedReceiver () =
                             abs (
                                 int ((unshadowed[i] >>> shift) &&& 255u)
                                 - int ((shadowed[i] >>> shift) &&& 255u)
-                            ) > 2)
+                            )
+                                >
+                                2)
                     then
                         changed <- changed + 1
 
@@ -392,21 +426,27 @@ let checkSdef () =
     let original = model true 1.f false
 
     let bones =
-        [| { original.Bones[0] with
-               Name = "頭"
-               Position = Vector3(0.f, 1.f, 0.f) }
-           original.Bones[0] |]
+        [|
+            { original.Bones[0] with
+                Name = "頭"
+                Position = Vector3(0.f, 1.f, 0.f)
+            }
+            original.Bones[0]
+        |]
 
     let state =
         { Scene.initial with
             Zoom = 0.16f
-            Pan = Vector3(0.f, -0.5f, 0.f) }
+            Pan = Vector3(0.f, -0.5f, 0.f)
+        }
 
     for weight, angle in [ 0.f, 1.1f; 1.f, 1.1f; 0.5f, 1.1f; 0.25f, 1.1f; 0.5f, 3.12f ] do
         let control =
-            { Center = Vector3(0.1f, 0.5f, 0.f)
-              Radius0 = Vector3(-0.2f, 0.f, 0.f)
-              Radius1 = Vector3(0.2f, 1.f, 0.f) }
+            {
+                Center = Vector3(0.1f, 0.5f, 0.f)
+                Radius0 = Vector3(-0.2f, 0.f, 0.f)
+                Radius1 = Vector3(0.2f, 1.f, 0.f)
+            }
 
         let source =
             { original with
@@ -417,8 +457,10 @@ let checkSdef () =
                         { v with
                             Bones = [| 0; 1 |]
                             Weights = [| weight; 1.f - weight |]
-                            Sdef = Some control })
-                Morphs = [| Morph.vertex "test" [| 0, Vector3(0.05f, 0.02f, 0.f) |] |] }
+                            Sdef = Some control
+                        })
+                Morphs = [| Morph.vertex "test" [| 0, Vector3(0.05f, 0.02f, 0.f) |] |]
+            }
 
         let matrices =
             [| Matrix4x4.CreateRotationZ angle; Matrix4x4.CreateRotationZ(-angle) |]
@@ -448,7 +490,9 @@ let checkSdef () =
                             Normal = Vector3.Normalize normal
                             Sdef = None
                             Bones = [| 0 |]
-                            Weights = [| 1.f |] }) }
+                            Weights = [| 1.f |]
+                        })
+            }
 
         use gpu = new GpuRaster.Renderer(source)
 
@@ -456,8 +500,10 @@ let checkSdef () =
             gpu.RenderPixels(
                 state,
                 (fun () ->
-                    { Matrices = matrices
-                      MorphWeights = [| 1.f |] }),
+                    {
+                        Matrices = matrices
+                        MorphWeights = [| 1.f |]
+                    }),
                 640,
                 384
             )
@@ -468,8 +514,10 @@ let checkSdef () =
             oracle.RenderPixels(
                 state,
                 (fun () ->
-                    { Matrices = Array.create 2 Matrix4x4.Identity
-                      MorphWeights = [||] }),
+                    {
+                        Matrices = Array.create 2 Matrix4x4.Identity
+                        MorphWeights = [||]
+                    }),
                 640,
                 384
             )
@@ -511,32 +559,39 @@ let checkStudioLighting () =
     let pixels source reflection radius roughness shadow key =
         let source =
             { source with
-                SourceSha256 = Some fingerprint }
+                SourceSha256 = Some fingerprint
+            }
 
         System.IO.File.WriteAllText(
             profile,
             System.Text.Json.JsonSerializer.Serialize
-                {| model = source.Name
-                   modelSha256 = fingerprint
-                   lighting =
-                    {| direction = [| -0.35f; 0.45f; -0.82f |]
-                       key = key
-                       fill = 0.f
-                       rim = 0.f
-                       shadow = shadow
-                       exposure = 1.f
-                       reflection = reflection
-                       sourceRadius = radius |}
-                   materials =
-                    source.Materials
-                    |> Array.mapi (fun index material ->
-                        {| index = index
-                           name = material.Name
-                           role = "generic"
-                           roughness = roughness
-                           metalness = 0.f
-                           reflectance = 0.08f
-                           authoredBlend = 0.f |}) |}
+                {|
+                    model = source.Name
+                    modelSha256 = fingerprint
+                    lighting =
+                        {|
+                            direction = [| -0.35f; 0.45f; -0.82f |]
+                            key = key
+                            fill = 0.f
+                            rim = 0.f
+                            shadow = shadow
+                            exposure = 1.f
+                            reflection = reflection
+                            sourceRadius = radius
+                        |}
+                    materials =
+                        source.Materials
+                        |> Array.mapi (fun index material ->
+                            {|
+                                index = index
+                                name = material.Name
+                                role = "generic"
+                                roughness = roughness
+                                metalness = 0.f
+                                reflectance = 0.08f
+                                authoredBlend = 0.f
+                            |})
+                |}
         )
 
         use renderer = new StageRenderer.Renderer(source, materialProfile = profile)
@@ -553,9 +608,11 @@ let checkStudioLighting () =
         let rough = pixels fixture 1.f 0.f 0.9f 0.f 0.f
 
         let indices =
-            [| for i in 0..2 .. dark.Length - 2 do
-                   if dark[i] >>> 24 = 1u then
-                       yield i |]
+            [|
+                for i in 0..2 .. dark.Length - 2 do
+                    if dark[i] >>> 24 = 1u then
+                        yield i
+            |]
 
         let energy (words: uint32 array) =
             indices |> Array.sumBy (fun i -> rgb words[i])
@@ -575,9 +632,11 @@ let checkStudioLighting () =
         let soft = pixels source 0.f 0.2f 0.6f 1.f 1.2f
 
         let receiver =
-            [| for i in 0..2 .. soft.Length - 2 do
-                   if soft[i] >>> 24 = 2u then
-                       yield i |]
+            [|
+                for i in 0..2 .. soft.Length - 2 do
+                    if soft[i] >>> 24 = 2u then
+                        yield i
+            |]
 
         let changed (a: uint32 array) (b: uint32 array) =
             receiver
@@ -611,15 +670,19 @@ let checkStudioLighting () =
                         |> Array.map (fun v ->
                             { v with
                                 Position = Vector3(v.Position.X, v.Position.Y, v.Position.X * slope)
-                                Normal = Vector3.Normalize(Vector3(0.3f, 0.1f, -1.f)) }) }
+                                Normal = Vector3.Normalize(Vector3(0.3f, 0.1f, -1.f))
+                            })
+                }
 
             let reference = pixels sloped 0.f 0.2f 0.6f 0.f 1.2f
             let actual = pixels sloped 0.f 0.2f 0.6f 1.f 1.2f
 
             let surface =
-                [| for i in 0..2 .. actual.Length - 2 do
-                       if actual[i] >>> 24 = 1u then
-                           yield i |]
+                [|
+                    for i in 0..2 .. actual.Length - 2 do
+                        if actual[i] >>> 24 = 1u then
+                            yield i
+                |]
 
             let changed =
                 surface
@@ -637,7 +700,8 @@ checkStudioLighting ()
 let checkSecondaryMotion () =
     let source =
         { model true 1.f false with
-            SourceSha256 = Some(String.replicate 64 "A") }
+            SourceSha256 = Some(String.replicate 64 "A")
+        }
 
     let path =
         System.IO.Path.Combine(System.IO.Path.GetTempPath(), "avatar-motion-" + Guid.NewGuid().ToString("N") + ".json")
@@ -646,17 +710,23 @@ let checkSecondaryMotion () =
         System.IO.File.WriteAllText(
             path,
             System.Text.Json.JsonSerializer.Serialize
-                {| modelSha256 = source.SourceSha256.Value
-                   springs =
-                    [| {| bone = 0
-                          name = "root"
-                          tip = [| 1.f; 0.f; 0.f |]
-                          stiffness = 4.f
-                          damping = 3.f
-                          gravity = [| 0.f; -2.f; 0.f |]
-                          radius = 0.04f
-                          maxAngle = 0.6f |} |]
-                   colliders = ([||]: obj array) |}
+                {|
+                    modelSha256 = source.SourceSha256.Value
+                    springs =
+                        [|
+                            {|
+                                bone = 0
+                                name = "root"
+                                tip = [| 1.f; 0.f; 0.f |]
+                                stiffness = 4.f
+                                damping = 3.f
+                                gravity = [| 0.f; -2.f; 0.f |]
+                                radius = 0.04f
+                                maxAngle = 0.6f
+                            |}
+                        |]
+                    colliders = ([||]: obj array)
+                |}
         )
 
         use renderer = new StageRenderer.Renderer(source, motionProfile = path)
@@ -696,17 +766,23 @@ let checkPaint () =
                 SourceSha256 = Some fingerprint
                 Textures = [| textureImage 1 1 [| Rgba32(color.R, color.G, color.B, alpha) |] |]
                 Materials =
-                    [| { source.Materials[0] with
-                           Texture = 0
-                           Diffuse = Vector4.One } |] }
+                    [|
+                        { source.Materials[0] with
+                            Texture = 0
+                            Diffuse = Vector4.One
+                        }
+                    |]
+            }
 
         let material =
             System.Collections.Generic.Dictionary<string, obj>(
                 dict
-                    [ "index", box 0
-                      "name", box source.Materials[0].Name
-                      "role", box "generic"
-                      "authoredBlend", box 0.f ]
+                    [
+                        "index", box 0
+                        "name", box source.Materials[0].Name
+                        "role", box "generic"
+                        "authoredBlend", box 0.f
+                    ]
             )
 
         match weight with
@@ -718,16 +794,20 @@ let checkPaint () =
         IO.File.WriteAllText(
             path,
             System.Text.Json.JsonSerializer.Serialize
-                {| model = source.Name
-                   modelSha256 = fingerprint
-                   lighting =
-                    {| direction = [| 0.f; 0.f; -1.f |]
-                       key = 1.f
-                       fill = 0.2f
-                       rim = 0.f
-                       shadow = 0.f
-                       exposure = 1.f |}
-                   materials = [| material |] |}
+                {|
+                    model = source.Name
+                    modelSha256 = fingerprint
+                    lighting =
+                        {|
+                            direction = [| 0.f; 0.f; -1.f |]
+                            key = 1.f
+                            fill = 0.2f
+                            rim = 0.f
+                            shadow = 0.f
+                            exposure = 1.f
+                        |}
+                    materials = [| material |]
+                |}
         )
 
         use renderer = new StageRenderer.Renderer(source, materialProfile = path)
@@ -773,24 +853,29 @@ let checkCurvedReceiver () =
     let grid = 20
 
     let vertices =
-        [| for y in 0..grid do
-               for x in 0..grid do
-                   let a = 2.f * float32 x / float32 grid - 1.f
-                   let b = 2.f * float32 y / float32 grid
-                   let z = 0.15f * sin (2.8f * a) * cos (2.8f * b)
-                   let dx = 0.42f * cos (2.8f * a) * cos (2.8f * b)
-                   let dy = -0.42f * sin (2.8f * a) * sin (2.8f * b)
+        [|
+            for y in 0..grid do
+                for x in 0..grid do
+                    let a = 2.f * float32 x / float32 grid - 1.f
+                    let b = 2.f * float32 y / float32 grid
+                    let z = 0.15f * sin (2.8f * a) * cos (2.8f * b)
+                    let dx = 0.42f * cos (2.8f * a) * cos (2.8f * b)
+                    let dy = -0.42f * sin (2.8f * a) * sin (2.8f * b)
 
-                   yield
-                       { seed.Vertices[0] with
-                           Position = Vector3(a, b, z)
-                           Normal = Vector3.Normalize(Vector3(dx, dy, -1.f)) } |]
+                    yield
+                        { seed.Vertices[0] with
+                            Position = Vector3(a, b, z)
+                            Normal = Vector3.Normalize(Vector3(dx, dy, -1.f))
+                        }
+        |]
 
     let indices =
-        [| for y in 0 .. grid - 1 do
-               for x in 0 .. grid - 1 do
-                   let a = y * (grid + 1) + x
-                   yield! [| a; a + grid + 1; a + 1; a + 1; a + grid + 1; a + grid + 2 |] |]
+        [|
+            for y in 0 .. grid - 1 do
+                for x in 0 .. grid - 1 do
+                    let a = y * (grid + 1) + x
+                    yield! [| a; a + grid + 1; a + 1; a + 1; a + grid + 1; a + grid + 2 |]
+        |]
 
     let direction = Vector3.Normalize(Vector3(-0.35f, 0.45f, -0.82f))
 
@@ -812,8 +897,12 @@ let checkCurvedReceiver () =
             Vertices = vertices
             Indices = indices
             Materials =
-                [| { seed.Materials[0] with
-                       Count = indices.Length } |] }
+                [|
+                    { seed.Materials[0] with
+                        Count = indices.Length
+                    }
+                |]
+        }
 
     let path =
         IO.Path.Combine(IO.Path.GetTempPath(), "avatar-curve-" + Guid.NewGuid().ToString("N") + ".json")
@@ -822,23 +911,31 @@ let checkCurvedReceiver () =
         IO.File.WriteAllText(
             path,
             System.Text.Json.JsonSerializer.Serialize
-                {| model = source.Name
-                   modelSha256 = source.SourceSha256.Value
-                   lighting =
-                    {| direction = [| direction.X; direction.Y; direction.Z |]
-                       key = 1.2f
-                       fill = 0.1f
-                       rim = 0.f
-                       shadow = shadow
-                       exposure = 1.f
-                       sourceRadius = radius |}
-                   materials =
-                    [| {| index = 0
-                          name = "surface"
-                          role = "generic"
-                          authoredBlend = 0.f
-                          roughness = 1.f
-                          reflectance = 0.f |} |] |}
+                {|
+                    model = source.Name
+                    modelSha256 = source.SourceSha256.Value
+                    lighting =
+                        {|
+                            direction = [| direction.X; direction.Y; direction.Z |]
+                            key = 1.2f
+                            fill = 0.1f
+                            rim = 0.f
+                            shadow = shadow
+                            exposure = 1.f
+                            sourceRadius = radius
+                        |}
+                    materials =
+                        [|
+                            {|
+                                index = 0
+                                name = "surface"
+                                role = "generic"
+                                authoredBlend = 0.f
+                                roughness = 1.f
+                                reflectance = 0.f
+                            |}
+                        |]
+                |}
         )
 
         use renderer = new StageRenderer.Renderer(source, materialProfile = path)
@@ -852,9 +949,11 @@ let checkCurvedReceiver () =
         let reference = pixels 0.2f 0.f
 
         let visible =
-            [| for i in 0..2 .. reference.Length - 2 do
-                   if reference[i] >>> 24 <> 0u then
-                       yield i |]
+            [|
+                for i in 0..2 .. reference.Length - 2 do
+                    if reference[i] >>> 24 <> 0u then
+                        yield i
+            |]
 
         for radius in [ 0.f; 0.2f ] do
             let actual = pixels radius 1.f
@@ -882,7 +981,8 @@ let checkToonDiffuse () =
     let pixels source selected band key shadow =
         let source =
             { source with
-                SourceSha256 = Some fingerprint }
+                SourceSha256 = Some fingerprint
+            }
 
         let materials =
             source.Materials
@@ -890,10 +990,12 @@ let checkToonDiffuse () =
                 let entry =
                     Collections.Generic.Dictionary<string, obj>(
                         dict
-                            [ "index", box index
-                              "name", box material.Name
-                              "role", box "generic"
-                              "authoredBlend", box 0.f ]
+                            [
+                                "index", box index
+                                "name", box material.Name
+                                "role", box "generic"
+                                "authoredBlend", box 0.f
+                            ]
                     )
 
                 if index = selected then
@@ -904,17 +1006,21 @@ let checkToonDiffuse () =
         IO.File.WriteAllText(
             path,
             Text.Json.JsonSerializer.Serialize
-                {| model = source.Name
-                   modelSha256 = fingerprint
-                   lighting =
-                    {| direction = [| -0.35f; 0.45f; -0.82f |]
-                       key = key
-                       fill = 0.2f
-                       rim = 0.1f
-                       shadow = shadow
-                       exposure = 1.f
-                       reflection = 0.5f |}
-                   materials = materials |}
+                {|
+                    model = source.Name
+                    modelSha256 = fingerprint
+                    lighting =
+                        {|
+                            direction = [| -0.35f; 0.45f; -0.82f |]
+                            key = key
+                            fill = 0.2f
+                            rim = 0.1f
+                            shadow = shadow
+                            exposure = 1.f
+                            reflection = 0.5f
+                        |}
+                    materials = materials
+                |}
         )
 
         use renderer = new StageRenderer.Renderer(source, materialProfile = path)
@@ -923,10 +1029,12 @@ let checkToonDiffuse () =
 
     let band weight shift softness =
         Some
-            {| shadeColor = [| 0.8f; 0.55f; 0.65f |]
-               weight = weight
-               shift = shift
-               softness = softness |}
+            {|
+                shadeColor = [| 0.8f; 0.55f; 0.65f |]
+                weight = weight
+                shift = shift
+                softness = softness
+            |}
 
     let rgb word =
         [ 0; 8; 16 ] |> List.sumBy (fun shift -> int ((word >>> shift) &&& 255u))
@@ -939,9 +1047,11 @@ let checkToonDiffuse () =
         let shade = pixels fixture 0 (band 1.f -1.f 0.f) 1.f 0.f
 
         let interior =
-            [| for i in 0..2 .. lit.Length - 2 do
-                   if lit[i] >>> 24 = 1u then
-                       yield i |]
+            [|
+                for i in 0..2 .. lit.Length - 2 do
+                    if lit[i] >>> 24 = 1u then
+                        yield i
+            |]
 
         check
             "Toon shift controls light and shade regions"
@@ -960,14 +1070,18 @@ let checkToonDiffuse () =
 
         let receiver =
             // MSAA legitimately mixes neighboring materials at boundaries.
-            [| for y in 1..190 do
-                   for x in 1..318 do
-                       let sameMaterial =
-                           [ for dy in -1 .. 1 do
-                                 for dx in -1 .. 1 -> original[((y + dy) * 320 + x + dx) * 2] >>> 24 = 2u ]
+            [|
+                for y in 1..190 do
+                    for x in 1..318 do
+                        let sameMaterial =
+                            [
+                                for dy in -1 .. 1 do
+                                    for dx in -1 .. 1 -> original[((y + dy) * 320 + x + dx) * 2] >>> 24 = 2u
+                            ]
 
-                       if List.forall id sameMaterial then
-                           yield (y * 320 + x) * 2 |]
+                        if List.forall id sameMaterial then
+                            yield (y * 320 + x) * 2
+            |]
 
         check
             "Toon controls do not recolor other materials"
@@ -981,7 +1095,9 @@ let checkToonDiffuse () =
             "Toon diffuse retains cast shadows"
             (receiver
              |> Array.filter (fun i -> rgb unshadowed[i] - rgb shadowed[i] > 20)
-             |> Array.length > 20)
+             |> Array.length
+                >
+                20)
     finally
         IO.File.Delete path
 
@@ -1004,53 +1120,61 @@ let checkAnimeAndPipelineExtensions () =
         // Under ordered Over blending, swapping draw order reverses the dominant hue; commutative WBOIT would produce identical mud.
         let layeredModel redFirst =
             let quad z =
-                [| for x, y in [ -1.f, 0.f; -1.f, 2.f; 1.f, 2.f; 1.f, 0.f ] ->
-                       { Position = Vector3(x, y, z)
-                         Normal = -Vector3.UnitZ
-                         UV = Vector2.Zero
-                         Bones = [| 0 |]
-                         Weights = [| 1.f |]
-                         Sdef = None
-                         EdgeScale = 1.f } |]
+                [|
+                    for x, y in [ -1.f, 0.f; -1.f, 2.f; 1.f, 2.f; 1.f, 0.f ] ->
+                        {
+                            Position = Vector3(x, y, z)
+                            Normal = -Vector3.UnitZ
+                            UV = Vector2.Zero
+                            Bones = [| 0 |]
+                            Weights = [| 1.f |]
+                            Sdef = None
+                            EdgeScale = 1.f
+                        }
+                |]
 
             let backVerts = quad 0.2f
             let frontVerts = quad -0.2f
 
             let mat name color first =
-                { Name = name
-                  Diffuse = color
-                  Texture = -1
-                  Specular = Vector3.Zero
-                  Shininess = 0.f
-                  Ambient = Vector3.Zero
-                  SphereTexture = -1
-                  SphereMode = 0
-                  ToonTexture = -1
-                  First = first
-                  Count = 6
-                  DoubleSided = true
-                  EdgeEnabled = false
-                  EdgeSize = 0.f
-                  EdgeColor = Vector4.Zero }
+                {
+                    Name = name
+                    Diffuse = color
+                    Texture = -1
+                    Specular = Vector3.Zero
+                    Shininess = 0.f
+                    Ambient = Vector3.Zero
+                    SphereTexture = -1
+                    SphereMode = 0
+                    ToonTexture = -1
+                    First = first
+                    Count = 6
+                    DoubleSided = true
+                    EdgeEnabled = false
+                    EdgeSize = 0.f
+                    EdgeColor = Vector4.Zero
+                }
 
             let blueBack = mat "back" (Vector4(0.05f, 0.1f, 0.95f, 0.85f)) 0
             let redFront = mat "front" (Vector4(0.95f, 0.1f, 0.05f, 0.85f)) 6
 
-            { Name = "ordered-layers"
-              SourceSha256 = None
-              Vertices = Array.append backVerts frontVerts
-              Indices = [| 0; 1; 2; 0; 2; 3; 4; 5; 6; 4; 6; 7 |]
-              Textures = [||]
-              Materials =
-                if redFirst then
-                    [| redFront; blueBack |]
-                else
-                    [| blueBack; redFront |]
-              Bones = [| Bone.simple "root" Vector3.Zero -1 |]
-              Morphs = [||]
-              RigidBodies = [||]
-              Joints = [||]
-              Height = 2.f }
+            {
+                Name = "ordered-layers"
+                SourceSha256 = None
+                Vertices = Array.append backVerts frontVerts
+                Indices = [| 0; 1; 2; 0; 2; 3; 4; 5; 6; 4; 6; 7 |]
+                Textures = [||]
+                Materials =
+                    if redFirst then
+                        [| redFront; blueBack |]
+                    else
+                        [| blueBack; redFront |]
+                Bones = [| Bone.simple "root" Vector3.Zero -1 |]
+                Morphs = [||]
+                RigidBodies = [||]
+                Joints = [||]
+                Height = 2.f
+            }
 
         let sampleCenter scene =
             use r = new StageRenderer.Renderer(scene)
@@ -1071,40 +1195,62 @@ let checkAnimeAndPipelineExtensions () =
         let uvMatModel =
             { baseTri with
                 Vertices =
-                    [| { baseTri.Vertices[0] with
-                           UV = Vector2(0.1f, 0.2f) }
-                       { baseTri.Vertices[1] with
-                           UV = Vector2(0.2f, 0.2f) }
-                       { baseTri.Vertices[2] with
-                           UV = Vector2(0.2f, 0.3f) } |]
+                    [|
+                        { baseTri.Vertices[0] with
+                            UV = Vector2(0.1f, 0.2f)
+                        }
+                        { baseTri.Vertices[1] with
+                            UV = Vector2(0.2f, 0.2f)
+                        }
+                        { baseTri.Vertices[2] with
+                            UV = Vector2(0.2f, 0.3f)
+                        }
+                    |]
                 Textures =
-                    [| textureImage
-                           2
-                           2
-                           [| Rgba32(250uy, 20uy, 20uy, 255uy)
-                              Rgba32(20uy, 250uy, 20uy, 255uy)
-                              Rgba32(20uy, 250uy, 20uy, 255uy)
-                              Rgba32(20uy, 20uy, 250uy, 255uy) |] |]
+                    [|
+                        textureImage
+                            2
+                            2
+                            [|
+                                Rgba32(250uy, 20uy, 20uy, 255uy)
+                                Rgba32(20uy, 250uy, 20uy, 255uy)
+                                Rgba32(20uy, 250uy, 20uy, 255uy)
+                                Rgba32(20uy, 20uy, 250uy, 255uy)
+                            |]
+                    |]
                 Materials =
-                    [| { baseTri.Materials[0] with
-                           Texture = 0
-                           Diffuse = Vector4.One } |]
+                    [|
+                        { baseTri.Materials[0] with
+                            Texture = 0
+                            Diffuse = Vector4.One
+                        }
+                    |]
                 Morphs =
-                    [| { Morph.vertex "にこり" [||] with
-                           Data =
-                               MorphData.Uv [| 0, Vector2(0.7f, 0.6f); 1, Vector2(0.7f, 0.6f); 2, Vector2(0.7f, 0.6f) |] }
-                       { Morph.vertex "びっくり" [||] with
-                           Data =
-                               MorphData.Material
-                                   [| { Material = 0
-                                        IsAdditive = false
-                                        Diffuse = Vector4(0.f, 0.f, 0.f, 1.f)
-                                        Specular = Vector3.Zero
-                                        Shininess = 0.f
-                                        Ambient = Vector3.Zero
-                                        EdgeColor = Vector4.One
-                                        EdgeSize = 1.f
-                                        TextureTint = Vector4.One } |] } |] }
+                    [|
+                        { Morph.vertex "にこり" [||] with
+                            Data =
+                                MorphData.Uv
+                                    [| 0, Vector2(0.7f, 0.6f); 1, Vector2(0.7f, 0.6f); 2, Vector2(0.7f, 0.6f) |]
+                        }
+                        { Morph.vertex "びっくり" [||] with
+                            Data =
+                                MorphData.Material
+                                    [|
+                                        {
+                                            Material = 0
+                                            IsAdditive = false
+                                            Diffuse = Vector4(0.f, 0.f, 0.f, 1.f)
+                                            Specular = Vector3.Zero
+                                            Shininess = 0.f
+                                            Ambient = Vector3.Zero
+                                            EdgeColor = Vector4.One
+                                            EdgeSize = 1.f
+                                            TextureTint = Vector4.One
+                                        }
+                                    |]
+                        }
+                    |]
+            }
 
         do
             use r = new StageRenderer.Renderer(uvMatModel)
@@ -1114,7 +1260,8 @@ let checkAnimeAndPipelineExtensions () =
                 r.RenderPixels(
                     { state with
                         Time = 1.
-                        Expression = Expression.Happy },
+                        Expression = Expression.Happy
+                    },
                     320,
                     192
                 )
@@ -1123,7 +1270,8 @@ let checkAnimeAndPipelineExtensions () =
                 r.RenderPixels(
                     { state with
                         Time = 2.
-                        Expression = Expression.Surprise },
+                        Expression = Expression.Surprise
+                    },
                     320,
                     192
                 )
@@ -1136,9 +1284,11 @@ let checkAnimeAndPipelineExtensions () =
             check "GPU UV morph shifts sampled texture coordinates" (a <> b)
 
             let energy (words: uint32 array) =
-                [| for i in 0..2 .. words.Length - 2 do
-                       if words[i] >>> 24 = 1u then
-                           yield rgbSum words[i] |]
+                [|
+                    for i in 0..2 .. words.Length - 2 do
+                        if words[i] >>> 24 = 1u then
+                            yield rgbSum words[i]
+                |]
                 |> Array.sum
 
             check
@@ -1149,21 +1299,32 @@ let checkAnimeAndPipelineExtensions () =
         let hiddenDecalModel =
             { uvMatModel with
                 Materials =
-                    [| { uvMatModel.Materials[0] with
-                           Diffuse = Vector4(1.f, 0.35f, 0.45f, 0.f) } |]
+                    [|
+                        { uvMatModel.Materials[0] with
+                            Diffuse = Vector4(1.f, 0.35f, 0.45f, 0.f)
+                        }
+                    |]
                 Morphs =
-                    [| { Morph.vertex "照れ" [||] with
-                           Data =
-                               MorphData.Material
-                                   [| { Material = 0
-                                        IsAdditive = true
-                                        Diffuse = Vector4(0.f, 0.f, 0.f, 1.f)
-                                        Specular = Vector3.Zero
-                                        Shininess = 0.f
-                                        Ambient = Vector3.Zero
-                                        EdgeColor = Vector4.Zero
-                                        EdgeSize = 0.f
-                                        TextureTint = Vector4.Zero } |] } |] }
+                    [|
+                        { Morph.vertex "照れ" [||] with
+                            Data =
+                                MorphData.Material
+                                    [|
+                                        {
+                                            Material = 0
+                                            IsAdditive = true
+                                            Diffuse = Vector4(0.f, 0.f, 0.f, 1.f)
+                                            Specular = Vector3.Zero
+                                            Shininess = 0.f
+                                            Ambient = Vector3.Zero
+                                            EdgeColor = Vector4.Zero
+                                            EdgeSize = 0.f
+                                            TextureTint = Vector4.Zero
+                                        }
+                                    |]
+                        }
+                    |]
+            }
 
         do
             use r = new StageRenderer.Renderer(hiddenDecalModel)
@@ -1173,7 +1334,8 @@ let checkAnimeAndPipelineExtensions () =
                 r.RenderPixels(
                     { state with
                         Time = 1.
-                        Expression = Expression.Shy },
+                        Expression = Expression.Shy
+                    },
                     320,
                     192
                 )
@@ -1199,7 +1361,8 @@ let checkAnimeAndPipelineExtensions () =
         let layeredHairFace =
             { layeredHairFace with
                 Name = "hair-over-face"
-                SourceSha256 = Some fingerprint }
+                SourceSha256 = Some fingerprint
+            }
 
         let profilePath = IO.Path.Combine(tempRoot, "anime-profile.json")
 
@@ -1207,32 +1370,42 @@ let checkAnimeAndPipelineExtensions () =
             IO.File.WriteAllText(
                 profilePath,
                 Text.Json.JsonSerializer.Serialize
-                    {| model = layeredHairFace.Name
-                       modelSha256 = fingerprint
-                       lighting =
-                        {| direction = [| -0.35f; 0.55f; -0.75f |]
-                           key = 1.6f
-                           fill = 0.25f
-                           rim = 0.15f
-                           shadow = 0.f
-                           exposure = 1.2f
-                           reflection = 0.6f
-                           ao = 0.f
-                           bloom = bloom
-                           hairShadow = hairShadow |}
-                       materials =
-                        [| box
-                               {| index = 0
-                                  name = layeredHairFace.Materials[0].Name
-                                  role = "hair"
-                                  hairSpecular = hairSpec
-                                  authoredBlend = 0.f |}
-                           box
-                               {| index = 1
-                                  name = layeredHairFace.Materials[1].Name
-                                  role = "face"
-                                  subsurface = sss
-                                  authoredBlend = 0.f |} |] |}
+                    {|
+                        model = layeredHairFace.Name
+                        modelSha256 = fingerprint
+                        lighting =
+                            {|
+                                direction = [| -0.35f; 0.55f; -0.75f |]
+                                key = 1.6f
+                                fill = 0.25f
+                                rim = 0.15f
+                                shadow = 0.f
+                                exposure = 1.2f
+                                reflection = 0.6f
+                                ao = 0.f
+                                bloom = bloom
+                                hairShadow = hairShadow
+                            |}
+                        materials =
+                            [|
+                                box
+                                    {|
+                                        index = 0
+                                        name = layeredHairFace.Materials[0].Name
+                                        role = "hair"
+                                        hairSpecular = hairSpec
+                                        authoredBlend = 0.f
+                                    |}
+                                box
+                                    {|
+                                        index = 1
+                                        name = layeredHairFace.Materials[1].Name
+                                        role = "face"
+                                        subsurface = sss
+                                        authoredBlend = 0.f
+                                    |}
+                            |]
+                    |}
             )
 
             use r = new StageRenderer.Renderer(layeredHairFace, materialProfile = profilePath)
@@ -1243,9 +1416,11 @@ let checkAnimeAndPipelineExtensions () =
         let withDrop = renderHairFace 0.9f 0.f 0.f 0.f
 
         let faceShadowedPixels =
-            [| for i in 0..2 .. baseNoDrop.Length - 2 do
-                   if (baseNoDrop[i] >>> 24) = 2u && rgbSum baseNoDrop[i] - rgbSum withDrop[i] > 15 then
-                       yield i |]
+            [|
+                for i in 0..2 .. baseNoDrop.Length - 2 do
+                    if (baseNoDrop[i] >>> 24) = 2u && rgbSum baseNoDrop[i] - rgbSum withDrop[i] > 15 then
+                        yield i
+            |]
 
         check
             "screen-space hair drop shadow casts onto underlying face receiver without shadow maps"
@@ -1254,9 +1429,11 @@ let checkAnimeAndPipelineExtensions () =
         let withHairSpec = renderHairFace 0.f 0.f 0.f 1.5f
 
         let hairEnergy (words: uint32 array) =
-            [| for i in 0..2 .. words.Length - 2 do
-                   if (words[i] >>> 24) = 1u then
-                       yield rgbSum words[i] |]
+            [|
+                for i in 0..2 .. words.Length - 2 do
+                    if (words[i] >>> 24) = 1u then
+                        yield rgbSum words[i]
+            |]
             |> Array.sum
 
         check
@@ -1280,24 +1457,30 @@ let checkAnimeAndPipelineExtensions () =
 
                     { v with
                         Normal = Vector3.Normalize radial
-                        EdgeScale = edgeScale })
+                        EdgeScale = edgeScale
+                    })
 
             let backVerts =
                 frontVerts
                 |> Array.map (fun v ->
                     { v with
-                        Normal = Vector3(v.Normal.X, v.Normal.Y, 0.65f) |> Vector3.Normalize })
+                        Normal = Vector3(v.Normal.X, v.Normal.Y, 0.65f) |> Vector3.Normalize
+                    })
 
             { baseM with
                 Vertices = Array.append frontVerts backVerts
                 Indices = [| 0; 1; 2; 3; 5; 4 |]
                 Materials =
-                    [| { baseM.Materials[0] with
-                           Count = 6
-                           DoubleSided = false
-                           EdgeEnabled = true
-                           EdgeSize = 1.8f
-                           EdgeColor = Vector4(0.1f, 0.05f, 0.08f, 1.f) } |] }
+                    [|
+                        { baseM.Materials[0] with
+                            Count = 6
+                            DoubleSided = false
+                            EdgeEnabled = true
+                            EdgeSize = 1.8f
+                            EdgeColor = Vector4(0.1f, 0.05f, 0.08f, 1.f)
+                        }
+                    |]
+            }
 
         let renderOutline edgeScale =
             use r = new StageRenderer.Renderer(outlineScene edgeScale)
@@ -1308,12 +1491,16 @@ let checkAnimeAndPipelineExtensions () =
         let fullScalePx = renderOutline 1.5f
 
         let bgAlteredByHull =
-            [| for i in 0..2 .. zeroScalePx.Length - 2 do
-                   if (zeroScalePx[i] >>> 24) = 0u && zeroScalePx[i] <> fullScalePx[i] then
-                       yield i |]
+            [|
+                for i in 0..2 .. zeroScalePx.Length - 2 do
+                    if (zeroScalePx[i] >>> 24) = 0u && zeroScalePx[i] <> fullScalePx[i] then
+                        yield i
+            |]
 
         let pickUnchanged =
-            [| for i in 0..2 .. zeroScalePx.Length - 2 -> (zeroScalePx[i] >>> 24) = (fullScalePx[i] >>> 24) |]
+            [|
+                for i in 0..2 .. zeroScalePx.Length - 2 -> (zeroScalePx[i] >>> 24) = (fullScalePx[i] >>> 24)
+            |]
             |> Array.forall id
 
         check
@@ -1326,11 +1513,16 @@ let checkAnimeAndPipelineExtensions () =
 
             { baseM with
                 Textures =
-                    [| textureImage 2 1 [| Rgba32(240uy, 70uy, 85uy, 255uy); Rgba32(60uy, 210uy, 245uy, 255uy) |] |]
+                    [|
+                        textureImage 2 1 [| Rgba32(240uy, 70uy, 85uy, 255uy); Rgba32(60uy, 210uy, 245uy, 255uy) |]
+                    |]
                 Materials =
-                    [| { baseM.Materials[0] with
-                           Texture = 0
-                           Diffuse = Vector4.One } |]
+                    [|
+                        { baseM.Materials[0] with
+                            Texture = 0
+                            Diffuse = Vector4.One
+                        }
+                    |]
                 Vertices =
                     baseM.Vertices
                     |> Array.mapi (fun idx v ->
@@ -1339,7 +1531,9 @@ let checkAnimeAndPipelineExtensions () =
                                 Vector2(
                                     (if v.Position.X < 0.f then 0.05f else 0.95f),
                                     (if idx % 2 = 0 then 0.2f else 0.8f)
-                                ) }) }
+                                )
+                        })
+            }
 
         use fullR = new StageRenderer.Renderer(brailleScene)
 
@@ -1350,7 +1544,8 @@ let checkAnimeAndPipelineExtensions () =
         use brailleCells =
             brailleR.RenderFrame(
                 { state with
-                    Mode = AvatarRenderMode.Cell CellDisplay.Braille },
+                    Mode = AvatarRenderMode.Cell CellDisplay.Braille
+                },
                 40,
                 20
             )
@@ -1404,35 +1599,49 @@ let checkAnimeAndPipelineExtensions () =
                     Name = "spa-test"
                     SourceSha256 = Some spaFingerprint
                     Textures =
-                        [| textureImage 1 1 [| Rgba32(25uy, 30uy, 40uy, 255uy) |]
-                           textureImage 1 1 [| Rgba32(120uy, 235uy, 250uy, 255uy) |] |]
+                        [|
+                            textureImage 1 1 [| Rgba32(25uy, 30uy, 40uy, 255uy) |]
+                            textureImage 1 1 [| Rgba32(120uy, 235uy, 250uy, 255uy) |]
+                        |]
                     Materials =
-                        [| { baseM.Materials[0] with
-                               Texture = 0
-                               Diffuse = Vector4.One
-                               SphereTexture = if sphereMode = 0 then -1 else 1
-                               SphereMode = sphereMode } |] }
+                        [|
+                            { baseM.Materials[0] with
+                                Texture = 0
+                                Diffuse = Vector4.One
+                                SphereTexture = if sphereMode = 0 then -1 else 1
+                                SphereMode = sphereMode
+                            }
+                        |]
+                }
 
             let spaProfile = IO.Path.Combine(tempRoot, "spa-profile.json")
 
             IO.File.WriteAllText(
                 spaProfile,
                 Text.Json.JsonSerializer.Serialize
-                    {| model = "spa-test"
-                       modelSha256 = spaFingerprint
-                       lighting =
-                        {| direction = [| -0.35f; 0.45f; -0.82f |]
-                           key = 1.0f
-                           fill = 0.2f
-                           rim = 0.f
-                           shadow = 0.f
-                           exposure = 1.f |}
-                       materials =
-                        [| {| index = 0
-                              name = spaModel.Materials[0].Name
-                              role = "generic"
-                              roughness = 0.9f
-                              authoredBlend = 0.f |} |] |}
+                    {|
+                        model = "spa-test"
+                        modelSha256 = spaFingerprint
+                        lighting =
+                            {|
+                                direction = [| -0.35f; 0.45f; -0.82f |]
+                                key = 1.0f
+                                fill = 0.2f
+                                rim = 0.f
+                                shadow = 0.f
+                                exposure = 1.f
+                            |}
+                        materials =
+                            [|
+                                {|
+                                    index = 0
+                                    name = spaModel.Materials[0].Name
+                                    role = "generic"
+                                    roughness = 0.9f
+                                    authoredBlend = 0.f
+                                |}
+                            |]
+                    |}
             )
 
             use r = new StageRenderer.Renderer(spaModel, materialProfile = spaProfile)
@@ -1451,77 +1660,97 @@ let checkAnimeAndPipelineExtensions () =
 
         let renderBrowBleed browZ seeThrough =
             let quad z =
-                [| for x, y in [ -0.8f, 0.2f; -0.8f, 1.8f; 0.8f, 1.8f; 0.8f, 0.2f ] ->
-                       { Position = Vector3(x, y, z)
-                         Normal = -Vector3.UnitZ
-                         UV = Vector2.Zero
-                         Bones = [| 0 |]
-                         Weights = [| 1.f |]
-                         Sdef = None
-                         EdgeScale = 1.f } |]
+                [|
+                    for x, y in [ -0.8f, 0.2f; -0.8f, 1.8f; 0.8f, 1.8f; 0.8f, 0.2f ] ->
+                        {
+                            Position = Vector3(x, y, z)
+                            Normal = -Vector3.UnitZ
+                            UV = Vector2.Zero
+                            Bones = [| 0 |]
+                            Weights = [| 1.f |]
+                            Sdef = None
+                            EdgeScale = 1.f
+                        }
+                |]
 
             let bangVerts = quad -0.35f
             let browVerts = quad browZ
 
             let mkMat name color first =
-                { Name = name
-                  Diffuse = color
-                  Texture = -1
-                  Specular = Vector3.Zero
-                  Shininess = 0.f
-                  Ambient = Vector3.Zero
-                  SphereTexture = -1
-                  SphereMode = 0
-                  ToonTexture = -1
-                  First = first
-                  Count = 6
-                  DoubleSided = false
-                  EdgeEnabled = false
-                  EdgeSize = 0.f
-                  EdgeColor = Vector4.Zero }
+                {
+                    Name = name
+                    Diffuse = color
+                    Texture = -1
+                    Specular = Vector3.Zero
+                    Shininess = 0.f
+                    Ambient = Vector3.Zero
+                    SphereTexture = -1
+                    SphereMode = 0
+                    ToonTexture = -1
+                    First = first
+                    Count = 6
+                    DoubleSided = false
+                    EdgeEnabled = false
+                    EdgeSize = 0.f
+                    EdgeColor = Vector4.Zero
+                }
 
             let bleedModel =
-                { Name = "bleed-test"
-                  SourceSha256 = Some bleedFingerprint
-                  Vertices = Array.append bangVerts browVerts
-                  Indices = [| 0; 1; 2; 0; 2; 3; 4; 5; 6; 4; 6; 7 |]
-                  Textures = [||]
-                  Materials =
-                    [| mkMat "bang" (Vector4(0.06f, 0.08f, 0.12f, 1.f)) 0
-                       mkMat "brow" (Vector4(0.95f, 0.25f, 0.30f, 1.f)) 6 |]
-                  Bones = [| Bone.simple "root" Vector3.Zero -1 |]
-                  Morphs = [||]
-                  RigidBodies = [||]
-                  Joints = [||]
-                  Height = 2.f }
+                {
+                    Name = "bleed-test"
+                    SourceSha256 = Some bleedFingerprint
+                    Vertices = Array.append bangVerts browVerts
+                    Indices = [| 0; 1; 2; 0; 2; 3; 4; 5; 6; 4; 6; 7 |]
+                    Textures = [||]
+                    Materials =
+                        [|
+                            mkMat "bang" (Vector4(0.06f, 0.08f, 0.12f, 1.f)) 0
+                            mkMat "brow" (Vector4(0.95f, 0.25f, 0.30f, 1.f)) 6
+                        |]
+                    Bones = [| Bone.simple "root" Vector3.Zero -1 |]
+                    Morphs = [||]
+                    RigidBodies = [||]
+                    Joints = [||]
+                    Height = 2.f
+                }
 
             let bleedProfile = IO.Path.Combine(tempRoot, "bleed-profile.json")
 
             IO.File.WriteAllText(
                 bleedProfile,
                 Text.Json.JsonSerializer.Serialize
-                    {| model = "bleed-test"
-                       modelSha256 = bleedFingerprint
-                       lighting =
-                        {| direction = [| -0.35f; 0.45f; -0.82f |]
-                           key = 1.1f
-                           fill = 0.3f
-                           rim = 0.f
-                           shadow = 0.f
-                           exposure = 1.f |}
-                       materials =
-                        [| box
-                               {| index = 0
-                                  name = "bang"
-                                  role = "hair"
-                                  hairSpecular = 0.f
-                                  authoredBlend = 0.f |}
-                           box
-                               {| index = 1
-                                  name = "brow"
-                                  role = "generic"
-                                  seeThrough = seeThrough
-                                  authoredBlend = 0.5f |} |] |}
+                    {|
+                        model = "bleed-test"
+                        modelSha256 = bleedFingerprint
+                        lighting =
+                            {|
+                                direction = [| -0.35f; 0.45f; -0.82f |]
+                                key = 1.1f
+                                fill = 0.3f
+                                rim = 0.f
+                                shadow = 0.f
+                                exposure = 1.f
+                            |}
+                        materials =
+                            [|
+                                box
+                                    {|
+                                        index = 0
+                                        name = "bang"
+                                        role = "hair"
+                                        hairSpecular = 0.f
+                                        authoredBlend = 0.f
+                                    |}
+                                box
+                                    {|
+                                        index = 1
+                                        name = "brow"
+                                        role = "generic"
+                                        seeThrough = seeThrough
+                                        authoredBlend = 0.5f
+                                    |}
+                            |]
+                    |}
             )
 
             use r = new StageRenderer.Renderer(bleedModel, materialProfile = bleedProfile)
@@ -1556,36 +1785,50 @@ let checkAnimeAndPipelineExtensions () =
                     SourceSha256 = Some aq1Fingerprint
                     Textures = textures
                     Materials =
-                        [| baseScene.Materials[0]
-                           { baseScene.Materials[1] with
-                               Diffuse = Vector4(0.95f, 0.95f, 0.95f, 1.f)
-                               ToonTexture = toonIdx } |] }
+                        [|
+                            baseScene.Materials[0]
+                            { baseScene.Materials[1] with
+                                Diffuse = Vector4(0.95f, 0.95f, 0.95f, 1.f)
+                                ToonTexture = toonIdx
+                            }
+                        |]
+                }
 
             IO.File.WriteAllText(
                 aq1Profile,
                 Text.Json.JsonSerializer.Serialize
-                    {| model = scene.Name
-                       modelSha256 = aq1Fingerprint
-                       lighting =
-                        {| direction = [| -0.35f; 0.45f; -0.82f |]
-                           key = 1.2f
-                           fill = 0.05f
-                           rim = 0.f
-                           shadow = shadow
-                           exposure = 1.f |}
-                       materials =
-                        [| box
-                               {| index = 0
-                                  name = scene.Materials[0].Name
-                                  role = "generic"
-                                  authoredBlend = 0.f |}
-                           box
-                               {| index = 1
-                                  name = scene.Materials[1].Name
-                                  role = "generic"
-                                  roughness = 0.95f
-                                  reflectance = 0.f
-                                  authoredBlend = 0.f |} |] |}
+                    {|
+                        model = scene.Name
+                        modelSha256 = aq1Fingerprint
+                        lighting =
+                            {|
+                                direction = [| -0.35f; 0.45f; -0.82f |]
+                                key = 1.2f
+                                fill = 0.05f
+                                rim = 0.f
+                                shadow = shadow
+                                exposure = 1.f
+                            |}
+                        materials =
+                            [|
+                                box
+                                    {|
+                                        index = 0
+                                        name = scene.Materials[0].Name
+                                        role = "generic"
+                                        authoredBlend = 0.f
+                                    |}
+                                box
+                                    {|
+                                        index = 1
+                                        name = scene.Materials[1].Name
+                                        role = "generic"
+                                        roughness = 0.95f
+                                        reflectance = 0.f
+                                        authoredBlend = 0.f
+                                    |}
+                            |]
+                    |}
             )
 
             use r = new StageRenderer.Renderer(scene, materialProfile = aq1Profile)
@@ -1597,12 +1840,14 @@ let checkAnimeAndPipelineExtensions () =
         let blueToonShadowed = renderToonShadow (Some(Rgba32(30uy, 90uy, 250uy, 255uy))) 1.f
 
         let deepShadowIndices =
-            [| for i in 0..2 .. noToonUnshadowed.Length - 2 do
-                   if
-                       (noToonUnshadowed[i] >>> 24) = 2u
-                       && rgbSum noToonUnshadowed[i] - rgbSum noToonShadowed[i] > 180
-                   then
-                       yield i |]
+            [|
+                for i in 0..2 .. noToonUnshadowed.Length - 2 do
+                    if
+                        (noToonUnshadowed[i] >>> 24) = 2u
+                        && rgbSum noToonUnshadowed[i] - rgbSum noToonShadowed[i] > 180
+                    then
+                        yield i
+            |]
 
         let blueMean =
             deepShadowIndices
@@ -1632,17 +1877,24 @@ let checkAnimeAndPipelineExtensions () =
 
                 { baseM with
                     Vertices =
-                        [| for x, y, u in [ -2.f, -1.f, 0.f; -2.f, 3.f, 0.f; 2.f, 3.f, 1.f; 2.f, -1.f, 1.f ] ->
-                               { baseM.Vertices[0] with
-                                   Position = Vector3(x, y, 0.f)
-                                   UV = Vector2(u, 0.5f) } |]
+                        [|
+                            for x, y, u in [ -2.f, -1.f, 0.f; -2.f, 3.f, 0.f; 2.f, 3.f, 1.f; 2.f, -1.f, 1.f ] ->
+                                { baseM.Vertices[0] with
+                                    Position = Vector3(x, y, 0.f)
+                                    UV = Vector2(u, 0.5f)
+                                }
+                        |]
                     Indices = [| 0; 1; 2; 0; 2; 3 |]
                     Textures = [| textureImage 256 1 gradPixels |]
                     Materials =
-                        [| { baseM.Materials[0] with
-                               Count = 6
-                               Texture = 0
-                               Diffuse = Vector4.One } |] }
+                        [|
+                            { baseM.Materials[0] with
+                                Count = 6
+                                Texture = 0
+                                Diffuse = Vector4.One
+                            }
+                        |]
+                }
 
             use r = new StageRenderer.Renderer(gradientModel)
 
@@ -1672,12 +1924,14 @@ let checkAnimeAndPipelineExtensions () =
             let midRow = gh / 2
 
             let diffs =
-                [| for x in gw / 4 .. (gw * 3 / 4) - 1 do
-                       let a = gSamples[(midRow * gw + x) * 2]
-                       let b = gSamples[(midRow * gw + x + 1) * 2]
+                [|
+                    for x in gw / 4 .. (gw * 3 / 4) - 1 do
+                        let a = gSamples[(midRow * gw + x) * 2]
+                        let b = gSamples[(midRow * gw + x + 1) * 2]
 
-                       if (a >>> 24) = 1u && (b >>> 24) = 1u then
-                           yield abs (channel 0 b - channel 0 a) |]
+                        if (a >>> 24) = 1u && (b >>> 24) = 1u then
+                            yield abs (channel 0 b - channel 0 a)
+                |]
 
             let maxStep = if diffs.Length > 0 then Array.max diffs else 999
 
@@ -1685,9 +1939,11 @@ let checkAnimeAndPipelineExtensions () =
             let mw, mh, mSamples = renderGraphics 16 16 32 12
 
             let mixedCovered =
-                [| for i in 0..2 .. mSamples.Length - 2 do
-                       if (mSamples[i] >>> 24) = 1u && channel 0 mSamples[i] > 30 then
-                           yield i |]
+                [|
+                    for i in 0..2 .. mSamples.Length - 2 do
+                        if (mSamples[i] >>> 24) = 1u && channel 0 mSamples[i] > 30 then
+                            yield i
+                |]
 
             check
                 "GPU graphics area filter preserves smooth non-integer gradients and handles mixed-axis scaling"

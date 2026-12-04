@@ -11,10 +11,12 @@ let testCommand arguments =
     let executable =
         Environment.ProcessPath |> Option.ofObj |> Option.defaultValue "dotnet"
 
-    [ executable
-      if String.Equals(Path.GetFileNameWithoutExtension executable, "dotnet", StringComparison.OrdinalIgnoreCase) then
-          Assembly.GetExecutingAssembly().Location
-      yield! arguments ]
+    [
+        executable
+        if String.Equals(Path.GetFileNameWithoutExtension executable, "dotnet", StringComparison.OrdinalIgnoreCase) then
+            Assembly.GetExecutingAssembly().Location
+        yield! arguments
+    ]
 
 let environment () =
     Environment.GetEnvironmentVariables()

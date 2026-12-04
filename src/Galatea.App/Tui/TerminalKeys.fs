@@ -40,20 +40,24 @@ type KeyScope =
     | Global
 
 type ClientKeyAction =
-    { id: KeyActionId
-      scope: KeyScope
-      label: string
-      presses: KeyPress list
-      keys: string list }
+    {
+        id: KeyActionId
+        scope: KeyScope
+        label: string
+        presses: KeyPress list
+        keys: string list
+    }
 
 /// The fixed key bindings of the terminal client.
 module ClientKeys =
     let private action id scope label presses =
-        { id = id
-          scope = scope
-          label = label
-          presses = presses
-          keys = presses |> List.map KeyChord.format }
+        {
+            id = id
+            scope = scope
+            label = label
+            presses = presses
+            keys = presses |> List.map KeyChord.format
+        }
 
     let private ctrl character =
         KeyPress.Of(Key.Character character, Modifiers.Ctrl)
@@ -64,50 +68,54 @@ module ClientKeys =
     let private altKey key = KeyPress.Of(key, Modifiers.Alt)
 
     let actions =
-        [ action KeyActionId.ComposerSend KeyScope.Composer "Send or execute" [ KeyPress.Of Key.Enter ]
-          action
-              KeyActionId.ComposerNewline
-              KeyScope.Composer
-              "Insert newline"
-              [ KeyPress.Of(Key.Enter, Modifiers.Shift)
-                KeyPress.Of(Key.Enter, Modifiers.Alt) ]
-          action KeyActionId.ComposerInterrupt KeyScope.Composer "Interrupt, clear input, or quit" [ ctrl "C" ]
-          action KeyActionId.ComposerExit KeyScope.Composer "Exit or delete forward" [ ctrl "D" ]
-          action KeyActionId.ComposerStartLine KeyScope.Composer "Start of line" [ ctrl "A" ]
-          action KeyActionId.ComposerEndLine KeyScope.Composer "End of line" [ ctrl "E" ]
-          action KeyActionId.ComposerDeleteBefore KeyScope.Composer "Delete before cursor" [ ctrl "U" ]
-          action KeyActionId.ComposerDeleteAfter KeyScope.Composer "Delete after cursor" [ ctrl "K" ]
-          action KeyActionId.ComposerDeleteWord KeyScope.Composer "Delete previous word" [ ctrl "W" ]
-          action KeyActionId.ComposerUndo KeyScope.Composer "Undo editor change" [ ctrl "_" ]
-          action KeyActionId.OpenExternalEditor KeyScope.Composer "Edit draft in external editor" [ ctrl "G" ]
-          action KeyActionId.PasteImage KeyScope.Composer "Paste image from clipboard" [ ctrl "V" ]
-          action KeyActionId.PanelAccept KeyScope.Panel "Apply focused action" [ KeyPress.Of Key.Enter ]
-          action KeyActionId.PanelDismiss KeyScope.Panel "Dismiss panel" [ KeyPress.Of Key.Escape ]
-          action KeyActionId.PanelNextControl KeyScope.Panel "Next control" [ KeyPress.Of Key.Tab ]
-          action
-              KeyActionId.PanelPreviousControl
-              KeyScope.Panel
-              "Previous control"
-              [ KeyPress.Of(Key.Tab, Modifiers.Shift) ]
-          action
-              KeyActionId.ConversationSelect
-              KeyScope.Conversation
-              "Start or finish selection"
-              [ KeyPress.Of Key.Space ]
-          action
-              KeyActionId.ConversationClearSelection
-              KeyScope.Conversation
-              "Clear selection"
-              [ KeyPress.Of Key.Escape ]
-          action KeyActionId.OmniPalette KeyScope.Global "Open command palette" [ ctrl "P" ]
-          action KeyActionId.ToggleUiOverlay KeyScope.Global "Toggle avatar UI overlay" [ alt "V" ]
-          action KeyActionId.OpenModelPicker KeyScope.Global "Open model picker" [ alt "P" ]
-          action KeyActionId.PromptHistory KeyScope.Composer "Search prompt history" [ ctrl "R" ]
-          action KeyActionId.SpaceBack KeyScope.Global "Back or open Hub" [ altKey Key.Left ]
-          action KeyActionId.EmptySpaceBack KeyScope.Composer "Back from an empty composer" [ KeyPress.Of Key.Left ]
-          action KeyActionId.SpaceForward KeyScope.Global "Open selection or enter child" [ altKey Key.Right ]
-          action KeyActionId.SpacePrevious KeyScope.Global "Previous group, session, or sibling" [ altKey Key.Up ]
-          action KeyActionId.SpaceNext KeyScope.Global "Next group, session, or sibling" [ altKey Key.Down ] ]
+        [
+            action KeyActionId.ComposerSend KeyScope.Composer "Send or execute" [ KeyPress.Of Key.Enter ]
+            action
+                KeyActionId.ComposerNewline
+                KeyScope.Composer
+                "Insert newline"
+                [
+                    KeyPress.Of(Key.Enter, Modifiers.Shift)
+                    KeyPress.Of(Key.Enter, Modifiers.Alt)
+                ]
+            action KeyActionId.ComposerInterrupt KeyScope.Composer "Interrupt, clear input, or quit" [ ctrl "C" ]
+            action KeyActionId.ComposerExit KeyScope.Composer "Exit or delete forward" [ ctrl "D" ]
+            action KeyActionId.ComposerStartLine KeyScope.Composer "Start of line" [ ctrl "A" ]
+            action KeyActionId.ComposerEndLine KeyScope.Composer "End of line" [ ctrl "E" ]
+            action KeyActionId.ComposerDeleteBefore KeyScope.Composer "Delete before cursor" [ ctrl "U" ]
+            action KeyActionId.ComposerDeleteAfter KeyScope.Composer "Delete after cursor" [ ctrl "K" ]
+            action KeyActionId.ComposerDeleteWord KeyScope.Composer "Delete previous word" [ ctrl "W" ]
+            action KeyActionId.ComposerUndo KeyScope.Composer "Undo editor change" [ ctrl "_" ]
+            action KeyActionId.OpenExternalEditor KeyScope.Composer "Edit draft in external editor" [ ctrl "G" ]
+            action KeyActionId.PasteImage KeyScope.Composer "Paste image from clipboard" [ ctrl "V" ]
+            action KeyActionId.PanelAccept KeyScope.Panel "Apply focused action" [ KeyPress.Of Key.Enter ]
+            action KeyActionId.PanelDismiss KeyScope.Panel "Dismiss panel" [ KeyPress.Of Key.Escape ]
+            action KeyActionId.PanelNextControl KeyScope.Panel "Next control" [ KeyPress.Of Key.Tab ]
+            action
+                KeyActionId.PanelPreviousControl
+                KeyScope.Panel
+                "Previous control"
+                [ KeyPress.Of(Key.Tab, Modifiers.Shift) ]
+            action
+                KeyActionId.ConversationSelect
+                KeyScope.Conversation
+                "Start or finish selection"
+                [ KeyPress.Of Key.Space ]
+            action
+                KeyActionId.ConversationClearSelection
+                KeyScope.Conversation
+                "Clear selection"
+                [ KeyPress.Of Key.Escape ]
+            action KeyActionId.OmniPalette KeyScope.Global "Open command palette" [ ctrl "P" ]
+            action KeyActionId.ToggleUiOverlay KeyScope.Global "Toggle avatar UI overlay" [ alt "V" ]
+            action KeyActionId.OpenModelPicker KeyScope.Global "Open model picker" [ alt "P" ]
+            action KeyActionId.PromptHistory KeyScope.Composer "Search prompt history" [ ctrl "R" ]
+            action KeyActionId.SpaceBack KeyScope.Global "Back or open Hub" [ altKey Key.Left ]
+            action KeyActionId.EmptySpaceBack KeyScope.Composer "Back from an empty composer" [ KeyPress.Of Key.Left ]
+            action KeyActionId.SpaceForward KeyScope.Global "Open selection or enter child" [ altKey Key.Right ]
+            action KeyActionId.SpacePrevious KeyScope.Global "Previous group, session, or sibling" [ altKey Key.Up ]
+            action KeyActionId.SpaceNext KeyScope.Global "Next group, session, or sibling" [ altKey Key.Down ]
+        ]
 
     let private actionsById =
         actions |> List.map (fun item -> item.id, item) |> Map.ofList
@@ -164,10 +172,12 @@ module TerminalKeys =
 
     let configureStage (bindings: Bindings) display color reset =
         let actions =
-            [ yield "m", display
-              yield "c", color
-              for action in Option.toList reset do
-                  yield "r", action ]
+            [
+                yield "m", display
+                yield "c", color
+                for action in Option.toList reset do
+                    yield "r", action
+            ]
 
         for letter, action in actions do
             bindStageKey bindings letter action
@@ -187,11 +197,13 @@ module TerminalKeys =
     /// Interrupt stays with the root handler; Tab and Shift+Tab move focus.
     let configureNavigation (bindings: Bindings) =
         for id in
-            [ KeyActionId.ComposerInterrupt
-              KeyActionId.OmniPalette
-              KeyActionId.ToggleUiOverlay
-              KeyActionId.PanelNextControl
-              KeyActionId.PanelPreviousControl ] do
+            [
+                KeyActionId.ComposerInterrupt
+                KeyActionId.OmniPalette
+                KeyActionId.ToggleUiOverlay
+                KeyActionId.PanelNextControl
+                KeyActionId.PanelPreviousControl
+            ] do
             for press in ClientKeys.pressesFor id do
                 removePress bindings press
 

@@ -55,17 +55,20 @@ module internal UiDefaults =
                             state
                         else
                             { state with
-                                View = state.View.WithManualScroll(key, next) })
+                                View = state.View.WithManualScroll(key, next)
+                            })
                 | [] -> ()
 
             target.Wheel <- Some(fun delta _ -> scroll delta)
 
             if element.Focusable then
                 for keyPress, delta in
-                    [ Key.Up, -1
-                      Key.Down, 1
-                      Key.PageUp, -(max 1 (node.Bounds.Height - 1))
-                      Key.PageDown, max 1 (node.Bounds.Height - 1) ] do
+                    [
+                        Key.Up, -1
+                        Key.Down, 1
+                        Key.PageUp, -(max 1 (node.Bounds.Height - 1))
+                        Key.PageDown, max 1 (node.Bounds.Height - 1)
+                    ] do
                     target.Bind(KeyPress.Of keyPress, fun () -> scroll delta)
         | ListBox spec when not spec.Items.IsEmpty ->
             let current () =
@@ -163,7 +166,8 @@ module internal UiDefaults =
                     let next = max 0 (min (max 0 (rowCount - height)) (top + delta))
 
                     { state with
-                        View = state.View.WithScroll(key, next) })
+                        View = state.View.WithScroll(key, next)
+                    })
 
             let editor = spec.Editor
 
@@ -286,7 +290,8 @@ module internal UiDefaults =
 
                                 let clamped =
                                     { moved with
-                                        LocalRow = max 0 (min (height - 1) moved.LocalRow) }
+                                        LocalRow = max 0 (min (height - 1) moved.LocalRow)
+                                    }
 
                                 selected <-
                                     selected.SetCursor(editorOffset (interaction ()).View current clamped, true)
@@ -294,15 +299,17 @@ module internal UiDefaults =
                                 current.OnChange selected
                             | _ -> ()
 
-                        { Move = move
-                          Wheel = None
-                          Finish =
-                            fun released ->
-                                if last <> struct (released.Column, released.Row) then
-                                    move released
+                        {
+                            Move = move
+                            Wheel = None
+                            Finish =
+                                fun released ->
+                                    if last <> struct (released.Column, released.Row) then
+                                        move released
 
-                                match currentEditor key masked (view ()) with
-                                | Some current when obj.ReferenceEquals(current.Editor, selected) ->
-                                    copySelection selected
-                                | _ -> () }))
+                                    match currentEditor key masked (view ()) with
+                                    | Some current when obj.ReferenceEquals(current.Editor, selected) ->
+                                        copySelection selected
+                                    | _ -> ()
+                        }))
         | _ -> ()

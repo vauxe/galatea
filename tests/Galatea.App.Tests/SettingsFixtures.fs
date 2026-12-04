@@ -8,17 +8,19 @@ open Galatea.Tui
 
 let defaults: SettingsSnapshot =
     let provider: ProviderSettings =
-        { provider = "openai"
-          kind = Galatea.App.Common.ProviderKind.OpenAi
-          model = "echo"
-          base_url = "https://api.openai.com/v1"
-          key_env = None
-          key_file = None
-          auth_file = None
-          context_window = 32_768L
-          max_tokens = 4096L
-          reasoning_effort = None
-          reasoning_summary = None }
+        {
+            provider = "openai"
+            kind = Galatea.App.Common.ProviderKind.OpenAi
+            model = "echo"
+            base_url = "https://api.openai.com/v1"
+            key_env = None
+            key_file = None
+            auth_file = None
+            context_window = 32_768L
+            max_tokens = 4096L
+            reasoning_effort = None
+            reasoning_summary = None
+        }
 
     let config =
         (Config.parse
@@ -26,18 +28,20 @@ let defaults: SettingsSnapshot =
          |> Result.defaultWith failwith)
             .document
 
-    { version = "fixture-version"
-      saved = Some provider
-      config = config
-      provider_models = Map.empty
-      provider_readiness = Map.empty
-      default_chatgpt = None
-      preset_env_present = []
-      project = None
-      model_choices = []
-      reasoning_choices = []
-      restart_required = false
-      notices = None }
+    {
+        version = "fixture-version"
+        saved = Some provider
+        config = config
+        provider_models = Map.empty
+        provider_readiness = Map.empty
+        default_chatgpt = None
+        preset_env_present = []
+        project = None
+        model_choices = []
+        reasoning_choices = []
+        restart_required = false
+        notices = None
+    }
 
 let unconfigured =
     { defaults with
@@ -45,7 +49,9 @@ let unconfigured =
         config =
             { defaults.config with
                 providers = None
-                model = None } }
+                model = None
+            }
+    }
 
 /// Construct complete display fixtures from explicit overrides.
 /// Boundary-validation tests must call the production decoder directly.
@@ -62,25 +68,28 @@ let snapshot (overrides: JsonElement) =
     merge (root.AsObject()) overrides
 
     let snapshot =
-        HostJson.decode<SettingsSnapshot> (JsonSerializer.SerializeToElement root)
+        HostJson.decode<SettingsSnapshot>(JsonSerializer.SerializeToElement root)
         |> Result.defaultWith failwith
 
     let model =
         snapshot.saved
         |> Option.map (fun provider ->
-            { provider = provider.provider
-              model = provider.model
-              max_tokens = Some provider.max_tokens
-              context_window = Some provider.context_window
-              reasoning_effort = provider.reasoning_effort
-              reasoning_summary = provider.reasoning_summary })
+            {
+                provider = provider.provider
+                model = provider.model
+                max_tokens = Some provider.max_tokens
+                context_window = Some provider.context_window
+                reasoning_effort = provider.reasoning_effort
+                reasoning_summary = provider.reasoning_summary
+            })
 
     { snapshot with
         config = { snapshot.config with model = model }
         provider_models =
             match model with
             | Some model -> Map.ofList [ model.provider, snapshot.model_choices ]
-            | None -> Map.empty }
+            | None -> Map.empty
+    }
 
 let json (overrides: string) =
     use document = JsonDocument.Parse overrides

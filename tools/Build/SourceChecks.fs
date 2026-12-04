@@ -88,33 +88,39 @@ let private hasColocatedBoundary (lines: string array) (clauseRange: range) =
         || scan (seq { startIndex + 1 .. endIndex }))
 
 let private layerRules =
-    [ "src/Galatea.Agent/", "Galatea.Agent", []
-      "src/Galatea.App/Common/", "Galatea.App.Common", []
-      "src/Galatea.App/Media/", "Galatea.App.Media", [ "Galatea.App.Common" ]
-      "src/Galatea.App/Protocol/", "Galatea.Protocol", [ "Galatea.App.Common" ]
-      "src/Galatea.App/Terminal/", "Galatea.Terminal", [ "Galatea.App.Common" ]
-      "src/Galatea.App/Avatar/", "Galatea.Avatar", [ "Galatea.App.Common"; "Galatea.Terminal" ]
-      "src/Galatea.App/Tui/",
-      "Galatea.Tui",
-      [ "Galatea.App.Common"
-        "Galatea.Protocol"
-        "Galatea.Terminal"
-        "Galatea.Avatar" ]
-      "src/Galatea.App/Providers/",
-      "Galatea.App.Providers",
-      [ "Galatea.App.Common"; "Galatea.App.Media"; "Galatea.Agent" ]
-      "src/Galatea.App/Tools/", "Galatea.App.Tools", [ "Galatea.App.Common"; "Galatea.Agent" ]
-      "src/Galatea.App/Transport/", "Galatea.App.Transport", [ "Galatea.App.Common"; "Galatea.Protocol" ]
-      "src/Galatea.App/Backend/",
-      "Galatea.App.Backend",
-      [ "Galatea.App"
-        "Galatea.App.Common"
-        "Galatea.App.Media"
-        "Galatea.App.Providers"
-        "Galatea.App.Tools"
-        "Galatea.App.Transport"
-        "Galatea.Agent"
-        "Galatea.Protocol" ] ]
+    [
+        "src/Galatea.Agent/", "Galatea.Agent", []
+        "src/Galatea.App/Common/", "Galatea.App.Common", []
+        "src/Galatea.App/Media/", "Galatea.App.Media", [ "Galatea.App.Common" ]
+        "src/Galatea.App/Protocol/", "Galatea.Protocol", [ "Galatea.App.Common" ]
+        "src/Galatea.App/Terminal/", "Galatea.Terminal", [ "Galatea.App.Common" ]
+        "src/Galatea.App/Avatar/", "Galatea.Avatar", [ "Galatea.App.Common"; "Galatea.Terminal" ]
+        "src/Galatea.App/Tui/",
+        "Galatea.Tui",
+        [
+            "Galatea.App.Common"
+            "Galatea.Protocol"
+            "Galatea.Terminal"
+            "Galatea.Avatar"
+        ]
+        "src/Galatea.App/Providers/",
+        "Galatea.App.Providers",
+        [ "Galatea.App.Common"; "Galatea.App.Media"; "Galatea.Agent" ]
+        "src/Galatea.App/Tools/", "Galatea.App.Tools", [ "Galatea.App.Common"; "Galatea.Agent" ]
+        "src/Galatea.App/Transport/", "Galatea.App.Transport", [ "Galatea.App.Common"; "Galatea.Protocol" ]
+        "src/Galatea.App/Backend/",
+        "Galatea.App.Backend",
+        [
+            "Galatea.App"
+            "Galatea.App.Common"
+            "Galatea.App.Media"
+            "Galatea.App.Providers"
+            "Galatea.App.Tools"
+            "Galatea.App.Transport"
+            "Galatea.Agent"
+            "Galatea.Protocol"
+        ]
+    ]
     |> List.map (fun (directory, expected, allowed) ->
         directory, expected.Split('.') |> List.ofArray, Set.ofList (expected :: allowed))
 
@@ -548,10 +554,12 @@ let private checkMemberTypes checkIds =
     | _ -> ()
 
 type SourceCheck =
-    { Failures: string array
-      CatchAlls: int
-      DocumentedBoundaries: int
-      RethrowingCatchAlls: int }
+    {
+        Failures: string array
+        CatchAlls: int
+        DocumentedBoundaries: int
+        RethrowingCatchAlls: int
+    }
 
 let private checker = FSharpChecker.Create()
 
@@ -571,7 +579,8 @@ let checkSource (relative: string) (source: string) =
         { FSharpParsingOptions.Default with
             // Allow the parser to return an anonymous module so the layer rule can report its location.
             IsExe = layer.IsSome
-            SourceFiles = [| relative |] }
+            SourceFiles = [| relative |]
+        }
 
     let parsed =
         checker.ParseFile(relative, SourceText.ofString source, options)
@@ -687,10 +696,12 @@ let checkSource (relative: string) (source: string) =
         for namespaceName, line in layerViolations |> Seq.sortBy (fun (name, line) -> line, name) do
             failures.Add($"{relative}:{line}: forbidden cross-layer reference to {namespaceName}.")
 
-    { Failures = failures.ToArray()
-      CatchAlls = catchAlls
-      DocumentedBoundaries = documentedBoundaries
-      RethrowingCatchAlls = rethrowingCatchAlls }
+    {
+        Failures = failures.ToArray()
+        CatchAlls = catchAlls
+        DocumentedBoundaries = documentedBoundaries
+        RethrowingCatchAlls = rethrowingCatchAlls
+    }
 
 let checkRepository (repo: string) =
     let checks =

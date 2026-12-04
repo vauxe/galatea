@@ -14,9 +14,11 @@ type Rgba32 =
     new(r, g, b, a) = { R = r; G = g; B = b; A = a }
 
 type TextureImage =
-    { Width: int
-      Height: int
-      Rgba: byte array }
+    {
+        Width: int
+        Height: int
+        Rgba: byte array
+    }
 
     member this.Pixels = MemoryMarshal.Cast<byte, Rgba32>(ReadOnlySpan<byte> this.Rgba)
     member this.PixelCount = this.Rgba.Length / 4
@@ -78,7 +80,7 @@ module TextureImage =
             if input.Length > 128L * 1024L * 1024L then
                 raise (InvalidDataException("PMX textures: Texture file exceeds 128 MiB."))
 
-            let buf = Array.zeroCreate<byte> (int input.Length)
+            let buf = Array.zeroCreate<byte>(int input.Length)
             input.ReadExactly buf
             buf
 
@@ -91,9 +93,11 @@ module TextureImage =
         then
             raise (InvalidDataException("PMX textures: Texture dimensions changed during decoding."))
 
-        { Width = image.Width
-          Height = image.Height
-          Rgba = image.Data }
+        {
+            Width = image.Width
+            Height = image.Height
+            Rgba = image.Data
+        }
 
     /// Inspect dimensions before decoding; one read-only stream supplies both operations.
     let load (budget: TextureBudget) limit path =
@@ -123,6 +127,8 @@ module TextureImage =
         then
             invalidOp "Texture dimensions changed during decoding."
 
-        { Width = image.Width
-          Height = image.Height
-          Rgba = image.Data }
+        {
+            Width = image.Width
+            Height = image.Height
+            Rgba = image.Data
+        }

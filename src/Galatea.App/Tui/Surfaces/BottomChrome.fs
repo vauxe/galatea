@@ -19,11 +19,13 @@ type FooterTone =
     | Attention
 
 type ComposerFooter =
-    { context: string
-      hintParts: string list
-      hub: bool
-      noticeTone: FooterTone
-      action: FooterAction option }
+    {
+        context: string
+        hintParts: string list
+        hub: bool
+        noticeTone: FooterTone
+        action: FooterAction option
+    }
 
     member this.hints = String.concat " · " this.hintParts
 
@@ -119,21 +121,25 @@ module BottomChrome =
             |> Option.map (ClientChrome.abbreviate 16)
 
         let badgeParts =
-            [ if not state.connected then
-                  attention, "Offline"
-              if ClientChrome.waitingForInput state then
-                  attention, "Waiting for you"
-              yield! Option.toList sessionBadge ]
+            [
+                if not state.connected then
+                    attention, "Offline"
+                if ClientChrome.waitingForInput state then
+                    attention, "Waiting for you"
+                yield! Option.toList sessionBadge
+            ]
 
         let supportingParts =
-            [ if activeChildren > 0 then
-                  accent, sprintf "◈ %d %s" activeChildren (if activeChildren = 1 then "subagent" else "subagents")
-              match ClientChrome.historyProgress state with
-              | Some(failed, label, _) -> (if failed then attention else secondary), label
-              | None -> ()
-              if contextTokens.IsSome then
-                  for text in Option.toList chargedTokens do
-                      secondary, text ]
+            [
+                if activeChildren > 0 then
+                    accent, sprintf "◈ %d %s" activeChildren (if activeChildren = 1 then "subagent" else "subagents")
+                match ClientChrome.historyProgress state with
+                | Some(failed, label, _) -> (if failed then attention else secondary), label
+                | None -> ()
+                if contextTokens.IsSome then
+                    for text in Option.toList chargedTokens do
+                        secondary, text
+            ]
 
         let model = Some("horizon.model", ClientAction.OpenModelSettings)
         let context = Some("horizon.context", ClientAction.OpenPanel PanelKind.Context)
@@ -149,33 +155,37 @@ module BottomChrome =
         let suffixSegments, suffixWidth =
             let candidates =
                 // Keep status and usage visible first when the labels compete for space.
-                [ yield!
-                      badgeParts
-                      |> List.mapi (fun index (style, text) -> index + 4, style, [ text ], None)
-                  for text in Option.toList modelText do
-                      0, accent, [ text ], model
-                  for text in Option.toList pctText do
-                      2, gaugeStyle, [ text ], context
-                  for rawEffort in Option.toList effort do
-                      let labels =
-                          [ ClientChrome.abbreviate 16 (singleLine rawEffort)
-                            match rawEffort.Trim().ToLowerInvariant() with
-                            | "minimal" -> "min"
-                            | "medium" -> "med"
-                            | "xhigh" -> "xh"
-                            | _ -> () ]
+                [
+                    yield!
+                        badgeParts
+                        |> List.mapi (fun index (style, text) -> index + 4, style, [ text ], None)
+                    for text in Option.toList modelText do
+                        0, accent, [ text ], model
+                    for text in Option.toList pctText do
+                        2, gaugeStyle, [ text ], context
+                    for rawEffort in Option.toList effort do
+                        let labels =
+                            [
+                                ClientChrome.abbreviate 16 (singleLine rawEffort)
+                                match rawEffort.Trim().ToLowerInvariant() with
+                                | "minimal" -> "min"
+                                | "medium" -> "med"
+                                | "xhigh" -> "xh"
+                                | _ -> ()
+                            ]
 
-                      1, TerminalTheme.reasoningEffortStyle palette rawEffort, labels, None
-                  for text in Option.toList (contextTokens |> Option.orElse chargedTokens) do
-                      3, gaugeStyle, [ text ], context
-                  yield!
-                      supportingParts
-                      |> List.mapi (fun index (style, text) -> index + 8, style, [ text ], None)
-                  if columns >= 60 then
-                      yield!
-                          title
-                          |> Option.map (fun text -> 11, TerminalTheme.foreground palette.Foreground, [ text ], None)
-                          |> Option.toList ]
+                        1, TerminalTheme.reasoningEffortStyle palette rawEffort, labels, None
+                    for text in Option.toList (contextTokens |> Option.orElse chargedTokens) do
+                        3, gaugeStyle, [ text ], context
+                    yield!
+                        supportingParts
+                        |> List.mapi (fun index (style, text) -> index + 8, style, [ text ], None)
+                    if columns >= 60 then
+                        yield!
+                            title
+                            |> Option.map (fun text -> 11, TerminalTheme.foreground palette.Foreground, [ text ], None)
+                            |> Option.toList
+                ]
 
             let available =
                 columns
@@ -201,13 +211,15 @@ module BottomChrome =
             else
                 let ordered = fitted |> List.sortBy fst |> List.map snd
 
-                [ yield secondary, " ", None
-                  for index, part in List.indexed ordered do
-                      if index > 0 then
-                          yield secondary, sep, None
+                [
+                    yield secondary, " ", None
+                    for index, part in List.indexed ordered do
+                        if index > 0 then
+                            yield secondary, sep, None
 
-                      yield part
-                  yield secondary, " ", None ],
+                        yield part
+                    yield secondary, " ", None
+                ],
                 width
 
         let prefixSpans, prefixWidth =
@@ -225,9 +237,11 @@ module BottomChrome =
 
                 match ratioOpt with
                 | None ->
-                    [ Ui.decoration
-                          (String.replicate trackWidth emptyChar)
-                          (TerminalTheme.foreground palette.ComposerBorder) ]
+                    [
+                        Ui.decoration
+                            (String.replicate trackWidth emptyChar)
+                            (TerminalTheme.foreground palette.ComposerBorder)
+                    ]
                 | Some r ->
                     let filled = max 0 (min trackWidth (int (Math.Round(r * float trackWidth))))
                     let fillChar = "▰"
@@ -251,7 +265,9 @@ module BottomChrome =
                     |> Seq.map (fun (color, sb) -> Ui.decoration (sb.ToString()) (TerminalTheme.foreground color))
                     |> Seq.toList
             elif trackWidth > 0 then
-                [ Ui.decoration (String.replicate trackWidth "─") (TerminalTheme.foreground palette.ComposerBorder) ]
+                [
+                    Ui.decoration (String.replicate trackWidth "─") (TerminalTheme.foreground palette.ComposerBorder)
+                ]
             else
                 []
 
@@ -261,9 +277,11 @@ module BottomChrome =
                 | (style, pct, action) :: (separatorStyle, separator, None) :: (tokenStyle, tokens, next) :: rest when
                     action = context && action = next
                     ->
-                    ([ Ui.span pct style
-                       Ui.span separator separatorStyle
-                       Ui.span tokens tokenStyle ],
+                    ([
+                        Ui.span pct style
+                        Ui.span separator separatorStyle
+                        Ui.span tokens tokenStyle
+                     ],
                      action)
                     :: controls rest
                 | (style, text, action) :: rest -> ([ Ui.span text style ], action) :: controls rest
@@ -271,15 +289,17 @@ module BottomChrome =
 
             controls suffixSegments
 
-        [ if not prefixSpans.IsEmpty then
-              prefixSpans,
-              (if reader.Follow then
-                   None
-               else
-                   Some("horizon.latest", ClientAction.JumpToLatest))
-          if not trackSpans.IsEmpty then
-              trackSpans, None
-          yield! suffixSpans ]
+        [
+            if not prefixSpans.IsEmpty then
+                prefixSpans,
+                (if reader.Follow then
+                     None
+                 else
+                     Some("horizon.latest", ClientAction.JumpToLatest))
+            if not trackSpans.IsEmpty then
+                trackSpans, None
+            yield! suffixSpans
+        ]
 
     let horizonSpans palette columns pulseFrame state =
         horizonSegments palette columns pulseFrame state |> List.collect fst
@@ -407,10 +427,12 @@ module BottomChrome =
             then
                 []
             elif state.focusOrigin.key = Some ComposerControl.Sharing.key then
-                [ if conversation.shareShell then
-                      "Enter keep output local"
-                  else
-                      "Enter share output" ]
+                [
+                    if conversation.shareShell then
+                        "Enter keep output local"
+                    else
+                        "Enter share output"
+                ]
             elif state.panel.IsSome || state.focusOrigin.region <> FocusRegion.Composer then
                 [ "Esc Back" ]
             elif not (ClientState.composerFocused state) then
@@ -472,11 +494,13 @@ module BottomChrome =
             else
                 max 0 (columns - 10)
 
-        { context = context
-          hintParts = fitHints hintWidth hints
-          hub = workspace
-          noticeTone = tone
-          action = action }
+        {
+            context = context
+            hintParts = fitHints hintWidth hints
+            hub = workspace
+            noticeTone = tone
+            action = action
+        }
 
     let private datumSegments (palette: TerminalPalette) columns stageAvailable (snapshot: ClientSnapshot) =
         let footer = supporting columns snapshot
@@ -533,49 +557,53 @@ module BottomChrome =
                 let folder =
                     ClientChrome.abbreviate (max 0 (leftWidth - TextWidth.measure mode - 3)) folder
 
-                [ if mode <> "" then
-                      let action =
-                          if
-                              ClientState.canChangeComposerSettings snapshot
-                              && snapshot.activeGroup.IsNone
-                              && not (ClientState.shellMode snapshot)
-                          then
-                              Some("footer.permission", ClientAction.CyclePermissionMode)
-                          else
-                              None
+                [
+                    if mode <> "" then
+                        let action =
+                            if
+                                ClientState.canChangeComposerSettings snapshot
+                                && snapshot.activeGroup.IsNone
+                                && not (ClientState.shellMode snapshot)
+                            then
+                                Some("footer.permission", ClientAction.CyclePermissionMode)
+                            else
+                                None
 
-                      yield segment (if privateChat then modeColor else color) mode action
-                  if folder <> "" then
-                      yield muted " · "
-                      let browse = ClientAction.BrowseSetting(FormField.Session SettingField.Workdir)
+                        yield segment (if privateChat then modeColor else color) mode action
+                    if folder <> "" then
+                        yield muted " · "
+                        let browse = ClientAction.BrowseSetting(FormField.Session SettingField.Workdir)
 
-                      let action =
-                          if
-                              ClientState.canChangeComposerSettings snapshot
-                              && (CommandRegistry.reason snapshot browse).IsNone
-                          then
-                              Some("footer.workdir", browse)
-                          else
-                              None
+                        let action =
+                            if
+                                ClientState.canChangeComposerSettings snapshot
+                                && (CommandRegistry.reason snapshot browse).IsNone
+                            then
+                                Some("footer.workdir", browse)
+                            else
+                                None
 
-                      yield segment color folder action
+                        yield segment color folder action
 
-                      for branch in Option.toList branch do
-                          let width = leftWidth - TextWidth.measure (mode + " · " + folder) - 3
+                        for branch in Option.toList branch do
+                            let width = leftWidth - TextWidth.measure (mode + " · " + folder) - 3
 
-                          if width > 0 then
-                              yield muted (" · " + ClientChrome.abbreviate width branch) ]
+                            if width > 0 then
+                                yield muted (" · " + ClientChrome.abbreviate width branch)
+                ]
             else if privateChat then
                 let mode = ClientChrome.abbreviate leftWidth modeLabel
 
                 let notice =
                     ClientChrome.abbreviate (max 0 (leftWidth - TextWidth.measure mode - 3)) left
 
-                [ if mode <> "" then
-                      yield segment modeColor mode None
-                  if notice <> "" then
-                      yield muted " · "
-                      yield segment color notice None ]
+                [
+                    if mode <> "" then
+                        yield segment modeColor mode None
+                    if notice <> "" then
+                        yield muted " · "
+                        yield segment color notice None
+                ]
             else
                 let left = ClientChrome.abbreviate leftWidth left
                 if left = "" then [] else [ segment color left None ]
@@ -586,28 +614,30 @@ module BottomChrome =
 
         let used = 3 + contextWidth + (if context.IsEmpty then 0 else 1) + rightWidth
 
-        [ yield hairline "── "
-          yield! context
-          if not context.IsEmpty then
-              yield muted " "
-          yield hairline (String.replicate (max 0 (columns - used)) "─")
-          if not hints.IsEmpty then
-              yield muted " "
+        [
+            yield hairline "── "
+            yield! context
+            if not context.IsEmpty then
+                yield muted " "
+            yield hairline (String.replicate (max 0 (columns - used)) "─")
+            if not hints.IsEmpty then
+                yield muted " "
 
-              for index, hint in List.indexed hints do
-                  if index > 0 then
-                      yield muted " · "
+                for index, hint in List.indexed hints do
+                    if index > 0 then
+                        yield muted " · "
 
-                  let action =
-                      match hint with
-                      | "? keys" -> Some("footer.keys", ClientAction.OpenShortcuts)
-                      | "Alt+← Hub" -> Some("footer.hub", ClientAction.Navigate SpatialNavigation.Back)
-                      | "Alt+V Hide UI" -> Some("footer.hide", ClientAction.Avatar AvatarAction.ToggleUiOverlay)
-                      | _ -> None
+                    let action =
+                        match hint with
+                        | "? keys" -> Some("footer.keys", ClientAction.OpenShortcuts)
+                        | "Alt+← Hub" -> Some("footer.hub", ClientAction.Navigate SpatialNavigation.Back)
+                        | "Alt+V Hide UI" -> Some("footer.hide", ClientAction.Avatar AvatarAction.ToggleUiOverlay)
+                        | _ -> None
 
-                  yield segment palette.Muted hint action
+                    yield segment palette.Muted hint action
 
-              yield hairline " ──" ]
+                yield hairline " ──"
+        ]
 
     let datumSpans palette columns state =
         datumSegments palette columns state.interaction.avatar.IsSome state
@@ -615,27 +645,29 @@ module BottomChrome =
 
     let private ruleSegments dispatch (segments: (Span list * (string * ClientAction) option) list) =
         Ui.horizontal
-            [ for spans, control in segments do
-                  let width = spans |> List.sumBy (fun span -> TextWidth.measure span.Text)
+            [
+                for spans, control in segments do
+                    let width = spans |> List.sumBy (fun span -> TextWidth.measure span.Text)
 
-                  if width > 0 then
-                      let label = Ui.spans Clip [ spans ] |> Ui.fixedWidth width
+                    if width > 0 then
+                        let label = Ui.spans Clip [ spans ] |> Ui.fixedWidth width
 
-                      yield
-                          match control with
-                          | Some(key, action) when key = "horizon.model" || key = "horizon.context" ->
-                              let style = spans.Head.Style
-                              let text = spans |> List.map _.Text |> String.concat ""
+                        yield
+                            match control with
+                            | Some(key, action) when key = "horizon.model" || key = "horizon.context" ->
+                                let style = spans.Head.Style
+                                let text = spans |> List.map _.Text |> String.concat ""
 
-                              Ui.inlineButton style text (fun () -> dispatch action)
-                              |> Ui.key key
-                              |> Ui.fixedWidth width
-                              |> Ui.bind TerminalKeys.configureNavigation
-                          | Some(key, action) ->
-                              label
-                              |> Ui.key key
-                              |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> dispatch action))
-                          | None -> label ]
+                                Ui.inlineButton style text (fun () -> dispatch action)
+                                |> Ui.key key
+                                |> Ui.fixedWidth width
+                                |> Ui.bind TerminalKeys.configureNavigation
+                            | Some(key, action) ->
+                                label
+                                |> Ui.key key
+                                |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> dispatch action))
+                            | None -> label
+            ]
 
     let private todoStrip (palette: TerminalPalette) columns rows session items dispatch =
         let glyph, counts, title = TodoItemSnapshot.summary items
@@ -657,40 +689,44 @@ module BottomChrome =
         let scrollKey = "composer:todo-items:" + session
 
         Ui.vertical
-            [ Ui.inlineButton (TerminalTheme.foreground color) (label (glyph + " " + counts) title) (fun () ->
-                  dispatch (ClientAction.ToggleTodo session))
-              |> Ui.key ComposerControl.Todo.key
-              |> Ui.fillWidth
-              |> Ui.fixedHeight 1
-              |> Ui.bind TerminalKeys.configureControl
-              if rows > 1 then
-                  let list =
-                      [ for item in items do
-                            let mark, color =
-                                match item.status with
-                                | "in_progress" -> "▸", palette.Accent
-                                | "done" -> "✓", palette.Muted
-                                | "skipped" -> "–", palette.Muted
-                                | "failed" -> "✗", palette.Error
-                                | _ -> "○", palette.Foreground
+            [
+                Ui.inlineButton (TerminalTheme.foreground color) (label (glyph + " " + counts) title) (fun () ->
+                    dispatch (ClientAction.ToggleTodo session))
+                |> Ui.key ComposerControl.Todo.key
+                |> Ui.fillWidth
+                |> Ui.fixedHeight 1
+                |> Ui.bind TerminalKeys.configureControl
+                if rows > 1 then
+                    let list =
+                        [
+                            for item in items do
+                                let mark, color =
+                                    match item.status with
+                                    | "in_progress" -> "▸", palette.Accent
+                                    | "done" -> "✓", palette.Muted
+                                    | "skipped" -> "–", palette.Muted
+                                    | "failed" -> "✗", palette.Error
+                                    | _ -> "○", palette.Foreground
 
-                            let prefix = "  " + mark + " "
+                                let prefix = "  " + mark + " "
 
-                            let title =
-                                ClientChrome.abbreviate (max 0 (columns - TextWidth.measure prefix)) item.title
+                                let title =
+                                    ClientChrome.abbreviate (max 0 (columns - TextWidth.measure prefix)) item.title
 
-                            Ui.spans Clip [ [ Ui.span (prefix + title) (TerminalTheme.foreground color) ] ]
-                            |> Ui.fixedHeight 1 ]
-                      |> Ui.vertical
+                                Ui.spans Clip [ [ Ui.span (prefix + title) (TerminalTheme.foreground color) ] ]
+                                |> Ui.fixedHeight 1
+                        ]
+                        |> Ui.vertical
 
-                  if items.Length >= rows then
-                      list
-                      |> Ui.scroll
-                      |> Ui.key scrollKey
-                      |> Ui.focusable
-                      |> Ui.fixedHeight (rows - 1)
-                  else
-                      list ]
+                    if items.Length >= rows then
+                        list
+                        |> Ui.scroll
+                        |> Ui.key scrollKey
+                        |> Ui.focusable
+                        |> Ui.fixedHeight (rows - 1)
+                    else
+                        list
+            ]
         |> Ui.fixedHeight rows
         |> Ui.inRegion FocusRegion.Composer
 
@@ -718,13 +754,15 @@ module BottomChrome =
             let composerSelected = (ClientState.composerEditor snapshot).HasSelection
             let readerSelected = reader.Selection.IsSome && reader.SelectedText <> ""
 
-            [ if composerSelected && (ClientState.composerFocused snapshot || not readerSelected) then
-                  ClientChrome.hintControl palette "composer:copy-selection" "Copy selection" (fun () ->
-                      dispatch ClientAction.CopyComposerSelection)
-              elif readerSelected then
-                  ClientChrome.hintControl palette "conversation:copy-selection" "Copy selection" (fun () ->
-                      dispatch (ClientAction.CopySelection snapshot.readerKey))
-              yield! ClientChrome.frameCopyRetry palette snapshot dispatch |> Option.toList ]
+            [
+                if composerSelected && (ClientState.composerFocused snapshot || not readerSelected) then
+                    ClientChrome.hintControl palette "composer:copy-selection" "Copy selection" (fun () ->
+                        dispatch ClientAction.CopyComposerSelection)
+                elif readerSelected then
+                    ClientChrome.hintControl palette "conversation:copy-selection" "Copy selection" (fun () ->
+                        dispatch (ClientAction.CopySelection snapshot.readerKey))
+                yield! ClientChrome.frameCopyRetry palette snapshot dispatch |> Option.toList
+            ]
             |> List.scan
                 (fun (remaining, _) control -> remaining - UiMeasure.width control, Some control)
                 (columns, None)
@@ -782,8 +820,10 @@ module BottomChrome =
             let groupControls =
                 match snapshot.activeGroup with
                 | Some _ ->
-                    [ button "group:order" "Order" (fun () -> dispatch ClientAction.ToggleGroupOrder)
-                      button "group:note" "Note" (fun () -> dispatch ClientAction.ToggleGroupNote) ]
+                    [
+                        button "group:order" "Order" (fun () -> dispatch ClientAction.ToggleGroupOrder)
+                        button "group:note" "Note" (fun () -> dispatch ClientAction.ToggleGroupNote)
+                    ]
                 | None -> []
 
             let ruleColumns =
@@ -808,10 +848,14 @@ module BottomChrome =
                     let remaining = max 0 (ruleColumns - TextWidth.measure hint - 3)
                     let title = ClientChrome.abbreviate remaining ("#" + singleLine view.snapshot.title)
 
-                    [ [ Ui.span hint (TerminalTheme.foreground palette.SecondaryAccent)
-                        if title <> "" then
-                            Ui.span (" · " + title) (TerminalTheme.foreground palette.Muted) ],
-                      None ]
+                    [
+                        [
+                            Ui.span hint (TerminalTheme.foreground palette.SecondaryAccent)
+                            if title <> "" then
+                                Ui.span (" · " + title) (TerminalTheme.foreground palette.Muted)
+                        ],
+                        None
+                    ]
                 | None when ClientState.shellMode snapshot ->
                     let landmark =
                         if reader.Follow then
@@ -822,8 +866,10 @@ module BottomChrome =
                                     (max 0 (ruleColumns - 6))
                                     (ClientChrome.latestLabel pulseFrame reader snapshot)
 
-                            [ [ Ui.span (label + " ") (TerminalTheme.foreground palette.Accent) ],
-                              Some("horizon.latest", ClientAction.JumpToLatest) ]
+                            [
+                                [ Ui.span (label + " ") (TerminalTheme.foreground palette.Accent) ],
+                                Some("horizon.latest", ClientAction.JumpToLatest)
+                            ]
 
                     let remaining =
                         ruleColumns
@@ -838,46 +884,54 @@ module BottomChrome =
 
                     let label = ClientChrome.abbreviate (max 0 (remaining - 2)) label
 
-                    [ yield! landmark
-                      [ Ui.span (label + " ") style
-                        Ui.decoration
-                            (String.replicate (max 0 (remaining - TextWidth.measure label - 1)) "─")
-                            (TerminalTheme.foreground palette.ComposerBorder) ],
-                      None ]
+                    [
+                        yield! landmark
+                        [
+                            Ui.span (label + " ") style
+                            Ui.decoration
+                                (String.replicate (max 0 (remaining - TextWidth.measure label - 1)) "─")
+                                (TerminalTheme.foreground palette.ComposerBorder)
+                        ],
+                        None
+                    ]
                 | None -> horizonSegments palette ruleColumns pulseFrame snapshot
 
             Ui.horizontal
-                [ ruleSegments dispatch segments |> Ui.fillWidth
-                  yield! copies
-                  yield! groupControls
-                  yield! continueGroup
-                  if sharingWidth > 0 then
-                      Ui.canvas
-                          { Focusable = true
-                            Measure = fun _ -> 1
-                            Draw =
-                              fun painter ->
-                                  painter.Write(1, 0, sharing, TerminalTheme.foreground palette.Attention)
-                                  |> ignore }
-                      |> Ui.key ComposerControl.Sharing.key
-                      |> Ui.fixedWidth sharingWidth
-                      |> Ui.bind (fun bindings ->
-                          let toggle () =
-                              dispatch (ClientAction.SetShellSharing(not conversation.shareShell))
+                [
+                    ruleSegments dispatch segments |> Ui.fillWidth
+                    yield! copies
+                    yield! groupControls
+                    yield! continueGroup
+                    if sharingWidth > 0 then
+                        Ui.canvas
+                            {
+                                Focusable = true
+                                Measure = fun _ -> 1
+                                Draw =
+                                    fun painter ->
+                                        painter.Write(1, 0, sharing, TerminalTheme.foreground palette.Attention)
+                                        |> ignore
+                            }
+                        |> Ui.key ComposerControl.Sharing.key
+                        |> Ui.fixedWidth sharingWidth
+                        |> Ui.bind (fun bindings ->
+                            let toggle () =
+                                dispatch (ClientAction.SetShellSharing(not conversation.shareShell))
 
-                          TerminalKeys.configureControl bindings
-                          bindings.Bind(KeyPress.Of Key.Enter, toggle)
-                          bindings.Bind(KeyPress.Of Key.Space, toggle)
-                          bindings.Click <- Some(fun _ -> toggle ()))
-                  for label in Option.toList back do
-                      button "group:back" label (fun () -> dispatch ClientAction.ReturnToGroupOrParent)
-                      |> Ui.fixedWidth backWidth
-                  if alertWidth > 0 then
-                      Ui.styledButton (TerminalTheme.foreground palette.Attention) alert (fun () ->
-                          dispatch ClientAction.OpenAttention)
-                      |> Ui.key "status.attention"
-                      |> Ui.fixedWidth alertWidth
-                      |> Ui.bind TerminalKeys.configureControl ]
+                            TerminalKeys.configureControl bindings
+                            bindings.Bind(KeyPress.Of Key.Enter, toggle)
+                            bindings.Bind(KeyPress.Of Key.Space, toggle)
+                            bindings.Click <- Some(fun _ -> toggle ()))
+                    for label in Option.toList back do
+                        button "group:back" label (fun () -> dispatch ClientAction.ReturnToGroupOrParent)
+                        |> Ui.fixedWidth backWidth
+                    if alertWidth > 0 then
+                        Ui.styledButton (TerminalTheme.foreground palette.Attention) alert (fun () ->
+                            dispatch ClientAction.OpenAttention)
+                        |> Ui.key "status.attention"
+                        |> Ui.fixedWidth alertWidth
+                        |> Ui.bind TerminalKeys.configureControl
+                ]
             |> Ui.key "composer:horizon"
             |> Ui.fixedHeight layout.composerGapRows
 
@@ -885,102 +939,127 @@ module BottomChrome =
             Ui.vertical [ content |> Ui.fillHeight ]
         else
             Ui.vertical
-                [ content |> Ui.fillHeight
-                  Ui.vertical
-                      [ if layout.todoRows > 0 then
-                            for session in ClientState.selectedSession snapshot |> Option.toList do
-                                todoStrip
-                                    palette
-                                    columns
-                                    layout.todoRows
-                                    session.session
-                                    (Composer.todos snapshot)
-                                    dispatch
-                        if layout.composerGapRows > 0 then
-                            horizon |> Ui.inRegion FocusRegion.Composer
-                        if layout.attachmentRows > 0 then
-                            Composer.attachments columns snapshot
-                            |> List.map (fun images ->
-                                images
-                                |> List.map (fun image ->
-                                    let label =
-                                        ClientChrome.abbreviate
-                                            (max 1 (columns / images.Length - 11))
-                                            (singleLine image.label)
+                [
+                    content |> Ui.fillHeight
+                    Ui.vertical
+                        [
+                            if layout.todoRows > 0 then
+                                for session in ClientState.selectedSession snapshot |> Option.toList do
+                                    todoStrip
+                                        palette
+                                        columns
+                                        layout.todoRows
+                                        session.session
+                                        (Composer.todos snapshot)
+                                        dispatch
+                            if layout.composerGapRows > 0 then
+                                horizon |> Ui.inRegion FocusRegion.Composer
+                            if layout.attachmentRows > 0 then
+                                Composer.attachments columns snapshot
+                                |> List.map (fun images ->
+                                    images
+                                    |> List.map (fun image ->
+                                        let label =
+                                            ClientChrome.abbreviate
+                                                (max 1 (columns / images.Length - 11))
+                                                (singleLine image.label)
 
-                                    button ("composer:attachment:" + image.id) ("Image: " + label + " ×") (fun () ->
-                                        dispatch (ClientAction.RemoveAttachment image.id)))
-                                |> Ui.horizontal)
-                            |> Ui.vertical
-                            |> Ui.scroll
-                            |> Ui.key "composer:attachments"
-                            |> Ui.fixedHeight layout.attachmentRows
-                            |> Ui.inRegion FocusRegion.Composer
-                        Ui.horizontal
-                            [ editorWidget |> Ui.fillWidth
-                              if layout.supportingRows = 0 && layout.composerGapRows = 0 then
-                                  yield! copyControls
-                              for label, action in Composer.controls columns snapshot do
-                                  let key = "composer:" + label.ToLowerInvariant()
-                                  let caption = "[" + label + "]"
-
-                                  ruleSegments
-                                      dispatch
-                                      [ [ Ui.span caption (TerminalTheme.foreground palette.Accent) ], Some(key, action) ]
-                                  |> Ui.fixedWidth (TextWidth.measure caption) ]
-                        |> Ui.fixedHeight layout.composerRows
-                        |> Ui.inRegion FocusRegion.Composer
-                        if layout.supportingRows > 0 then
-                            let pending = QuestionActions.questions snapshot |> List.length
-
-                            let footerControls =
-                                [ if not snapshot.connected && not snapshot.reconnecting then
-                                      yield "footer.reconnect", "Reconnect", ClientAction.Reconnect
-                                  match supporting.action with
-                                  | Some FooterAction.Details ->
-                                      yield "footer.details", "Details", ClientAction.OpenPanel PanelKind.Notice
-                                  | Some FooterAction.Status ->
-                                      yield "footer.status", "Status", ClientAction.OpenPanel PanelKind.Status
-                                  | Some FooterAction.Question when pending = 0 ->
-                                      yield
-                                          "question.answer",
-                                          "Answer question",
-                                          ClientAction.OpenPanel PanelKind.Question
-                                  | _ -> ()
-                                  if pending > 0 then
-                                      yield
-                                          "group:answer",
-                                          sprintf "Answer (%d)" pending,
-                                          ClientAction.OpenPanel PanelKind.Question ]
-
-                            let controlsWidth =
-                                (footerControls |> List.sumBy (fun (_, label, _) -> TextWidth.measure label + 2))
-                                + List.sumBy UiMeasure.width copyControls
-
-                            let controlsWidth = if controlsWidth > 0 then controlsWidth + 4 else 0
-
+                                        button
+                                            ("composer:attachment:" + image.id)
+                                            ("Image: " + label + " ×")
+                                            (fun () -> dispatch (ClientAction.RemoveAttachment image.id)))
+                                    |> Ui.horizontal)
+                                |> Ui.vertical
+                                |> Ui.scroll
+                                |> Ui.key "composer:attachments"
+                                |> Ui.fixedHeight layout.attachmentRows
+                                |> Ui.inRegion FocusRegion.Composer
                             Ui.horizontal
-                                [ datumSegments palette (max 0 (columns - controlsWidth)) avatarChrome.IsSome snapshot
-                                  |> ruleSegments dispatch
-                                  |> Ui.fillWidth
-                                  if controlsWidth > 0 then
-                                      Ui.text " " |> Ui.fixedWidth 1
-                                  yield! copyControls
-                                  for key, label, action in footerControls do
-                                      button key label (fun () -> dispatch action)
-                                  if controlsWidth > 0 then
-                                      Ui.spans
-                                          Clip
-                                          [ [ Ui.decoration " ──" (TerminalTheme.foreground palette.ComposerBorder) ] ]
-                                      |> Ui.fixedWidth 3 ]
-                            |> Ui.key "footer.supporting"
-                            |> Ui.fixedHeight 1 ]
-                  |> Ui.fixedHeight (
-                      layout.composerRows
-                      + layout.composerGapRows
-                      + layout.attachmentRows
-                      + layout.todoRows
-                      + layout.supportingRows
-                  )
-                  |> composerSurface
-                  yield! shortcutWidget |> Option.map chrome |> Option.toList ]
+                                [
+                                    editorWidget |> Ui.fillWidth
+                                    if layout.supportingRows = 0 && layout.composerGapRows = 0 then
+                                        yield! copyControls
+                                    for label, action in Composer.controls columns snapshot do
+                                        let key = "composer:" + label.ToLowerInvariant()
+                                        let caption = "[" + label + "]"
+
+                                        ruleSegments
+                                            dispatch
+                                            [
+                                                [ Ui.span caption (TerminalTheme.foreground palette.Accent) ],
+                                                Some(key, action)
+                                            ]
+                                        |> Ui.fixedWidth (TextWidth.measure caption)
+                                ]
+                            |> Ui.fixedHeight layout.composerRows
+                            |> Ui.inRegion FocusRegion.Composer
+                            if layout.supportingRows > 0 then
+                                let pending = QuestionActions.questions snapshot |> List.length
+
+                                let footerControls =
+                                    [
+                                        if not snapshot.connected && not snapshot.reconnecting then
+                                            yield "footer.reconnect", "Reconnect", ClientAction.Reconnect
+                                        match supporting.action with
+                                        | Some FooterAction.Details ->
+                                            yield "footer.details", "Details", ClientAction.OpenPanel PanelKind.Notice
+                                        | Some FooterAction.Status ->
+                                            yield "footer.status", "Status", ClientAction.OpenPanel PanelKind.Status
+                                        | Some FooterAction.Question when pending = 0 ->
+                                            yield
+                                                "question.answer",
+                                                "Answer question",
+                                                ClientAction.OpenPanel PanelKind.Question
+                                        | _ -> ()
+                                        if pending > 0 then
+                                            yield
+                                                "group:answer",
+                                                sprintf "Answer (%d)" pending,
+                                                ClientAction.OpenPanel PanelKind.Question
+                                    ]
+
+                                let controlsWidth =
+                                    (footerControls |> List.sumBy (fun (_, label, _) -> TextWidth.measure label + 2))
+                                    + List.sumBy UiMeasure.width copyControls
+
+                                let controlsWidth = if controlsWidth > 0 then controlsWidth + 4 else 0
+
+                                Ui.horizontal
+                                    [
+                                        datumSegments
+                                            palette
+                                            (max 0 (columns - controlsWidth))
+                                            avatarChrome.IsSome
+                                            snapshot
+                                        |> ruleSegments dispatch
+                                        |> Ui.fillWidth
+                                        if controlsWidth > 0 then
+                                            Ui.text " " |> Ui.fixedWidth 1
+                                        yield! copyControls
+                                        for key, label, action in footerControls do
+                                            button key label (fun () -> dispatch action)
+                                        if controlsWidth > 0 then
+                                            Ui.spans
+                                                Clip
+                                                [
+                                                    [
+                                                        Ui.decoration
+                                                            " ──"
+                                                            (TerminalTheme.foreground palette.ComposerBorder)
+                                                    ]
+                                                ]
+                                            |> Ui.fixedWidth 3
+                                    ]
+                                |> Ui.key "footer.supporting"
+                                |> Ui.fixedHeight 1
+                        ]
+                    |> Ui.fixedHeight (
+                        layout.composerRows
+                        + layout.composerGapRows
+                        + layout.attachmentRows
+                        + layout.todoRows
+                        + layout.supportingRows
+                    )
+                    |> composerSurface
+                    yield! shortcutWidget |> Option.map chrome |> Option.toList
+                ]

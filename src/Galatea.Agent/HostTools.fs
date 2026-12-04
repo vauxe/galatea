@@ -55,15 +55,17 @@ type internal ToolCatalog(config: HostConfig, ?activeWorktree: WorktreeRef -> bo
     member private this.Select(settings: Settings, child) =
         let effective = this.EffectiveWorkspace settings.workspace
 
-        { isChild = child
-          mode = settings.mode
-          workspace = effective
-          allowUnsandboxed =
-            (not child
-             && settings.mode <> PermissionMode.Plan
-             && (match effective with
-                 | Workspace.Dir(_, WorkspaceAccess.ReadWrite) -> config.allowUnsandboxed ()
-                 | _ -> false)) }
+        {
+            isChild = child
+            mode = settings.mode
+            workspace = effective
+            allowUnsandboxed =
+                (not child
+                 && settings.mode <> PermissionMode.Plan
+                 && (match effective with
+                     | Workspace.Dir(_, WorkspaceAccess.ReadWrite) -> config.allowUnsandboxed ()
+                     | _ -> false))
+        }
         |> fun caps -> ToolCatalog.SelectAdapters(config.toolSnapshot (), caps)
 
     member this.RootAdapters settings = this.Select(settings, false)
@@ -75,43 +77,61 @@ type internal ToolCatalog(config: HostConfig, ?activeWorktree: WorktreeRef -> bo
 
 module internal HostTools =
     let builtins =
-        [ { name = BuiltInTool.AgentSpawn
-            description =
-              "Start a child Session. Choose fresh or forked history and a read-only directory, managed worktree, or no workspace. Returns session_id immediately, with worktree_id and base_commit for a worktree. Set wait to yield for the reply. Private children close after answering by default unless they own a writable worktree. Set auto_close to override."
-            schema =
-              """{"type":"object","properties":{"wait":{"type":"boolean"},"auto_close":{"type":"boolean"},"instructions":{"type":"string"},"reasoning_effort":{"type":["string","null"]},"prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"context":{"enum":["fresh","fork"]},"workspace":{"enum":["readonly","worktree","none","readonly_worktree"]},"worktree_id":{"type":"string"},"model":{"type":"string"},"provider":{"type":"string"},"profile":{"type":"string"}},"required":["prompt"]}""" }
-          { name = BuiltInTool.AgentSend
-            description = "Send a follow-up to an open private child. Set wait to yield for the reply."
-            schema =
-              """{"type":"object","properties":{"wait":{"type":"boolean"},"session":{"type":"string"},"message":{"type":"string"}},"required":["session","message"]}""" }
-          { name = BuiltInTool.AgentManage
-            description =
-              "Stop, rebind, or close a private child, or apply its sealed worktree into your writable directory. Set reclaim on apply to remove the worktree after success."
-            schema =
-              """{"type":"object","additionalProperties":false,"properties":{"action":{"enum":["stop","bind_model","close","apply"]},"reclaim":{"type":"boolean"},"session":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":["string","null"]}},"required":["action","session"]}""" }
-          { name = BuiltInTool.TaskStop
-            description = "Stop a background task."
-            schema = """{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}""" }
-          { name = BuiltInTool.AskUser
-            description =
-              "Ask the user a question when a decision belongs to them. The current turn waits for the user and receives their answer as this call’s result. Offer up to 6 short options (60 characters each) when they help; the user can always answer in their own words."
-            schema =
-              """{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}},"required":["question"]}""" }
-          { name = BuiltInTool.Todo
-            description = "Replace the Session checklist."
-            schema =
-              """{"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","description":"Replace the whole checklist in order. Supply 0 to 12 items. Use [] to clear it.","items":{"type":"object","additionalProperties":false,"required":["title","status"],"properties":{"title":{"type":"string","description":"A nonblank single-line title of at most 200 UTF-8 bytes."},"status":{"type":"string","enum":["pending","in_progress","done","skipped","failed"]}}}}}}""" }
-          { name = BuiltInTool.GroupPost
-            description =
-              "Post a timeline message and optionally wake members in the requested order. Set wait to yield after the batch, including when posting a note."
-            schema =
-              """{"type":"object","additionalProperties":false,"properties":{"message":{"type":"string"},"wake":{"type":"array","items":{"type":"string"}},"order":{"enum":["parallel","serial"]},"wait":{"type":"boolean"}},"required":["message"]}""" }
-          { name = BuiltInTool.GroupRead
-            description = "Read Group history without moving your unread cursor."
-            schema =
-              """{"type":"object","additionalProperties":false,"properties":{"after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"seqs":{"type":"array","items":{"type":"integer","minimum":0}}},"required":[]}""" }
-          ToolSearch.spec
-          SessionQuery.spec ]
+        [
+            {
+                name = BuiltInTool.AgentSpawn
+                description =
+                    "Start a child Session. Choose fresh or forked history and a read-only directory, managed worktree, or no workspace. Returns session_id immediately, with worktree_id and base_commit for a worktree. Set wait to yield for the reply. Private children close after answering by default unless they own a writable worktree. Set auto_close to override."
+                schema =
+                    """{"type":"object","properties":{"wait":{"type":"boolean"},"auto_close":{"type":"boolean"},"instructions":{"type":"string"},"reasoning_effort":{"type":["string","null"]},"prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"context":{"enum":["fresh","fork"]},"workspace":{"enum":["readonly","worktree","none","readonly_worktree"]},"worktree_id":{"type":"string"},"model":{"type":"string"},"provider":{"type":"string"},"profile":{"type":"string"}},"required":["prompt"]}"""
+            }
+            {
+                name = BuiltInTool.AgentSend
+                description = "Send a follow-up to an open private child. Set wait to yield for the reply."
+                schema =
+                    """{"type":"object","properties":{"wait":{"type":"boolean"},"session":{"type":"string"},"message":{"type":"string"}},"required":["session","message"]}"""
+            }
+            {
+                name = BuiltInTool.AgentManage
+                description =
+                    "Stop, rebind, or close a private child, or apply its sealed worktree into your writable directory. Set reclaim on apply to remove the worktree after success."
+                schema =
+                    """{"type":"object","additionalProperties":false,"properties":{"action":{"enum":["stop","bind_model","close","apply"]},"reclaim":{"type":"boolean"},"session":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":["string","null"]}},"required":["action","session"]}"""
+            }
+            {
+                name = BuiltInTool.TaskStop
+                description = "Stop a background task."
+                schema = """{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}"""
+            }
+            {
+                name = BuiltInTool.AskUser
+                description =
+                    "Ask the user a question when a decision belongs to them. The current turn waits for the user and receives their answer as this call’s result. Offer up to 6 short options (60 characters each) when they help; the user can always answer in their own words."
+                schema =
+                    """{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}},"required":["question"]}"""
+            }
+            {
+                name = BuiltInTool.Todo
+                description = "Replace the Session checklist."
+                schema =
+                    """{"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","description":"Replace the whole checklist in order. Supply 0 to 12 items. Use [] to clear it.","items":{"type":"object","additionalProperties":false,"required":["title","status"],"properties":{"title":{"type":"string","description":"A nonblank single-line title of at most 200 UTF-8 bytes."},"status":{"type":"string","enum":["pending","in_progress","done","skipped","failed"]}}}}}}"""
+            }
+            {
+                name = BuiltInTool.GroupPost
+                description =
+                    "Post a timeline message and optionally wake members in the requested order. Set wait to yield after the batch, including when posting a note."
+                schema =
+                    """{"type":"object","additionalProperties":false,"properties":{"message":{"type":"string"},"wake":{"type":"array","items":{"type":"string"}},"order":{"enum":["parallel","serial"]},"wait":{"type":"boolean"}},"required":["message"]}"""
+            }
+            {
+                name = BuiltInTool.GroupRead
+                description = "Read Group history without moving your unread cursor."
+                schema =
+                    """{"type":"object","additionalProperties":false,"properties":{"after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"seqs":{"type":"array","items":{"type":"integer","minimum":0}}},"required":[]}"""
+            }
+            ToolSearch.spec
+            SessionQuery.spec
+        ]
 
     let isGroupMutation name = name = BuiltInTool.GroupPost
 
@@ -165,14 +185,16 @@ module internal HostTools =
 
         let stringFields =
             set
-                [ "prompt"
-                  "context"
-                  "workspace"
-                  "worktree_id"
-                  "provider"
-                  "model"
-                  "profile"
-                  "instructions" ]
+                [
+                    "prompt"
+                    "context"
+                    "workspace"
+                    "worktree_id"
+                    "provider"
+                    "model"
+                    "profile"
+                    "instructions"
+                ]
 
         let properties = root.EnumerateObject() |> Seq.toList
 
@@ -226,18 +248,20 @@ module internal HostTools =
             | _, _, Error reason -> Error reason
             | Some wait, Some autoClose, Ok effort ->
                 Ok
-                    { parent = parent
-                      wait = wait
-                      autoClose = autoClose
-                      prompt = prompt
-                      context = context
-                      workspace = workspace
-                      provider = field "provider"
-                      model = field "model"
-                      profile = field "profile"
-                      instructions = field "instructions"
-                      effort = effort
-                      tools = tools }
+                    {
+                        parent = parent
+                        wait = wait
+                        autoClose = autoClose
+                        prompt = prompt
+                        context = context
+                        workspace = workspace
+                        provider = field "provider"
+                        model = field "model"
+                        profile = field "profile"
+                        instructions = field "instructions"
+                        effort = effort
+                        tools = tools
+                    }
 
     let agentArguments parent =
         ToolArguments.parse BuiltInTool.AgentSpawn (spawnArguments parent)
@@ -270,12 +294,14 @@ module internal HostTools =
     let private permissionScope (config: HostConfig) (current: Session) sessionDirectory =
         config.permissionScope
             current
-            { directory = current.settings.directory
-              sessionDirectory = sessionDirectory
-              worktreeRoot = None
-              readablePaths = []
-              protectedPaths = []
-              home = config.home }
+            {
+                directory = current.settings.directory
+                sessionDirectory = sessionDirectory
+                worktreeRoot = None
+                readablePaths = []
+                protectedPaths = []
+                home = config.home
+            }
 
     let context
         config
@@ -294,38 +320,41 @@ module internal HostTools =
 
         let mutable saves = 0
 
-        { isChild = current.parent.IsSome
-          session = current.id
-          turn = task.turn
-          settings = current.settings
-          directory = current.settings.directory
-          sessionDirectory = sessionDirectory
-          reviewedPath = reviewedPath
-          worktreeReads =
-            fun () ->
-                permissionScope config current sessionDirectory
-                |> Result.map (fun scope ->
-                    scope.worktreeRoot,
-                    scope.readablePaths
-                    |> List.filter (fun path ->
-                        scope.worktreeRoot |> Option.exists (fun root -> Permissions.within root path)))
-          commitObservation = commitObservation
-          yieldTurn = yieldTurn
-          write = write
-          save =
-            fun name bytes ->
-                let sequence = Interlocked.Increment(&saves)
+        {
+            isChild = current.parent.IsSome
+            session = current.id
+            turn = task.turn
+            settings = current.settings
+            directory = current.settings.directory
+            sessionDirectory = sessionDirectory
+            reviewedPath = reviewedPath
+            worktreeReads =
+                fun () ->
+                    permissionScope config current sessionDirectory
+                    |> Result.map (fun scope ->
+                        scope.worktreeRoot,
+                        scope.readablePaths
+                        |> List.filter (fun path ->
+                            scope.worktreeRoot
+                            |> Option.exists (fun root -> Galatea.HostPaths.protects root path)))
+            commitObservation = commitObservation
+            yieldTurn = yieldTurn
+            write = write
+            save =
+                fun name bytes ->
+                    let sequence = Interlocked.Increment(&saves)
 
-                let relative =
-                    Path.Combine("files", $"%s{taskId}-%d{sequence}-%s{Path.GetFileName name}")
+                    let relative =
+                        Path.Combine("files", $"%s{taskId}-%d{sequence}-%s{Path.GetFileName name}")
 
-                savedDirectory.Value |> ignore
+                    savedDirectory.Value |> ignore
 
-                use stream =
-                    new FileStream(Path.Combine(sessionDirectory, relative), FileMode.CreateNew)
+                    use stream =
+                        new FileStream(Path.Combine(sessionDirectory, relative), FileMode.CreateNew)
 
-                stream.Write bytes
-                FileRef relative }
+                    stream.Write bytes
+                    FileRef relative
+        }
 
     let hostScopeDisabled config target =
         match target with
@@ -361,25 +390,31 @@ module internal HostTools =
                     match current.settings.workspace with
                     | Workspace.Dir(dir, WorkspaceAccess.ReadWrite) ->
                         Ok
-                            { tool = call.name
-                              kind = ToolKind.Edit
-                              target = Target.Path dir }
+                            {
+                                tool = call.name
+                                kind = ToolKind.Edit
+                                target = Target.Path dir
+                            }
                     | _ -> Error "Applying a worktree requires a writable directory workspace."
                 | Some(kind, adapter) ->
                     let target =
                         match adapter with
                         | Some(adapter: ToolAdapter) ->
                             adapter.target
-                                { directory = current.settings.directory
-                                  sessionDirectory = store.SessionDirectory current.id }
+                                {
+                                    directory = current.settings.directory
+                                    sessionDirectory = store.SessionDirectory current.id
+                                }
                                 call.arguments
                         | _ -> Ok Target.Nothing
 
                     target
                     |> Result.map (fun target ->
-                        { tool = call.name
-                          kind = kind
-                          target = target })
+                        {
+                            tool = call.name
+                            kind = kind
+                            target = target
+                        })
 
             match subject with
             | Error message -> return Decision.Deny message, None, Target.Nothing
@@ -403,11 +438,17 @@ module internal HostTools =
                 )
                 ->
                 return Decision.Deny "This tool is not selected for the Session.", None, Target.Nothing
-            | Ok { target = Target.Command(CommandScope.Unsandboxed, _) } when current.parent.IsSome ->
+            | Ok {
+                     target = Target.Command(CommandScope.Unsandboxed, _)
+                 } when current.parent.IsSome ->
                 return Decision.Deny "Child sessions cannot use unsandboxed shell.", None, Target.Nothing
-            | Ok { target = Target.Command(CommandScope.NetworkSandbox, _) } when current.parent.IsSome ->
+            | Ok {
+                     target = Target.Command(CommandScope.NetworkSandbox, _)
+                 } when current.parent.IsSome ->
                 return Decision.Deny "Child sessions cannot use network-enabled shell.", None, Target.Nothing
-            | Ok { target = Target.Path _ | Target.Command _ } when current.settings.workspace = Workspace.None ->
+            | Ok {
+                     target = Target.Path _ | Target.Command _
+                 } when current.settings.workspace = Workspace.None ->
                 return Decision.Deny "This Session has no workspace.", None, Target.Nothing
             | Ok subject when hostScopeDisabled config subject.target ->
                 return Decision.Deny hostScopeDisabledReason, None, subject.target
@@ -432,7 +473,8 @@ module internal HostTools =
                                     ->
                                     Error "Blind reviews can read only their mounted worktree and Session files."
                                 | _, ToolKind.Edit, Target.Path path when
-                                    scope.worktreeRoot |> Option.exists (fun root -> Permissions.within root path)
+                                    scope.worktreeRoot
+                                    |> Option.exists (fun root -> Galatea.HostPaths.protects root path)
                                     && not (
                                         Workspace.ownedWorktree current.settings.workspace
                                         |> Option.exists (fun wt ->
@@ -449,7 +491,9 @@ module internal HostTools =
                                     Error "The writable child workdir no longer resolves to its bound path."
                                 | true, ToolKind.Edit, Target.Path path when
                                     not (scope.directory |> Option.exists (fun root -> Permissions.within root path))
-                                    || List.exists (fun root -> Permissions.within root path) scope.protectedPaths
+                                    || List.exists
+                                        (fun root -> Galatea.HostPaths.protects root path)
+                                        scope.protectedPaths
                                     ->
                                     Error "Child file writes must stay within its workdir and outside protected paths."
                                 | _ -> Ok(Permissions.decide current.settings.mode (config.rules ()) scope subject)),
@@ -461,10 +505,12 @@ module internal HostTools =
                             timeout.CancelAfter config.classifierTimeout
 
                             let request =
-                                { settings = current.settings
-                                  userMessages = Loop.recentUserRequests 5 (store.Path current.id)
-                                  call = call
-                                  subject = subject }
+                                {
+                                    settings = current.settings
+                                    userMessages = Loop.recentUserRequests 5 (store.Path current.id)
+                                    call = call
+                                    subject = subject
+                                }
 
                             let token = timeout.Token
 
@@ -529,6 +575,9 @@ module internal HostTools =
                 let! _ = Task.WhenAny(completed, Task.Delay(inlineWait, deadline.Token))
                 deadline.Cancel()
 
+            if completed.IsFaulted then
+                do! completed
+
             return
                 match waitEnded record.id with
                 | Report.Inline outcome -> TaskReply.Finished outcome
@@ -539,8 +588,10 @@ module internal HostTools =
 
     let recentPaths (adapters: Map<string, ToolAdapter>) directory sessionDirectory path =
         let scope =
-            { directory = directory
-              sessionDirectory = sessionDirectory }
+            {
+                directory = directory
+                sessionDirectory = sessionDirectory
+            }
 
         let target (call: ToolCall) =
             adapters

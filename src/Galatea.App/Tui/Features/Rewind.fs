@@ -78,38 +78,46 @@ module internal Rewind =
                                 |> Option.iter (fst >> RewindMsg.Fork >> dispatch)
                         ))
 
-        { surface = RewindState.surface
-          header = PanelHeader.Title("Rewind prompt", "")
-          body =
-            [ if context.height <= 11 then
-                  yield Ui.text headline
-                  yield note description
-              else
-                  yield PanelWidgets.blastRadiusBanner context.palette headline description
-                  yield PanelWidgets.sectionHeader context.palette context.width "Select a prompt"
-              yield prompts ]
-          pinnedActions =
-            [ if not busy && (selected.IsSome || cursor.IsSome) then
-                  yield
-                      Ui.flow
-                          [ for input in Option.toList selected do
-                                yield button "fork" "Fork" (RewindMsg.Fork input)
-                            for value in Option.toList cursor do
-                                yield button "older" "Older" (RewindMsg.Older value) ] ]
-          readers = Map.empty
-          hint =
-            if busy && pending.IsNone then
-                "Preparing…"
-            elif busy then
-                "Enter rewind"
-            else
-                "↑↓ prompt · Enter rewind · f fork"
-                + (if cursor.IsSome then " · l older" else "")
-          bindShortcuts =
-            fun bindings ->
-                if not busy then
-                    for input in Option.toList selected do
-                        bindings.Bind("F", fun () -> dispatch (RewindMsg.Fork input))
+        {
+            surface = RewindState.surface
+            header = PanelHeader.Title("Rewind prompt", "")
+            body =
+                [
+                    if context.height <= 11 then
+                        yield Ui.text headline
+                        yield note description
+                    else
+                        yield PanelWidgets.blastRadiusBanner context.palette headline description
+                        yield PanelWidgets.sectionHeader context.palette context.width "Select a prompt"
+                    yield prompts
+                ]
+            pinnedActions =
+                [
+                    if not busy && (selected.IsSome || cursor.IsSome) then
+                        yield
+                            Ui.flow
+                                [
+                                    for input in Option.toList selected do
+                                        yield button "fork" "Fork" (RewindMsg.Fork input)
+                                    for value in Option.toList cursor do
+                                        yield button "older" "Older" (RewindMsg.Older value)
+                                ]
+                ]
+            readers = Map.empty
+            hint =
+                if busy && pending.IsNone then
+                    "Preparing…"
+                elif busy then
+                    "Enter rewind"
+                else
+                    "↑↓ prompt · Enter rewind · f fork"
+                    + (if cursor.IsSome then " · l older" else "")
+            bindShortcuts =
+                fun bindings ->
+                    if not busy then
+                        for input in Option.toList selected do
+                            bindings.Bind("F", fun () -> dispatch (RewindMsg.Fork input))
 
-                    for value in Option.toList cursor do
-                        bindings.Bind("L", fun () -> dispatch (RewindMsg.Older value)) }
+                        for value in Option.toList cursor do
+                            bindings.Bind("L", fun () -> dispatch (RewindMsg.Older value))
+        }

@@ -39,10 +39,12 @@ module GpuRaster =
 
     /// Owned diagnostic arrays from one submission. Samples contain RGB24/material and height word pairs.
     type Capture =
-        { Columns: int
-          Rows: int
-          Samples: uint32 array
-          Cells: uint32 array }
+        {
+            Columns: int
+            Rows: int
+            Samples: uint32 array
+            Cells: uint32 array
+        }
 
     module private NativeLifetime =
         [<DllImport("galatea-avatar-gpu")>]
@@ -60,27 +62,29 @@ module GpuRaster =
 
     [<Struct; StructLayout(LayoutKind.Sequential)>]
     type private AvatarMaterialDesc =
-        { First: int
-          Count: int
-          Texture: int
-          Sphere: int
-          SphereMode: int
-          ToonTexture: int
-          Profiled: int
-          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)>]
-          Diffuse: float32 array
-          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 7)>]
-          Pmx: float32 array
-          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
-          Surface: float32 array
-          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
-          Pbr: float32 array
-          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
-          Layers: float32 array
-          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
-          Shade: float32 array
-          [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)>]
-          Anime: float32 array }
+        {
+            First: int
+            Count: int
+            Texture: int
+            Sphere: int
+            SphereMode: int
+            ToonTexture: int
+            Profiled: int
+            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)>]
+            Diffuse: float32 array
+            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 7)>]
+            Pmx: float32 array
+            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
+            Surface: float32 array
+            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
+            Pbr: float32 array
+            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
+            Layers: float32 array
+            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
+            Shade: float32 array
+            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)>]
+            Anime: float32 array
+        }
 
     module private Native =
         [<Literal>]
@@ -208,10 +212,12 @@ module GpuRaster =
         let height = int64 rows * int64 (Math.Clamp(cellPixelHeight, 1, 255))
 
         let scale =
-            [ 1.0
-              sqrt (8_388_608.0 / float (width * height))
-              8192.0 / float width
-              8192.0 / float height ]
+            [
+                1.0
+                sqrt (8_388_608.0 / float (width * height))
+                8192.0 / float width
+                8192.0 / float height
+            ]
             |> List.min
 
         if scale >= 1.0 then
@@ -270,7 +276,7 @@ module GpuRaster =
         let morphCount = model.Morphs.Length
 
         let poseData =
-            let data = Array.zeroCreate<float32> (4 + boneCount * 20 + morphCount)
+            let data = Array.zeroCreate<float32>(4 + boneCount * 20 + morphCount)
             data[0] <- float32 boneCount
             data
 
@@ -332,7 +338,8 @@ module GpuRaster =
             // Automatic material profiling samples the model's textures before upload.
             let model =
                 { model with
-                    Textures = Array.copy model.Textures }
+                    Textures = Array.copy model.Textures
+                }
 
             Array.iter TextureImage.validateBuffer model.Textures
             let profile = MaterialProfile.load model materialProfile
@@ -378,47 +385,53 @@ module GpuRaster =
                     let settings = profile.Materials |> Array.tryFind (fun m -> m.Index = i)
 
                     let mutable descriptor =
-                        { First = material.First
-                          Count = material.Count
-                          Texture = material.Texture
-                          Sphere = material.SphereTexture
-                          SphereMode = material.SphereMode
-                          ToonTexture = material.ToonTexture
-                          Profiled = if settings.IsSome then 1 else 0
-                          Diffuse = [| c.X; c.Y; c.Z; c.W |]
-                          Pmx =
-                            [| specular.X
-                               specular.Y
-                               specular.Z
-                               material.Shininess
-                               ambient.X
-                               ambient.Y
-                               ambient.Z |]
-                          Surface =
-                            [| if material.DoubleSided then 1.f else 0.f
-                               settings |> Option.map _.SeeThrough |> Option.defaultValue 0.f
-                               rawEdgeSize
-                               edgeAlpha
-                               edge
-                               material.EdgeColor.X
-                               material.EdgeColor.Y
-                               material.EdgeColor.Z |]
-                          Pbr =
-                            settings
-                            |> Option.map _.Surface
-                            |> Option.defaultWith (fun () -> Array.zeroCreate 8)
-                          Layers =
-                            settings
-                            |> Option.map _.Layers
-                            |> Option.defaultWith (fun () -> Array.zeroCreate 8)
-                          Shade =
-                            settings
-                            |> Option.map _.Toon
-                            |> Option.defaultWith (fun () -> Array.zeroCreate 8)
-                          Anime =
-                            settings
-                            |> Option.map _.Anime
-                            |> Option.defaultWith (fun () -> Array.zeroCreate 16) }
+                        {
+                            First = material.First
+                            Count = material.Count
+                            Texture = material.Texture
+                            Sphere = material.SphereTexture
+                            SphereMode = material.SphereMode
+                            ToonTexture = material.ToonTexture
+                            Profiled = if settings.IsSome then 1 else 0
+                            Diffuse = [| c.X; c.Y; c.Z; c.W |]
+                            Pmx =
+                                [|
+                                    specular.X
+                                    specular.Y
+                                    specular.Z
+                                    material.Shininess
+                                    ambient.X
+                                    ambient.Y
+                                    ambient.Z
+                                |]
+                            Surface =
+                                [|
+                                    if material.DoubleSided then 1.f else 0.f
+                                    settings |> Option.map _.SeeThrough |> Option.defaultValue 0.f
+                                    rawEdgeSize
+                                    edgeAlpha
+                                    edge
+                                    material.EdgeColor.X
+                                    material.EdgeColor.Y
+                                    material.EdgeColor.Z
+                                |]
+                            Pbr =
+                                settings
+                                |> Option.map _.Surface
+                                |> Option.defaultWith (fun () -> Array.zeroCreate 8)
+                            Layers =
+                                settings
+                                |> Option.map _.Layers
+                                |> Option.defaultWith (fun () -> Array.zeroCreate 8)
+                            Shade =
+                                settings
+                                |> Option.map _.Toon
+                                |> Option.defaultWith (fun () -> Array.zeroCreate 8)
+                            Anime =
+                                settings
+                                |> Option.map _.Anime
+                                |> Option.defaultWith (fun () -> Array.zeroCreate 16)
+                        }
 
                     Native.avatar_gpu_material (handle, i, &descriptor) |> check
 
@@ -460,7 +473,7 @@ module GpuRaster =
                     if count = 0 then
                         Array.zeroCreate<uint32> 4
                     else
-                        Array.zeroCreate<uint32> (count * 4)
+                        Array.zeroCreate<uint32>(count * 4)
 
                 let bits = BitConverter.SingleToUInt32Bits
 
@@ -541,7 +554,7 @@ module GpuRaster =
                     let packed = uint32 qx ||| (uint32 qy <<< 16)
                     if packed = 0u then 1u else packed
 
-                let rest = Array.zeroCreate<uint32> (vCount * 32)
+                let rest = Array.zeroCreate<uint32>(vCount * 32)
 
                 let packVertexRange startIdx endIdx =
                     for i = startIdx to endIdx do
@@ -779,26 +792,28 @@ module GpuRaster =
                 else
                     headLandmark, 0.f, -Vector3.UnitZ
 
-            [| target.X
-               target.Y
-               target.Z
-               distance
-               state.Yaw
-               state.Pitch
-               pixelAspect
-               floorPoint.X
-               floorPoint.Y
-               state.Zoom
-               modelHeight * 100.f
-               modelHeight
-               shadowScale
-               headPos.X
-               headPos.Y
-               headPos.Z
-               headRadius
-               headFwd.X
-               headFwd.Y
-               headFwd.Z |]
+            [|
+                target.X
+                target.Y
+                target.Z
+                distance
+                state.Yaw
+                state.Pitch
+                pixelAspect
+                floorPoint.X
+                floorPoint.Y
+                state.Zoom
+                modelHeight * 100.f
+                modelHeight
+                shadowScale
+                headPos.X
+                headPos.Y
+                headPos.Z
+                headRadius
+                headFwd.X
+                headFwd.Y
+                headFwd.Z
+            |]
 
         member _.Description = description
         member _.IsSoftware = isSoftware
@@ -842,7 +857,7 @@ module GpuRaster =
 
                     let samples =
                         if capture then
-                            Array.zeroCreate<uint32> (columns * rows * 128 * 2)
+                            Array.zeroCreate<uint32>(columns * rows * 128 * 2)
                         else
                             Array.empty
 
@@ -1002,10 +1017,12 @@ module GpuRaster =
 
             use owned = frame
 
-            { Columns = columns
-              Rows = rows
-              Samples = samples
-              Cells = owned.Words.ToArray() }
+            {
+                Columns = columns
+                Rows = rows
+                Samples = samples
+                Cells = owned.Words.ToArray()
+            }
 
         interface IDisposable with
             member _.Dispose() =

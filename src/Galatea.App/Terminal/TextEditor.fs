@@ -10,26 +10,31 @@ open System.Text
 /// clusters, so no operation splits a user-perceived character. Consecutive
 /// typing forms one undo step; every other change is its own step.
 type private EditorChange =
-    { Start: int
-      Removed: string
-      InsertedLength: int }
+    {
+        Start: int
+        Removed: string
+        InsertedLength: int
+    }
 
 type private EditorHistory =
     { // Changes are newest first, so undo can apply them in list order.
-      Changes: EditorChange list
-      Cursor: int
-      Anchor: int option }
+        Changes: EditorChange list
+        Cursor: int
+        Anchor: int option
+    }
 
 type private EditorSnapshot =
-    { Text: string
-      Boundaries: Lazy<int[]>
-      Cursor: int
-      Anchor: int option
-      PreferredColumn: int option
-      Version: int64
-      Typing: bool
-      RecordUndo: bool
-      Undo: EditorHistory list }
+    {
+        Text: string
+        Boundaries: Lazy<int[]>
+        Cursor: int
+        Anchor: int option
+        PreferredColumn: int option
+        Version: int64
+        Typing: bool
+        RecordUndo: bool
+        Undo: EditorHistory list
+    }
 
 /// Text revisions are unique across all editors. A replacement editor cannot
 /// repeat a revision that a pending result captured from the editor it replaced.
@@ -130,12 +135,15 @@ module private EditorText =
             continuing && latest.Start + latest.InsertedLength = change.Start
             ->
             { previous with
-                Changes = change :: previous.Changes }
+                Changes = change :: previous.Changes
+            }
             :: rest
         | _ ->
-            { Changes = [ change ]
-              Cursor = state.Cursor
-              Anchor = state.Anchor }
+            {
+                Changes = [ change ]
+                Cursor = state.Cursor
+                Anchor = state.Anchor
+            }
             :: state.Undo
             |> List.truncate 256
 
@@ -164,9 +172,11 @@ module private EditorText =
                     if state.RecordUndo then
                         remember
                             state
-                            { Start = start
-                              Removed = state.Text.Substring(start, removedLength)
-                              InsertedLength = value.Length }
+                            {
+                                Start = start
+                                Removed = state.Text.Substring(start, removedLength)
+                                InsertedLength = value.Length
+                            }
                             (isTyping && state.Typing)
                     else
                         []
@@ -186,12 +196,14 @@ module private EditorText =
                     Text = text
                     Boundaries = boundaries
                     Cursor = cursor
-                    Undo = history }
+                    Undo = history
+                }
 
         { next with
             Typing = isTyping
             Anchor = None
-            PreferredColumn = None }
+            PreferredColumn = None
+        }
 
     let move position extend state =
         { state with
@@ -202,19 +214,22 @@ module private EditorText =
                     state.Anchor |> Option.orElse (Some state.Cursor)
                 else
                     None
-            Cursor = boundaryAtOrBefore state position }
+            Cursor = boundaryAtOrBefore state position
+        }
 
     let clearSelection state =
         { state with
             Anchor = None
-            PreferredColumn = None }
+            PreferredColumn = None
+        }
 
     let selectAll state =
         { state with
             Typing = false
             PreferredColumn = None
             Anchor = Some 0
-            Cursor = state.Text.Length }
+            Cursor = state.Text.Length
+        }
 
     let selectWordAt offset state =
         let offset = boundaryAtOrBefore state offset
@@ -235,7 +250,8 @@ module private EditorText =
             Typing = false
             PreferredColumn = None
             Anchor = anchor
-            Cursor = cursor }
+            Cursor = cursor
+        }
 
     let insert (value: string) state =
         match selectionRange state with
@@ -253,7 +269,8 @@ module private EditorText =
         { next with
             Anchor = None
             Cursor = next.Text.Length
-            PreferredColumn = None }
+            PreferredColumn = None
+        }
 
     let deleteRange start finish state =
         if start < finish then
@@ -313,7 +330,8 @@ module private EditorText =
                 Boundaries = EditorBoundaries.create text
                 Cursor = previous.Cursor
                 Anchor = previous.Anchor
-                PreferredColumn = None }
+                PreferredColumn = None
+            }
         | [] -> state
 
 /// An immutable text, selection, cursor, and undo history. A change returns
@@ -337,7 +355,8 @@ type TextEditor private (snapshot: EditorSnapshot) =
                         if textChanged then
                             EditorRevision.next ()
                         else
-                            snapshot.Version }
+                            snapshot.Version
+                }
             )
         else
             this
@@ -346,15 +365,17 @@ type TextEditor private (snapshot: EditorSnapshot) =
         let text = defaultArg initial ""
 
         TextEditor(
-            { Text = text
-              Boundaries = EditorBoundaries.create text
-              Cursor = text.Length
-              Anchor = None
-              PreferredColumn = None
-              Version = EditorRevision.next ()
-              Typing = false
-              RecordUndo = true
-              Undo = [] }
+            {
+                Text = text
+                Boundaries = EditorBoundaries.create text
+                Cursor = text.Length
+                Anchor = None
+                PreferredColumn = None
+                Version = EditorRevision.next ()
+                Typing = false
+                RecordUndo = true
+                Undo = []
+            }
         )
 
     member internal this.WithoutUndo() =
@@ -362,7 +383,8 @@ type TextEditor private (snapshot: EditorSnapshot) =
             TextEditor(
                 { snapshot with
                     RecordUndo = false
-                    Undo = [] }
+                    Undo = []
+                }
             )
         else
             this
@@ -443,7 +465,8 @@ type TextEditor private (snapshot: EditorSnapshot) =
     member this.SetVerticalCursor(offset: int, column: int, ?extend: bool) =
         update this (fun state ->
             { EditorText.move offset (defaultArg extend false) state with
-                PreferredColumn = Some(max 0 column) })
+                PreferredColumn = Some(max 0 column)
+            })
 
     member this.SelectWordAt(offset: int) =
         update this (EditorText.selectWordAt offset)

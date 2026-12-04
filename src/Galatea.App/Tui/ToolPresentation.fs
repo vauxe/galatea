@@ -81,7 +81,7 @@ module ToolPresentation =
         if spaced = "" then
             name
         else
-            string<char> (Char.ToUpperInvariant spaced[0]) + spaced.Substring 1
+            string<char>(Char.ToUpperInvariant spaced[0]) + spaced.Substring 1
 
     let private readableMember (property: JsonProperty) =
         let name = label property.Name
@@ -151,10 +151,12 @@ module ToolPresentation =
         let parts =
             match item.parts with
             | [ HistoryPart.Text _ ] when ClientItem.hasConversationBody item && item.partCount = Some 1L ->
-                [ HistoryPart.Text(
-                      item.fullText.TryFind RecordField.Text
-                      |> Option.defaultWith (fun () -> item.text)
-                  ) ]
+                [
+                    HistoryPart.Text(
+                        item.fullText.TryFind RecordField.Text
+                        |> Option.defaultWith (fun () -> item.text)
+                    )
+                ]
             | parts -> parts
 
         let retained =
@@ -209,17 +211,19 @@ module ToolPresentation =
 
         let output = item.fullText.TryFind RecordField.Text |> Option.defaultValue item.text
 
-        [ "## Arguments"
-          arguments
+        [
+            "## Arguments"
+            arguments
 
-          if output <> "" then
-              match item.state with
-              | ItemState.Failed
-              | ItemState.Refused
-              | ItemState.Interrupted
-              | ItemState.Unknown -> "## Failure\n\n" + literal output
-              | _ -> "## Result\n\n" + readable output
+            if output <> "" then
+                match item.state with
+                | ItemState.Failed
+                | ItemState.Refused
+                | ItemState.Interrupted
+                | ItemState.Unknown -> "## Failure\n\n" + literal output
+                | _ -> "## Result\n\n" + readable output
 
-          for patch in Option.toList (diffText item) do
-              "## Diff\n\n" + patch ]
+            for patch in Option.toList (diffText item) do
+                "## Diff\n\n" + patch
+        ]
         |> String.concat "\n\n"

@@ -7,11 +7,13 @@ open System.Threading.Tasks
 open Galatea.App.Common
 
 type internal LaunchedCommand =
-    { stdin: Stream
-      stdout: Stream
-      stop: unit -> unit
-      completion: Task<Result<int, string>>
-      release: unit -> unit }
+    {
+        stdin: Stream
+        stdout: Stream
+        stop: unit -> unit
+        completion: Task<Result<int, string>>
+        release: unit -> unit
+    }
 
 module internal ShellProcess =
     let private startInfo (plan: CommandPlan) =
@@ -64,8 +66,10 @@ module internal ShellProcess =
                     return Error failure.Message
             }
 
-        { stdin = input
-          stdout = child.StandardOutput
-          stop = child.Stop
-          completion = completion
-          release = child.Dispose }
+        {
+            stdin = input
+            stdout = child.StandardOutput
+            stop = child.Stop
+            completion = completion
+            release = child.Dispose
+        }

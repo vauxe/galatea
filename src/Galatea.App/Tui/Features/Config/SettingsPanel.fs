@@ -59,16 +59,20 @@ module internal SettingsPanel =
         | ReadOnly
 
     type private SettingRow =
-        { field: FormField
-          label: string
-          display: string
-          mode: RowMode }
+        {
+            field: FormField
+            label: string
+            display: string
+            mode: RowMode
+        }
 
     let private row field label display mode =
-        { field = field
-          label = label
-          display = display
-          mode = mode }
+        {
+            field = field
+            label = label
+            display = display
+            mode = mode
+        }
 
     let private groups (frame: PanelRenderFrame) (settings: SettingsSnapshot option) =
         let state = frame.state
@@ -145,232 +149,249 @@ module internal SettingsPanel =
         let collection id (target: SettingsCollection) value =
             detail id target.label value (SettingsDetail.Collection target)
 
-        [ "Session",
-          [ row
-                (session SettingField.Model)
-                "Model"
-                (match view.provider, view.model with
-                 | Some provider, Some model -> provider + " / " + model
-                 | _, model -> defaultArg model "Not set")
-                picker
-            let field = session SettingField.ReasoningEffort
+        [
+            "Session",
+            [
+                row
+                    (session SettingField.Model)
+                    "Model"
+                    (match view.provider, view.model with
+                     | Some provider, Some model -> provider + " / " + model
+                     | _, model -> defaultArg model "Not set")
+                    picker
+                let field = session SettingField.ReasoningEffort
 
-            match SettingsActions.conversationReasoning state with
-            | ReasoningSupport.Supported(levels, _), Some effort when not (List.contains effort levels) ->
-                row field "Reasoning effort" (effort + " (unsupported)") (RowMode.Choice PanelTone.Attention)
-            | ReasoningSupport.Supported(_, preferred), effort ->
-                let value = defaultArg effort preferred
+                match SettingsActions.conversationReasoning state with
+                | ReasoningSupport.Supported(levels, _), Some effort when not (List.contains effort levels) ->
+                    row field "Reasoning effort" (effort + " (unsupported)") (RowMode.Choice PanelTone.Attention)
+                | ReasoningSupport.Supported(_, preferred), effort ->
+                    let value = defaultArg effort preferred
+
+                    row
+                        field
+                        "Reasoning effort"
+                        value
+                        (RowMode.Choice(PanelTone.Styled(TerminalTheme.reasoningEffortStyle frame.palette value)))
+                | ReasoningSupport.Unsupported, _ -> row field "Reasoning effort" "Not supported" RowMode.ReadOnly
+                | ReasoningSupport.Unknown, effort ->
+                    row field "Reasoning effort" (defaultArg effort "Manual") (openDetail SettingsDetail.SessionEffort)
+
+                let permission =
+                    choiceRow (sf SettingsRowId.SessionPermissionMode) "Permission mode"
+
+                if closed then
+                    { permission with
+                        mode = RowMode.ReadOnly
+                    }
+                else
+                    permission
 
                 row
-                    field
-                    "Reasoning effort"
-                    value
-                    (RowMode.Choice(PanelTone.Styled(TerminalTheme.reasoningEffortStyle frame.palette value)))
-            | ReasoningSupport.Unsupported, _ -> row field "Reasoning effort" "Not supported" RowMode.ReadOnly
-            | ReasoningSupport.Unknown, effort ->
-                row field "Reasoning effort" (defaultArg effort "Manual") (openDetail SettingsDetail.SessionEffort)
+                    (session SettingField.Workdir)
+                    "Working directory"
+                    view.workdir
+                    (path (session SettingField.Workdir))
 
-            let permission =
-                choiceRow (sf SettingsRowId.SessionPermissionMode) "Permission mode"
+                allowedTools
 
-            if closed then
-                { permission with
-                    mode = RowMode.ReadOnly }
-            else
-                permission
+                if view.session.IsNone then
+                    row FormField.TokenBudget "Token budget" "Available after the first message" RowMode.ReadOnly
 
-            row (session SettingField.Workdir) "Working directory" view.workdir (path (session SettingField.Workdir))
+                for session in Option.toList current do
+                    let root = ClientState.budgetOwner session state
 
-            allowedTools
+                    row
+                        FormField.TokenBudget
+                        "Token budget"
+                        (match root, root |> Option.bind _.budget_limit with
+                         | Some _, Some value -> string<int64> value
+                         | Some _, None -> "No limit"
+                         | None, _ -> "Unavailable")
+                        (let visit () =
+                            dispatch (
+                                ClientAction.VisitSession(session.root, SessionDestination.Panel PanelKind.Settings)
+                            )
 
-            if view.session.IsNone then
-                row FormField.TokenBudget "Token budget" "Available after the first message" RowMode.ReadOnly
-
-            for session in Option.toList current do
-                let root = ClientState.budgetOwner session state
-
-                row
-                    FormField.TokenBudget
-                    "Token budget"
-                    (match root, root |> Option.bind _.budget_limit with
-                     | Some _, Some value -> string<int64> value
-                     | Some _, None -> "No limit"
-                     | None, _ -> "Unavailable")
-                    (let visit () =
-                        dispatch (ClientAction.VisitSession(session.root, SessionDestination.Panel PanelKind.Settings))
-
-                     if root.IsNone then
-                         RowMode.Unavailable visit
-                     elif session.root = session.session then
-                         if closed then
-                             RowMode.ReadOnly
+                         if root.IsNone then
+                             RowMode.Unavailable visit
+                         elif session.root = session.session then
+                             if closed then
+                                 RowMode.ReadOnly
+                             else
+                                 openDetail SettingsDetail.TokenBudget
                          else
-                             openDetail SettingsDetail.TokenBudget
+                             RowMode.Subpage visit)
+
+                row
+                    (sf SettingsRowId.SessionProfile)
+                    "Profile"
+                    (if view.session.IsNone then
+                         defaultArg view.setup.profile "None"
                      else
-                         RowMode.Subpage visit)
+                         current |> Option.bind _.profile |> Option.defaultValue "None")
+                    (if view.session.IsNone then
+                         openDetail (SettingsDetail.SessionProfile [])
+                     else
+                         RowMode.ReadOnly)
 
-            row
-                (sf SettingsRowId.SessionProfile)
-                "Profile"
-                (if view.session.IsNone then
-                     defaultArg view.setup.profile "None"
-                 else
-                     current |> Option.bind _.profile |> Option.defaultValue "None")
-                (if view.session.IsNone then
-                     openDetail (SettingsDetail.SessionProfile [])
-                 else
-                     RowMode.ReadOnly)
+                row
+                    (sf SettingsRowId.SessionInstructions)
+                    "Instructions"
+                    (if view.session.IsSome then
+                         "Set at creation"
+                     else
+                         (view.setup.instructions
+                          |> Option.map (Utf8.byteCount >> sprintf "%d bytes")
+                          |> Option.defaultValue "None")
+                         + " · Ctrl+G $EDITOR")
+                    (if view.session.IsNone then
+                         openDetail SettingsDetail.Instructions
+                     else
+                         RowMode.ReadOnly)
 
-            row
-                (sf SettingsRowId.SessionInstructions)
-                "Instructions"
-                (if view.session.IsSome then
-                     "Set at creation"
-                 else
-                     (view.setup.instructions
-                      |> Option.map (Utf8.byteCount >> sprintf "%d bytes")
-                      |> Option.defaultValue "None")
-                     + " · Ctrl+G $EDITOR")
-                (if view.session.IsNone then
-                     openDetail SettingsDetail.Instructions
-                 else
-                     RowMode.ReadOnly)
-
-            if view.session.IsNone then
-                choiceRow (sf SettingsRowId.SessionRawPrompt) "Raw prompt"
-            else
-                row (sf SettingsRowId.SessionRawPrompt) "Raw prompt" "Set at creation" RowMode.ReadOnly ]
-          if state.connected && settings.IsSome then
-              "Setup",
-              [ row
-                    (sf SettingsRowId.Setup)
-                    "Configure provider & model"
-                    ""
-                    (RowMode.Subpage(fun () -> choose SettingsMsg.OpenSetup)) ]
-          "Providers & extensions",
-          [ let providerStatus =
-                if providers.IsEmpty then
-                    ""
-                elif
-                    providers
-                    |> Map.forall (fun name _ -> readiness.TryFind name |> Option.exists _.credential_present)
-                then
-                    " · ✓ ready"
+                if view.session.IsNone then
+                    choiceRow (sf SettingsRowId.SessionRawPrompt) "Raw prompt"
                 else
-                    " · ! auth"
+                    row (sf SettingsRowId.SessionRawPrompt) "Raw prompt" "Set at creation" RowMode.ReadOnly
+            ]
+            if state.connected && settings.IsSome then
+                "Setup",
+                [
+                    row
+                        (sf SettingsRowId.Setup)
+                        "Configure provider & model"
+                        ""
+                        (RowMode.Subpage(fun () -> choose SettingsMsg.OpenSetup))
+                ]
+            "Providers & extensions",
+            [
+                let providerStatus =
+                    if providers.IsEmpty then
+                        ""
+                    elif
+                        providers
+                        |> Map.forall (fun name _ -> readiness.TryFind name |> Option.exists _.credential_present)
+                    then
+                        " · ✓ ready"
+                    else
+                        " · ! auth"
 
-            collection
-                SettingsRowId.Providers
-                SettingsCollection.Providers
-                (sprintf "%d configured%s" providers.Count providerStatus)
+                collection
+                    SettingsRowId.Providers
+                    SettingsCollection.Providers
+                    (sprintf "%d configured%s" providers.Count providerStatus)
 
-            detail
-                SettingsRowId.ClassifierModel
-                "Classifier model"
-                (config |> Option.bind _.classifier_model |> modelSummary "Same as session")
-                (SettingsDetail.Model true)
+                detail
+                    SettingsRowId.ClassifierModel
+                    "Classifier model"
+                    (config |> Option.bind _.classifier_model |> modelSummary "Same as session")
+                    (SettingsDetail.Model true)
 
-            detail
-                SettingsRowId.PermissionRules
-                "Permission rules"
-                (ConfigForms.ruleGroups
-                 |> List.sumBy (fun group ->
-                     permissions
-                     |> Option.bind (ConfigForms.rules group)
-                     |> Option.map List.length
-                     |> Option.defaultValue 0)
-                 |> string<int>)
-                SettingsDetail.Rules
+                detail
+                    SettingsRowId.PermissionRules
+                    "Permission rules"
+                    (ConfigForms.ruleGroups
+                     |> List.sumBy (fun group ->
+                         permissions
+                         |> Option.bind (ConfigForms.rules group)
+                         |> Option.map List.length
+                         |> Option.defaultValue 0)
+                     |> string<int>)
+                    SettingsDetail.Rules
 
-            choiceRow (sf SettingsRowId.AllowUnsandboxed) "Allow unsandboxed"
+                choiceRow (sf SettingsRowId.AllowUnsandboxed) "Allow unsandboxed"
 
-            detail
-                SettingsRowId.ShellPassEnv
-                "Shell pass_env"
-                (config |> Option.bind _.shell |> Option.bind _.pass_env |> count)
-                SettingsDetail.Shell
+                detail
+                    SettingsRowId.ShellPassEnv
+                    "Shell pass_env"
+                    (config |> Option.bind _.shell |> Option.bind _.pass_env |> count)
+                    SettingsDetail.Shell
 
-            let reload =
-                if settings |> Option.exists _.restart_required then
-                    " · reload pending"
+                let reload =
+                    if settings |> Option.exists _.restart_required then
+                        " · reload pending"
+                    else
+                        ""
+
+                collection
+                    SettingsRowId.Mcp
+                    SettingsCollection.Mcp
+                    ((config |> Option.map ConfigForms.mounts |> count) + reload)
+
+                let hooks =
+                    ConfigForms.hookGroups
+                    |> List.sumBy (fun (group, _) ->
+                        config
+                        |> Option.map (ConfigForms.hookList group >> List.length)
+                        |> Option.defaultValue 0)
+
+                collection SettingsRowId.Hooks SettingsCollection.Hooks (string<int> hooks)
+            ]
+            "Client",
+            [
+                choiceRow FormField.Theme "Theme"
+                row FormField.BackdropDim "Backdrop dim" (sprintf "%d%%" (ClientState.backdropDim state)) defaultChoice
+                let model = FormField.Avatar AvatarSettingField.Model
+
+                row
+                    model
+                    "Avatar model"
+                    (AvatarSettingFields.displayValue AvatarSettingField.Model state.preferences.avatar)
+                    (path model)
+
+                let companion = state.preferences.companion
+                let character = FormField.Companion CompanionSettingField.Character
+
+                if state.preferences.avatar.IsSome then
+                    let display = FormField.Avatar AvatarSettingField.Display
+
+                    row
+                        display
+                        "Avatar display"
+                        (AvatarSettingFields.displayValue AvatarSettingField.Display state.preferences.avatar)
+                        defaultChoice
+
+                    let color = FormField.Avatar AvatarSettingField.Color
+
+                    row
+                        color
+                        "Avatar color"
+                        (AvatarSettingFields.displayValue AvatarSettingField.Color state.preferences.avatar)
+                        defaultChoice
+
+                    row character "Companion" "inactive (3D set)" RowMode.ReadOnly
                 else
-                    ""
+                    row
+                        character
+                        "Companion"
+                        (match companion.Mode with
+                         | Galatea.Avatar.CompanionMode.Auto ->
+                             if state.companionPacks.IsEmpty then
+                                 "auto (no packs installed)"
+                             else
+                                 "auto (" + defaultArg state.companionCharacter "no matching pack" + ")"
+                         | Galatea.Avatar.CompanionMode.Character id ->
+                             if List.contains id state.companionPacks then
+                                 id
+                             else
+                                 id + " (not installed)"
+                         | Galatea.Avatar.CompanionMode.Off -> "off")
+                        defaultChoice
 
-            collection
-                SettingsRowId.Mcp
-                SettingsCollection.Mcp
-                ((config |> Option.map ConfigForms.mounts |> count) + reload)
+                    if companion.Mode <> Galatea.Avatar.CompanionMode.Off then
+                        let display = FormField.Companion CompanionSettingField.Display
 
-            let hooks =
-                ConfigForms.hookGroups
-                |> List.sumBy (fun (group, _) ->
-                    config
-                    |> Option.map (ConfigForms.hookList group >> List.length)
-                    |> Option.defaultValue 0)
+                        row display "Companion display" companion.Display.Key defaultChoice
 
-            collection SettingsRowId.Hooks SettingsCollection.Hooks (string<int> hooks) ]
-          "Client",
-          [ choiceRow FormField.Theme "Theme"
-            row FormField.BackdropDim "Backdrop dim" (sprintf "%d%%" (ClientState.backdropDim state)) defaultChoice
-            let model = FormField.Avatar AvatarSettingField.Model
+                        let color = FormField.Companion CompanionSettingField.Color
+                        row color "Companion color" companion.Color.Key defaultChoice
 
-            row
-                model
-                "Avatar model"
-                (AvatarSettingFields.displayValue AvatarSettingField.Model state.preferences.avatar)
-                (path model)
+                        let emotes = FormField.Companion CompanionSettingField.Emotes
+                        row emotes "Companion emotes" (if companion.Emotes then "on" else "off") defaultChoice
 
-            let companion = state.preferences.companion
-            let character = FormField.Companion CompanionSettingField.Character
-
-            if state.preferences.avatar.IsSome then
-                let display = FormField.Avatar AvatarSettingField.Display
-
-                row
-                    display
-                    "Avatar display"
-                    (AvatarSettingFields.displayValue AvatarSettingField.Display state.preferences.avatar)
-                    defaultChoice
-
-                let color = FormField.Avatar AvatarSettingField.Color
-
-                row
-                    color
-                    "Avatar color"
-                    (AvatarSettingFields.displayValue AvatarSettingField.Color state.preferences.avatar)
-                    defaultChoice
-
-                row character "Companion" "inactive (3D set)" RowMode.ReadOnly
-            else
-                row
-                    character
-                    "Companion"
-                    (match companion.Mode with
-                     | Galatea.Avatar.CompanionMode.Auto ->
-                         if state.companionPacks.IsEmpty then
-                             "auto (no packs installed)"
-                         else
-                             "auto (" + defaultArg state.companionCharacter "no matching pack" + ")"
-                     | Galatea.Avatar.CompanionMode.Character id ->
-                         if List.contains id state.companionPacks then
-                             id
-                         else
-                             id + " (not installed)"
-                     | Galatea.Avatar.CompanionMode.Off -> "off")
-                    defaultChoice
-
-                if companion.Mode <> Galatea.Avatar.CompanionMode.Off then
-                    let display = FormField.Companion CompanionSettingField.Display
-
-                    row display "Companion display" companion.Display.Key defaultChoice
-
-                    let color = FormField.Companion CompanionSettingField.Color
-                    row color "Companion color" companion.Color.Key defaultChoice
-
-                    let emotes = FormField.Companion CompanionSettingField.Emotes
-                    row emotes "Companion emotes" (if companion.Emotes then "on" else "off") defaultChoice
-
-            choiceRow FormField.Notifications "Notifications" ] ]
+                choiceRow FormField.Notifications "Notifications"
+            ]
+        ]
 
     let private filtered frame settings =
         let query = (ClientEditors.pageText frame.panel FormField.SettingsFilter "").Trim()
@@ -380,11 +401,13 @@ module internal SettingsPanel =
             title,
             rows
             |> List.filter (fun row ->
-                [ title
-                  row.label
-                  row.field.key
-                  row.display
-                  rowDescription (ClientState.conversation frame.state).session.IsSome row.field ]
+                [
+                    title
+                    row.label
+                    row.field.key
+                    row.display
+                    rowDescription (ClientState.conversation frame.state).session.IsSome row.field
+                ]
                 |> List.exists (fun text -> text.Contains(query, StringComparison.OrdinalIgnoreCase))))
 
     let heading frame settings =
@@ -413,8 +436,12 @@ module internal SettingsPanel =
              then
                  Ui.spans
                      Clip
-                     [ [ Ui.span (title + " ") (TerminalTheme.foreground frame.palette.Accent)
-                         Ui.span (safeDisplay ("⌕ " + editor.Text)) Style.Default ] ]
+                     [
+                         [
+                             Ui.span (title + " ") (TerminalTheme.foreground frame.palette.Accent)
+                             Ui.span (safeDisplay ("⌕ " + editor.Text)) Style.Default
+                         ]
+                     ]
                  |> Ui.fixedHeight 1
              else
                  renderFilterRule frame field hint (fun width -> renderRule { frame with width = width } label ""))
@@ -440,44 +467,50 @@ module internal SettingsPanel =
                 renderChangePage frame (PanelAction.SetField(field, next))
 
             Ui.horizontal
-                [ if prefixWidth > 0 then
-                      yield
-                          Ui.spans
-                              Clip
-                              [ [ Ui.decoration leftRule hairline; Ui.span (title + separator) Style.Default ] ]
-                          |> Ui.fixedWidth prefixWidth
-                  yield
-                      Ui.editor
-                          { Editor = editor
-                            OnChange = change
-                            Prompt = "⌕ "
-                            PromptStyle = TerminalTheme.foreground frame.palette.Accent
-                            ShowPlaceholderWhenFocused = false
-                            Placeholder = ""
-                            Wrap = false
-                            Multiline = false
-                            MinimumRows = 1
-                            MaximumRows = 1 }
-                      |> Ui.key (entryKey frame.panel field)
-                      |> Ui.bind (fun bindings ->
-                          renderConfigurePanelEditor frame editor change bindings
+                [
+                    if prefixWidth > 0 then
+                        yield
+                            Ui.spans
+                                Clip
+                                [
+                                    [ Ui.decoration leftRule hairline; Ui.span (title + separator) Style.Default ]
+                                ]
+                            |> Ui.fixedWidth prefixWidth
+                    yield
+                        Ui.editor
+                            {
+                                Editor = editor
+                                OnChange = change
+                                Prompt = "⌕ "
+                                PromptStyle = TerminalTheme.foreground frame.palette.Accent
+                                ShowPlaceholderWhenFocused = false
+                                Placeholder = ""
+                                Wrap = false
+                                Multiline = false
+                                MinimumRows = 1
+                                MaximumRows = 1
+                            }
+                        |> Ui.key (entryKey frame.panel field)
+                        |> Ui.bind (fun bindings ->
+                            renderConfigurePanelEditor frame editor change bindings
 
-                          bindings.Bind(
-                              KeyPress.Of Key.Down,
-                              fun () -> renderDispatch frame (ClientAction.FocusPanelList slot)
-                          )
+                            bindings.Bind(
+                                KeyPress.Of Key.Down,
+                                fun () -> renderDispatch frame (ClientAction.FocusPanelList slot)
+                            )
 
-                          TerminalKeys.configureEditorAccept
-                              (fun () -> renderDispatch frame (ClientAction.FocusPanelList slot))
-                              bindings)
-                      |> TerminalTheme.inputWell frame.palette
-                      |> Ui.fixedWidth inputWidth
-                  if suffix <> "" then
-                      yield text suffix |> Ui.fixedWidth (TextWidth.measure suffix)
-                  if gap > 1 then
-                      yield
-                          Ui.spans Clip [ [ Ui.decoration (" " + String.replicate (gap - 1) "─") hairline ] ]
-                          |> Ui.fillWidth ]
+                            TerminalKeys.configureEditorAccept
+                                (fun () -> renderDispatch frame (ClientAction.FocusPanelList slot))
+                                bindings)
+                        |> TerminalTheme.inputWell frame.palette
+                        |> Ui.fixedWidth inputWidth
+                    if suffix <> "" then
+                        yield text suffix |> Ui.fixedWidth (TextWidth.measure suffix)
+                    if gap > 1 then
+                        yield
+                            Ui.spans Clip [ [ Ui.decoration (" " + String.replicate (gap - 1) "─") hairline ] ]
+                            |> Ui.fillWidth
+                ]
             |> Ui.fixedHeight 1
 
     let view (frame: PanelRenderFrame) settings =
@@ -494,8 +527,10 @@ module internal SettingsPanel =
                 renderChangePage
                     frame
                     (PanelAction.SelectList(
-                        { panel = frame.panel.name
-                          slot = slot },
+                        {
+                            panel = frame.panel.name
+                            slot = slot
+                        },
                         row.field.key
                     ))
 
@@ -594,8 +629,10 @@ module internal SettingsPanel =
 
             let selected =
                 let key =
-                    { panel = PanelKind.Settings
-                      slot = slot }
+                    {
+                        panel = PanelKind.Settings
+                        slot = slot
+                    }
 
                 rows
                 |> List.choose tryRow
@@ -604,15 +641,22 @@ module internal SettingsPanel =
 
             let hint =
                 match selected, frame.terminalLink, frame.state.preferences.avatar with
-                | Some { field = FormField.Avatar AvatarSettingField.Display },
+                | Some {
+                           field = FormField.Avatar AvatarSettingField.Display
+                       },
                   Some link,
                   Some { Display = AvatarDisplay.Auto } ->
                     $"Auto uses chars %s{link}. Images may lag or fail to appear."
-                | Some { field = FormField.Avatar AvatarSettingField.Display },
+                | Some {
+                           field = FormField.Avatar AvatarSettingField.Display
+                       },
                   Some link,
-                  Some { Display = AvatarDisplay.Kitty | AvatarDisplay.Sixel } ->
-                    $"Use chars %s{link}. Images may lag or fail to appear."
-                | Some { field = FormField.Companion(CompanionSettingField.Character | CompanionSettingField.Display) },
+                  Some {
+                           Display = AvatarDisplay.Kitty | AvatarDisplay.Sixel
+                       } -> $"Use chars %s{link}. Images may lag or fail to appear."
+                | Some {
+                           field = FormField.Companion(CompanionSettingField.Character | CompanionSettingField.Display)
+                       },
                   Some link,
                   None when frame.state.preferences.companion.Mode <> Galatea.Avatar.CompanionMode.Off ->
                     if link = "over SSH/Mosh" then

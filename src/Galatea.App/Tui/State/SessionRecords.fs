@@ -10,13 +10,15 @@ type ModelStep =
 
 /// The messages and tasks read for one Session, with its streaming model step.
 type SessionRecords =
-    { messages: Map<string, MessageSnapshot>
-      tasks: Map<string, TaskSnapshot>
-      liveTasks: Set<string>
-      step: ModelStep
-      timeline: Lazy<MessageSnapshot list * Set<string> * MessageSnapshot list>
-      issuingTurns: Lazy<Map<string, MessageSnapshot> * Map<string, MessageSnapshot>>
-      position: int64 }
+    {
+        messages: Map<string, MessageSnapshot>
+        tasks: Map<string, TaskSnapshot>
+        liveTasks: Set<string>
+        step: ModelStep
+        timeline: Lazy<MessageSnapshot list * Set<string> * MessageSnapshot list>
+        issuingTurns: Lazy<Map<string, MessageSnapshot> * Map<string, MessageSnapshot>>
+        position: int64
+    }
 
 module SessionRecords =
     let private timeline (messages: Map<string, MessageSnapshot>) =
@@ -121,13 +123,15 @@ module SessionRecords =
         calls, tasks
 
     let empty =
-        { messages = Map.empty
-          tasks = Map.empty
-          liveTasks = Set.empty
-          step = ModelStep.Inactive
-          timeline = lazy ([], Set.empty, [])
-          issuingTurns = lazy (Map.empty, Map.empty)
-          position = 0L }
+        {
+            messages = Map.empty
+            tasks = Map.empty
+            liveTasks = Set.empty
+            step = ModelStep.Inactive
+            timeline = lazy ([], Set.empty, [])
+            issuingTurns = lazy (Map.empty, Map.empty)
+            position = 0L
+        }
 
     let chain (records: SessionRecords) =
         let _, _, chain = records.timeline.Value
@@ -159,7 +163,8 @@ module SessionRecords =
                     issuingTurns = lazy (let _, _, chain = view.Value in issuingTurns chain)
                     position =
                         (records.position, messages)
-                        ||> List.fold (fun latest message -> max latest message.sequence) }
+                        ||> List.fold (fun latest message -> max latest message.sequence)
+                }
 
     /// A task's states only advance; a history page read before a live update cannot move it back.
     let private progress =
@@ -186,7 +191,8 @@ module SessionRecords =
 
         { records with
             tasks = known
-            liveTasks = live }
+            liveTasks = live
+        }
 
     let itemsMatching includeRecord (records: SessionRecords) =
         RecordProjection.itemsMatching includeRecord (chain records) (records.tasks |> Map.values |> List.ofSeq)

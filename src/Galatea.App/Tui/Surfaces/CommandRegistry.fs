@@ -11,13 +11,15 @@ module CommandRegistry =
         | Secondary
 
     type ClientCommand =
-        { name: string
-          purpose: string
-          category: string
-          visibility: Visibility
-          action: ClientAction
-          surface: ClientSnapshot -> string option
-          availability: ClientAction -> ClientSnapshot -> string option }
+        {
+            name: string
+            purpose: string
+            category: string
+            visibility: Visibility
+            action: ClientAction
+            surface: ClientSnapshot -> string option
+            availability: ClientAction -> ClientSnapshot -> string option
+        }
 
     let private available _ = None
 
@@ -128,208 +130,238 @@ module CommandRegistry =
         | _ -> sessionControl state
 
     let private command visibility category name purpose action surface availability =
-        { name = name
-          purpose = purpose
-          category = category
-          visibility = visibility
-          action = action
-          surface = surface
-          availability = availability }
+        {
+            name = name
+            purpose = purpose
+            category = category
+            visibility = visibility
+            action = action
+            surface = surface
+            availability = availability
+        }
 
     let registry =
-        [ command Root "Command" "setup" "Connect a provider and model" (ClientAction.OpenSetup) available (fun _ ->
-              connected)
-          command Root "Command" "clear" "Start a new chat" (ClientAction.NewSession "") available (fun _ -> available)
-          command
-              Root
-              "Hub"
-              "hub"
-              "Browse groups and sessions"
-              (ClientAction.OpenPanel PanelKind.Hub)
-              available
-              (fun _ -> connected)
-          command Root "Hub" "resume" "Resume a previous chat" (ClientAction.OpenHubSessions) available (fun _ ->
-              connected)
-          command Root "Model" "model" "Switch model & effort" (ClientAction.OpenModelSettings) privateSession (fun _ ->
-              connected)
-          command
-              Root
-              "Command"
-              "config"
-              "Edit settings"
-              (ClientAction.OpenPanel PanelKind.Settings)
-              available
-              (fun _ -> available)
-          command Root "Command" "theme" "Switch interface theme" (ClientAction.OpenThemePicker None) available theme
-          command
-              Root
-              "Command"
-              "reload"
-              "Reload MCP servers and Skills"
-              (ClientAction.ReloadSettings)
-              available
-              (fun _ -> connected)
-          command
-              Root
-              "Profile"
-              "profiles"
-              "Manage session profiles"
-              (ClientAction.OpenPanel PanelKind.Profiles)
-              available
-              (fun _ -> connected)
-          command Root "Hub" "groups" "Browse groups in the hub" (ClientAction.OpenHubGroups) available (fun _ ->
-              connected)
-          command
-              Root
-              "Command"
-              "tools"
-              "Manage allowed tools"
-              (ClientAction.OpenPanel PanelKind.Tools)
-              privateSession
-              (fun _ -> connected)
-          command
-              Root
-              "Avatar"
-              "avatar"
-              "Configure 3D character"
-              (ClientAction.OpenAvatarSettings AvatarSettingField.Model)
-              available
-              (fun _ -> available)
-          command
-              Root
-              "Command"
-              "status"
-              "Show session & model info"
-              (ClientAction.OpenPanel PanelKind.Status)
-              available
-              (fun _ -> available)
-          command
-              Root
-              "Command"
-              "context"
-              "Inspect context window breakdown"
-              (ClientAction.OpenPanel PanelKind.Context)
-              available
-              (fun _ -> available)
-          command Root "Command" "editor" "Edit draft in $EDITOR" (ClientAction.OpenExternalEditor) available (fun _ ->
-              ClientState.externalEditorReason)
-          command
-              Root
-              "Command"
-              "paste"
-              "Paste image from clipboard"
-              (ClientAction.PasteImage)
-              ClientDrafts.attachmentReason
-              (fun _ -> available)
-          command
-              Root
-              "Command"
-              "btw"
-              "Ask a private side question"
-              (ClientAction.AskSideQuestion "")
-              (fun state ->
-                  privateSession state
-                  |> Option.orElseWith (fun () ->
-                      ClientState.selectedSession state
-                      |> Option.bind (fun session ->
-                          session.group_id
-                          |> Option.map (fun _ -> "This Session belongs to a Group; post in the Group instead."))))
-              sideQuestion
-          command
-              Root
-              "Command"
-              "compact"
-              "Summarize chat to free context"
-              (ClientAction.CompactContext None)
-              privateSession
-              compact
-          command
-              Root
-              "Command"
-              "plan"
-              "Toggle read-only Plan mode"
-              (ClientAction.TogglePlanMode)
-              privateSession
-              (fun _ -> permission)
-          command
-              Root
-              "Command"
-              "rewind"
-              "Jump back to an earlier prompt"
-              (ClientAction.OpenPanel PanelKind.Rewind)
-              privateSession
-              (fun _ -> rewind)
-          command Root "Command" "copy" "Copy last reply" (ClientAction.CopyLatest) available (fun _ -> copyLatest)
-          command
-              Root
-              "Command"
-              "search"
-              "Find text in this chat"
-              (ClientAction.OpenPanel PanelKind.Search)
-              privateSession
-              (fun _ -> connected)
-          command Root "Command" "exit" "Exit Galatea" (ClientAction.Quit) available (fun _ -> available)
-          command
-              Secondary
-              "Command"
-              "back"
-              "Return to the source group or parent session"
-              (ClientAction.ReturnToGroupOrParent)
-              available
-              (fun _ -> back)
-          command
-              Secondary
-              "Command"
-              "rename"
-              "Edit the session title"
-              (ClientAction.OpenPanel PanelKind.Rename)
-              privateSession
-              (fun _ -> connected)
-          command
-              Secondary
-              "Command"
-              "fork"
-              "Branch into a new chat"
-              (ClientAction.ForkConversation)
-              privateSession
-              (fun _ -> fork)
-          command
-              Secondary
-              "Command"
-              "warnings"
-              "Review alerts"
-              (ClientAction.OpenPanel PanelKind.Notice)
-              available
-              (fun _ -> available)
-          command Secondary "Command" "stop" "Stop the current reply" (ClientAction.StopAgent) available (fun _ -> stop)
-          command
-              Secondary
-              "Command"
-              "close"
-              "End this chat"
-              (ClientAction.OpenPanel PanelKind.Close)
-              openSession
-              (fun _ -> sessionControl)
-          command Secondary "Command" "help" "Show keyboard shortcuts" (ClientAction.OpenShortcuts) available (fun _ ->
-              available)
-          command Secondary "Command" "stop-host" "Stop work in all chats" (ClientAction.QuitAgent) available (fun _ ->
-              connected)
-          command
-              Secondary
-              "Command"
-              "answer"
-              "Answer a question or approval"
-              (ClientAction.OpenPanel PanelKind.Question)
-              available
-              (fun _ -> answer)
-          command
-              Secondary
-              "Command"
-              "permission-mode"
-              "Cycle the permission mode"
-              (ClientAction.CyclePermissionMode)
-              privateSession
-              (fun _ -> permission) ]
+        [
+            command Root "Command" "setup" "Connect a provider and model" (ClientAction.OpenSetup) available (fun _ ->
+                connected)
+            command Root "Command" "clear" "Start a new chat" (ClientAction.NewSession "") available (fun _ ->
+                available)
+            command
+                Root
+                "Hub"
+                "hub"
+                "Browse groups and sessions"
+                (ClientAction.OpenPanel PanelKind.Hub)
+                available
+                (fun _ -> connected)
+            command Root "Hub" "resume" "Resume a previous chat" (ClientAction.OpenHubSessions) available (fun _ ->
+                connected)
+            command
+                Root
+                "Model"
+                "model"
+                "Switch model & effort"
+                (ClientAction.OpenModelSettings)
+                privateSession
+                (fun _ -> connected)
+            command
+                Root
+                "Command"
+                "config"
+                "Edit settings"
+                (ClientAction.OpenPanel PanelKind.Settings)
+                available
+                (fun _ -> available)
+            command Root "Command" "theme" "Switch interface theme" (ClientAction.OpenThemePicker None) available theme
+            command
+                Root
+                "Command"
+                "reload"
+                "Reload MCP servers and Skills"
+                (ClientAction.ReloadSettings)
+                available
+                (fun _ -> connected)
+            command
+                Root
+                "Profile"
+                "profiles"
+                "Manage session profiles"
+                (ClientAction.OpenPanel PanelKind.Profiles)
+                available
+                (fun _ -> connected)
+            command Root "Hub" "groups" "Browse groups in the hub" (ClientAction.OpenHubGroups) available (fun _ ->
+                connected)
+            command
+                Root
+                "Command"
+                "tools"
+                "Manage allowed tools"
+                (ClientAction.OpenPanel PanelKind.Tools)
+                privateSession
+                (fun _ -> connected)
+            command
+                Root
+                "Avatar"
+                "avatar"
+                "Configure 3D character"
+                (ClientAction.OpenAvatarSettings AvatarSettingField.Model)
+                available
+                (fun _ -> available)
+            command
+                Root
+                "Command"
+                "status"
+                "Show session & model info"
+                (ClientAction.OpenPanel PanelKind.Status)
+                available
+                (fun _ -> available)
+            command
+                Root
+                "Command"
+                "context"
+                "Inspect context window breakdown"
+                (ClientAction.OpenPanel PanelKind.Context)
+                available
+                (fun _ -> available)
+            command
+                Root
+                "Command"
+                "editor"
+                "Edit draft in $EDITOR"
+                (ClientAction.OpenExternalEditor)
+                available
+                (fun _ -> ClientState.externalEditorReason)
+            command
+                Root
+                "Command"
+                "paste"
+                "Paste image from clipboard"
+                (ClientAction.PasteImage)
+                ClientDrafts.attachmentReason
+                (fun _ -> available)
+            command
+                Root
+                "Command"
+                "btw"
+                "Ask a private side question"
+                (ClientAction.AskSideQuestion "")
+                (fun state ->
+                    privateSession state
+                    |> Option.orElseWith (fun () ->
+                        ClientState.selectedSession state
+                        |> Option.bind (fun session ->
+                            session.group_id
+                            |> Option.map (fun _ -> "This Session belongs to a Group; post in the Group instead."))))
+                sideQuestion
+            command
+                Root
+                "Command"
+                "compact"
+                "Summarize chat to free context"
+                (ClientAction.CompactContext None)
+                privateSession
+                compact
+            command
+                Root
+                "Command"
+                "plan"
+                "Toggle read-only Plan mode"
+                (ClientAction.TogglePlanMode)
+                privateSession
+                (fun _ -> permission)
+            command
+                Root
+                "Command"
+                "rewind"
+                "Jump back to an earlier prompt"
+                (ClientAction.OpenPanel PanelKind.Rewind)
+                privateSession
+                (fun _ -> rewind)
+            command Root "Command" "copy" "Copy last reply" (ClientAction.CopyLatest) available (fun _ -> copyLatest)
+            command
+                Root
+                "Command"
+                "search"
+                "Find text in this chat"
+                (ClientAction.OpenPanel PanelKind.Search)
+                privateSession
+                (fun _ -> connected)
+            command Root "Command" "exit" "Exit Galatea" (ClientAction.Quit) available (fun _ -> available)
+            command
+                Secondary
+                "Command"
+                "back"
+                "Return to the source group or parent session"
+                (ClientAction.ReturnToGroupOrParent)
+                available
+                (fun _ -> back)
+            command
+                Secondary
+                "Command"
+                "rename"
+                "Edit the session title"
+                (ClientAction.OpenPanel PanelKind.Rename)
+                privateSession
+                (fun _ -> connected)
+            command
+                Secondary
+                "Command"
+                "fork"
+                "Branch into a new chat"
+                (ClientAction.ForkConversation)
+                privateSession
+                (fun _ -> fork)
+            command
+                Secondary
+                "Command"
+                "warnings"
+                "Review alerts"
+                (ClientAction.OpenPanel PanelKind.Notice)
+                available
+                (fun _ -> available)
+            command Secondary "Command" "stop" "Stop the current reply" (ClientAction.StopAgent) available (fun _ ->
+                stop)
+            command
+                Secondary
+                "Command"
+                "close"
+                "End this chat"
+                (ClientAction.OpenPanel PanelKind.Close)
+                openSession
+                (fun _ -> sessionControl)
+            command
+                Secondary
+                "Command"
+                "help"
+                "Show keyboard shortcuts"
+                (ClientAction.OpenShortcuts)
+                available
+                (fun _ -> available)
+            command
+                Secondary
+                "Command"
+                "stop-host"
+                "Stop work in all chats"
+                (ClientAction.QuitAgent)
+                available
+                (fun _ -> connected)
+            command
+                Secondary
+                "Command"
+                "answer"
+                "Answer a question or approval"
+                (ClientAction.OpenPanel PanelKind.Question)
+                available
+                (fun _ -> answer)
+            command
+                Secondary
+                "Command"
+                "permission-mode"
+                "Cycle the permission mode"
+                (ClientAction.CyclePermissionMode)
+                privateSession
+                (fun _ -> permission)
+        ]
 
     let root = registry |> List.filter (fun command -> command.visibility = Root)
 
@@ -463,10 +495,12 @@ module CommandRegistry =
                     let registry =
                         registry
                         |> List.map (fun command ->
-                            { name = command.name
-                              description = command.purpose
-                              disabledReason = registeredReason state command
-                              action = command.action })
+                            {
+                                name = command.name
+                                description = command.purpose
+                                disabledReason = registeredReason state command
+                                action = command.action
+                            })
 
                     match parsed with
                     | None ->
@@ -491,7 +525,8 @@ module CommandRegistry =
 
                                 { choice with
                                     action = action
-                                    disabledReason = reason state action })
+                                    disabledReason = reason state action
+                                })
 
                         name, choices
 

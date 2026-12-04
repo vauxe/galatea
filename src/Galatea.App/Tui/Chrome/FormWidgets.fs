@@ -18,11 +18,13 @@ module internal FormWidgets =
         renderButton frame "detail:cancel" "Cancel" (renderClose frame)
 
     type internal FieldBinding =
-        { key: FormField
-          value: string
-          placeholder: string
-          accept: unit -> unit
-          choose: int -> string -> unit }
+        {
+            key: FormField
+            value: string
+            placeholder: string
+            accept: unit -> unit
+            choose: int -> string -> unit
+        }
 
     let fieldView compact frame browse binding (field: FieldSpec<'id>) =
         let key, value = binding.key, binding.value
@@ -50,10 +52,12 @@ module internal FormWidgets =
         | DetailInput.Multiline -> renderMultilineEditor frame field.label key value
         | DetailInput.Path ->
             Ui.horizontal
-                [ renderPanelEntry compact frame field.label key value (Some binding.accept)
-                  |> Ui.fillWidth
-                  renderButton frame (("detail:browse:" + fieldKey)) "Browse" (fun () -> browse key)
-                  |> Ui.fixedWidth 10 ]
+                [
+                    renderPanelEntry compact frame field.label key value (Some binding.accept)
+                    |> Ui.fillWidth
+                    renderButton frame (("detail:browse:" + fieldKey)) "Browse" (fun () -> browse key)
+                    |> Ui.fixedWidth 10
+                ]
             |> Ui.fixedHeight 1
         | DetailInput.Choices [] ->
             Ui.spans Wrap [ [ TerminalTheme.fieldLabelSpan frame.palette (safeDisplay field.label) ] ]
@@ -77,31 +81,33 @@ module internal FormWidgets =
             let valueWidth = min (max 5 (TextWidth.measure label)) (available - labelWidth)
 
             Ui.horizontal
-                [ Ui.spans Clip [ [ TerminalTheme.fieldLabelSpan frame.palette (safeDisplay field.label) ] ]
-                  |> Ui.fixedWidth labelWidth
-                  previous
-                  (if compact then
-                       renderButton frame (("detail:choice:" + fieldKey)) label (step 1)
-                       |> Ui.bind (fun bindings ->
-                           bindings.Bind(KeyPress.Of Key.Left, step -1)
-                           bindings.Bind(KeyPress.Of Key.Right, step 1)
-                           bindings.Bind(KeyPress.Of Key.Space, step 1)
-                           bindings.Bind(KeyPress.Of Key.Enter, binding.accept))
-                   else
-                       Ui.spans Clip [ [ Ui.span label (TerminalTheme.foreground frame.palette.SecondaryAccent) ] ]
-                       |> Ui.fixedWidth valueWidth
-                       |> Ui.focusable
-                       |> Ui.key (buttonKey frame.panel (("detail:choice:" + fieldKey)))
-                       |> Ui.bind (fun bindings ->
-                           TerminalKeys.configureNavigation bindings
-                           bindings.Click <- Some(fun _ -> step 1 ())
-                           bindings.Bind(KeyPress.Of Key.Left, step -1)
+                [
+                    Ui.spans Clip [ [ TerminalTheme.fieldLabelSpan frame.palette (safeDisplay field.label) ] ]
+                    |> Ui.fixedWidth labelWidth
+                    previous
+                    (if compact then
+                         renderButton frame (("detail:choice:" + fieldKey)) label (step 1)
+                         |> Ui.bind (fun bindings ->
+                             bindings.Bind(KeyPress.Of Key.Left, step -1)
+                             bindings.Bind(KeyPress.Of Key.Right, step 1)
+                             bindings.Bind(KeyPress.Of Key.Space, step 1)
+                             bindings.Bind(KeyPress.Of Key.Enter, binding.accept))
+                     else
+                         Ui.spans Clip [ [ Ui.span label (TerminalTheme.foreground frame.palette.SecondaryAccent) ] ]
+                         |> Ui.fixedWidth valueWidth
+                         |> Ui.focusable
+                         |> Ui.key (buttonKey frame.panel (("detail:choice:" + fieldKey)))
+                         |> Ui.bind (fun bindings ->
+                             TerminalKeys.configureNavigation bindings
+                             bindings.Click <- Some(fun _ -> step 1 ())
+                             bindings.Bind(KeyPress.Of Key.Left, step -1)
 
-                           for press in [ Key.Right; Key.Space; Key.Enter ] do
-                               bindings.Bind(KeyPress.Of press, step 1)
+                             for press in [ Key.Right; Key.Space; Key.Enter ] do
+                                 bindings.Bind(KeyPress.Of press, step 1)
 
-                           bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
-                           bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1)))
-                  following
-                  Ui.empty |> Ui.fillWidth ]
+                             bindings.Bind(KeyPress.Of Key.Up, fun () -> bindings.Focus.FocusVertical -1)
+                             bindings.Bind(KeyPress.Of Key.Down, fun () -> bindings.Focus.FocusVertical 1)))
+                    following
+                    Ui.empty |> Ui.fillWidth
+                ]
             |> Ui.fixedHeight 1

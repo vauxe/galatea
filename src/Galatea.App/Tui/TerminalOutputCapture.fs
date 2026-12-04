@@ -246,7 +246,7 @@ type TerminalOutputCapture(?maximumBytes: int) =
                     else
                         omitAmbiguousScreen ()
             | control when control < 0x20uy || control = 0x7fuy -> partial <- true
-            | printable -> writeText (string<char> (char printable))
+            | printable -> writeText (string<char>(char printable))
 
     let feedByte (value: byte) =
         match state with

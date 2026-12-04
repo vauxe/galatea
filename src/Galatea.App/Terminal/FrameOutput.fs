@@ -22,45 +22,53 @@ type OutputOptions =
     }
 
     static member Conservative =
-        { ColorDepth = Palette256
-          SynchronizedOutput = false
-          Hyperlinks = false
-          StyledUnderlines = false }
+        {
+            ColorDepth = Palette256
+            SynchronizedOutput = false
+            Hyperlinks = false
+            StyledUnderlines = false
+        }
 
 /// A drawn frame: its cells and the terminal cursor, which is shown at the
 /// given column and row or hidden when absent. Input methods draw their
 /// composition at the visible cursor.
 type Frame =
-    { CursorColor: Color
-      Cells: CellBuffer
-      Cursor: struct (int * int) voption }
+    {
+        CursorColor: Color
+        Cells: CellBuffer
+        Cursor: struct (int * int) voption
+    }
 
     static member Create(cells, cursor) =
-        { Cells = cells
-          Cursor = cursor
-          CursorColor = Default }
+        {
+            Cells = cells
+            Cursor = cursor
+            CursorColor = Default
+        }
 
 /// Palette reduction for terminals without 24-bit color.
 module ColorPalette =
     // The xterm defaults: terminal themes vary, so these are only a reference
     // for choosing the nearest named color.
     let private named =
-        [| struct (0, 0, 0)
-           struct (205, 0, 0)
-           struct (0, 205, 0)
-           struct (205, 205, 0)
-           struct (0, 0, 238)
-           struct (205, 0, 205)
-           struct (0, 205, 205)
-           struct (229, 229, 229)
-           struct (127, 127, 127)
-           struct (255, 0, 0)
-           struct (0, 255, 0)
-           struct (255, 255, 0)
-           struct (92, 92, 255)
-           struct (255, 0, 255)
-           struct (0, 255, 255)
-           struct (255, 255, 255) |]
+        [|
+            struct (0, 0, 0)
+            struct (205, 0, 0)
+            struct (0, 205, 0)
+            struct (205, 205, 0)
+            struct (0, 0, 238)
+            struct (205, 0, 205)
+            struct (0, 205, 205)
+            struct (229, 229, 229)
+            struct (127, 127, 127)
+            struct (255, 0, 0)
+            struct (0, 255, 0)
+            struct (255, 255, 0)
+            struct (92, 92, 255)
+            struct (255, 0, 255)
+            struct (0, 255, 255)
+            struct (255, 255, 255)
+        |]
 
     let private cube = [| 0; 95; 135; 175; 215; 255 |]
 
@@ -627,7 +635,8 @@ module FrameOutput =
                 options
                 output
                 { Style.Default with
-                    Foreground = foreground }
+                    Foreground = foreground
+                }
 
             appendMove output x y
             output.Append(escape).Append("[?25h") |> ignore

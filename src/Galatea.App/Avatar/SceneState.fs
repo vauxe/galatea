@@ -36,25 +36,27 @@ type AvatarPresence =
     | Sleeping
 
 type SceneState =
-    { Time: float
-      Yaw: float32
-      Pitch: float32
-      Zoom: float32
-      Pan: Vector3
-      Composition: Composition
-      Action: Action
-      ActionStart: float
-      Presence: AvatarPresence
-      PresenceStart: float
-      PresenceFrom: float32
-      Expression: Expression
-      SpeakingUntil: float
-      Gaze: Vector2
-      Fatigue: float32
-      Mode: AvatarRenderMode
-      Color: StageColor
-      BackdropColor: uint32
-      ForegroundColor: uint32 }
+    {
+        Time: float
+        Yaw: float32
+        Pitch: float32
+        Zoom: float32
+        Pan: Vector3
+        Composition: Composition
+        Action: Action
+        ActionStart: float
+        Presence: AvatarPresence
+        PresenceStart: float
+        PresenceFrom: float32
+        Expression: Expression
+        SpeakingUntil: float
+        Gaze: Vector2
+        Fatigue: float32
+        Mode: AvatarRenderMode
+        Color: StageColor
+        BackdropColor: uint32
+        ForegroundColor: uint32
+    }
 
     member this.Visual =
         struct (this.Mode, this.Color, this.BackdropColor, this.ForegroundColor)
@@ -114,13 +116,15 @@ module AvatarPresence =
                     Time = time
                     Presence = AvatarPresence.Sleeping
                     PresenceStart = sleepAt
-                    PresenceFrom = sleepWeight { state with Time = sleepAt } }
+                    PresenceFrom = sleepWeight { state with Time = sleepAt }
+                }
             else
                 { state with Time = time }
 
         if isSettledSleep state then
             { state with
-                Time = state.PresenceStart + float sleepSettlesAfter }
+                Time = state.PresenceStart + float sleepSettlesAfter
+            }
         else
             state
 
@@ -130,7 +134,8 @@ module CameraInput =
     let orbit horizontal vertical (state: SceneState) =
         { state with
             Yaw = MathF.IEEERemainder(state.Yaw - horizontal, MathF.Tau)
-            Pitch = Math.Clamp(state.Pitch - vertical, -pitchLimit, pitchLimit) }
+            Pitch = Math.Clamp(state.Pitch - vertical, -pitchLimit, pitchLimit)
+        }
 
     /// Terminal cells use an assumed height-to-width ratio of two.
     /// Scale both axes by physical stage height, with finer control at higher zoom.
@@ -143,4 +148,5 @@ module CameraInput =
     /// Positive notches move toward the current target; inverse notches undo the same ratio.
     let zoom notches (state: SceneState) =
         { state with
-            Zoom = Math.Clamp(state.Zoom * MathF.Pow(1.08f, notches), 0.12f, 1.6f) }
+            Zoom = Math.Clamp(state.Zoom * MathF.Pow(1.08f, notches), 0.12f, 1.6f)
+        }

@@ -23,12 +23,14 @@ module PoseSlot =
         | PoseSlot.Doze -> "doze"
 
     let tryParse value =
-        [ PoseSlot.Natural
-          PoseSlot.Ponder
-          PoseSlot.Duty
-          PoseSlot.Proud
-          PoseSlot.Fluster
-          PoseSlot.Doze ]
+        [
+            PoseSlot.Natural
+            PoseSlot.Ponder
+            PoseSlot.Duty
+            PoseSlot.Proud
+            PoseSlot.Fluster
+            PoseSlot.Doze
+        ]
         |> List.tryFind (fun item -> key item = value)
 
 [<RequireQualifiedAccess>]
@@ -55,14 +57,16 @@ module DirectorEmotion =
         | DirectorEmotion.Sleepy -> "sleepy"
 
     let tryParse value =
-        [ DirectorEmotion.Calm
-          DirectorEmotion.Cheerful
-          DirectorEmotion.Focused
-          DirectorEmotion.Thoughtful
-          DirectorEmotion.Curious
-          DirectorEmotion.Flustered
-          DirectorEmotion.Weary
-          DirectorEmotion.Sleepy ]
+        [
+            DirectorEmotion.Calm
+            DirectorEmotion.Cheerful
+            DirectorEmotion.Focused
+            DirectorEmotion.Thoughtful
+            DirectorEmotion.Curious
+            DirectorEmotion.Flustered
+            DirectorEmotion.Weary
+            DirectorEmotion.Sleepy
+        ]
         |> List.tryFind (fun item -> key item = value)
 
 [<RequireQualifiedAccess>]
@@ -88,10 +92,12 @@ module EmoteOverlay =
         | EmoteOverlay.SleepZzz -> "sleep_zzz"
 
     let tryParse value =
-        [ EmoteOverlay.NoEmote
-          EmoteOverlay.Sweatdrop
-          EmoteOverlay.Sparkle
-          EmoteOverlay.SleepZzz ]
+        [
+            EmoteOverlay.NoEmote
+            EmoteOverlay.Sweatdrop
+            EmoteOverlay.Sparkle
+            EmoteOverlay.SleepZzz
+        ]
         |> List.tryFind (fun item -> key item = value)
 
 [<RequireQualifiedAccess>]
@@ -120,62 +126,70 @@ type SetupCue =
     | Completed of secondsRemaining: float
 
 type DirectorInput =
-    { NowSeconds: float
-      Connected: bool
-      HasError: bool
-      HasDestructiveConfirm: bool
-      HasQuestion: bool
-      HasSetupPrompt: bool
-      SetupCue: SetupCue option
-      IsThinking: bool
-      IsRunningTool: bool
-      IsExploringWebOrMcp: bool
-      IsStreaming: bool
-      StreamingChunkCount: int
-      IsTypingComposer: bool
-      IsBrowsingPanel: bool
-      ContextPressure: float32
-      LastTurnDurationSeconds: float
-      LastTurnToolCount: int
-      CompletedTurnRevision: int
-      CompactCompletedRevision: int
-      ClickRevision: int
-      InactivitySeconds: float
-      CacheAgeSeconds: float option
-      CacheWarnSeconds: float
-      InactivitySleepSeconds: float }
+    {
+        NowSeconds: float
+        Connected: bool
+        HasError: bool
+        HasDestructiveConfirm: bool
+        HasQuestion: bool
+        HasSetupPrompt: bool
+        SetupCue: SetupCue option
+        IsThinking: bool
+        IsRunningTool: bool
+        IsExploringWebOrMcp: bool
+        IsStreaming: bool
+        StreamingChunkCount: int
+        IsTypingComposer: bool
+        IsBrowsingPanel: bool
+        ContextPressure: float32
+        LastTurnDurationSeconds: float
+        LastTurnToolCount: int
+        CompletedTurnRevision: int
+        CompactCompletedRevision: int
+        ClickRevision: int
+        InactivitySeconds: float
+        CacheAgeSeconds: float option
+        CacheWarnSeconds: float
+        InactivitySleepSeconds: float
+    }
 
 type DirectorOutput =
-    { Pose: PoseSlot
-      Emotion: DirectorEmotion
-      Gaze: DirectorGaze
-      Emote: EmoteOverlay
-      Blink: BlinkPhase
-      Lip: LipStep
-      Transition: TransitionCurve
-      TransitionStartedAt: float
-      PreviousFaceKey: string option
-      FaceKey: string
-      ContextFatigue: float32
-      DeepConcentration: bool
-      Action: Galatea.Avatar.Action option
-      Speaking: bool }
+    {
+        Pose: PoseSlot
+        Emotion: DirectorEmotion
+        Gaze: DirectorGaze
+        Emote: EmoteOverlay
+        Blink: BlinkPhase
+        Lip: LipStep
+        Transition: TransitionCurve
+        TransitionStartedAt: float
+        PreviousFaceKey: string option
+        FaceKey: string
+        ContextFatigue: float32
+        DeepConcentration: bool
+        Action: Galatea.Avatar.Action option
+        Speaking: bool
+    }
 
 
 
 type PmxDirective =
-    { Expression: Expression
-      Gaze: Vector2
-      Action: Galatea.Avatar.Action option
-      Fatigue: float32
-      Speaking: bool }
+    {
+        Expression: Expression
+        Gaze: Vector2
+        Action: Galatea.Avatar.Action option
+        Fatigue: float32
+        Speaking: bool
+    }
 
 type private DirectorIntent =
-    { Pose: PoseSlot
-      Emotion: DirectorEmotion
-      Gaze: DirectorGaze
-      Emote: EmoteOverlay
-      Action: Galatea.Avatar.Action option }
+    {
+        Pose: PoseSlot
+        Emotion: DirectorEmotion
+        Gaze: DirectorGaze
+        Emote: EmoteOverlay
+        Action: Galatea.Avatar.Action option
+    }
 
 [<RequireQualifiedAccess>]
 type private ProudBeat =
@@ -184,19 +198,21 @@ type private ProudBeat =
 
 type DirectorState =
     private
-        { Output: DirectorOutput option
-          Intent: DirectorIntent option
-          Pending: (PoseSlot * DirectorEmotion * float) option
-          ThinkingSince: float option
-          Beat: (ProudBeat * float) option
-          ClickRevision: int
-          CompletedRevision: int
-          CompactRevision: int
-          Streaming: bool
-          ChunkCount: int
-          LipIndex: int
-          ChunkAt: float
-          LastNowSeconds: float }
+        {
+            Output: DirectorOutput option
+            Intent: DirectorIntent option
+            Pending: (PoseSlot * DirectorEmotion * float) option
+            ThinkingSince: float option
+            Beat: (ProudBeat * float) option
+            ClickRevision: int
+            CompletedRevision: int
+            CompactRevision: int
+            Streaming: bool
+            ChunkCount: int
+            LipIndex: int
+            ChunkAt: float
+            LastNowSeconds: float
+        }
 
 module AvatarDirector =
     let internal defaultSleepSeconds = 300.
@@ -216,19 +232,21 @@ module AvatarDirector =
         || input.IsBrowsingPanel
 
     let initial =
-        { Output = None
-          Intent = None
-          Pending = None
-          ThinkingSince = None
-          Beat = None
-          ClickRevision = 0
-          CompletedRevision = 0
-          CompactRevision = 0
-          Streaming = false
-          ChunkCount = 0
-          LipIndex = 0
-          ChunkAt = Double.NegativeInfinity
-          LastNowSeconds = 0. }
+        {
+            Output = None
+            Intent = None
+            Pending = None
+            ThinkingSince = None
+            Beat = None
+            ClickRevision = 0
+            CompletedRevision = 0
+            CompactRevision = 0
+            Streaming = false
+            ChunkCount = 0
+            LipIndex = 0
+            ChunkAt = Double.NegativeInfinity
+            LastNowSeconds = 0.
+        }
 
     let private blinkPeriod = 4.2
     let private doubleBlinkEvery = 4L
@@ -238,10 +256,12 @@ module AvatarDirector =
         let halfClosed = 0.05
         let closed = 0.11
 
-        [ start, BlinkPhase.HalfClosed
-          start + halfClosed, BlinkPhase.Closed
-          start + (halfClosed + closed), BlinkPhase.HalfClosed
-          start + (halfClosed + closed + halfClosed), BlinkPhase.Open ]
+        [
+            start, BlinkPhase.HalfClosed
+            start + halfClosed, BlinkPhase.Closed
+            start + (halfClosed + closed), BlinkPhase.HalfClosed
+            start + (halfClosed + closed + halfClosed), BlinkPhase.Open
+        ]
 
     let private singleBlink = blinkArc 3.8
     let private doubleBlink = blinkArc 0.25 @ singleBlink
@@ -306,7 +326,8 @@ module AvatarDirector =
                     if Single.IsFinite input.ContextPressure then
                         Math.Clamp(input.ContextPressure, 0.f, 1.f)
                     else
-                        0.f }
+                        0.f
+            }
 
         let state =
             if now < state.LastNowSeconds then
@@ -315,7 +336,8 @@ module AvatarDirector =
                     ThinkingSince = state.ThinkingSince |> Option.map (fun _ -> now)
                     Beat = None
                     ChunkAt = Double.NegativeInfinity
-                    Output = state.Output |> Option.map (fun old -> { old with TransitionStartedAt = now }) }
+                    Output = state.Output |> Option.map (fun old -> { old with TransitionStartedAt = now })
+                }
             else
                 state
 
@@ -357,11 +379,13 @@ module AvatarDirector =
             |> Option.exists (fun age -> age >= input.CacheWarnSeconds && age < input.InactivitySleepSeconds)
 
         let make pose emotion gaze emote action =
-            { Pose = pose
-              Emotion = emotion
-              Gaze = gaze
-              Emote = emote
-              Action = action }
+            {
+                Pose = pose
+                Emotion = emotion
+                Gaze = gaze
+                Emote = emote
+                Action = action
+            }
 
         let quietEmotion =
             if input.ContextPressure >= 0.85f then
@@ -568,57 +592,63 @@ module AvatarDirector =
             | Some old -> old.Transition, old.TransitionStartedAt, old.PreviousFaceKey
 
         let output =
-            { Pose = chosen.Pose
-              Emotion = chosen.Emotion
-              Gaze = chosen.Gaze
-              Emote = chosen.Emote
-              Blink = blink
-              Lip = lip
-              Transition = transition
-              TransitionStartedAt = started
-              PreviousFaceKey = previous
-              FaceKey = faceKey
-              ContextFatigue = fatigue input.ContextPressure
-              DeepConcentration = deep
-              Action = chosen.Action
-              Speaking = speaking }
+            {
+                Pose = chosen.Pose
+                Emotion = chosen.Emotion
+                Gaze = chosen.Gaze
+                Emote = chosen.Emote
+                Blink = blink
+                Lip = lip
+                Transition = transition
+                TransitionStartedAt = started
+                PreviousFaceKey = previous
+                FaceKey = faceKey
+                ContextFatigue = fatigue input.ContextPressure
+                DeepConcentration = deep
+                Action = chosen.Action
+                Speaking = speaking
+            }
 
         output,
-        { Output = Some output
-          Intent = Some chosen
-          Pending = pending
-          ThinkingSince = thinkingSince
-          Beat = beat
-          ClickRevision = input.ClickRevision
-          CompletedRevision = input.CompletedTurnRevision
-          CompactRevision = input.CompactCompletedRevision
-          Streaming = selectedStreaming
-          ChunkCount = input.StreamingChunkCount
-          LipIndex = lipIndex
-          ChunkAt = chunkAt
-          LastNowSeconds = now }
+        {
+            Output = Some output
+            Intent = Some chosen
+            Pending = pending
+            ThinkingSince = thinkingSince
+            Beat = beat
+            ClickRevision = input.ClickRevision
+            CompletedRevision = input.CompletedTurnRevision
+            CompactRevision = input.CompactCompletedRevision
+            Streaming = selectedStreaming
+            ChunkCount = input.StreamingChunkCount
+            LipIndex = lipIndex
+            ChunkAt = chunkAt
+            LastNowSeconds = now
+        }
 
     let internal isLipSilent now (state: DirectorState) =
         now - state.ChunkAt >= lipSilenceSeconds
 
     let nextWakeup (input: DirectorInput) (state: DirectorState) =
-        [ match input.SetupCue with
-          | Some(SetupCue.Completed remaining) -> yield input.NowSeconds + remaining
-          | _ -> ()
-          for _, _, since in Option.toList state.Pending do
-              yield since + 0.6
-          for _, ends in Option.toList state.Beat do
-              yield ends
-          for since in Option.toList state.ThinkingSince do
-              yield since + 8.
-              yield since + 20.001
-          if state.Streaming then
-              yield state.ChunkAt + lipSilenceSeconds
-          for age in Option.toList input.CacheAgeSeconds do
-              yield input.NowSeconds + (input.CacheWarnSeconds - age)
-              yield input.NowSeconds + (input.InactivitySleepSeconds - age)
-          if not (isActive input) then
-              yield input.NowSeconds + (input.InactivitySleepSeconds - input.InactivitySeconds) ]
+        [
+            match input.SetupCue with
+            | Some(SetupCue.Completed remaining) -> yield input.NowSeconds + remaining
+            | _ -> ()
+            for _, _, since in Option.toList state.Pending do
+                yield since + 0.6
+            for _, ends in Option.toList state.Beat do
+                yield ends
+            for since in Option.toList state.ThinkingSince do
+                yield since + 8.
+                yield since + 20.001
+            if state.Streaming then
+                yield state.ChunkAt + lipSilenceSeconds
+            for age in Option.toList input.CacheAgeSeconds do
+                yield input.NowSeconds + (input.CacheWarnSeconds - age)
+                yield input.NowSeconds + (input.InactivitySleepSeconds - age)
+            if not (isActive input) then
+                yield input.NowSeconds + (input.InactivitySleepSeconds - input.InactivitySeconds)
+        ]
         |> List.filter (fun deadline -> Double.IsFinite deadline && deadline > input.NowSeconds)
         |> List.sort
         |> List.tryHead
@@ -654,17 +684,19 @@ module AvatarDirector =
             | DirectorEmotion.Focused
             | DirectorEmotion.Sleepy -> Expression.Neutral
 
-        { Expression = expression
-          Gaze =
-            match output.Gaze with
-            | DirectorGaze.Viewer -> Vector2.Zero
-            | DirectorGaze.Composer -> Vector2(0.f, -0.22f)
-            | DirectorGaze.Workspace -> Vector2(0.22f, -0.06f)
-            | DirectorGaze.Distant -> Vector2(-0.16f, 0.14f)
-          Action = output.Action
-          Fatigue =
-            if cacheCue then
-                max output.ContextFatigue 0.65f
-            else
-                output.ContextFatigue
-          Speaking = output.Speaking }
+        {
+            Expression = expression
+            Gaze =
+                match output.Gaze with
+                | DirectorGaze.Viewer -> Vector2.Zero
+                | DirectorGaze.Composer -> Vector2(0.f, -0.22f)
+                | DirectorGaze.Workspace -> Vector2(0.22f, -0.06f)
+                | DirectorGaze.Distant -> Vector2(-0.16f, 0.14f)
+            Action = output.Action
+            Fatigue =
+                if cacheCue then
+                    max output.ContextFatigue 0.65f
+                else
+                    output.ContextFatigue
+            Speaking = output.Speaking
+        }

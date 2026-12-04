@@ -83,7 +83,7 @@ Check GPU destruction and native thread-exit destructors on Linux (after buildin
 ```sh
 cmake -S src/Galatea.App/Avatar/Native -B artifacts/avatar-native/wgpu-build -DGALATEA_AVATAR_CHECKS=ON
 cmake --build artifacts/avatar-native/wgpu-build --target check-lifetime
-timeout 30s artifacts/avatar-native/wgpu-build/check-lifetime src/Galatea.App/bin/Debug/net10.0/avatar/shaders
+timeout 30s artifacts/avatar-native/wgpu-build/check-lifetime "$(dotnet msbuild src/Galatea.App -getProperty:TargetDir)/avatar/shaders"
 ```
 
 ## Shading and material profiles
@@ -177,10 +177,10 @@ To update the curated repertoire, edit `tools/Avatar/curated-font-samples.json`,
 After building `avatar-native` with `-DGALATEA_AVATAR_CHECKS=ON` and building Debug App, run the adapter and shader regressions:
 
 ```sh
-dotnet fsi tests/Avatar/check-renderer.fsx
-dotnet fsi tests/Avatar/check-stability.fsx
+dotnet fsi -I:"$(dotnet msbuild src/Galatea.App -getProperty:TargetDir)" tests/Avatar/check-renderer.fsx
+dotnet fsi -I:"$(dotnet msbuild src/Galatea.App -getProperty:TargetDir)" tests/Avatar/check-stability.fsx
 artifacts/avatar-native/wgpu-build/check-glyphs src/Galatea.App/Avatar/Assets/shaders
-artifacts/avatar-native/wgpu-build/check-lifetime src/Galatea.App/bin/Debug/net10.0/avatar/shaders
+artifacts/avatar-native/wgpu-build/check-lifetime "$(dotnet msbuild src/Galatea.App -getProperty:TargetDir)/avatar/shaders"
 artifacts/avatar-native/wgpu-build/check-studio artifacts/avatar-native/wgpu-build/studio.bin
 ```
 
@@ -191,7 +191,7 @@ artifacts/avatar-native/wgpu-build/check-studio artifacts/avatar-native/wgpu-bui
 Capture resolved pixels and fitted characters from one production GPU submission into an absent/empty output directory:
 
 ```sh
-dotnet fsi tools/Avatar/capture.fsx -- --model /absolute/model.pmx --output artifacts/avatar-quality/run-01
+dotnet fsi -I:"$(dotnet msbuild src/Galatea.App -getProperty:TargetDir)" tools/Avatar/capture.fsx -- --model /absolute/model.pmx --output artifacts/avatar-quality/run-01
 ```
 
 Optional flags: `--profile <json>`, `--gpu <selector>`, `--columns <n>` (default 80), `--rows <n>` (default 24), `--motion-frames <n>` (default 100 at 10 Hz; `0` disables motion), `--motion-profile authored|<vmd|json>`, `--motion-action idle|wave|nod|dance`, `--motion-view portrait|full`, `--glyphs full|pixel|braille`.

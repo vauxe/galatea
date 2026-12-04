@@ -60,11 +60,7 @@ module internal Composition =
         bytes
         |> ImagePreparation.tryPrepareHigh
         |> Result.map (fun image ->
-            let name =
-                (Path.GetFileNameWithoutExtension path
-                 |> Option.ofObj
-                 |> Option.defaultValue "image")
-                + imageExtension image.mediaType
+            let name = Path.GetFileNameWithoutExtension path + imageExtension image.mediaType
 
             let saved = context.save name image.bytes
             [ Part.Text(describeImage path image); Part.Image(saved, image.mediaType) ])
@@ -73,16 +69,20 @@ module internal Composition =
         FileTools.read tracker BackendContent.maximumImageBytes (fun bytes -> ContentMedia.detect bytes None) readImage
 
     let private unconfigured _ : ModelAdapter =
-        { stream =
-            fun _ _ _ ->
-                Task.FromResult(
-                    Error
-                        { kind = ProviderErrorKind.Authentication
-                          message =
-                            "No model is configured. Open /config or edit config.json to choose a provider and model, then open a new Session."
-                          started = false
-                          retryAfter = None }
-                ) }
+        {
+            stream =
+                fun _ _ _ ->
+                    Task.FromResult(
+                        Error
+                            {
+                                kind = ProviderErrorKind.Authentication
+                                message =
+                                    "No model is configured. Open /config or edit config.json to choose a provider and model, then open a new Session."
+                                started = false
+                                retryAfter = None
+                            }
+                    )
+        }
 
     let internal cachedScopeKey loadKey =
         let gate = obj ()
@@ -187,44 +187,50 @@ module internal Composition =
                 | Error message -> return Error message
                 | Ok shell ->
                     let options =
-                        { shell = shell
-                          allowUnsandboxed = fun () -> settings.Current.permissions.allowUnsandboxed
-                          shellEnvironment = shellEnvironment
-                          mcpEnvironment =
-                            fun passed ->
-                                ExecutionEnvironment.keepEnvironment (secretEnvironment settings.Current) passed
-                          fileRead = readFile
-                          webRedirectDecision =
-                            fun binding ->
-                                let scope =
-                                    { directory = binding.directory
-                                      sessionDirectory = ""
-                                      worktreeRoot = None
-                                      readablePaths = []
-                                      protectedPaths = []
-                                      home = "" }
+                        {
+                            shell = shell
+                            allowUnsandboxed = fun () -> settings.Current.permissions.allowUnsandboxed
+                            shellEnvironment = shellEnvironment
+                            mcpEnvironment =
+                                fun passed ->
+                                    ExecutionEnvironment.keepEnvironment (secretEnvironment settings.Current) passed
+                            fileRead = readFile
+                            webRedirectDecision =
+                                fun binding ->
+                                    let scope =
+                                        {
+                                            directory = binding.directory
+                                            sessionDirectory = ""
+                                            worktreeRoot = None
+                                            readablePaths = []
+                                            protectedPaths = []
+                                            home = ""
+                                        }
 
-                                let rules = settings.Current.permissions.rules
+                                    let rules = settings.Current.permissions.rules
 
-                                fun uri ->
-                                    let subject =
-                                        { tool = "web_fetch"
-                                          kind = ToolKind.ReadWithoutWorkspace
-                                          target = Target.Url uri.AbsoluteUri }
+                                    fun uri ->
+                                        let subject =
+                                            {
+                                                tool = "web_fetch"
+                                                kind = ToolKind.ReadWithoutWorkspace
+                                                target = Target.Url uri.AbsoluteUri
+                                            }
 
-                                    Permissions.decide binding.mode rules scope subject
-                          prepareImage =
-                            ImagePreparation.tryPrepareHigh
-                            >> Result.map (fun image -> image.mediaType, image.bytes)
-                          hooks = fun () -> settings.Current.hooks
-                          mcp = startup.mcp
-                          providerName =
-                            Config.sessionModel
-                            >> Result.toOption
-                            >> Option.flatten
-                            >> Option.map _.provider
-                          profileNames = fun () -> Profiles.list directory
-                          skillDirectories = [ Path.Combine(directory, "skills") ] }
+                                        Permissions.decide binding.mode rules scope subject
+                            prepareImage =
+                                ImagePreparation.tryPrepareHigh
+                                >> Result.map (fun image -> image.mediaType, image.bytes)
+                            hooks = fun () -> settings.Current.hooks
+                            mcp = startup.mcp
+                            providerName =
+                                Config.sessionModel
+                                >> Result.toOption
+                                >> Option.flatten
+                                >> Option.map _.provider
+                            profileNames = fun () -> Profiles.list directory
+                            skillDirectories = [ Path.Combine(directory, "skills") ]
+                        }
 
                     let! toolSet = ToolSet.create options cancellation
 
@@ -243,34 +249,40 @@ module internal Composition =
                                         settings
                                 | Ok None -> unconfigured settings
                                 | Error detail ->
-                                    { stream =
-                                        fun _ _ _ ->
-                                            Task.FromResult(
-                                                Error
-                                                    { kind = ProviderErrorKind.InvalidRequest
-                                                      message = detail
-                                                      started = false
-                                                      retryAfter = None }
-                                            ) }
+                                    {
+                                        stream =
+                                            fun _ _ _ ->
+                                                Task.FromResult(
+                                                    Error
+                                                        {
+                                                            kind = ProviderErrorKind.InvalidRequest
+                                                            message = detail
+                                                            started = false
+                                                            retryAfter = None
+                                                        }
+                                                )
+                                    }
 
                             settings.MarkMcpLoaded startup.mcp
 
-                            { model = model
-                              availableModels = availableModels
-                              toolSnapshot = toolSet.snapshot ()
-                              liveTools = Some toolSet
-                              stop =
-                                fun session text cancellation ->
-                                    if session.settings.mode = PermissionMode.Plan then
-                                        Task.FromResult(Ok())
-                                    else
-                                        HookRunner.stop settings.Current.hooks session text cancellation
-                              fileTracker = toolSet.fileTracker
-                              notices = toolSet.notices
-                              close =
-                                fun () ->
-                                    task {
-                                        do! authorization.Drain()
-                                        return! toolSet.close ()
-                                    } })
+                            {
+                                model = model
+                                availableModels = availableModels
+                                toolSnapshot = toolSet.snapshot ()
+                                liveTools = Some toolSet
+                                stop =
+                                    fun session text cancellation ->
+                                        if session.settings.mode = PermissionMode.Plan then
+                                            Task.FromResult(Ok())
+                                        else
+                                            HookRunner.stop settings.Current.hooks session text cancellation
+                                fileTracker = toolSet.fileTracker
+                                notices = toolSet.notices
+                                close =
+                                    fun () ->
+                                        task {
+                                            do! authorization.Drain()
+                                            return! toolSet.close ()
+                                        }
+                            })
             }

@@ -3,6 +3,10 @@ namespace Galatea.Agent
 module internal StoreSchema =
     let schemaVersion = 1L
 
+    let foreignKeyIndexes =
+        """CREATE INDEX IF NOT EXISTS tasks_turn ON tasks(turn_id);
+           CREATE INDEX IF NOT EXISTS worktrees_owner ON worktrees(owner_session_id);"""
+
     let schema =
         """
         CREATE TABLE sessions (

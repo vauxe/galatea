@@ -34,13 +34,17 @@ module ComposerTray =
                 interaction =
                     { state.interaction with
                         composerTray = ComposerTray.None
-                        editors = state.interaction.editors.Add(search.key, search.original) } }
+                        editors = state.interaction.editors.Add(search.key, search.original)
+                    }
+            }
 
     let referenceMembers (state: ClientSnapshot) =
         match state.activeGroup, state.interaction.reference with
         | Some view, Some search ->
-            [ yield! view.snapshot.members |> List.filter ClientGroups.eligible |> List.map _.handle
-              yield "all" ]
+            [
+                yield! view.snapshot.members |> List.filter ClientGroups.eligible |> List.map _.handle
+                yield "all"
+            ]
             |> List.distinct
             |> List.filter (fun handle -> handle.StartsWith(search.query, System.StringComparison.OrdinalIgnoreCase))
         | _ -> []
@@ -70,7 +74,9 @@ module ComposerTray =
             { state with
                 interaction =
                     { state.interaction with
-                        composerTray = tray } }
+                        composerTray = tray
+                    }
+            }
 
     let referenceSelected (state: ClientSnapshot) =
         let candidates = referenceCandidates state
@@ -125,7 +131,8 @@ module ComposerTray =
                     { reference with
                         queryId = id
                         query = query
-                        paths = None })
+                        paths = None
+                    })
                 state
 
         next, [ ClientEffect.SearchPaths(id, reference.workdir, query, delayMs) ]
@@ -160,7 +167,9 @@ module ComposerTray =
             { next with
                 interaction =
                     { next.interaction with
-                        focusIntent = FocusIntent.Return(focus, true) } }
+                        focusIntent = FocusIntent.Return(focus, true)
+                    }
+            }
         | _ -> next
 
     let afterEditorChange key previousText (editor: TextEditor) (next: ClientSnapshot) =
@@ -173,7 +182,9 @@ module ComposerTray =
                 { next with
                     interaction =
                         { next.interaction with
-                            composerTray = ComposerTray.HistorySearch { search with selected = selected } } }
+                            composerTray = ComposerTray.HistorySearch { search with selected = selected }
+                        }
+                }
             | _ -> next
 
         let next =
@@ -191,7 +202,9 @@ module ComposerTray =
                                 if editor.Text.StartsWith("/", StringComparison.Ordinal) then
                                     next.interaction.slashDismissed |> Option.filter ((=) editor.Text)
                                 else
-                                    None } }
+                                    None
+                        }
+                }
 
         match next.interaction.reference with
         | Some reference when key = composerKey next ->
@@ -216,15 +229,17 @@ module ComposerTray =
 
     let openReference position (before: ClientSnapshot) (next: ClientSnapshot) =
         let reference =
-            { target = next.active.target
-              panelScope = panelScope next
-              focusReturn = next.panel |> Option.map (fun _ -> before.focusOrigin)
-              start = position
-              workdir = (conversation next).workdir
-              queryId = ""
-              query = ""
-              paths = None
-              selected = None }
+            {
+                target = next.active.target
+                panelScope = panelScope next
+                focusReturn = next.panel |> Option.map (fun _ -> before.focusOrigin)
+                start = position
+                workdir = (conversation next).workdir
+                queryId = ""
+                query = ""
+                paths = None
+                selected = None
+            }
 
         let next, opening = searchPaths 0 "" reference next
 
@@ -233,7 +248,9 @@ module ComposerTray =
                 { next with
                     interaction =
                         { next.interaction with
-                            focusIntent = FocusIntent.Composer } }
+                            focusIntent = FocusIntent.Composer
+                        }
+                }
             else
                 next
 
@@ -273,13 +290,18 @@ module ComposerTray =
                     { next.interaction with
                         focusIntent =
                             FocusIntent.Return(
-                                { key = Some shortcutsKey
-                                  region = FocusRegion.Panel },
+                                {
+                                    key = Some shortcutsKey
+                                    region = FocusRegion.Panel
+                                },
                                 false
                             )
                         focusReturns =
                             { next.interaction.focusReturns with
-                                shortcuts = Some origin } } },
+                                shortcuts = Some origin
+                            }
+                    }
+            },
             []
 
     let closeTray (state: ClientSnapshot) =
@@ -297,14 +319,18 @@ module ComposerTray =
                             returns.shortcuts
                             |> Option.map (fun focus -> FocusIntent.Return(focus, true))
                             |> Option.defaultValue FocusIntent.Composer
-                        focusReturns = { returns with shortcuts = None } } }
+                        focusReturns = { returns with shortcuts = None }
+                    }
+            }
         | ComposerTray.Slash _ ->
             let next = setTray ComposerTray.None state
 
             { next with
                 interaction =
                     { next.interaction with
-                        slashDismissed = Some((composerEditor state).Text) } }
+                        slashDismissed = Some((composerEditor state).Text)
+                    }
+            }
         | _ -> setTray ComposerTray.None state
 
     let reconcile (before: ClientSnapshot) (state: ClientSnapshot) =
@@ -330,13 +356,18 @@ module ComposerTray =
                         { state.interaction with
                             focusIntent =
                                 FocusIntent.Return(
-                                    { key = Some shortcutsKey
-                                      region = FocusRegion.Panel },
+                                    {
+                                        key = Some shortcutsKey
+                                        region = FocusRegion.Panel
+                                    },
                                     preserve
                                 )
                             focusReturns =
                                 { state.interaction.focusReturns with
-                                    shortcuts = Some focus } } }
+                                    shortcuts = Some focus
+                                }
+                        }
+                }
             | _ -> state
         | ComposerTray.Shortcuts _ when ownerChanged || panelChanged ->
             let next = setTray ComposerTray.None state
@@ -346,7 +377,10 @@ module ComposerTray =
                     { next.interaction with
                         focusReturns =
                             { next.interaction.focusReturns with
-                                shortcuts = None } } }
+                                shortcuts = None
+                            }
+                    }
+            }
         | _ -> state
 
     let visiblePanel (state: ClientSnapshot) =
@@ -364,18 +398,20 @@ module ComposerTray =
     let shortcutEntries =
         let key action = ClientKeys.keysFor action |> List.head
 
-        [ "!", "shell mode"
-          "/", "slash commands"
-          "@", "files & members"
-          "?", "shortcuts"
-          key KeyActionId.PanelPreviousControl, "cycle mode"
-          key KeyActionId.OpenModelPicker, "switch model"
-          key KeyActionId.OmniPalette, "omni-palette"
-          "Esc Esc", "rewind prompt"
-          key KeyActionId.OpenExternalEditor, "edit in $EDITOR"
-          key KeyActionId.PromptHistory, "prompt history"
-          key KeyActionId.PasteImage, "paste image"
-          key KeyActionId.ToggleUiOverlay, "hide/show avatar" ]
+        [
+            "!", "shell mode"
+            "/", "slash commands"
+            "@", "files & members"
+            "?", "shortcuts"
+            key KeyActionId.PanelPreviousControl, "cycle mode"
+            key KeyActionId.OpenModelPicker, "switch model"
+            key KeyActionId.OmniPalette, "omni-palette"
+            "Esc Esc", "rewind prompt"
+            key KeyActionId.OpenExternalEditor, "edit in $EDITOR"
+            key KeyActionId.PromptHistory, "prompt history"
+            key KeyActionId.PasteImage, "paste image"
+            key KeyActionId.ToggleUiOverlay, "hide/show avatar"
+        ]
 
     let selectShortcut index state =
         match state.interaction.composerTray with
@@ -402,7 +438,9 @@ module ComposerTray =
             interaction =
                 { state.interaction with
                     composerTray = ComposerTray.None
-                    slashDismissed = Some text } },
+                    slashDismissed = Some text
+                }
+        },
         []
 
     let route act finish setEditor event (state: ClientSnapshot) =
@@ -463,9 +501,13 @@ module ComposerTray =
                                 { next.interaction with
                                     composerTray =
                                         ComposerTray.HistorySearch
-                                            { key = key
-                                              original = original
-                                              selected = selected } } },
+                                            {
+                                                key = key
+                                                original = original
+                                                selected = selected
+                                            }
+                                }
+                        },
                         [])
                 | None -> state, []
             )
@@ -480,7 +522,8 @@ module ComposerTray =
                         setTray
                             (ComposerTray.HistorySearch
                                 { search with
-                                    selected = Array.tryItem index prompts })
+                                    selected = Array.tryItem index prompts
+                                })
                             state,
                         []
                     | None -> state, [])
@@ -538,46 +581,50 @@ module ComposerTray =
         let width = max 1 (min columns 88)
 
         Ui.canvas
-            { Measure = fun _ -> rows
-              Focusable = false
-              Draw =
-                fun painter ->
-                    painter.FillAll(TerminalTheme.canvasStyle palette painter)
+            {
+                Measure = fun _ -> rows
+                Focusable = false
+                Draw =
+                    fun painter ->
+                        painter.FillAll(TerminalTheme.canvasStyle palette painter)
 
-                    if prompts.Length = 0 then
-                        painter.Write(2, 0, "No matching prompts.", TerminalTheme.foreground palette.Muted)
-                        |> ignore
-                    else
-                        for y = 0 to rows - 1 do
-                            let index = first + y
+                        if prompts.Length = 0 then
+                            painter.Write(2, 0, "No matching prompts.", TerminalTheme.foreground palette.Muted)
+                            |> ignore
+                        else
+                            for y = 0 to rows - 1 do
+                                let index = first + y
 
-                            if index < prompts.Length then
-                                painter.Write(
-                                    0,
-                                    y,
-                                    (if index = selected then "❯ " else "  "),
-                                    TerminalTheme.foreground palette.Accent
-                                )
-                                |> ignore
-
-                                painter.Write(
-                                    2,
-                                    y,
-                                    ClientChrome.singleLine prompts[index] |> ClientChrome.abbreviate (width - 2),
-                                    TerminalTheme.foreground palette.Foreground
-                                    |> Style.withAttributes (
-                                        if index = selected then
-                                            TextAttributes.Bold
-                                        else
-                                            TextAttributes.None
+                                if index < prompts.Length then
+                                    painter.Write(
+                                        0,
+                                        y,
+                                        (if index = selected then "❯ " else "  "),
+                                        TerminalTheme.foreground palette.Accent
                                     )
-                                )
-                                |> ignore }
+                                    |> ignore
+
+                                    painter.Write(
+                                        2,
+                                        y,
+                                        ClientChrome.singleLine prompts[index] |> ClientChrome.abbreviate (width - 2),
+                                        TerminalTheme.foreground palette.Foreground
+                                        |> Style.withAttributes (
+                                            if index = selected then
+                                                TextAttributes.Bold
+                                            else
+                                                TextAttributes.None
+                                        )
+                                    )
+                                    |> ignore
+            }
         |> Ui.fixedHeight rows
         |> Ui.key "history.tray"
         |> Ui.pointerRows
-            [ for index = first to min (prompts.Length - 1) (first + rows - 1) do
-                  Some prompts[index] ]
+            [
+                for index = first to min (prompts.Length - 1) (first + rows - 1) do
+                    Some prompts[index]
+            ]
         |> Ui.bind (fun bindings ->
             bindings.Click <-
                 Some(fun args ->
@@ -610,17 +657,19 @@ module ComposerTray =
 
         let content =
             Ui.listBox
-                { Items = labels
-                  SectionHeaders = Set.empty
-                  Dividers = Set.empty
-                  ActivateOnClick = false
-                  StyledRanges = Map.empty
-                  ValueColumns = []
-                  ActiveWhenUnfocused = false
-                  ViewKey = None
-                  Selected = selected
-                  OnFocus = ClientAction.SelectShortcut >> dispatch
-                  OnActivate = fun _ -> dismiss () }
+                {
+                    Items = labels
+                    SectionHeaders = Set.empty
+                    Dividers = Set.empty
+                    ActivateOnClick = false
+                    StyledRanges = Map.empty
+                    ValueColumns = []
+                    ActiveWhenUnfocused = false
+                    ViewKey = None
+                    Selected = selected
+                    OnFocus = ClientAction.SelectShortcut >> dispatch
+                    OnActivate = fun _ -> dismiss ()
+                }
             |> Ui.key shortcutsKey
 
         let close = ClientChrome.hintControl palette "help:escape" "Esc Close" dismiss
@@ -641,12 +690,14 @@ module ComposerTray =
             TerminalKeys.configureEditing editor change dismiss dismiss dismiss bindings
 
             for press, edit in
-                [ Key.Backspace, (fun () -> editor.DeleteBackward())
-                  Key.Delete, (fun () -> editor.DeleteForward())
-                  Key.Left, (fun () -> editor.MoveLeft())
-                  Key.Right, (fun () -> editor.MoveRight())
-                  Key.Home, (fun () -> editor.MoveLineStart())
-                  Key.End, (fun () -> editor.MoveLineEnd()) ] do
+                [
+                    Key.Backspace, (fun () -> editor.DeleteBackward())
+                    Key.Delete, (fun () -> editor.DeleteForward())
+                    Key.Left, (fun () -> editor.MoveLeft())
+                    Key.Right, (fun () -> editor.MoveRight())
+                    Key.Home, (fun () -> editor.MoveLineStart())
+                    Key.End, (fun () -> editor.MoveLineEnd())
+                ] do
                 bindings.Bind(KeyPress.Of press, fun () -> change (edit ()))
 
             bindings.Bind(KeyPress.Of Key.Enter, fun () -> dispatch ClientAction.ClosePanel)
@@ -678,16 +729,18 @@ module ComposerTray =
                     referencePaths state
                     |> List.filter (fun path -> not (List.contains path members))
 
-                [ if not members.IsEmpty then
-                      yield ("Members", None)
+                [
+                    if not members.IsEmpty then
+                        yield ("Members", None)
 
-                      for handle in members do
-                          yield "@" + handle, Some handle
-                  if not paths.IsEmpty then
-                      yield ("Paths", None)
+                        for handle in members do
+                            yield "@" + handle, Some handle
+                    if not paths.IsEmpty then
+                        yield ("Paths", None)
 
-                      for path in paths do
-                          yield path, Some path ]
+                        for path in paths do
+                            yield path, Some path
+                ]
             else
                 candidates |> List.map (fun path -> path, Some path)
 
@@ -699,59 +752,63 @@ module ComposerTray =
 
         let action = if candidates.IsEmpty then " refresh" else " insert"
 
-        [ yield
-              (text (
-                  (if group then "References · " else "Paths · ")
-                  + keys KeyActionId.ComposerSend
-                  + action
-                  + " · "
-                  + keys KeyActionId.PanelDismiss
-                  + " close"
-              ))
+        [
+            yield
+                (text (
+                    (if group then "References · " else "Paths · ")
+                    + keys KeyActionId.ComposerSend
+                    + action
+                    + " · "
+                    + keys KeyActionId.PanelDismiss
+                    + " close"
+                ))
 
-          if reference.paths.IsNone then
-              yield (text "Searching paths…")
-          elif candidates.IsEmpty then
-              yield (text "No matching paths")
+            if reference.paths.IsNone then
+                yield (text "Searching paths…")
+            elif candidates.IsEmpty then
+                yield (text "No matching paths")
 
-          yield
-              (Ui.listBox
-                  { Items = List.map fst rows
-                    StyledRanges = Map.empty
-                    ValueColumns =
-                      rows
-                      |> List.map (fun (label, token) ->
-                          if Some label = token then
-                              Some(0, ListValueTone.Styled(TerminalTheme.foreground palette.EditedFile))
-                          else
-                              None)
-                    SectionHeaders =
-                      rows
-                      |> List.indexed
-                      |> List.choose (fun (i, (_, token)) -> if token.IsNone then Some i else None)
-                      |> Set.ofList
-                    Dividers = Set.empty
-                    ActivateOnClick = true
-                    ActiveWhenUnfocused = true
-                    ViewKey = Some "reference:completion"
-                    Selected =
-                      rows
-                      |> List.tryFindIndex (fun (_, token) -> token.IsSome && token = selected)
-                      |> Option.defaultValue 0
-                    OnFocus =
-                      fun index ->
-                          token index
-                          |> Option.iter (fun path -> dispatch (ClientAction.SelectReference(reference.queryId, path)))
-                    OnActivate =
-                      fun index ->
-                          token index
-                          |> Option.iter (fun path ->
-                              dispatch (ClientAction.CompleteReference(reference.queryId, path))) }
-               |> Ui.pointerRows (List.map snd rows)
-               |> Ui.key ("reference:completion")
-               |> Ui.fixedHeight (max 1 (min (if group then 8 else 6) rows.Length)))
+            yield
+                (Ui.listBox
+                    {
+                        Items = List.map fst rows
+                        StyledRanges = Map.empty
+                        ValueColumns =
+                            rows
+                            |> List.map (fun (label, token) ->
+                                if Some label = token then
+                                    Some(0, ListValueTone.Styled(TerminalTheme.foreground palette.EditedFile))
+                                else
+                                    None)
+                        SectionHeaders =
+                            rows
+                            |> List.indexed
+                            |> List.choose (fun (i, (_, token)) -> if token.IsNone then Some i else None)
+                            |> Set.ofList
+                        Dividers = Set.empty
+                        ActivateOnClick = true
+                        ActiveWhenUnfocused = true
+                        ViewKey = Some "reference:completion"
+                        Selected =
+                            rows
+                            |> List.tryFindIndex (fun (_, token) -> token.IsSome && token = selected)
+                            |> Option.defaultValue 0
+                        OnFocus =
+                            fun index ->
+                                token index
+                                |> Option.iter (fun path ->
+                                    dispatch (ClientAction.SelectReference(reference.queryId, path)))
+                        OnActivate =
+                            fun index ->
+                                token index
+                                |> Option.iter (fun path ->
+                                    dispatch (ClientAction.CompleteReference(reference.queryId, path)))
+                    }
+                 |> Ui.pointerRows (List.map snd rows)
+                 |> Ui.key ("reference:completion")
+                 |> Ui.fixedHeight (max 1 (min (if group then 8 else 6) rows.Length)))
 
-          ]
+        ]
         |> Ui.vertical
         |> Ui.scroll
         |> Ui.key "reference:scroll"
@@ -765,29 +822,35 @@ module ComposerTray =
             let controls = close :: Option.toList retry
 
             Ui.vertical
-                [ body
-                  if List.sumBy UiMeasure.width controls <= width then
-                      Ui.horizontal controls |> Ui.fixedHeight 1
-                  else
-                      Ui.flow controls ]
+                [
+                    body
+                    if List.sumBy UiMeasure.width controls <= width then
+                        Ui.horizontal controls |> Ui.fixedHeight 1
+                    else
+                        Ui.flow controls
+                ]
 
     let overlays palette (layout: TerminalLayout) columns lines cardSurface scrim snapshot dispatch =
         if snapshot.interaction.historySearch.IsSome then
-            [ Ui.layer (historyView palette cardSurface columns layout.workRows snapshot dispatch) ]
+            [
+                Ui.layer (historyView palette cardSurface columns layout.workRows snapshot dispatch)
+            ]
         else
             match (if lines >= 6 then CommandRegistry.slash snapshot else None) with
             | Some slashComp ->
-                [ Ui.layer (
-                      slashView
-                          palette
-                          cardSurface
-                          columns
-                          layout.workRows
-                          layout.workRows
-                          slashComp
-                          (ClientAction.AcceptSlash >> dispatch)
-                          (ClientAction.MoveSlash >> dispatch)
-                  ) ]
+                [
+                    Ui.layer (
+                        slashView
+                            palette
+                            cardSurface
+                            columns
+                            layout.workRows
+                            layout.workRows
+                            slashComp
+                            (ClientAction.AcceptSlash >> dispatch)
+                            (ClientAction.MoveSlash >> dispatch)
+                    )
+                ]
             | None ->
                 match snapshot.interaction.reference with
                 | Some reference ->
@@ -796,13 +859,15 @@ module ComposerTray =
                     let height = min (max 1 layout.workRows) (UiMeasure.height popup (columns - 2) + 2)
                     let top = max 0 (layout.workRows - height)
 
-                    [ Ui.layer (
-                          Ui.placed
-                              1
-                              top
-                              (Ui.paint Style.Default popup
-                               |> Ui.fixedWidth (max 1 (columns - 2))
-                               |> Ui.fixedHeight height
-                               |> scrim)
-                      ) ]
+                    [
+                        Ui.layer (
+                            Ui.placed
+                                1
+                                top
+                                (Ui.paint Style.Default popup
+                                 |> Ui.fixedWidth (max 1 (columns - 2))
+                                 |> Ui.fixedHeight height
+                                 |> scrim)
+                        )
+                    ]
                 | None -> []

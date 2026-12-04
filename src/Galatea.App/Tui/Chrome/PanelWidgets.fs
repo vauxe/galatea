@@ -133,7 +133,8 @@ module internal PanelWidgets =
 
     let renderActions (frame: PanelRenderFrame) controls =
         { PanelContent.empty with
-            footer = [ buttons controls |> Ui.key (frame.panel.keyScope.key "actions") ] }
+            footer = [ buttons controls |> Ui.key (frame.panel.keyScope.key "actions") ]
+        }
 
     let renderFilterRule (frame: PanelRenderFrame) field hint rule =
         let control =
@@ -174,16 +175,18 @@ module internal PanelWidgets =
 
         let editorElement =
             Ui.editor
-                { Editor = editor
-                  OnChange = onChange
-                  Prompt = innerPrompt
-                  PromptStyle = TerminalTheme.foreground palette.Accent
-                  ShowPlaceholderWhenFocused = false
-                  Placeholder = safeDisplay placeholder
-                  Wrap = false
-                  Multiline = false
-                  MinimumRows = 1
-                  MaximumRows = 1 }
+                {
+                    Editor = editor
+                    OnChange = onChange
+                    Prompt = innerPrompt
+                    PromptStyle = TerminalTheme.foreground palette.Accent
+                    ShowPlaceholderWhenFocused = false
+                    Placeholder = safeDisplay placeholder
+                    Wrap = false
+                    Multiline = false
+                    MinimumRows = 1
+                    MaximumRows = 1
+                }
             |> Ui.key key
             |> Ui.fixedHeight 1
             |> Ui.bind (fun bindings ->
@@ -201,9 +204,11 @@ module internal PanelWidgets =
             else min 28 (max 24 (width / 3))
 
         Ui.horizontal
-            [ Ui.spans Clip [ [ TerminalTheme.fieldLabelSpan palette cleanLabel ] ]
-              |> Ui.fixedWidth labelWidth
-              editorElement |> TerminalTheme.inputWell palette |> Ui.fillWidth ]
+            [
+                Ui.spans Clip [ [ TerminalTheme.fieldLabelSpan palette cleanLabel ] ]
+                |> Ui.fixedWidth labelWidth
+                editorElement |> TerminalTheme.inputWell palette |> Ui.fillWidth
+            ]
         |> Ui.fixedHeight 1
 
     let renderPanelEntry compact (frame: PanelRenderFrame) label field value onAccept =
@@ -230,16 +235,18 @@ module internal PanelWidgets =
 
         let editorElement =
             Ui.editor
-                { Editor = editor
-                  OnChange = change
-                  Prompt = " "
-                  PromptStyle = TerminalTheme.foreground frame.palette.Accent
-                  ShowPlaceholderWhenFocused = false
-                  Placeholder = ""
-                  Wrap = true
-                  Multiline = true
-                  MinimumRows = min 5 rows
-                  MaximumRows = rows }
+                {
+                    Editor = editor
+                    OnChange = change
+                    Prompt = " "
+                    PromptStyle = TerminalTheme.foreground frame.palette.Accent
+                    ShowPlaceholderWhenFocused = false
+                    Placeholder = ""
+                    Wrap = true
+                    Multiline = true
+                    MinimumRows = min 5 rows
+                    MaximumRows = rows
+                }
             |> Ui.key (entryKey frame.panel field)
             |> Ui.bind (fun bindings ->
                 renderConfigurePanelEditor frame editor change bindings
@@ -249,13 +256,15 @@ module internal PanelWidgets =
                     renderDispatch frame (ClientAction.OpenPanelExternalEditor field)))
 
         Ui.border
-            { Style = TerminalTheme.foreground frame.palette.Muted
-              FocusedStyle =
-                Some(
-                    TerminalTheme.foreground frame.palette.SecondaryAccent
-                    |> Style.withAttributes TextAttributes.Bold
-                )
-              Title = safeDisplay label }
+            {
+                Style = TerminalTheme.foreground frame.palette.Muted
+                FocusedStyle =
+                    Some(
+                        TerminalTheme.foreground frame.palette.SecondaryAccent
+                        |> Style.withAttributes TextAttributes.Bold
+                    )
+                Title = safeDisplay label
+            }
             (TerminalTheme.inputWell frame.palette editorElement)
 
     let listWithStyles key height selected select ranges columns (rows: (string * string * (unit -> unit)) list) =
@@ -267,17 +276,19 @@ module internal PanelWidgets =
             |> Option.defaultValue 0
 
         Ui.listBox
-            { Items = List.map safeDisplay labels
-              StyledRanges = ranges
-              ValueColumns = columns
-              SectionHeaders = Set.empty
-              Dividers = Set.empty
-              ActivateOnClick = true
-              ActiveWhenUnfocused = false
-              ViewKey = Some key
-              Selected = selected
-              OnFocus = fun index -> List.tryItem index ids |> Option.iter select
-              OnActivate = fun index -> List.tryItem index activate |> Option.iter (fun action -> action ()) }
+            {
+                Items = List.map safeDisplay labels
+                StyledRanges = ranges
+                ValueColumns = columns
+                SectionHeaders = Set.empty
+                Dividers = Set.empty
+                ActivateOnClick = true
+                ActiveWhenUnfocused = false
+                ViewKey = Some key
+                Selected = selected
+                OnFocus = fun index -> List.tryItem index ids |> Option.iter select
+                OnActivate = fun index -> List.tryItem index activate |> Option.iter (fun action -> action ())
+            }
         |> Ui.pointerRows (List.map Some ids)
         |> Ui.key key
         |> Ui.bind TerminalKeys.configureControl
@@ -357,21 +368,24 @@ module internal PanelWidgets =
 
             let widget =
                 Ui.listBox
-                    { Items = displayItems
-                      StyledRanges = Map.empty
-                      ValueColumns = valueColumns
-                      SectionHeaders = headers
-                      Dividers = dividers
-                      ActivateOnClick = true
-                      ActiveWhenUnfocused = false
-                      ViewKey = Some(panel.listViewKey slot)
-                      Selected = selected
-                      OnFocus = fun index -> List.tryItem index actions |> Option.flatten |> Option.iter (fst >> select)
-                      OnActivate =
-                        fun index ->
-                            List.tryItem index actions
-                            |> Option.flatten
-                            |> Option.iter (fun (_, activate) -> activate ()) }
+                    {
+                        Items = displayItems
+                        StyledRanges = Map.empty
+                        ValueColumns = valueColumns
+                        SectionHeaders = headers
+                        Dividers = dividers
+                        ActivateOnClick = true
+                        ActiveWhenUnfocused = false
+                        ViewKey = Some(panel.listViewKey slot)
+                        Selected = selected
+                        OnFocus =
+                            fun index -> List.tryItem index actions |> Option.flatten |> Option.iter (fst >> select)
+                        OnActivate =
+                            fun index ->
+                                List.tryItem index actions
+                                |> Option.flatten
+                                |> Option.iter (fun (_, activate) -> activate ())
+                    }
                 |> Ui.pointerRows (actions |> List.map (Option.map fst))
                 |> Ui.key (panel.keyScope.key key.terminalKey)
                 |> Ui.bind TerminalKeys.configureControl
@@ -401,14 +415,16 @@ module internal PanelWidgets =
         id, PanelRowText.WithValue(label, value), activate
 
     let flattenMenuGroups groups =
-        [ for index, (title, items) in groups |> List.filter (snd >> List.isEmpty >> not) |> List.indexed do
-              if index > 0 then
-                  yield PanelListRow.Divider
+        [
+            for index, (title, items) in groups |> List.filter (snd >> List.isEmpty >> not) |> List.indexed do
+                if index > 0 then
+                    yield PanelListRow.Divider
 
-              if title <> "" then
-                  yield PanelListRow.Heading title
+                if title <> "" then
+                    yield PanelListRow.Heading title
 
-              yield! List.map PanelListRow.Item items ]
+                yield! List.map PanelListRow.Item items
+        ]
 
     let renderGroupedMenuList frame slot height describe rows =
         renderRows frame slot height None (describe >> describeMenuRow) rows
@@ -431,14 +447,16 @@ module internal PanelWidgets =
         =
 
         let entry =
-            { id = JsonSerializer.Serialize((source, title))
-              kind = TranscriptKind.Message
-              summary = TranscriptSummary.plain (safeDisplay title)
-              text = content
-              readFailed = false
-              complete = true
-              state = ItemState.Complete
-              expanded = true }
+            {
+                id = JsonSerializer.Serialize((source, title))
+                kind = TranscriptKind.Message
+                summary = TranscriptSummary.plain (safeDisplay title)
+                text = content
+                readFailed = false
+                complete = true
+                state = ItemState.Complete
+                expanded = true
+            }
 
         let snapshot =
             let saved = state.interaction.reader key
@@ -480,7 +498,8 @@ module internal PanelWidgets =
         |> fun widget ->
             { PanelContent.empty with
                 body = [ widget.FixedHeight(max 1 (min available layout.Rows.Length)) ]
-                readers = Map.ofList [ key, layout ] }
+                readers = Map.ofList [ key, layout ]
+            }
 
     let rule (palette: TerminalPalette) width (left: string) (right: string) =
         let right =
@@ -500,21 +519,25 @@ module internal PanelWidgets =
 
         Ui.spans
             Clip
-            [ [ Ui.decoration "── " (TerminalTheme.foreground palette.Hairline)
-                Ui.span
-                    left
-                    (TerminalTheme.foreground (
-                        if left.StartsWith("✦", StringComparison.Ordinal) then
-                            palette.Attention
-                        elif left.StartsWith("◇", StringComparison.Ordinal) then
-                            palette.Accent
-                        else
-                            palette.Muted
-                    ))
-                Ui.decoration (" " + String.replicate gap "─") (TerminalTheme.foreground palette.Hairline)
-                if right <> "" then
-                    Ui.span (" " + right + " ") (TerminalTheme.foreground palette.Muted)
-                    Ui.decoration "──" (TerminalTheme.foreground palette.Hairline) ] ]
+            [
+                [
+                    Ui.decoration "── " (TerminalTheme.foreground palette.Hairline)
+                    Ui.span
+                        left
+                        (TerminalTheme.foreground (
+                            if left.StartsWith("✦", StringComparison.Ordinal) then
+                                palette.Attention
+                            elif left.StartsWith("◇", StringComparison.Ordinal) then
+                                palette.Accent
+                            else
+                                palette.Muted
+                        ))
+                    Ui.decoration (" " + String.replicate gap "─") (TerminalTheme.foreground palette.Hairline)
+                    if right <> "" then
+                        Ui.span (" " + right + " ") (TerminalTheme.foreground palette.Muted)
+                        Ui.decoration "──" (TerminalTheme.foreground palette.Hairline)
+                ]
+            ]
         |> Ui.fixedHeight 1
 
     let renderRule (frame: PanelRenderFrame) = rule frame.palette frame.width
@@ -553,30 +576,34 @@ module internal PanelWidgets =
                 renderChangePage frame (PanelAction.SetField(field, next))
 
             Ui.horizontal
-                [ Ui.spans Clip [ [ Ui.decoration "── " hairline; Ui.span prefix Style.Default ] ]
-                  |> Ui.fixedWidth (3 + TextWidth.measure prefix)
-                  Ui.editor
-                      { Editor = editor
-                        OnChange = change
-                        Prompt = "⌕ "
-                        PromptStyle = TerminalTheme.foreground frame.palette.Accent
-                        ShowPlaceholderWhenFocused = false
-                        Placeholder = ""
-                        Wrap = false
-                        Multiline = false
-                        MinimumRows = 1
-                        MaximumRows = 1 }
-                  |> Ui.key (entryKey frame.panel field)
-                  |> Ui.fillWidth
-                  |> Ui.bind (fun bindings ->
-                      renderConfigurePanelEditor frame editor change bindings
+                [
+                    Ui.spans Clip [ [ Ui.decoration "── " hairline; Ui.span prefix Style.Default ] ]
+                    |> Ui.fixedWidth (3 + TextWidth.measure prefix)
+                    Ui.editor
+                        {
+                            Editor = editor
+                            OnChange = change
+                            Prompt = "⌕ "
+                            PromptStyle = TerminalTheme.foreground frame.palette.Accent
+                            ShowPlaceholderWhenFocused = false
+                            Placeholder = ""
+                            Wrap = false
+                            Multiline = false
+                            MinimumRows = 1
+                            MaximumRows = 1
+                        }
+                    |> Ui.key (entryKey frame.panel field)
+                    |> Ui.fillWidth
+                    |> Ui.bind (fun bindings ->
+                        renderConfigurePanelEditor frame editor change bindings
 
-                      TerminalKeys.configureEditorAccept submit bindings
+                        TerminalKeys.configureEditorAccept submit bindings
 
-                      bindings.Bind(KeyPress.Of Key.Down, list))
-                  |> TerminalTheme.inputWell frame.palette
-                  Ui.spans Clip [ [ Ui.span count Style.Default; Ui.decoration " ──" hairline ] ]
-                  |> Ui.fixedWidth (TextWidth.measure suffix) ]
+                        bindings.Bind(KeyPress.Of Key.Down, list))
+                    |> TerminalTheme.inputWell frame.palette
+                    Ui.spans Clip [ [ Ui.span count Style.Default; Ui.decoration " ──" hairline ] ]
+                    |> Ui.fixedWidth (TextWidth.measure suffix)
+                ]
             |> Ui.fixedHeight 1
 
     let bindListFilter (frame: PanelRenderFrame) field (bindings: Bindings) =
@@ -613,7 +640,10 @@ module internal PanelWidgets =
         | Some(Request.DeleteSession _)
         | Some(Request.Profile(_, ProfileRequest.Delete _))
         | Some(Request.Group(_, GroupRequest.Delete _)) -> "Deleting…"
-        | Some(Request.ReadHistory(_, { view = HistoryReadView.Conversation { query = Some _ } }))
+        | Some(Request.ReadHistory(_,
+                                   {
+                                       view = HistoryReadView.Conversation { query = Some _ }
+                                   }))
         | Some(Request.Sessions(_, { query = Some _ })) -> "Searching…"
         | Some(Request.Settings(_, SettingsRequest.Capabilities query)) when query.query <> "" -> "Searching…"
         | Some(Request.Settings(_, SettingsRequest.Reload)) -> "Reloading…"
@@ -632,25 +662,27 @@ module internal PanelWidgets =
                 && (c.target.IsNone || c.target = Some state.active.target)
                 && visible c.text)
 
-        [ for item in Option.toList condition do
-              yield
-                  Ui.span
-                      ("! " + safeDisplay item.text)
-                      (TerminalTheme.foreground palette.Attention
-                       |> Style.withAttributes TextAttributes.Bold)
-          for item in Option.toList state.feedback.progress do
-              if
-                  ClientFeedback.actionTransient state.feedback = Some item.text
-                  && visible item.text
-                  && condition |> Option.forall (fun c -> c.text <> item.text)
-              then
-                  let prefix, tone =
-                      match item.severity with
-                      | NoticeSeverity.InProgress -> "", palette.Muted
-                      | NoticeSeverity.Confirmation _ -> "✓ ", palette.Accent
-                      | NoticeSeverity.Attention -> "! ", palette.Attention
+        [
+            for item in Option.toList condition do
+                yield
+                    Ui.span
+                        ("! " + safeDisplay item.text)
+                        (TerminalTheme.foreground palette.Attention
+                         |> Style.withAttributes TextAttributes.Bold)
+            for item in Option.toList state.feedback.progress do
+                if
+                    ClientFeedback.actionTransient state.feedback = Some item.text
+                    && visible item.text
+                    && condition |> Option.forall (fun c -> c.text <> item.text)
+                then
+                    let prefix, tone =
+                        match item.severity with
+                        | NoticeSeverity.InProgress -> "", palette.Muted
+                        | NoticeSeverity.Confirmation _ -> "✓ ", palette.Accent
+                        | NoticeSeverity.Attention -> "! ", palette.Attention
 
-                  yield Ui.span (prefix + safeDisplay item.text) (TerminalTheme.foreground tone) ]
+                    yield Ui.span (prefix + safeDisplay item.text) (TerminalTheme.foreground tone)
+        ]
 
     let sectionHeader (palette: TerminalPalette) width (title: string) =
         let width = max 1 width
@@ -659,12 +691,16 @@ module internal PanelWidgets =
 
         Ui.spans
             Clip
-            [ [ Ui.span
-                    titleText
-                    (TerminalTheme.foreground palette.SectionHeader
-                     |> Style.withAttributes TextAttributes.Bold)
-                if gap > 0 then
-                    Ui.decoration (" " + String.replicate gap "─") (TerminalTheme.foreground palette.Hairline) ] ]
+            [
+                [
+                    Ui.span
+                        titleText
+                        (TerminalTheme.foreground palette.SectionHeader
+                         |> Style.withAttributes TextAttributes.Bold)
+                    if gap > 0 then
+                        Ui.decoration (" " + String.replicate gap "─") (TerminalTheme.foreground palette.Hairline)
+                ]
+            ]
         |> Ui.fixedHeight 1
 
     let private valueStyle (palette: TerminalPalette) =
@@ -682,13 +718,17 @@ module internal PanelWidgets =
         let labelWidth = min 36 (max 28 (width / 3)) |> min (max 1 (width - 12))
 
         Ui.vertical
-            [ for key, value in pairs do
-                  yield
-                      Ui.horizontal
-                          [ Ui.spans Clip [ labelSpans ((safeDisplay key).TrimEnd(':')) ]
-                            |> Ui.fixedWidth labelWidth
-                            Ui.spans Wrap [ [ Ui.span (safeDisplay value.text) (valueStyle palette value.tone) ] ]
-                            |> Ui.fillWidth ] ]
+            [
+                for key, value in pairs do
+                    yield
+                        Ui.horizontal
+                            [
+                                Ui.spans Clip [ labelSpans ((safeDisplay key).TrimEnd(':')) ]
+                                |> Ui.fixedWidth labelWidth
+                                Ui.spans Wrap [ [ Ui.span (safeDisplay value.text) (valueStyle palette value.tone) ] ]
+                                |> Ui.fillWidth
+                            ]
+            ]
 
     let kvGrid palette width =
         kvGridWithLabels palette width (fun key -> [ TerminalTheme.fieldLabelSpan palette ("  " + key) ])
@@ -696,29 +736,44 @@ module internal PanelWidgets =
     let renderSectionHeader (frame: PanelRenderFrame) = sectionHeader frame.palette frame.width
 
     let renderInlineHint (frame: PanelRenderFrame) hint =
-        Ui.spans Ellipsis [ [ Ui.span (safeDisplay hint) (TerminalTheme.foreground frame.palette.Muted) ] ]
+        Ui.spans
+            Ellipsis
+            [
+                [ Ui.span (safeDisplay hint) (TerminalTheme.foreground frame.palette.Muted) ]
+            ]
         |> Ui.fixedHeight 1
 
     let renderMenuHint (_frame: PanelRenderFrame) hint =
         { PanelContent.empty with
-            hint = Some(safeDisplay hint) }
+            hint = Some(safeDisplay hint)
+        }
 
     let blastRadiusBanner (palette: TerminalPalette) (headline: string) (detail: string) =
         let barChar = "┃ "
 
         Ui.vertical
-            [ Ui.spans
-                  Clip
-                  [ [ Ui.decoration barChar (TerminalTheme.foreground palette.Attention)
-                      Ui.span
-                          (safeDisplay headline)
-                          (TerminalTheme.foreground palette.Attention
-                           |> Style.withAttributes TextAttributes.Bold) ] ]
-              if detail <> "" then
-                  Ui.spans
-                      Clip
-                      [ [ Ui.decoration barChar (TerminalTheme.foreground palette.Attention)
-                          Ui.span (safeDisplay detail) (TerminalTheme.foreground palette.Muted) ] ] ]
+            [
+                Ui.spans
+                    Clip
+                    [
+                        [
+                            Ui.decoration barChar (TerminalTheme.foreground palette.Attention)
+                            Ui.span
+                                (safeDisplay headline)
+                                (TerminalTheme.foreground palette.Attention
+                                 |> Style.withAttributes TextAttributes.Bold)
+                        ]
+                    ]
+                if detail <> "" then
+                    Ui.spans
+                        Clip
+                        [
+                            [
+                                Ui.decoration barChar (TerminalTheme.foreground palette.Attention)
+                                Ui.span (safeDisplay detail) (TerminalTheme.foreground palette.Muted)
+                            ]
+                        ]
+            ]
 
     let renderBlastRadiusBanner (frame: PanelRenderFrame) = blastRadiusBanner frame.palette
 
@@ -731,16 +786,18 @@ module internal PanelWidgets =
 
     let filterEntry (palette: TerminalPalette) key (editor: TextEditor) change dismiss submit down copy =
         Ui.editor
-            { Editor = editor
-              OnChange = change
-              Prompt = "⌕ "
-              PromptStyle = TerminalTheme.foreground palette.Accent
-              ShowPlaceholderWhenFocused = false
-              Placeholder = ""
-              Wrap = false
-              Multiline = false
-              MinimumRows = 1
-              MaximumRows = 1 }
+            {
+                Editor = editor
+                OnChange = change
+                Prompt = "⌕ "
+                PromptStyle = TerminalTheme.foreground palette.Accent
+                ShowPlaceholderWhenFocused = false
+                Placeholder = ""
+                Wrap = false
+                Multiline = false
+                MinimumRows = 1
+                MaximumRows = 1
+            }
         |> Ui.key key
         |> Ui.fillWidth
         |> Ui.bind (fun bindings ->
@@ -758,22 +815,26 @@ module internal PanelWidgets =
         |> TerminalTheme.inputWell palette
 
     let present surface header hint shortcuts (content: PanelContent) =
-        { surface = surface
-          header = header
-          body = content.body
-          pinnedActions = content.footer
-          readers = content.readers
-          hint = defaultArg content.hint hint
-          bindShortcuts = shortcuts }
+        {
+            surface = surface
+            header = header
+            body = content.body
+            pinnedActions = content.footer
+            readers = content.readers
+            hint = defaultArg content.hint hint
+            bindShortcuts = shortcuts
+        }
 
     let sheet title hint (content: PanelContent) =
-        { surface = PanelSurface.Sheet
-          header = PanelHeader.Title(title, "")
-          body = content.body
-          pinnedActions = content.footer
-          readers = content.readers
-          hint = hint
-          bindShortcuts = ignore }
+        {
+            surface = PanelSurface.Sheet
+            header = PanelHeader.Title(title, "")
+            body = content.body
+            pinnedActions = content.footer
+            readers = content.readers
+            hint = hint
+            bindShortcuts = ignore
+        }
 
     let reader state (panel: ClientPanel) palette width height dismiss dispatch source slot title content =
         let key = ReaderKey.Panel(panel.scope, panel.owner, panel.name, Some slot)

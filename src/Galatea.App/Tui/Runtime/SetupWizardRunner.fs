@@ -90,7 +90,8 @@ module internal SetupWizardRunner =
                 ->
                 frames.Add(
                     { companion.GalleryRequest(columns, rows, options, pack, false, palette) with
-                        FitCanvas = false }
+                        FitCanvas = false
+                    }
                 )
             | _ -> ()
 

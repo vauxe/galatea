@@ -1,5 +1,5 @@
 // Hardware regression: animated contours, exact static frames, and bounded temporal error.
-#r "../../src/Galatea.App/bin/Debug/net10.0/Galatea.App.dll"
+#r "Galatea.App.dll"
 
 open System
 open System.IO
@@ -7,44 +7,54 @@ open System.Numerics
 open Galatea.Avatar
 
 let vertex p =
-    { Position = p
-      Normal = -Vector3.UnitZ
-      UV = Vector2.Zero
-      Bones = [| 0 |]
-      Weights = [| 1.f |]
-      Sdef = None
-      EdgeScale = 1.f }
+    {
+        Position = p
+        Normal = -Vector3.UnitZ
+        UV = Vector2.Zero
+        Bones = [| 0 |]
+        Weights = [| 1.f |]
+        Sdef = None
+        EdgeScale = 1.f
+    }
 
 let model =
-    { Name = "moving high-contrast contour"
-      SourceSha256 = None
-      Vertices =
-        [| vertex (Vector3(-1.f, 0.f, 0.f))
-           vertex (Vector3(0.f, 2.f, 0.f))
-           vertex (Vector3(1.f, 0.f, 0.f)) |]
-      Indices = [| 0; 1; 2 |]
-      Textures = [||]
-      Materials =
-        [| { Name = "surface"
-             Diffuse = Vector4(0.9f, 0.8f, 0.5f, 1.f)
-             Texture = -1
-             Specular = Vector3.Zero
-             Shininess = 0.f
-             Ambient = Vector3.Zero
-             SphereTexture = -1
-             SphereMode = 0
-             ToonTexture = -1
-             First = 0
-             Count = 3
-             DoubleSided = true
-             EdgeEnabled = false
-             EdgeSize = 0.f
-             EdgeColor = Vector4.Zero } |]
-      Bones = [| Bone.simple "首" Vector3.Zero -1 |]
-      Morphs = [||]
-      RigidBodies = [||]
-      Joints = [||]
-      Height = 2.f }
+    {
+        Name = "moving high-contrast contour"
+        SourceSha256 = None
+        Vertices =
+            [|
+                vertex (Vector3(-1.f, 0.f, 0.f))
+                vertex (Vector3(0.f, 2.f, 0.f))
+                vertex (Vector3(1.f, 0.f, 0.f))
+            |]
+        Indices = [| 0; 1; 2 |]
+        Textures = [||]
+        Materials =
+            [|
+                {
+                    Name = "surface"
+                    Diffuse = Vector4(0.9f, 0.8f, 0.5f, 1.f)
+                    Texture = -1
+                    Specular = Vector3.Zero
+                    Shininess = 0.f
+                    Ambient = Vector3.Zero
+                    SphereTexture = -1
+                    SphereMode = 0
+                    ToonTexture = -1
+                    First = 0
+                    Count = 3
+                    DoubleSided = true
+                    EdgeEnabled = false
+                    EdgeSize = 0.f
+                    EdgeColor = Vector4.Zero
+                }
+            |]
+        Bones = [| Bone.simple "首" Vector3.Zero -1 |]
+        Morphs = [||]
+        RigidBodies = [||]
+        Joints = [||]
+        Height = 2.f
+    }
 
 let glyphs =
     GlyphAtlas.read (Path.Combine(NativeLibraries.AssetDirectory, "shaders/glyphs.bin"))
@@ -152,7 +162,8 @@ let animatedState frame =
     { Scene.fullView Scene.initial with
         Time = float frame / 30.
         Action = Action.Nod
-        ActionStart = 0. }
+        ActionStart = 0.
+    }
 
 let checkChars () =
     use renderer = new StageRenderer.Renderer(model)
@@ -223,7 +234,8 @@ let checkChars () =
     let away =
         renderer.CaptureFrame(
             { Scene.fullView Scene.initial with
-                Pan = Vector3(100.f, 0.f, 0.f) },
+                Pan = Vector3(100.f, 0.f, 0.f)
+            },
             40,
             20
         )
@@ -245,7 +257,8 @@ let checkBraille () =
         use frame =
             renderer.RenderFrame(
                 { state with
-                    Mode = AvatarRenderMode.Cell CellDisplay.Braille },
+                    Mode = AvatarRenderMode.Cell CellDisplay.Braille
+                },
                 40,
                 20
             )
@@ -288,7 +301,8 @@ let checkBraille () =
         render
             renderer
             { state with
-                Pan = Vector3(100.f, 0.f, 0.f) }
+                Pan = Vector3(100.f, 0.f, 0.f)
+            }
 
     check
         "a camera jump clears Braille silhouettes"

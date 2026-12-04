@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <Compile Include="../Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
     <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />
     <Compile Include="../Shared/GroupHandle.fs" Link="GroupHandle.fs" />
     <Compile Include="Types.fs" />
@@ -20,6 +21,7 @@
     <Compile Include="HostGroups.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="StoreGroups.fs" />
+    <Compile Include="BackupFiles.fs" />
     <Compile Include="Backup.fs" />
     <Compile Include="Adapters.fs" />
     <Compile Include="Classifier.fs" />

@@ -79,7 +79,8 @@ module ClientJson =
             None
         else
             match HostJson.decode<Notification> item with
-            | Ok(Notification.Message { session = session
-                                        body = MessageContent.Assistant(content, _, _) }) ->
-                Some(session, RecordProjection.textOf content.parts)
+            | Ok(Notification.Message {
+                                          session = session
+                                          body = MessageContent.Assistant(content, _, _)
+                                      }) -> Some(session, RecordProjection.textOf content.parts)
             | _ -> None

@@ -9,20 +9,24 @@ type internal PanelHeader =
     | FilterBar of Element
 
 type internal PanelPresentation =
-    { surface: PanelSurface
-      header: PanelHeader
-      body: Element list
-      pinnedActions: Element list
-      readers: Map<ReaderKey, TranscriptState>
-      hint: string
-      bindShortcuts: Bindings -> unit }
+    {
+        surface: PanelSurface
+        header: PanelHeader
+        body: Element list
+        pinnedActions: Element list
+        readers: Map<ReaderKey, TranscriptState>
+        hint: string
+        bindShortcuts: Bindings -> unit
+    }
 
 type internal PanelRenderContext<'msg> =
-    { scope: PanelKeyScope
-      dispatch: 'msg -> unit
-      palette: TerminalPalette
-      width: int
-      height: int }
+    {
+        scope: PanelKeyScope
+        dispatch: 'msg -> unit
+        palette: TerminalPalette
+        width: int
+        height: int
+    }
 
 [<RequireQualifiedAccess>]
 type HostIntent =

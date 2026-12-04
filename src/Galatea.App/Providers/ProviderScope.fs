@@ -26,12 +26,14 @@ type internal StreamState = { decoder: Decoder; generated: bool }
 
 module internal Exchange =
     let initial dialect =
-        { decoder =
-            match dialect with
-            | ProviderDialect.Responses -> Decoder.Responses ResponsesDialect.initial
-            | ProviderDialect.Messages -> Decoder.Messages MessagesDialect.initial
-            | ProviderDialect.Chat -> Decoder.Chat ChatDialect.initial
-          generated = false }
+        {
+            decoder =
+                match dialect with
+                | ProviderDialect.Responses -> Decoder.Responses ResponsesDialect.initial
+                | ProviderDialect.Messages -> Decoder.Messages MessagesDialect.initial
+                | ProviderDialect.Chat -> Decoder.Chat ChatDialect.initial
+            generated = false
+        }
 
     let isTerminal =
         function
@@ -60,8 +62,10 @@ module internal Exchange =
             let deltas = deltas |> List.filter (fun delta -> delta.text <> "")
 
             Ok(
-                { decoder = decoder
-                  generated = generated || not deltas.IsEmpty },
+                {
+                    decoder = decoder
+                    generated = generated || not deltas.IsEmpty
+                },
                 deltas
             )
         | Error failure -> Error({ state with generated = generated }, failure)
@@ -88,21 +92,25 @@ module internal Credentials =
             [ bearer ]
 
     let apiKeyError message : ProviderError =
-        { kind = ProviderErrorKind.Authentication
-          message = message
-          started = false
-          retryAfter = None }
+        {
+            kind = ProviderErrorKind.Authentication
+            message = message
+            started = false
+            retryAfter = None
+        }
 
     let missingKey (name: string) =
         apiKeyError
             $"Credential environment variable is not set: %s{name}. Set it in the environment that starts the backend, then restart the backend. Galatea does not load .env files automatically."
 
     let missingRegistration (path: string) : ProviderError =
-        { kind = ProviderErrorKind.Authentication
-          message =
-            $"ChatGPT registration is unavailable: %s{path}. Run galatea auth login with this absolute file path, then restart Galatea."
-          started = false
-          retryAfter = None }
+        {
+            kind = ProviderErrorKind.Authentication
+            message =
+                $"ChatGPT registration is unavailable: %s{path}. Run galatea auth login with this absolute file path, then restart Galatea."
+            started = false
+            retryAfter = None
+        }
 
 module internal ImageFiles =
     /// Reads each image the request may present once. An unreadable file becomes a note when rendered.
@@ -329,11 +337,13 @@ module ProviderScope =
                             |> Result.map (fun headers ->
                                 headers,
                                 Some
-                                    [ "chatgpt-registration"
-                                      path
-                                      ChatGptOAuth.issuer
-                                      source.clientId
-                                      source.subject ])
+                                    [
+                                        "chatgpt-registration"
+                                        path
+                                        ChatGptOAuth.issuer
+                                        source.clientId
+                                        source.subject
+                                    ])
                             |> Result.mapError (fun (error, _) -> { error with started = false })
                     }
             | ProviderAuth.ApiKeyEnv name ->
@@ -388,18 +398,21 @@ module ProviderScope =
                             | None -> ""
                             | Some fields ->
                                 hashScope (
-                                    [ "galatea-native-v1"
-                                      configuration.kind.key
-                                      ProviderDialect.key dialect
-                                      RequestModel.effectiveModel configuration settings
-                                      configuration.provider
-                                      url ]
+                                    [
+                                        "galatea-native-v1"
+                                        configuration.kind.key
+                                        ProviderDialect.key dialect
+                                        RequestModel.effectiveModel configuration settings
+                                        configuration.provider
+                                        url
+                                    ]
                                     @ fields
                                 )
 
                         let model =
                             { RequestModel.resolve configuration settings scope with
-                                suppressThinking = suppressThinking }
+                                suppressThinking = suppressThinking
+                            }
 
                         let images = ImageFiles.load files request
 
@@ -425,7 +438,8 @@ module ProviderScope =
                     return
                         Error
                             { error with
-                                started = state.Value.generated && error.kind <> ProviderErrorKind.ContextLimit }
+                                started = state.Value.generated && error.kind <> ProviderErrorKind.ContextLimit
+                            }
                 | TransportFailure.Recognized failure ->
                     return Error(Fault.toProviderError state.Value.generated failure)
             }

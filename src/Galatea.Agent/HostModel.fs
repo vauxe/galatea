@@ -21,6 +21,17 @@ module internal HostModel =
                 let! result = charge (fun () -> model.stream request emit cancellation)
 
                 match result, delays with
+                | Error({ retryAfter = Some wait } as error), _ when
+                    wait > Loop.retryBudget
+                    && not error.started
+                    && (error.kind = ProviderErrorKind.RateLimit
+                        || error.kind = ProviderErrorKind.Unavailable)
+                    ->
+                    return
+                        Error
+                            { error with
+                                message = $"%s{error.message} Automatic retry stopped. Retry after %O{wait}."
+                            }
                 | Error error, delay :: rest ->
                     match Loop.jitteredRetryWait (Random.Shared.NextDouble()) error delay with
                     | Some wait ->
@@ -46,11 +57,13 @@ module internal HostModel =
         streamWith charge config current emit (publishRetry config current.id) request cancellation
 
     let compactionPrompt (config: HostConfig) (current: Session) text =
-        { id = MessageId "compact"
-          session = current.id
-          parent = None
-          at = config.clock ()
-          body = MessageBody.Input(Source.System "compaction", [ Part.Text text ]) }
+        {
+            id = MessageId "compact"
+            session = current.id
+            parent = None
+            at = config.clock ()
+            body = MessageBody.Input(Source.System "compaction", [ Part.Text text ])
+        }
 
     let private summaryText (turn: AssistantTurn) =
         let text = Loop.textOf turn.parts
@@ -139,19 +152,24 @@ module internal HostModel =
         =
         task {
             let input =
-                { id = MessageId(Guid.NewGuid().ToString("N"))
-                  session = current.id
-                  parent = current.head
-                  at = config.clock ()
-                  body =
-                    MessageBody.Input(
-                        Source.User,
-                        [ Part.Text(question + "\n\nAnswer this side question in text only. Do not call tools.") ]
-                    ) }
+                {
+                    id = MessageId(Guid.NewGuid().ToString("N"))
+                    session = current.id
+                    parent = current.head
+                    at = config.clock ()
+                    body =
+                        MessageBody.Input(
+                            Source.User,
+                            [
+                                Part.Text(question + "\n\nAnswer this side question in text only. Do not call tools.")
+                            ]
+                        )
+                }
 
             let request =
                 { request with
-                    messages = request.messages @ [ input ] }
+                    messages = request.messages @ [ input ]
+                }
 
             if
                 Context.needsCompaction
@@ -161,7 +179,8 @@ module internal HostModel =
             then
                 return Error "The side question exceeds the Session context window."
             else
-                let! reply = streamWith charge config current (fun _ _ -> ()) (fun _ _ _ -> ()) request cancellation
+                let! reply =
+                    streamWith charge config current (fun _ _ -> ()) (fun _ _ _ -> ()) request cancellation
 
                 match reply with
                 | Error error -> return Error error.message

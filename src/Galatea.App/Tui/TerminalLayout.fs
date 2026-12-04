@@ -1,14 +1,16 @@
 namespace Galatea.Tui
 
 type TerminalLayout =
-    { composerRows: int
-      composerGapRows: int
-      attachmentRows: int
-      todoRows: int
-      shortcutRows: int
-      supportingRows: int
-      minimumRows: int
-      workRows: int }
+    {
+        composerRows: int
+        composerGapRows: int
+        attachmentRows: int
+        todoRows: int
+        shortcutRows: int
+        supportingRows: int
+        minimumRows: int
+        workRows: int
+    }
 
 module TerminalLayout =
     let panelSurface (page: PanelPage) = page.surface
@@ -45,11 +47,13 @@ module TerminalLayout =
         let composerRows = max 1 (min (min 6 draftRows) (available - 4))
         let workRows = max 0 (available - composerRows)
 
-        { composerRows = composerRows
-          composerGapRows = composerGapRows
-          attachmentRows = 0
-          todoRows = 0
-          shortcutRows = 0
-          supportingRows = supportingRows
-          minimumRows = 5
-          workRows = workRows }
+        {
+            composerRows = composerRows
+            composerGapRows = composerGapRows
+            attachmentRows = 0
+            todoRows = 0
+            shortcutRows = 0
+            supportingRows = supportingRows
+            minimumRows = 5
+            workRows = workRows
+        }

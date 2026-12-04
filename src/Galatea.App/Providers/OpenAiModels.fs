@@ -9,24 +9,26 @@ open Galatea.App.Common
 
 module internal OpenAiModels =
     let private utilities =
-        [ "text-embedding-"
-          "tts-"
-          "whisper-"
-          "dall-e-"
-          "omni-moderation-"
-          "text-moderation-"
-          "babbage-"
-          "davinci-"
-          "gpt-image-"
-          "sora-"
-          "chatgpt-image-"
-          "gpt-realtime"
-          "gpt-transcribe"
-          "gpt-live"
-          "gpt-audio"
-          "gpt-4o-transcribe"
-          "gpt-4o-mini-transcribe"
-          "gpt-4o-mini-tts" ]
+        [
+            "text-embedding-"
+            "tts-"
+            "whisper-"
+            "dall-e-"
+            "omni-moderation-"
+            "text-moderation-"
+            "babbage-"
+            "davinci-"
+            "gpt-image-"
+            "sora-"
+            "chatgpt-image-"
+            "gpt-realtime"
+            "gpt-transcribe"
+            "gpt-live"
+            "gpt-audio"
+            "gpt-4o-transcribe"
+            "gpt-4o-mini-transcribe"
+            "gpt-4o-mini-tts"
+        ]
 
     let private reasoning item =
         ProviderJson.advertisedLevels item
@@ -54,14 +56,16 @@ module internal OpenAiModels =
             text "id"
             |> Option.orElseWith (fun () -> text "slug")
             |> Option.map (fun slug ->
-                { slug = slug
-                  display_name =
-                    text "display_name"
-                    |> Option.orElseWith (fun () -> text "name")
-                    |> Option.defaultValue slug
-                  reasoning_levels = reasoning item
-                  context_window = ProviderJson.totalWindow item
-                  default_reasoning_level = ProviderJson.defaultLevel item })
+                {
+                    slug = slug
+                    display_name =
+                        text "display_name"
+                        |> Option.orElseWith (fun () -> text "name")
+                        |> Option.defaultValue slug
+                    reasoning_levels = reasoning item
+                    context_window = ProviderJson.totalWindow item
+                    default_reasoning_level = ProviderJson.defaultLevel item
+                })
 
         match
             ProviderJson.field "data" root
@@ -102,7 +106,8 @@ module internal OpenAiModels =
                 if not (String.IsNullOrWhiteSpace apiKey) then
                     request.Headers.Add("Authorization", "Bearer " + apiKey)
 
-                use! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token)
+                use! response =
+                    client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token)
 
                 if response.IsSuccessStatusCode then
                     let! body = HttpBody.readUtf8 (4 * 1024 * 1024) response.Content deadline.Token

@@ -12,8 +12,10 @@ let main argv =
             argv
             (testList
                 "Galatea.Build"
-                [ AvatarGlyphsTests.tests
-                  TestInfrastructureTests.tests
-                  SourceConventionTests.tests
-                  DocChecksTests.tests
-                  LocalInstallTests.tests ])
+                [
+                    AvatarGlyphsTests.tests
+                    TestInfrastructureTests.tests
+                    SourceConventionTests.tests
+                    DocChecksTests.tests
+                    LocalInstallTests.tests
+                ])

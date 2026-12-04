@@ -6,10 +6,12 @@ open Galatea.Terminal
 
 let private draw theme width height focused element =
     let bounds =
-        { X = 0
-          Y = 0
-          Width = width
-          Height = height }
+        {
+            X = 0
+            Y = 0
+            Width = width
+            Height = height
+        }
 
     let arranged = UiLayout.arrange UiViewState.Empty focused element bounds bounds
     let state = UiPrepare.update UiViewState.Empty arranged
@@ -24,8 +26,10 @@ let private draw theme width height focused element =
 let private render theme width height focused element =
     let buffer = draw theme width height focused element
 
-    [ for y = 0 to height - 1 do
-          buffer.RowText y ]
+    [
+        for y = 0 to height - 1 do
+            buffer.RowText y
+    ]
 
 let private wrappedRows text columns =
     UiLayout.wrapLine [ Ui.span text Style.Default ] columns
@@ -37,364 +41,411 @@ let private firstRow theme width height focused element =
 let tests =
     testList
         "ui layout"
-        [ testList
-              "unit"
-              [ testCase "pruning removes only the keys rejected by its predicate across all view fields"
-                <| fun () ->
-                    let keep key = key = "keep"
+        [
+            testList
+                "unit"
+                [
+                    testCase "pruning removes only the keys rejected by its predicate across all view fields"
+                    <| fun () ->
+                        let keep key = key = "keep"
 
-                    let view =
-                        { Lists = Map.ofList [ "keep", struct (0, 2); "closed", struct (4, 5) ]
-                          Scrolls = Map.ofList [ "keep", 7; "closed", 3 ]
-                          ManualScrolls = Set.ofList [ "keep"; "closed" ]
-                          Horizontal = Map.ofList [ "keep", 9; "closed", 6 ]
-                          EditorColumns = Map.ofList [ "keep", 19; "closed", 23 ]
-                          EditorSeen = Map.ofList [ "keep", struct (19, 2L, 1); "closed", struct (23, 4L, 5) ] }
+                        let view =
+                            {
+                                Lists = Map.ofList [ "keep", struct (0, 2); "closed", struct (4, 5) ]
+                                Scrolls = Map.ofList [ "keep", 7; "closed", 3 ]
+                                ManualScrolls = Set.ofList [ "keep"; "closed" ]
+                                Horizontal = Map.ofList [ "keep", 9; "closed", 6 ]
+                                EditorColumns = Map.ofList [ "keep", 19; "closed", 23 ]
+                                EditorSeen = Map.ofList [ "keep", struct (19, 2L, 1); "closed", struct (23, 4L, 5) ]
+                            }
 
-                    let expected =
-                        { Lists = Map.ofList [ "keep", struct (0, 2) ]
-                          Scrolls = Map.ofList [ "keep", 7 ]
-                          ManualScrolls = Set.singleton "keep"
-                          Horizontal = Map.ofList [ "keep", 9 ]
-                          EditorColumns = Map.ofList [ "keep", 19 ]
-                          EditorSeen = Map.ofList [ "keep", struct (19, 2L, 1) ] }
+                        let expected =
+                            {
+                                Lists = Map.ofList [ "keep", struct (0, 2) ]
+                                Scrolls = Map.ofList [ "keep", 7 ]
+                                ManualScrolls = Set.singleton "keep"
+                                Horizontal = Map.ofList [ "keep", 9 ]
+                                EditorColumns = Map.ofList [ "keep", 19 ]
+                                EditorSeen = Map.ofList [ "keep", struct (19, 2L, 1) ]
+                            }
 
-                    Expect.equal (view.Prune keep) expected "every view field retains its matching value"
-                testCase "border and selection markers preserve user text"
-                <| fun () ->
-                    let border =
-                        Ui.border
-                            { Style = Style.Default
-                              FocusedStyle = None
-                              Title = "" }
-                            Ui.empty
-                        |> Ui.fixedWidth 8
-                        |> Ui.fixedHeight 3
+                        Expect.equal (view.Prune keep) expected "every view field retains its matching value"
+                    testCase "border and selection markers preserve user text"
+                    <| fun () ->
+                        let border =
+                            Ui.border
+                                {
+                                    Style = Style.Default
+                                    FocusedStyle = None
+                                    Title = ""
+                                }
+                                Ui.empty
+                            |> Ui.fixedWidth 8
+                            |> Ui.fixedHeight 3
 
-                    Expect.equal (firstRow Theme.Plain 8 3 "" border) "╭──────╮" "normal border"
+                        Expect.equal (firstRow Theme.Plain 8 3 "" border) "╭──────╮" "normal border"
 
-                    let list =
-                        Ui.listBox
-                            { Items = [ "› … literal" ]
-                              StyledRanges = Map.empty
-                              ValueColumns = []
-                              SectionHeaders = Set.empty
-                              Dividers = Set.empty
-                              ActivateOnClick = true
-                              ActiveWhenUnfocused = false
-                              ViewKey = None
-                              Selected = 0
-                              OnFocus = ignore
-                              OnActivate = ignore }
-                        |> Ui.key "list"
+                        let list =
+                            Ui.listBox
+                                {
+                                    Items = [ "› … literal" ]
+                                    StyledRanges = Map.empty
+                                    ValueColumns = []
+                                    SectionHeaders = Set.empty
+                                    Dividers = Set.empty
+                                    ActivateOnClick = true
+                                    ActiveWhenUnfocused = false
+                                    ViewKey = None
+                                    Selected = 0
+                                    OnFocus = ignore
+                                    OnActivate = ignore
+                                }
+                            |> Ui.key "list"
 
-                    let selectedRow = render Theme.Plain 16 1 "list" list |> List.head
-                    Expect.stringEnds (selectedRow.TrimEnd()) "› … literal" "only the marker precedes user text"
+                        let selectedRow = render Theme.Plain 16 1 "list" list |> List.head
+                        Expect.stringEnds (selectedRow.TrimEnd()) "› … literal" "only the marker precedes user text"
 
-                testCase "styled list labels retain their attributes and yield to indexed fills or reverse selection"
-                <| fun () ->
-                    let custom =
-                        Style.foreground (Indexed 3uy) |> Style.withAttributes TextAttributes.Underline
+                    testCase
+                        "styled list labels retain their attributes and yield to indexed fills or reverse selection"
+                    <| fun () ->
+                        let custom =
+                            Style.foreground (Indexed 3uy) |> Style.withAttributes TextAttributes.Underline
 
-                    let list =
-                        Ui.listBox
-                            { Items = [ "first"; "second" ]
-                              StyledRanges = Map.empty
-                              ValueColumns =
-                                [ Some(0, ListValueTone.Styled custom); Some(0, ListValueTone.Styled custom) ]
-                              SectionHeaders = Set.empty
-                              Dividers = Set.empty
-                              ActivateOnClick = true
-                              ActiveWhenUnfocused = false
-                              ViewKey = None
-                              Selected = 0
-                              OnFocus = ignore
-                              OnActivate = ignore }
-                        |> Ui.key "list"
+                        let list =
+                            Ui.listBox
+                                {
+                                    Items = [ "first"; "second" ]
+                                    StyledRanges = Map.empty
+                                    ValueColumns =
+                                        [ Some(0, ListValueTone.Styled custom); Some(0, ListValueTone.Styled custom) ]
+                                    SectionHeaders = Set.empty
+                                    Dividers = Set.empty
+                                    ActivateOnClick = true
+                                    ActiveWhenUnfocused = false
+                                    ViewKey = None
+                                    Selected = 0
+                                    OnFocus = ignore
+                                    OnActivate = ignore
+                                }
+                            |> Ui.key "list"
 
-                    let solid = Style.foreground (Indexed 7uy) |> Style.withBackground (Indexed 4uy)
+                        let solid = Style.foreground (Indexed 7uy) |> Style.withBackground (Indexed 4uy)
 
-                    for selected, expected in
-                        [ solid, solid
-                          Theme.Plain.ListSelected, Theme.Plain.ListSelected
-                          Style.Default, Style.withAttributes TextAttributes.Bold custom ] do
-                        let theme =
-                            { Theme.Plain with
-                                ListSelected = selected }
+                        for selected, expected in
+                            [
+                                solid, solid
+                                Theme.Plain.ListSelected, Theme.Plain.ListSelected
+                                Style.Default, Style.withAttributes TextAttributes.Bold custom
+                            ] do
+                            let theme =
+                                { Theme.Plain with
+                                    ListSelected = selected
+                                }
 
-                        let focused = draw theme 12 2 "list" list
-                        Expect.equal focused[2, 0].Style expected "focused selection"
-                        Expect.equal focused[7, 1].Style custom "entire unselected label"
-                        let unfocused = draw theme 12 2 "" list
-                        Expect.equal unfocused[2, 0].Style custom "unfocused selection keeps its custom style"
+                            let focused = draw theme 12 2 "list" list
+                            Expect.equal focused[2, 0].Style expected "focused selection"
+                            Expect.equal focused[7, 1].Style custom "entire unselected label"
+                            let unfocused = draw theme 12 2 "" list
+                            Expect.equal unfocused[2, 0].Style custom "unfocused selection keeps its custom style"
 
-                testCase "empty multiline editors reserve their minimum rows and align placeholders"
-                <| fun () ->
-                    let editor minimum text =
-                        Ui.editor
-                            { Editor = TextEditor text
-                              OnChange = ignore
-                              Prompt = "❯ "
-                              PromptStyle = Style.Default
-                              ShowPlaceholderWhenFocused = false
-                              Placeholder = "Write here"
-                              Wrap = true
-                              Multiline = true
-                              MinimumRows = minimum
-                              MaximumRows = 6 }
+                    testCase "empty multiline editors reserve their minimum rows and align placeholders"
+                    <| fun () ->
+                        let editor minimum text =
+                            Ui.editor
+                                {
+                                    Editor = TextEditor text
+                                    OnChange = ignore
+                                    Prompt = "❯ "
+                                    PromptStyle = Style.Default
+                                    ShowPlaceholderWhenFocused = false
+                                    Placeholder = "Write here"
+                                    Wrap = true
+                                    Multiline = true
+                                    MinimumRows = minimum
+                                    MaximumRows = 6
+                                }
 
-                    Expect.equal (UiMeasure.height (editor 5 "") 30) 5 "empty form text well reserves five rows"
-                    Expect.equal (UiMeasure.height (editor 1 "") 30) 1 "ordinary inputs reserve one row"
-                    Expect.equal (UiMeasure.height (editor 5 "a\nb\nc\nd\ne\nf\ng") 30) 6 "growth is bounded"
+                        Expect.equal (UiMeasure.height (editor 5 "") 30) 5 "empty form text well reserves five rows"
+                        Expect.equal (UiMeasure.height (editor 1 "") 30) 1 "ordinary inputs reserve one row"
+                        Expect.equal (UiMeasure.height (editor 5 "a\nb\nc\nd\ne\nf\ng") 30) 6 "growth is bounded"
 
-                    Expect.stringStarts
-                        (firstRow Theme.Plain 30 5 "" (editor 5 ""))
-                        "❯ Write here"
-                        "placeholder shares the real input origin"
+                        Expect.stringStarts
+                            (firstRow Theme.Plain 30 5 "" (editor 5 ""))
+                            "❯ Write here"
+                            "placeholder shares the real input origin"
 
-                testCase "pages sharing a list control retain independent selection and scroll"
-                <| fun () ->
-                    let spec page =
-                        { Items = [ for index in 0..19 -> string index ]
-                          StyledRanges = Map.empty
-                          ValueColumns = []
-                          SectionHeaders = Set.empty
-                          Dividers = Set.empty
-                          ActivateOnClick = true
-                          ActiveWhenUnfocused = false
-                          ViewKey = Some page
-                          Selected = 0
-                          OnFocus = ignore
-                          OnActivate = ignore }
+                    testCase "pages sharing a list control retain independent selection and scroll"
+                    <| fun () ->
+                        let spec page =
+                            {
+                                Items = [ for index in 0..19 -> string index ]
+                                StyledRanges = Map.empty
+                                ValueColumns = []
+                                SectionHeaders = Set.empty
+                                Dividers = Set.empty
+                                ActivateOnClick = true
+                                ActiveWhenUnfocused = false
+                                ViewKey = Some page
+                                Selected = 0
+                                OnFocus = ignore
+                                OnActivate = ignore
+                            }
 
-                    let prepare state spec =
-                        let bounds = { X = 0; Y = 0; Width = 12; Height = 3 }
-                        let list = Ui.listBox spec |> Ui.key "list"
-                        UiLayout.arrange state "list" list bounds bounds |> UiPrepare.update state
-
-                    let first = spec "first"
-                    let second = spec "second"
-                    let state, _ = UiViewState.Empty.MoveList("list", first, 12)
-                    let state = prepare state first
-                    let state, _ = state.MoveList("list", second, 4)
-                    let state = prepare state second |> fun state -> prepare state first
-
-                    Expect.equal (state.ListIndex("list", first)) 12 "return restores first selection"
-                    Expect.equal (state.ListIndex("list", second)) 4 "second selection remains independent"
-                    Expect.equal state.Scrolls["first"] 10 "first page scroll survives"
-                    Expect.equal state.Scrolls["second"] 2 "second page scroll survives"
-
-                testCase "clipped and ellipsized labels preserve graphemes across style spans"
-                <| fun () ->
-                    let leading =
-                        { Style.Default with
-                            Foreground = Rgb(10uy, 20uy, 30uy) }
-
-                    let line =
-                        [ Ui.span "e" leading
-                          Ui.span "\u0301" Theme.Plain.Accent
-                          Ui.span "中xyz" Style.Default ]
-
-                    for mode, width, expected in
-                        [ Clip, 3, "e\u0301中"; Ellipsis, 4, "e\u0301中…"; Ellipsis, 2, "e\u0301…" ] do
-                        let element = Ui.spans mode [ line ]
-
-                        Expect.equal
-                            (firstRow Theme.Plain width 1 "" element)
-                            expected
-                            "cluster width and truncation stay exact"
-
-                    let normalized = UiLayout.graphemeSpans line
-                    Expect.equal normalized.Head.Text "e\u0301" "one complete grapheme"
-                    Expect.equal normalized.Head.Style leading "leading span owns the grapheme style"
-                    let joined = [ Ui.span "👨" leading; Ui.span "‍👩‍👧" Theme.Plain.Accent ]
-
-                    for mode in [ Clip; Ellipsis ] do
-                        Expect.equal
-                            (firstRow Theme.Plain 2 1 "" (Ui.spans mode [ joined ]))
-                            "👨‍👩‍👧"
-                            "joined emoji fits without ellipsis"
-
-                testCase "ellipsis reserves one cell without splitting wide graphemes"
-                <| fun () ->
-                    let text = Ui.spans Ellipsis [ [ Ui.span "中👍🏽abcd" Style.Default ] ]
-
-                    Expect.equal (firstRow Theme.Plain 7 1 "" text) "中👍🏽ab…" "normal marker uses one cell"
-
-                testCase "list dividers fill the row with the border style even under the pointer"
-                <| fun () ->
-                    let spec =
-                        { Items = [ "Session"; "Model"; ""; "Global"; "Provider" ]
-                          StyledRanges = Map.empty
-                          ValueColumns = []
-                          SectionHeaders = set [ 0; 3 ]
-                          Dividers = set [ 2 ]
-                          ActivateOnClick = true
-                          ActiveWhenUnfocused = false
-                          ViewKey = None
-                          Selected = 2
-                          OnFocus = ignore
-                          OnActivate = ignore }
-
-                    let bounds = { X = 0; Y = 0; Width = 16; Height = 5 }
-                    let list = Ui.listBox spec |> Ui.key "list"
-                    let arranged = UiLayout.arrange UiViewState.Empty "list" list bounds bounds
-                    let state = UiPrepare.update UiViewState.Empty arranged
-
-                    let theme =
-                        { Theme.Plain with
-                            Border = Style.foreground (Indexed 3uy)
-                            Accent = Style.foreground (Indexed 6uy) }
-
-                    let inherited = Style.Default |> Style.withBackground (Indexed 0uy)
-                    let buffer = CellBuffer(bounds.Width, bounds.Height)
-                    let focus = HashSet<Arranged>(HashIdentity.Reference)
-                    let hover = ValueSome(struct (4, 2))
-
-                    UiDraw.draw theme state "list" focus hover inherited buffer arranged |> ignore
-
-                    Expect.isFalse (spec.IsSelectable 2) "a divider cannot be selected"
-                    Expect.isFalse (spec.IsSelectable 3) "a heading cannot be selected"
-                    Expect.equal (state.ListIndex("list", spec)) 1 "selection falls back to the first item"
-                    Expect.equal (buffer.RowText 2) (String.replicate bounds.Width "─") "the rule has no row marker"
-
-                    for x = 0 to bounds.Width - 1 do
-                        Expect.equal
-                            buffer[x, 2].Style
-                            (theme.Border |> Style.withBackground inherited.Background)
-                            "each divider cell uses the inherited border style"
-
-                    Expect.equal ((buffer.RowText 3).TrimEnd()) "  Global" "the heading keeps its label"
-
-                    Expect.equal
-                        buffer[2, 3].Style
-                        (theme.Muted
-                         |> Style.withBackground inherited.Background
-                         |> Style.withAttributes (theme.Muted.Attributes ||| TextAttributes.Bold))
-                        "headings stay muted and bold"
-
-                testCase "scrolling up reveals headings before the selection and stops at a divider"
-                <| fun () ->
-                    let spec =
-                        { Items =
-                            [ "Session"
-                              "Working directory"
-                              ""
-                              "Assets"
-                              "Shared settings"
-                              "Model"
-                              "Materials"
-                              "Motion"
-                              "Font"
-                              "Layout" ]
-                          StyledRanges = Map.empty
-                          ValueColumns = []
-                          SectionHeaders = set [ 0; 3; 4 ]
-                          Dividers = set [ 2 ]
-                          ActivateOnClick = true
-                          ActiveWhenUnfocused = false
-                          ViewKey = None
-                          Selected = 5
-                          OnFocus = ignore
-                          OnActivate = ignore }
-
-                    for height in [ 1; 2; 3; 4 ] do
-                        let bounds =
-                            { X = 0
-                              Y = 0
-                              Width = 24
-                              Height = height }
-
-                        let list = Ui.listBox spec |> Ui.key "list"
-
-                        let prepare state =
+                        let prepare state spec =
+                            let bounds = { X = 0; Y = 0; Width = 12; Height = 3 }
+                            let list = Ui.listBox spec |> Ui.key "list"
                             UiLayout.arrange state "list" list bounds bounds |> UiPrepare.update state
 
-                        let movedDown, _ = UiViewState.Empty.MoveList("list", spec, 9)
-                        let scrolled = prepare movedDown
-                        Expect.isGreaterThan scrolled.Scrolls["list"] 5 "both section headers are offscreen"
-                        let movedUp, _ = scrolled.MoveList("list", spec, 5)
-                        let restored = prepare movedUp
+                        let first = spec "first"
+                        let second = spec "second"
+                        let state, _ = UiViewState.Empty.MoveList("list", first, 12)
+                        let state = prepare state first
+                        let state, _ = state.MoveList("list", second, 4)
+                        let state = prepare state second |> fun state -> prepare state first
+
+                        Expect.equal (state.ListIndex("list", first)) 12 "return restores first selection"
+                        Expect.equal (state.ListIndex("list", second)) 4 "second selection remains independent"
+                        Expect.equal state.Scrolls["first"] 10 "first page scroll survives"
+                        Expect.equal state.Scrolls["second"] 2 "second page scroll survives"
+
+                    testCase "clipped and ellipsized labels preserve graphemes across style spans"
+                    <| fun () ->
+                        let leading =
+                            { Style.Default with
+                                Foreground = Rgb(10uy, 20uy, 30uy)
+                            }
+
+                        let line =
+                            [
+                                Ui.span "e" leading
+                                Ui.span "\u0301" Theme.Plain.Accent
+                                Ui.span "中xyz" Style.Default
+                            ]
+
+                        for mode, width, expected in
+                            [ Clip, 3, "e\u0301中"; Ellipsis, 4, "e\u0301中…"; Ellipsis, 2, "e\u0301…" ] do
+                            let element = Ui.spans mode [ line ]
+
+                            Expect.equal
+                                (firstRow Theme.Plain width 1 "" element)
+                                expected
+                                "cluster width and truncation stay exact"
+
+                        let normalized = UiLayout.graphemeSpans line
+                        Expect.equal normalized.Head.Text "e\u0301" "one complete grapheme"
+                        Expect.equal normalized.Head.Style leading "leading span owns the grapheme style"
+                        let joined = [ Ui.span "👨" leading; Ui.span "‍👩‍👧" Theme.Plain.Accent ]
+
+                        for mode in [ Clip; Ellipsis ] do
+                            Expect.equal
+                                (firstRow Theme.Plain 2 1 "" (Ui.spans mode [ joined ]))
+                                "👨‍👩‍👧"
+                                "joined emoji fits without ellipsis"
+
+                    testCase "ellipsis reserves one cell without splitting wide graphemes"
+                    <| fun () ->
+                        let text = Ui.spans Ellipsis [ [ Ui.span "中👍🏽abcd" Style.Default ] ]
+
+                        Expect.equal (firstRow Theme.Plain 7 1 "" text) "中👍🏽ab…" "normal marker uses one cell"
+
+                    testCase "list dividers fill the row with the border style even under the pointer"
+                    <| fun () ->
+                        let spec =
+                            {
+                                Items = [ "Session"; "Model"; ""; "Global"; "Provider" ]
+                                StyledRanges = Map.empty
+                                ValueColumns = []
+                                SectionHeaders = set [ 0; 3 ]
+                                Dividers = set [ 2 ]
+                                ActivateOnClick = true
+                                ActiveWhenUnfocused = false
+                                ViewKey = None
+                                Selected = 2
+                                OnFocus = ignore
+                                OnActivate = ignore
+                            }
+
+                        let bounds = { X = 0; Y = 0; Width = 16; Height = 5 }
+                        let list = Ui.listBox spec |> Ui.key "list"
+                        let arranged = UiLayout.arrange UiViewState.Empty "list" list bounds bounds
+                        let state = UiPrepare.update UiViewState.Empty arranged
+
+                        let theme =
+                            { Theme.Plain with
+                                Border = Style.foreground (Indexed 3uy)
+                                Accent = Style.foreground (Indexed 6uy)
+                            }
+
+                        let inherited = Style.Default |> Style.withBackground (Indexed 0uy)
+                        let buffer = CellBuffer(bounds.Width, bounds.Height)
+                        let focus = HashSet<Arranged>(HashIdentity.Reference)
+                        let hover = ValueSome(struct (4, 2))
+
+                        UiDraw.draw theme state "list" focus hover inherited buffer arranged |> ignore
+
+                        Expect.isFalse (spec.IsSelectable 2) "a divider cannot be selected"
+                        Expect.isFalse (spec.IsSelectable 3) "a heading cannot be selected"
+                        Expect.equal (state.ListIndex("list", spec)) 1 "selection falls back to the first item"
+                        Expect.equal (buffer.RowText 2) (String.replicate bounds.Width "─") "the rule has no row marker"
+
+                        for x = 0 to bounds.Width - 1 do
+                            Expect.equal
+                                buffer[x, 2].Style
+                                (theme.Border |> Style.withBackground inherited.Background)
+                                "each divider cell uses the inherited border style"
+
+                        Expect.equal ((buffer.RowText 3).TrimEnd()) "  Global" "the heading keeps its label"
 
                         Expect.equal
-                            restored.Scrolls["list"]
-                            (max 3 (6 - height))
-                            "reveal the headings that fit with the selection"
+                            buffer[2, 3].Style
+                            (theme.Muted
+                             |> Style.withBackground inherited.Background
+                             |> Style.withAttributes (theme.Muted.Attributes ||| TextAttributes.Bold))
+                            "headings stay muted and bold"
 
-                        Expect.equal (restored.ListIndex("list", spec)) 5 "the setting remains selected"
+                    testCase "scrolling up reveals headings before the selection and stops at a divider"
+                    <| fun () ->
+                        let spec =
+                            {
+                                Items =
+                                    [
+                                        "Session"
+                                        "Working directory"
+                                        ""
+                                        "Assets"
+                                        "Shared settings"
+                                        "Model"
+                                        "Materials"
+                                        "Motion"
+                                        "Font"
+                                        "Layout"
+                                    ]
+                                StyledRanges = Map.empty
+                                ValueColumns = []
+                                SectionHeaders = set [ 0; 3; 4 ]
+                                Dividers = set [ 2 ]
+                                ActivateOnClick = true
+                                ActiveWhenUnfocused = false
+                                ViewKey = None
+                                Selected = 5
+                                OnFocus = ignore
+                                OnActivate = ignore
+                            }
 
-                testCase "a clipped editor placeholder keeps a contiguous prefix of whole graphemes"
-                <| fun () ->
-                    let editor showFocused =
-                        Ui.editor
-                            { Editor = TextEditor()
-                              OnChange = ignore
-                              Prompt = ">"
-                              PromptStyle = Style.Default
-                              ShowPlaceholderWhenFocused = showFocused
-                              Placeholder = "e\u0301👍🏽Z"
-                              Wrap = false
-                              Multiline = false
-                              MinimumRows = 1
-                              MaximumRows = 1 }
-                        |> Ui.key "editor"
+                        for height in [ 1; 2; 3; 4 ] do
+                            let bounds =
+                                {
+                                    X = 0
+                                    Y = 0
+                                    Width = 24
+                                    Height = height
+                                }
 
-                    Expect.equal (firstRow Theme.Plain 3 1 "" (editor false)) ">e\u0301 " "a wide cluster cannot fit"
+                            let list = Ui.listBox spec |> Ui.key "list"
 
-                    Expect.equal
-                        (firstRow Theme.Plain 4 1 "" (editor false))
-                        ">e\u0301👍🏽"
-                        "the full wide cluster fits at the real input origin"
+                            let prepare state =
+                                UiLayout.arrange state "list" list bounds bounds |> UiPrepare.update state
 
-                    Expect.equal
-                        (firstRow Theme.Plain 5 1 "" (editor false))
-                        ">e\u0301👍🏽Z"
-                        "the next grapheme uses the reclaimed cell"
+                            let movedDown, _ = UiViewState.Empty.MoveList("list", spec, 9)
+                            let scrolled = prepare movedDown
+                            Expect.isGreaterThan scrolled.Scrolls["list"] 5 "both section headers are offscreen"
+                            let movedUp, _ = scrolled.MoveList("list", spec, 5)
+                            let restored = prepare movedUp
 
-                    Expect.equal
-                        (firstRow Theme.Plain 5 1 "editor" (editor false))
-                        ">    "
-                        "ordinary focused inputs hide placeholders"
+                            Expect.equal
+                                restored.Scrolls["list"]
+                                (max 3 (6 - height))
+                                "reveal the headings that fit with the selection"
 
-                    Expect.equal
-                        (firstRow Theme.Plain 5 1 "editor" (editor true))
-                        ">e\u0301👍🏽Z"
-                        "search can keep its placeholder while focused"
+                            Expect.equal (restored.ListIndex("list", spec)) 5 "the setting remains selected"
 
-                testCase "a long border title keeps the right border and whole graphemes"
-                <| fun () ->
-                    let border =
-                        Ui.border
-                            { Style = Style.Default
-                              FocusedStyle = None
-                              Title = "中👍🏽very long" }
-                            Ui.empty
-                        |> Ui.fixedWidth 8
-                        |> Ui.fixedHeight 3
+                    testCase "a clipped editor placeholder keeps a contiguous prefix of whole graphemes"
+                    <| fun () ->
+                        let editor showFocused =
+                            Ui.editor
+                                {
+                                    Editor = TextEditor()
+                                    OnChange = ignore
+                                    Prompt = ">"
+                                    PromptStyle = Style.Default
+                                    ShowPlaceholderWhenFocused = showFocused
+                                    Placeholder = "e\u0301👍🏽Z"
+                                    Wrap = false
+                                    Multiline = false
+                                    MinimumRows = 1
+                                    MaximumRows = 1
+                                }
+                            |> Ui.key "editor"
 
-                    let top = firstRow Theme.Plain 8 3 "" border
-                    Expect.stringStarts top "╭─" "title clipping keeps the opening border"
-                    Expect.stringEnds top "─╮" "title clipping reserves the closing border"
-                    Expect.stringContains top "…" "a clipped title is marked"
+                        Expect.equal
+                            (firstRow Theme.Plain 3 1 "" (editor false))
+                            ">e\u0301 "
+                            "a wide cluster cannot fit"
 
-                testCase "prose wraps at complete graphemes and keeps Chinese punctuation with text"
-                <| fun () ->
-                    Expect.equal (wrappedRows "a👨‍👩‍👧b" 2) [ "a"; "👨‍👩‍👧"; "b" ] "joined emoji remains whole"
+                        Expect.equal
+                            (firstRow Theme.Plain 4 1 "" (editor false))
+                            ">e\u0301👍🏽"
+                            "the full wide cluster fits at the real input origin"
 
-                    let styled =
-                        UiLayout.wrapLine
-                            [ Ui.span "a" Style.Default
-                              Ui.span "e" Style.Default
-                              Ui.span "\u0301" Theme.Plain.Accent
-                              Ui.span "b" Style.Default ]
-                            1
-                        |> List.map (fun row -> row |> List.map _.Text |> String.concat "")
+                        Expect.equal
+                            (firstRow Theme.Plain 5 1 "" (editor false))
+                            ">e\u0301👍🏽Z"
+                            "the next grapheme uses the reclaimed cell"
 
-                    Expect.equal styled [ "a"; "e\u0301"; "b" ] "style boundaries cannot split a grapheme"
-                    Expect.equal (wrappedRows "中文（测试）" 6) [ "中文"; "（测"; "试）" ] "opening punctuation moves forward"
-                    Expect.equal (wrappedRows "中文，测试" 4) [ "中"; "文，"; "测试" ] "closing punctuation stays with prior text"
+                        Expect.equal
+                            (firstRow Theme.Plain 5 1 "editor" (editor false))
+                            ">    "
+                            "ordinary focused inputs hide placeholders"
 
-                    Expect.equal
-                        (wrappedRows "中文，测试" 4 |> String.concat "")
-                        "中文，测试"
-                        "wrapping retains source punctuation" ] ]
+                        Expect.equal
+                            (firstRow Theme.Plain 5 1 "editor" (editor true))
+                            ">e\u0301👍🏽Z"
+                            "search can keep its placeholder while focused"
+
+                    testCase "a long border title keeps the right border and whole graphemes"
+                    <| fun () ->
+                        let border =
+                            Ui.border
+                                {
+                                    Style = Style.Default
+                                    FocusedStyle = None
+                                    Title = "中👍🏽very long"
+                                }
+                                Ui.empty
+                            |> Ui.fixedWidth 8
+                            |> Ui.fixedHeight 3
+
+                        let top = firstRow Theme.Plain 8 3 "" border
+                        Expect.stringStarts top "╭─" "title clipping keeps the opening border"
+                        Expect.stringEnds top "─╮" "title clipping reserves the closing border"
+                        Expect.stringContains top "…" "a clipped title is marked"
+
+                    testCase "prose wraps at complete graphemes and keeps Chinese punctuation with text"
+                    <| fun () ->
+                        Expect.equal (wrappedRows "a👨‍👩‍👧b" 2) [ "a"; "👨‍👩‍👧"; "b" ] "joined emoji remains whole"
+
+                        let styled =
+                            UiLayout.wrapLine
+                                [
+                                    Ui.span "a" Style.Default
+                                    Ui.span "e" Style.Default
+                                    Ui.span "\u0301" Theme.Plain.Accent
+                                    Ui.span "b" Style.Default
+                                ]
+                                1
+                            |> List.map (fun row -> row |> List.map _.Text |> String.concat "")
+
+                        Expect.equal styled [ "a"; "e\u0301"; "b" ] "style boundaries cannot split a grapheme"
+                        Expect.equal (wrappedRows "中文（测试）" 6) [ "中文"; "（测"; "试）" ] "opening punctuation moves forward"
+
+                        Expect.equal
+                            (wrappedRows "中文，测试" 4)
+                            [ "中"; "文，"; "测试" ]
+                            "closing punctuation stays with prior text"
+
+                        Expect.equal
+                            (wrappedRows "中文，测试" 4 |> String.concat "")
+                            "中文，测试"
+                            "wrapping retains source punctuation"
+                ]
+        ]

@@ -112,326 +112,350 @@ let private waitFor (presentation: TestPresentation) (expected: string) (cancell
 let tests =
     testList
         "multi-client terminal interaction"
-        [ testList
-              "integration"
-              [ testCaseTask "two clients keep separate drafts and one exit leaves the other usable"
-                <| fun () ->
-                    task {
-                        if OperatingSystem.IsLinux() then
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
+        [
+            testList
+                "integration"
+                [
+                    testCaseTask "two clients keep separate drafts and one exit leaves the other usable"
+                    <| fun () ->
+                        task {
+                            if OperatingSystem.IsLinux() then
+                                use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
 
-                            try
-                                use firstPeer = new ClientConnectionFixture()
-                                let firstReader = firstPeer
-                                let firstWriter = firstPeer
-                                let firstConnection = firstPeer.Connection
-                                use secondPeer = new ClientConnectionFixture()
-                                let secondReader = secondPeer
-                                let secondWriter = secondPeer
-                                let secondConnection = secondPeer.Connection
-                                let first = TestPresentation()
-                                let second = TestPresentation()
+                                try
+                                    use firstPeer = new ClientConnectionFixture()
+                                    let firstReader = firstPeer
+                                    let firstWriter = firstPeer
+                                    let firstConnection = firstPeer.Connection
+                                    use secondPeer = new ClientConnectionFixture()
+                                    let secondReader = secondPeer
+                                    let secondWriter = secondPeer
+                                    let secondConnection = secondPeer.Connection
+                                    let first = TestPresentation()
+                                    let second = TestPresentation()
 
-                                let firstRunning =
-                                    TerminalClient.runWith
-                                        first.Device
-                                        first.Attach
-                                        (fun _ -> Ok())
-                                        (Path.GetTempPath())
-                                        "shared"
-                                        firstConnection
-                                        cancellation.Token
+                                    let firstRunning =
+                                        TerminalClient.runWith
+                                            first.Device
+                                            first.Attach
+                                            (fun _ -> Ok())
+                                            (Path.GetTempPath())
+                                            "shared"
+                                            firstConnection
+                                            cancellation.Token
 
-                                let secondRunning =
-                                    TerminalClient.runWith
-                                        second.Device
-                                        second.Attach
-                                        (fun _ -> Ok())
-                                        (Path.GetTempPath())
-                                        "shared"
-                                        secondConnection
-                                        cancellation.Token
+                                    let secondRunning =
+                                        TerminalClient.runWith
+                                            second.Device
+                                            second.Attach
+                                            (fun _ -> Ok())
+                                            (Path.GetTempPath())
+                                            "shared"
+                                            secondConnection
+                                            cancellation.Token
 
-                                do! first.WaitFor("❯ ", cancellation.Token)
-                                do! second.WaitFor("❯ ", cancellation.Token)
-                                first.Push("alpha-private-draft")
-                                second.Push("beta-private-draft")
-                                do! first.WaitFor("alpha-private-draft", cancellation.Token)
-                                do! second.WaitFor("beta-private-draft", cancellation.Token)
+                                    do! first.WaitFor("❯ ", cancellation.Token)
+                                    do! second.WaitFor("❯ ", cancellation.Token)
+                                    first.Push("alpha-private-draft")
+                                    second.Push("beta-private-draft")
+                                    do! first.WaitFor("alpha-private-draft", cancellation.Token)
+                                    do! second.WaitFor("beta-private-draft", cancellation.Token)
 
-                                Expect.isFalse
-                                    (first.ScreenContains "beta-private-draft")
-                                    "first composer keeps its own draft"
+                                    Expect.isFalse
+                                        (first.ScreenContains "beta-private-draft")
+                                        "first composer keeps its own draft"
 
-                                Expect.isFalse
-                                    (second.ScreenContains "alpha-private-draft")
-                                    "second composer keeps its own draft"
+                                    Expect.isFalse
+                                        (second.ScreenContains "alpha-private-draft")
+                                        "second composer keeps its own draft"
 
-                                first.Push("\r")
-                                let! firstMessage = readMessage firstReader firstWriter cancellation.Token
+                                    first.Push("\r")
+                                    let! firstMessage = readMessage firstReader firstWriter cancellation.Token
 
-                                Expect.equal
-                                    firstMessage.text
-                                    "alpha-private-draft"
-                                    "first client submits only its own draft"
+                                    Expect.equal
+                                        firstMessage.text
+                                        "alpha-private-draft"
+                                        "first client submits only its own draft"
 
-                                Expect.equal
-                                    (Message.selector firstMessage)
-                                    (Some "shared")
-                                    "the clients use the same selector"
+                                    Expect.equal
+                                        (Message.selector firstMessage)
+                                        (Some "shared")
+                                        "the clients use the same selector"
 
-                                Expect.isTrue
-                                    (second.ScreenContains "beta-private-draft")
-                                    "other draft survives first submission"
-
-                                do!
-                                    send
-                                        firstWriter
-                                        (Notification.Accepted(firstMessage.id, "shared-session", "first-input", 1L))
-                                        cancellation.Token
-
-
-                                let snapshot =
-                                    { group_id = None
-                                      session = "shared-session"
-                                      selector = "shared"
-                                      title = None
-                                      preview = "shared"
-                                      parent = None
-                                      state = SessionRunState.Running
-                                      stepping = true
-                                      binding =
-                                        { provider = None
-                                          model = "echo"
-                                          reasoning_effort = None
-                                          tools = []
-                                          permission_mode = SessionPermissionMode.Ask }
-                                      todos = None
-                                      question = None
-                                      root = "shared-session"
-                                      profile = None
-                                      workspace = WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
-                                      head = None
-                                      budget_limit = None
-                                      instance = "fixture"
-                                      tokens_charged = 0L
-                                      context =
-                                        { estimated_tokens = None
-                                          window_tokens = 10000L } }
-
-                                for writer in [ firstWriter; secondWriter ] do
-                                    do! send writer (Notification.Session snapshot) cancellation.Token
+                                    Expect.isTrue
+                                        (second.ScreenContains "beta-private-draft")
+                                        "other draft survives first submission"
 
                                     do!
                                         send
-                                            writer
-                                            (Notification.Delta("shared-session", Some "turn-1", false, "shared stream"))
+                                            firstWriter
+                                            (Notification.Accepted(firstMessage.id, "shared-session", "first-input", 1L))
                                             cancellation.Token
 
 
-                                do! first.WaitFor("shared stream", cancellation.Token)
-                                do! second.WaitFor("shared stream", cancellation.Token)
+                                    let snapshot =
+                                        {
+                                            group_id = None
+                                            session = "shared-session"
+                                            selector = "shared"
+                                            title = None
+                                            preview = "shared"
+                                            parent = None
+                                            state = SessionRunState.Running
+                                            stepping = true
+                                            binding =
+                                                {
+                                                    provider = None
+                                                    model = "echo"
+                                                    reasoning_effort = None
+                                                    tools = []
+                                                    permission_mode = SessionPermissionMode.Ask
+                                                }
+                                            todos = None
+                                            question = None
+                                            root = "shared-session"
+                                            profile = None
+                                            workspace =
+                                                WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
+                                            head = None
+                                            budget_limit = None
+                                            instance = "fixture"
+                                            tokens_charged = 0L
+                                            context =
+                                                {
+                                                    estimated_tokens = None
+                                                    window_tokens = 10000L
+                                                }
+                                        }
 
-                                Expect.isTrue
-                                    (second.ScreenContains "beta-private-draft")
-                                    "streaming preserves other client's draft"
+                                    for writer in [ firstWriter; secondWriter ] do
+                                        do! send writer (Notification.Session snapshot) cancellation.Token
 
-                                for writer in [ firstWriter; secondWriter ] do
-                                    let reply =
-                                        HistoryResponseFixtures.reply "shared-session" "turn-1" 2L "confirmed reply"
-
-                                    do! send writer reply cancellation.Token
-                                    do! send writer reply cancellation.Token
-
-                                do! first.WaitFor("confirmed reply", cancellation.Token)
-                                do! second.WaitFor("confirmed reply", cancellation.Token)
-
-                                Expect.equal
-                                    (occurrenceCount "confirmed reply" first.Screen)
-                                    1
-                                    "first screen has one confirmed reply"
-
-                                Expect.equal
-                                    (occurrenceCount "confirmed reply" second.Screen)
-                                    1
-                                    "second screen has one confirmed reply"
-
-                                Expect.isFalse
-                                    (first.ScreenContains "shared stream")
-                                    "confirmed text replaces first provisional stream"
-
-                                Expect.isFalse
-                                    (second.ScreenContains "shared stream")
-                                    "confirmed text replaces second provisional stream"
-
-                                first.Push("\u0004")
-                                do! firstRunning.WaitAsync(TimeSpan.FromSeconds 3.)
-                                Expect.isFalse secondRunning.IsCompleted "second terminal remains open"
-
-                                Expect.isTrue
-                                    (second.ScreenContains "beta-private-draft")
-                                    "second draft survives peer exit"
-
-                                second.Push("\r")
-                                let! secondMessage = readMessage secondReader secondWriter cancellation.Token
-
-                                Expect.equal
-                                    secondMessage.text
-                                    "beta-private-draft"
-                                    "remaining client can send its draft"
-
-                                Expect.equal
-                                    (Message.sessionId secondMessage)
-                                    (Some "shared-session")
-                                    "remaining client targets existing Session"
-
-                                do!
-                                    send
-                                        secondWriter
-                                        (Notification.Accepted(secondMessage.id, "shared-session", "second-input", 3L))
-                                        cancellation.Token
-
-                                second.Push("\u0004")
-                                do! secondRunning.WaitAsync(TimeSpan.FromSeconds 3.)
-                            finally
-                                cancellation.Cancel()
-                    }
-                testCaseTask "unconfirmed admission keeps its draft and requires an explicit retry after reconnect"
-                <| fun () ->
-                    task {
-                        if OperatingSystem.IsLinux() then
-                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-
-                            try
-                                use secondPeer = new ClientConnectionFixture()
-
-                                use firstPeer =
-                                    new ClientConnectionFixture(
-                                        reconnect = fun _ -> Task.FromResult(Ok secondPeer.Connection)
-                                    )
-
-                                let firstReader = firstPeer
-                                let firstWriter = firstPeer
-                                let presentation = TestPresentation()
-
-                                let running =
-                                    TerminalClient.runWith
-                                        presentation.Device
-                                        presentation.Attach
-                                        (fun _ -> Ok())
-                                        (Path.GetTempPath())
-                                        "reconnect"
-                                        firstPeer.Connection
-                                        cancellation.Token
-
-                                do!
-                                    (Galatea.TestSupport.withAsyncCleanup
-                                        (fun () ->
-                                            task {
-                                                do! waitFor presentation "❯ " cancellation.Token
-
-                                                presentation.Push("uncertain-payload\r")
-                                                let! original = readMessage firstReader firstWriter cancellation.Token
-
-                                                Expect.equal
-                                                    original.text
-                                                    "uncertain-payload"
-                                                    "first peer receives the submitted text"
-
-                                                firstPeer.Disconnect()
-                                                do! waitFor presentation "Offline" cancellation.Token
-
-                                                do! presentation.TabToMetric("footer.details", cancellation.Token)
-
-                                                presentation.Push("\r")
-                                                do! presentation.WaitFor("Hide notice", cancellation.Token)
-
-                                                do!
-                                                    waitFor
-                                                        presentation
-                                                        "Connection dropped before confirmation. Check or retry your message."
-                                                        cancellation.Token
-
-                                                presentation.Push("\u001b")
-
-                                                do! presentation.WaitForAbsent("Hide notice", cancellation.Token)
+                                        do!
+                                            send
+                                                writer
+                                                (Notification.Delta(
+                                                    "shared-session",
+                                                    Some "turn-1",
+                                                    false,
+                                                    "shared stream"
+                                                ))
+                                                cancellation.Token
 
 
-                                                Expect.equal
-                                                    (presentation.FocusedNode |> Option.map _.MetricName)
-                                                    (Some "footer.details")
-                                                    "closing notice returns to its invoking control"
+                                    do! first.WaitFor("shared stream", cancellation.Token)
+                                    do! second.WaitFor("shared stream", cancellation.Token)
 
-                                                while occurrenceCount "uncertain-payload" presentation.Screen < 2 do
-                                                    cancellation.Token.ThrowIfCancellationRequested()
-                                                    do! Task.Delay(20, cancellation.Token)
+                                    Expect.isTrue
+                                        (second.ScreenContains "beta-private-draft")
+                                        "streaming preserves other client's draft"
 
-                                                Expect.isFalse
-                                                    running.IsCompleted
-                                                    "terminal stays active after backend disconnect"
+                                    for writer in [ firstWriter; secondWriter ] do
+                                        let reply =
+                                            HistoryResponseFixtures.reply "shared-session" "turn-1" 2L "confirmed reply"
 
-                                                presentation.Push("\u0010")
-                                                do! presentation.WaitForFocusedRegion("omni", cancellation.Token)
-                                                presentation.Push("reconnect")
-                                                do! waitFor presentation "❯ Reconnect" cancellation.Token
-                                                presentation.Push("\r")
-                                                let secondReader = secondPeer
-                                                let secondWriter = secondPeer
+                                        do! send writer reply cancellation.Token
+                                        do! send writer reply cancellation.Token
 
-                                                do!
-                                                    expectNoAutomaticMessage
-                                                        secondPeer
-                                                        secondReader
-                                                        secondWriter
-                                                        cancellation.Token
+                                    do! first.WaitFor("confirmed reply", cancellation.Token)
+                                    do! second.WaitFor("confirmed reply", cancellation.Token)
 
+                                    Expect.equal
+                                        (occurrenceCount "confirmed reply" first.Screen)
+                                        1
+                                        "first screen has one confirmed reply"
 
-                                                Expect.isTrue
-                                                    (presentation.ScreenContains "uncertain-payload")
-                                                    "reconnect retains the pending text"
+                                    Expect.equal
+                                        (occurrenceCount "confirmed reply" second.Screen)
+                                        1
+                                        "second screen has one confirmed reply"
 
-                                                presentation.Push("\u0010retry message")
+                                    Expect.isFalse
+                                        (first.ScreenContains "shared stream")
+                                        "confirmed text replaces first provisional stream"
 
-                                                do!
-                                                    waitFor
-                                                        presentation
-                                                        "Retry the previous submission"
-                                                        cancellation.Token
+                                    Expect.isFalse
+                                        (second.ScreenContains "shared stream")
+                                        "confirmed text replaces second provisional stream"
 
-                                                presentation.Push("\r")
+                                    first.Push("\u0004")
+                                    do! firstRunning.WaitAsync(TimeSpan.FromSeconds 3.)
+                                    Expect.isFalse secondRunning.IsCompleted "second terminal remains open"
 
-                                                let! retried = readMessage secondReader secondWriter cancellation.Token
+                                    Expect.isTrue
+                                        (second.ScreenContains "beta-private-draft")
+                                        "second draft survives peer exit"
 
+                                    second.Push("\r")
+                                    let! secondMessage = readMessage secondReader secondWriter cancellation.Token
 
-                                                Expect.equal
-                                                    retried.id
-                                                    original.id
-                                                    "explicit retry reuses the request identity"
+                                    Expect.equal
+                                        secondMessage.text
+                                        "beta-private-draft"
+                                        "remaining client can send its draft"
 
-                                                Expect.equal
-                                                    retried.text
-                                                    original.text
-                                                    "explicit retry preserves the original text"
+                                    Expect.equal
+                                        (Message.sessionId secondMessage)
+                                        (Some "shared-session")
+                                        "remaining client targets existing Session"
 
-                                                do! presentation.TabToMetric("composer:editor", cancellation.Token)
-                                                do! presentation.WaitForEditorCursor(17, cancellation.Token)
+                                    do!
+                                        send
+                                            secondWriter
+                                            (Notification.Accepted(
+                                                secondMessage.id,
+                                                "shared-session",
+                                                "second-input",
+                                                3L
+                                            ))
+                                            cancellation.Token
 
+                                    second.Push("\u0004")
+                                    do! secondRunning.WaitAsync(TimeSpan.FromSeconds 3.)
+                                finally
+                                    cancellation.Cancel()
+                        }
+                    testCaseTask "unconfirmed admission keeps its draft and requires an explicit retry after reconnect"
+                    <| fun () ->
+                        task {
+                            if OperatingSystem.IsLinux() then
+                                use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
 
-                                                return
+                                try
+                                    use secondPeer = new ClientConnectionFixture()
+
+                                    use firstPeer =
+                                        new ClientConnectionFixture(
+                                            reconnect = fun _ -> Task.FromResult(Ok secondPeer.Connection)
+                                        )
+
+                                    let firstReader = firstPeer
+                                    let firstWriter = firstPeer
+                                    let presentation = TestPresentation()
+
+                                    let running =
+                                        TerminalClient.runWith
+                                            presentation.Device
+                                            presentation.Attach
+                                            (fun _ -> Ok())
+                                            (Path.GetTempPath())
+                                            "reconnect"
+                                            firstPeer.Connection
+                                            cancellation.Token
+
+                                    do!
+                                        (Galatea.TestSupport.withAsyncCleanup
+                                            (fun () ->
+                                                task {
+                                                    do! waitFor presentation "❯ " cancellation.Token
+
+                                                    presentation.Push("uncertain-payload\r")
+
+                                                    let! original =
+                                                        readMessage firstReader firstWriter cancellation.Token
+
                                                     Expect.equal
-                                                        presentation.FocusedEditor
-                                                        (Some("uncertain-payload", 17))
-                                                        "retry command leaves the original pending draft intact"
-                                            })
-                                        (fun () ->
-                                            task {
-                                                cancellation.Cancel()
+                                                        original.text
+                                                        "uncertain-payload"
+                                                        "first peer receives the submitted text"
 
-                                                try
-                                                    return! running
-                                                with :? OperationCanceledException ->
-                                                    return ()
-                                            }))
-                            finally
-                                cancellation.Cancel()
-                    } ] ]
+                                                    firstPeer.Disconnect()
+                                                    do! waitFor presentation "Offline" cancellation.Token
+
+                                                    do! presentation.TabToMetric("footer.details", cancellation.Token)
+
+                                                    presentation.Push("\r")
+                                                    do! presentation.WaitFor("Hide notice", cancellation.Token)
+
+                                                    do!
+                                                        waitFor
+                                                            presentation
+                                                            "Connection dropped before confirmation. Check or retry your message."
+                                                            cancellation.Token
+
+                                                    presentation.Push("\u001b")
+
+                                                    do! presentation.WaitForAbsent("Hide notice", cancellation.Token)
+
+
+                                                    Expect.equal
+                                                        (presentation.FocusedNode |> Option.map _.MetricName)
+                                                        (Some "footer.details")
+                                                        "closing notice returns to its invoking control"
+
+                                                    while occurrenceCount "uncertain-payload" presentation.Screen < 2 do
+                                                        cancellation.Token.ThrowIfCancellationRequested()
+                                                        do! Task.Delay(20, cancellation.Token)
+
+                                                    Expect.isFalse
+                                                        running.IsCompleted
+                                                        "terminal stays active after backend disconnect"
+
+                                                    presentation.Push("\u0010")
+                                                    do! presentation.WaitForFocusedRegion("omni", cancellation.Token)
+                                                    presentation.Push("reconnect")
+                                                    do! waitFor presentation "❯ Reconnect" cancellation.Token
+                                                    presentation.Push("\r")
+                                                    let secondReader = secondPeer
+                                                    let secondWriter = secondPeer
+
+                                                    do!
+                                                        expectNoAutomaticMessage
+                                                            secondPeer
+                                                            secondReader
+                                                            secondWriter
+                                                            cancellation.Token
+
+
+                                                    Expect.isTrue
+                                                        (presentation.ScreenContains "uncertain-payload")
+                                                        "reconnect retains the pending text"
+
+                                                    presentation.Push("\u0010retry message")
+
+                                                    do!
+                                                        waitFor
+                                                            presentation
+                                                            "Retry the previous submission"
+                                                            cancellation.Token
+
+                                                    presentation.Push("\r")
+
+                                                    let! retried =
+                                                        readMessage secondReader secondWriter cancellation.Token
+
+
+                                                    Expect.equal
+                                                        retried.id
+                                                        original.id
+                                                        "explicit retry reuses the request identity"
+
+                                                    Expect.equal
+                                                        retried.text
+                                                        original.text
+                                                        "explicit retry preserves the original text"
+
+                                                    do! presentation.TabToMetric("composer:editor", cancellation.Token)
+                                                    do! presentation.WaitForEditorCursor(17, cancellation.Token)
+
+
+                                                    return
+                                                        Expect.equal
+                                                            presentation.FocusedEditor
+                                                            (Some("uncertain-payload", 17))
+                                                            "retry command leaves the original pending draft intact"
+                                                })
+                                            (fun () ->
+                                                task {
+                                                    cancellation.Cancel()
+
+                                                    try
+                                                        return! running
+                                                    with :? OperationCanceledException ->
+                                                        return ()
+                                                }))
+                                finally
+                                    cancellation.Cancel()
+                        }
+                ]
+        ]

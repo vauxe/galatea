@@ -8,15 +8,19 @@ module internal TranscriptSummaryLayout =
     let private summarySeparator = " · "
 
     type private SummaryPart =
-        { role: SummaryRole
-          text: string
-          start: int }
+        {
+            role: SummaryRole
+            text: string
+            start: int
+        }
 
     type private SummarySpec =
-        { text: string
-          copyText: string
-          sourceStart: int
-          sourceEnd: int }
+        {
+            text: string
+            copyText: string
+            sourceStart: int
+            sourceEnd: int
+        }
 
     let private model (entry: TranscriptEntry) =
         let described = entry.summary.parts
@@ -28,9 +32,11 @@ module internal TranscriptSummaryLayout =
             |> List.filter (fun (_, text) -> text <> "")
             |> List.map (fun (role, text) ->
                 let part =
-                    { role = role
-                      text = text
-                      start = offset }
+                    {
+                        role = role
+                        text = text
+                        start = offset
+                    }
 
                 offset <- offset + text.Length + summarySeparator.Length
                 part)
@@ -49,15 +55,19 @@ module internal TranscriptSummaryLayout =
     let private elements (part: SummaryPart) =
         let enumerator = StringInfo.GetTextElementEnumerator part.text
 
-        [ while enumerator.MoveNext() do
-              let start = enumerator.ElementIndex
-              let text = enumerator.GetTextElement()
+        [
+            while enumerator.MoveNext() do
+                let start = enumerator.ElementIndex
+                let text = enumerator.GetTextElement()
 
-              yield
-                  { text = text
-                    copyText = text
-                    sourceStart = part.start + start
-                    sourceEnd = part.start + start + text.Length } ]
+                yield
+                    {
+                        text = text
+                        copyText = text
+                        sourceStart = part.start + start
+                        sourceEnd = part.start + start + text.Length
+                    }
+        ]
 
     let private specWidth specs =
         specs |> List.sumBy (fun spec -> TextWidth.measure spec.text)
@@ -65,12 +75,16 @@ module internal TranscriptSummaryLayout =
     let private omission =
         let marker = "…"
 
-        [ for character in marker do
-              yield
-                  { text = string<char> character
-                    copyText = ""
-                    sourceStart = -1
-                    sourceEnd = -1 } ]
+        [
+            for character in marker do
+                yield
+                    {
+                        text = string<char> character
+                        copyText = ""
+                        sourceStart = -1
+                        sourceEnd = -1
+                    }
+        ]
 
     let private takeWidth width specs =
         let rec take remaining kept =
@@ -113,35 +127,49 @@ module internal TranscriptSummaryLayout =
     let private separatorSpecs (next: SummaryPart) =
         let start = next.start - summarySeparator.Length
 
-        [ { text = " "
-            copyText = " "
-            sourceStart = start
-            sourceEnd = start + 1 }
-          { text = "·"
-            copyText = "·"
-            sourceStart = start + 1
-            sourceEnd = start + 2 }
-          { text = " "
-            copyText = " "
-            sourceStart = start + 2
-            sourceEnd = start + 3 } ]
+        [
+            {
+                text = " "
+                copyText = " "
+                sourceStart = start
+                sourceEnd = start + 1
+            }
+            {
+                text = "·"
+                copyText = "·"
+                sourceStart = start + 1
+                sourceEnd = start + 2
+            }
+            {
+                text = " "
+                copyText = " "
+                sourceStart = start + 2
+                sourceEnd = start + 3
+            }
+        ]
 
     let private tabularGap (next: SummaryPart) totalSpaces =
         let start = next.start - summarySeparator.Length
         let sepCopy = summarySeparator
         let spaces = max 1 totalSpaces
 
-        [ yield
-              { text = " "
-                copyText = sepCopy
-                sourceStart = start
-                sourceEnd = start + summarySeparator.Length }
-          for _ = 2 to spaces do
-              yield
-                  { text = " "
-                    copyText = ""
-                    sourceStart = -1
-                    sourceEnd = -1 } ]
+        [
+            yield
+                {
+                    text = " "
+                    copyText = sepCopy
+                    sourceStart = start
+                    sourceEnd = start + summarySeparator.Length
+                }
+            for _ = 2 to spaces do
+                yield
+                    {
+                        text = " "
+                        copyText = ""
+                        sourceStart = -1
+                        sourceEnd = -1
+                    }
+        ]
 
     let private joinParts (rendered: (SummaryPart * SummarySpec list) list) =
         let nonempty = rendered |> List.filter (fun (_, specs) -> not specs.IsEmpty)
@@ -175,11 +203,13 @@ module internal TranscriptSummaryLayout =
             - (if status.IsSome && action.IsSome then separatorWidth else 0)
 
         let fixedParts =
-            [ yield! fittedStatus |> Option.toList
-              yield!
-                  action
-                  |> Option.map (fun part -> part, clipSpecs actionBudget false (elements part))
-                  |> Option.toList ]
+            [
+                yield! fittedStatus |> Option.toList
+                yield!
+                    action
+                    |> Option.map (fun part -> part, clipSpecs actionBudget false (elements part))
+                    |> Option.toList
+            ]
             |> List.filter (fun (_, specs) -> not specs.IsEmpty)
 
         let contentSeparators =
@@ -194,7 +224,9 @@ module internal TranscriptSummaryLayout =
         let fittedContent =
             match content with
             | [ part ] ->
-                [ part, clipSpecs available (part.text.Contains('/') || part.text.Contains('\\')) (elements part) ]
+                [
+                    part, clipSpecs available (part.text.Contains('/') || part.text.Contains('\\')) (elements part)
+                ]
             | [ subject; outcome ] ->
                 let subjectWidth = TextWidth.measure subject.text
                 let outcomeWidth = TextWidth.measure outcome.text
@@ -202,9 +234,11 @@ module internal TranscriptSummaryLayout =
                 let secondWidth = min outcomeWidth (available - firstWidth)
                 let firstWidth = min subjectWidth (available - secondWidth)
 
-                [ subject,
-                  clipSpecs firstWidth (subject.text.Contains('/') || subject.text.Contains('\\')) (elements subject)
-                  outcome, clipSpecs secondWidth false (elements outcome) ]
+                [
+                    subject,
+                    clipSpecs firstWidth (subject.text.Contains('/') || subject.text.Contains('\\')) (elements subject)
+                    outcome, clipSpecs secondWidth false (elements outcome)
+                ]
             | _ -> []
 
         let rendered =
@@ -333,26 +367,28 @@ module internal TranscriptSummaryLayout =
 
             let measured = TextWidth.measure text
 
-            { text = if measured = 0 then " " else text
-              copyText =
-                if spec.sourceStart < 0 then ""
-                elif spec.text |> Seq.exists Char.IsControl then text
-                else spec.copyText
-              width = max 1 measured
-              sourceStart = spec.sourceStart
-              sourceEnd = spec.sourceEnd
-              emphasis =
-                if
-                    parts
-                    |> List.exists (fun part ->
-                        (part.role = ActionPart || part.role = StatusPart)
-                        && spec.sourceStart >= part.start
-                        && spec.sourceEnd <= part.start + part.text.Length)
-                then
-                    InlineStyle.Strong
-                else
-                    InlineStyle.None
-              token = Plain
-              role = CellRole.Source
-              link = "" })
+            {
+                text = if measured = 0 then " " else text
+                copyText =
+                    if spec.sourceStart < 0 then ""
+                    elif spec.text |> Seq.exists Char.IsControl then text
+                    else spec.copyText
+                width = max 1 measured
+                sourceStart = spec.sourceStart
+                sourceEnd = spec.sourceEnd
+                emphasis =
+                    if
+                        parts
+                        |> List.exists (fun part ->
+                            (part.role = ActionPart || part.role = StatusPart)
+                            && spec.sourceStart >= part.start
+                            && spec.sourceEnd <= part.start + part.text.Length)
+                    then
+                        InlineStyle.Strong
+                    else
+                        InlineStyle.None
+                token = Plain
+                role = CellRole.Source
+                link = ""
+            })
         |> List.toArray

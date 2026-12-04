@@ -10,9 +10,11 @@ type internal InstructionSnapshot =
     | Rendered of string
 
 type SessionObservation =
-    { summary: SessionSummaryRecord
-      stepping: bool
-      estimatedTokens: int64 }
+    {
+        summary: SessionSummaryRecord
+        stepping: bool
+        estimatedTokens: int64
+    }
 
 [<RequireQualifiedAccess>]
 type private TokenCostDetail =
@@ -21,22 +23,28 @@ type private TokenCostDetail =
     | ClearableResult of adjustment: int64
 
 type private MessageTokenCost =
-    { tokens: int64
-      detail: TokenCostDetail }
+    {
+        tokens: int64
+        detail: TokenCostDetail
+    }
 
 type private PathTokenCosts =
-    { tokens: int64
-      // Reported input covers the prefix before the assistant turn.
-      anchors: Map<MessageId, int64 * int64>
-      resultAdjustments: Map<MessageId, int64> }
+    {
+        tokens: int64
+        // Reported input covers the prefix before the assistant turn.
+        anchors: Map<MessageId, int64 * int64>
+        resultAdjustments: Map<MessageId, int64>
+    }
 
 type private CachedObservation =
-    { metadata: AttachedObservation
-      firstUserParts: (MessageId * Part list option) option
-      attached: PathTokenCosts
-      microcompacted: (Microcompaction * int64) option
-      queued: Map<MessageId, MessageTokenCost>
-      lastUsed: int64 }
+    {
+        metadata: AttachedObservation
+        firstUserParts: (MessageId * Part list option) option
+        attached: PathTokenCosts
+        microcompacted: (Microcompaction * int64) option
+        queued: Map<MessageId, MessageTokenCost>
+        lastUsed: int64
+    }
 
 type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime, catalog: ToolCatalog) =
     let instructionSnapshots =
@@ -191,34 +199,41 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
     let tokenCost (message: Message) =
         let tokens = Context.messageTokens message
 
-        { tokens = tokens
-          detail =
-            match message.body with
-            | MessageBody.Result(callId, _) ->
-                TokenCostDetail.ClearableResult(Context.clearedResultTokens message.id callId - tokens)
-            | _ ->
-                Context.reportedInput message
-                |> Option.map TokenCostDetail.ReportedInput
-                |> Option.defaultValue TokenCostDetail.Content }
+        {
+            tokens = tokens
+            detail =
+                match message.body with
+                | MessageBody.Result(callId, _) ->
+                    TokenCostDetail.ClearableResult(Context.clearedResultTokens message.id callId - tokens)
+                | _ ->
+                    Context.reportedInput message
+                    |> Option.map TokenCostDetail.ReportedInput
+                    |> Option.defaultValue TokenCostDetail.Content
+        }
 
     let emptyPath =
-        { tokens = 0L
-          anchors = Map.empty
-          resultAdjustments = Map.empty }
+        {
+            tokens = 0L
+            anchors = Map.empty
+            resultAdjustments = Map.empty
+        }
 
     let appendCost (path: PathTokenCosts) (id, cost: MessageTokenCost) =
         let next =
             { path with
-                tokens = path.tokens + cost.tokens }
+                tokens = path.tokens + cost.tokens
+            }
 
         match cost.detail with
         | TokenCostDetail.Content -> next
         | TokenCostDetail.ReportedInput input ->
             { next with
-                anchors = path.anchors.Add(id, (input, path.tokens)) }
+                anchors = path.anchors.Add(id, (input, path.tokens))
+            }
         | TokenCostDetail.ClearableResult delta ->
             { next with
-                resultAdjustments = path.resultAdjustments.Add(id, delta) }
+                resultAdjustments = path.resultAdjustments.Add(id, delta)
+            }
 
     let clearedAdjustment (plan: Microcompaction) costs =
         costs
@@ -270,15 +285,19 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
 
                 plan, delta)
 
-        { metadata =
-            { head = snapshot.session.head
-              firstUserId = rows.attachedPreview
-              todos = snapshot.todos }
-          firstUserParts = rows.preview |> Option.filter cacheablePreview
-          attached = attached
-          microcompacted = adjustment
-          queued = Map.ofList queued
-          lastUsed = Stopwatch.GetTimestamp() }
+        {
+            metadata =
+                {
+                    head = snapshot.session.head
+                    firstUserId = rows.attachedPreview
+                    todos = snapshot.todos
+                }
+            firstUserParts = rows.preview |> Option.filter cacheablePreview
+            attached = attached
+            microcompacted = adjustment
+            queued = Map.ofList queued
+            lastUsed = Stopwatch.GetTimestamp()
+        }
 
     let remember id entry =
         if observations.Count = observationLimit && not (observations.ContainsKey id) then
@@ -333,11 +352,13 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
 
                 if previewId.IsNone || preview.IsSome then
                     Some
-                        { attachedPreview = entry.firstUserId
-                          preview = preview
-                          extendsCachedHead = true
-                          suffix = []
-                          queued = [] }
+                        {
+                            attachedPreview = entry.firstUserId
+                            preview = preview
+                            extendsCachedHead = true
+                            suffix = []
+                            queued = []
+                        }
                 else
                     None)
 
@@ -384,14 +405,18 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
                             cachedLength snapshot.session instructions
 
                     let result =
-                        { summary =
-                            { session = snapshot.session
-                              firstUserParts = rows.preview |> Option.bind snd
-                              lastActivityAt = snapshot.lastActivityAt
-                              unfinishedTasks = snapshot.unfinishedTasks
-                              todos = snapshot.todos }
-                          stepping = stepping
-                          estimatedTokens = estimateObservation view tools length entry queuedCosts }
+                        {
+                            summary =
+                                {
+                                    session = snapshot.session
+                                    firstUserParts = rows.preview |> Option.bind snd
+                                    lastActivityAt = snapshot.lastActivityAt
+                                    unfinishedTasks = snapshot.unfinishedTasks
+                                    todos = snapshot.todos
+                                }
+                            stepping = stepping
+                            estimatedTokens = estimateObservation view tools length entry queuedCosts
+                        }
 
                     replacement <- Some(warm, entry)
                     result)

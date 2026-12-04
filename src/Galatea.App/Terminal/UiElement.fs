@@ -6,10 +6,12 @@ open System.Collections.Generic
 /// A rectangle of cells.
 [<Struct>]
 type Rect =
-    { X: int
-      Y: int
-      Width: int
-      Height: int }
+    {
+        X: int
+        Y: int
+        Width: int
+        Height: int
+    }
 
     member this.Right = this.X + this.Width
     member this.Bottom = this.Y + this.Height
@@ -21,10 +23,12 @@ type Rect =
         let x = max this.X other.X
         let y = max this.Y other.Y
 
-        { X = x
-          Y = y
-          Width = max 0 (min this.Right other.Right - x)
-          Height = max 0 (min this.Bottom other.Bottom - y) }
+        {
+            X = x
+            Y = y
+            Width = max 0 (min this.Right other.Right - x)
+            Height = max 0 (min this.Bottom other.Bottom - y)
+        }
 
     static member Empty = { X = 0; Y = 0; Width = 0; Height = 0 }
 
@@ -40,64 +44,72 @@ type Size =
 
 /// The styles controls draw with. `Selected` also marks focus.
 type Theme =
-    { CursorColor: Color
-      SectionHeader: Style
-      ListInactiveSelected: Style
-      Text: Style
-      Muted: Style
-      Accent: Style
-      SecondaryAccent: Style
-      Attention: Style
-      Error: Style
-      Selected: Style
-      ListSelected: Style
-      Hover: Style
-      Border: Style
-      FocusedBorder: Style
-      Surface: Color
-      Scrim: Color
-      Placeholder: Style }
+    {
+        CursorColor: Color
+        SectionHeader: Style
+        ListInactiveSelected: Style
+        Text: Style
+        Muted: Style
+        Accent: Style
+        SecondaryAccent: Style
+        Attention: Style
+        Error: Style
+        Selected: Style
+        ListSelected: Style
+        Hover: Style
+        Border: Style
+        FocusedBorder: Style
+        Surface: Color
+        Scrim: Color
+        Placeholder: Style
+    }
 
     static member Plain =
-        { CursorColor = Default
-          SectionHeader =
-            Style.Default
-            |> Style.withAttributes (TextAttributes.Bold ||| TextAttributes.Dim)
-          ListInactiveSelected = Style.Default |> Style.withAttributes TextAttributes.Bold
-          Text = Style.Default
-          Muted = Style.Default |> Style.withAttributes TextAttributes.Dim
-          Accent = Style.Default |> Style.withAttributes TextAttributes.Bold
-          SecondaryAccent = Style.Default |> Style.withAttributes TextAttributes.Bold
-          Attention = Style.Default |> Style.withAttributes TextAttributes.Bold
-          Error = Style.Default |> Style.withAttributes TextAttributes.Bold
-          Selected = Style.Default |> Style.withAttributes TextAttributes.Reverse
-          ListSelected =
-            Style.Default
-            |> Style.withAttributes (TextAttributes.Bold ||| TextAttributes.Reverse)
-          Hover = Style.Default |> Style.withAttributes TextAttributes.Underline
-          Border = Style.Default |> Style.withAttributes TextAttributes.Dim
-          FocusedBorder = Style.Default |> Style.withAttributes TextAttributes.Bold
-          Surface = Default
-          Scrim = Default
-          Placeholder = Style.Default |> Style.withAttributes TextAttributes.Dim }
+        {
+            CursorColor = Default
+            SectionHeader =
+                Style.Default
+                |> Style.withAttributes (TextAttributes.Bold ||| TextAttributes.Dim)
+            ListInactiveSelected = Style.Default |> Style.withAttributes TextAttributes.Bold
+            Text = Style.Default
+            Muted = Style.Default |> Style.withAttributes TextAttributes.Dim
+            Accent = Style.Default |> Style.withAttributes TextAttributes.Bold
+            SecondaryAccent = Style.Default |> Style.withAttributes TextAttributes.Bold
+            Attention = Style.Default |> Style.withAttributes TextAttributes.Bold
+            Error = Style.Default |> Style.withAttributes TextAttributes.Bold
+            Selected = Style.Default |> Style.withAttributes TextAttributes.Reverse
+            ListSelected =
+                Style.Default
+                |> Style.withAttributes (TextAttributes.Bold ||| TextAttributes.Reverse)
+            Hover = Style.Default |> Style.withAttributes TextAttributes.Underline
+            Border = Style.Default |> Style.withAttributes TextAttributes.Dim
+            FocusedBorder = Style.Default |> Style.withAttributes TextAttributes.Bold
+            Surface = Default
+            Scrim = Default
+            Placeholder = Style.Default |> Style.withAttributes TextAttributes.Dim
+        }
 
 /// A pointer event as an element receives it: absolute and element-relative positions.
 type MouseArgs =
-    { Column: int
-      Row: int
-      LocalColumn: int
-      LocalRow: int
-      Bounds: Rect
-      Button: MouseButton
-      Modifiers: Modifiers
-      ClickCount: int }
+    {
+        Column: int
+        Row: int
+        LocalColumn: int
+        LocalRow: int
+        Bounds: Rect
+        Button: MouseButton
+        Modifiers: Modifiers
+        ClickCount: int
+    }
 
 /// A drag in progress. The element that began it receives every later
 /// movement and the release, even outside its bounds.
 type DragSession =
-    { Move: MouseArgs -> unit
-      Finish: MouseArgs -> unit
-      Wheel: (int -> MouseArgs -> unit) option }
+    {
+        Move: MouseArgs -> unit
+        Finish: MouseArgs -> unit
+        Wheel: (int -> MouseArgs -> unit) option
+    }
 
 /// Focus operations available to input handlers.
 type IFocusControl =
@@ -208,9 +220,11 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
 
 /// A run of text in one style.
 type Span =
-    { Text: string
-      Style: Style
-      NoSelect: bool }
+    {
+        Text: string
+        Style: Style
+        NoSelect: bool
+    }
 
 type TextMode =
     /// Lines longer than the width are cut.
@@ -267,10 +281,12 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
 
     member _.Fill(column: int, row: int, columns: int, rows: int, style: Style) =
         let area =
-            { X = bounds.X + column
-              Y = bounds.Y + row
-              Width = columns
-              Height = rows }
+            {
+                X = bounds.X + column
+                Y = bounds.Y + row
+                Width = columns
+                Height = rows
+            }
                 .Intersect
                 visible
 
@@ -320,10 +336,12 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
         (id: int, column: int, row: int, columns: int, rows: int, payload: string, ?format: GraphicsFormat)
         =
         let target =
-            { X = bounds.X + column
-              Y = bounds.Y + row
-              Width = columns
-              Height = rows }
+            {
+                X = bounds.X + column
+                Y = bounds.Y + row
+                Width = columns
+                Height = rows
+            }
 
         if
             columns > 0
@@ -334,30 +352,36 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
         then
             buffer.Graphics <-
                 ValueSome
-                    { Id = id
-                      Format = defaultArg format GraphicsFormat.KittyPng
-                      Column = target.X
-                      Row = target.Y
-                      Columns = columns
-                      Rows = rows
-                      Payload = payload }
+                    {
+                        Id = id
+                        Format = defaultArg format GraphicsFormat.KittyPng
+                        Column = target.X
+                        Row = target.Y
+                        Columns = columns
+                        Rows = rows
+                        Payload = payload
+                    }
 
     /// A painter for a region inside this one, in this painter's coordinates.
     member _.Region(column: int, row: int, columns: int, rows: int) =
         Painter(
             buffer,
-            { X = bounds.X + column
-              Y = bounds.Y + row
-              Width = max 0 columns
-              Height = max 0 rows },
+            {
+                X = bounds.X + column
+                Y = bounds.Y + row
+                Width = max 0 columns
+                Height = max 0 rows
+            },
             visible
         )
 
 type ButtonSpec =
-    { Label: string
-      Framed: bool
-      Style: Style option
-      Activate: unit -> unit }
+    {
+        Label: string
+        Framed: bool
+        Style: Style option
+        Activate: unit -> unit
+    }
 
 [<RequireQualifiedAccess>]
 type ListValueTone =
@@ -465,8 +489,10 @@ type Element =
     }
 
 and Layer =
-    { Content: Element
-      Kind: LayerKind }
+    {
+        Content: Element
+        Kind: LayerKind
+    }
 
     member this.Modal =
         match this.Kind with
@@ -507,32 +533,38 @@ and Node =
 /// Builders for elements. Sizes default to the full width and content height.
 module Ui =
     let element node =
-        { Node = node
-          Key = ""
-          Region = ""
-          FocusScope = false
-          Focusable = false
-          PointerTransparent = false
-          NoSelect = false
-          PointerRowKeys = []
-          PointerHit = None
-          HoverHit = None
-          SkipVerticalNavigation = false
-          Width = Size.Fill 1
-          Height = Size.Content
-          Configure = [] }
+        {
+            Node = node
+            Key = ""
+            Region = ""
+            FocusScope = false
+            Focusable = false
+            PointerTransparent = false
+            NoSelect = false
+            PointerRowKeys = []
+            PointerHit = None
+            HoverHit = None
+            SkipVerticalNavigation = false
+            Width = Size.Fill 1
+            Height = Size.Content
+            Configure = []
+        }
 
     let empty = element Empty
 
     let span text style =
-        { Text = text
-          Style = style
-          NoSelect = false }
+        {
+            Text = text
+            Style = style
+            NoSelect = false
+        }
 
     let decoration text style =
-        { Text = text
-          Style = style
-          NoSelect = true }
+        {
+            Text = text
+            Style = style
+            NoSelect = true
+        }
 
     let noSelect (element: Element) = { element with NoSelect = true }
 
@@ -565,57 +597,72 @@ module Ui =
 
     let horizontal children =
         { element (Stack(Horizontal, children)) with
-            Height = Size.Content }
+            Height = Size.Content
+        }
 
     let flow children = element (Flow children)
 
     let layers (children: Layer list) =
         { element (Layers children) with
-            Height = Size.Fill 1 }
+            Height = Size.Fill 1
+        }
 
     let layer content =
-        { Content = content
-          Kind = LayerKind.Overlay }
+        {
+            Content = content
+            Kind = LayerKind.Overlay
+        }
 
     let backdrop content =
-        { Content = content
-          Kind = LayerKind.Backdrop }
+        {
+            Content = content
+            Kind = LayerKind.Backdrop
+        }
 
     let scrimModal onOutside content =
-        { Content = content
-          Kind = LayerKind.Modal onOutside }
+        {
+            Content = content
+            Kind = LayerKind.Modal onOutside
+        }
 
     let pad left right top bottom child =
         { element (Padded(left, right, top, bottom, child)) with
             Width = child.Width
-            Height = child.Height }
+            Height = child.Height
+        }
 
     let border spec child =
         { element (Bordered(spec, child)) with
             Width = child.Width
-            Height = child.Height }
+            Height = child.Height
+        }
 
     let paint style child =
         { element (Painted(style, child)) with
             Width = child.Width
-            Height = child.Height }
+            Height = child.Height
+        }
 
     let frostedScrim tint amount child =
         { element (FrostedScrim(tint, amount, child)) with
             Width = child.Width
-            Height = child.Height }
+            Height = child.Height
+        }
 
     let canvas spec = element (Canvas spec)
 
     let private buttonElement framed style label activate =
         { element (
               Button
-                  { Label = label
-                    Framed = framed
-                    Style = style
-                    Activate = activate }
+                  {
+                      Label = label
+                      Framed = framed
+                      Style = style
+                      Activate = activate
+                  }
           ) with
-            Width = Size.Content }
+            Width = Size.Content
+        }
 
     let button label activate = buttonElement true None label activate
 
@@ -632,24 +679,28 @@ module Ui =
         element (
             Edit(
                 { spec with
-                    Editor = spec.Editor.WithoutUndo() },
+                    Editor = spec.Editor.WithoutUndo()
+                },
                 true
             )
         )
 
     let pointerTransparent (element: Element) =
         { element with
-            PointerTransparent = true }
+            PointerTransparent = true
+        }
 
     let focusable (element: Element) = { element with Focusable = true }
 
     let scroll child =
         { element (Scroll child) with
-            Height = Size.Fill 1 }
+            Height = Size.Fill 1
+        }
 
     let placed column row child =
         { element (Placed(column, row, child)) with
-            Height = Size.Fill 1 }
+            Height = Size.Fill 1
+        }
 
     let key value (element: Element) = { element with Key = value }
     let region value (element: Element) = { element with Region = value }
@@ -659,18 +710,21 @@ module Ui =
 
     let skipVertical (element: Element) =
         { element with
-            SkipVerticalNavigation = true }
+            SkipVerticalNavigation = true
+        }
 
     let width size (element: Element) = { element with Width = size }
     let height size (element: Element) = { element with Height = size }
 
     let fixedWidth cells (element: Element) =
         { element with
-            Width = Size.Fixed cells }
+            Width = Size.Fixed cells
+        }
 
     let fixedHeight cells (element: Element) =
         { element with
-            Height = Size.Fixed cells }
+            Height = Size.Fixed cells
+        }
 
     let fillWidth (element: Element) = { element with Width = Size.Fill 1 }
     let fillHeight (element: Element) = { element with Height = Size.Fill 1 }
@@ -678,9 +732,11 @@ module Ui =
     let fill (element: Element) =
         { element with
             Width = Size.Fill 1
-            Height = Size.Fill 1 }
+            Height = Size.Fill 1
+        }
 
     /// Add input handling, applied after the control's own defaults.
     let bind configure (element: Element) =
         { element with
-            Configure = element.Configure @ [ configure ] }
+            Configure = element.Configure @ [ configure ]
+        }

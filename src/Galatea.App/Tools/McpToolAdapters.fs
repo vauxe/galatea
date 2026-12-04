@@ -96,7 +96,7 @@ module McpToolAdapters =
             ValueTask<int>(
                 task {
                     let! read = stream.ReadAsync(buffer, cancellation)
-                    return count (Span<byte>.op_Implicit (buffer.Span.Slice(0, read)))
+                    return count (Span<byte>.op_Implicit(buffer.Span.Slice(0, read)))
                 }
             )
 
@@ -156,7 +156,8 @@ module McpToolAdapters =
 
     let private asyncResource (release: unit -> Task) =
         { new IAsyncDisposable with
-            member _.DisposeAsync() = ValueTask(release ()) }
+            member _.DisposeAsync() = ValueTask(release ())
+        }
 
     type private TransportOwner =
         | Stdio of ICommandProcess
@@ -249,7 +250,9 @@ module McpToolAdapters =
                 | McpMountTransport.Stdio _ -> clientOptions.ProtocolVersion <- "2025-11-25"
                 | McpMountTransport.Http _ -> ()
 
-                let! client = McpClient.CreateAsync(transport, clientOptions, cancellationToken = cancellation)
+                let! client =
+                    McpClient.CreateAsync(transport, clientOptions, cancellationToken = cancellation)
+
                 return Connection(client, release, owner)
             // boundary: failed SDK initialization releases the transport before propagating.
             with failure ->
@@ -392,33 +395,36 @@ module McpToolAdapters =
             )
         else
             let parts =
-                [ for content in response.Content do
-                      match content with
-                      | :? ImageContentBlock as image ->
-                          let data = image.Data
+                [
+                    for content in response.Content do
+                        match content with
+                        | :? ImageContentBlock as image ->
+                            let data = image.Data
 
-                          if data.Length > (maximumMediaBytes + 2) / 3 * 4 then
-                              Part.Text "MCP image exceeds the 20 MiB limit."
-                          else
-                              let mutable length = 0
+                            if data.Length > (maximumMediaBytes + 2) / 3 * 4 then
+                                Part.Text "MCP image exceeds the 20 MiB limit."
+                            else
+                                let mutable length = 0
 
-                              match Base64.IsValid(data.Span, &length) with
-                              | true when length > maximumMediaBytes -> Part.Text "MCP image exceeds the 20 MiB limit."
-                              | true ->
-                                  match prepareImage (image.DecodedData.ToArray()) with
-                                  | Ok(mediaType, bytes) ->
-                                      let extension =
-                                          match mediaType with
-                                          | "image/png" -> ".png"
-                                          | "image/jpeg" -> ".jpg"
-                                          | "image/webp" -> ".webp"
-                                          | _ -> ".bin"
+                                match Base64.IsValid(data.Span, &length) with
+                                | true when length > maximumMediaBytes ->
+                                    Part.Text "MCP image exceeds the 20 MiB limit."
+                                | true ->
+                                    match prepareImage (image.DecodedData.ToArray()) with
+                                    | Ok(mediaType, bytes) ->
+                                        let extension =
+                                            match mediaType with
+                                            | "image/png" -> ".png"
+                                            | "image/jpeg" -> ".jpg"
+                                            | "image/webp" -> ".webp"
+                                            | _ -> ".bin"
 
-                                      Part.Image(context.save (name + extension) bytes, mediaType)
-                                  | Error reason -> Part.Text("MCP image could not be prepared. " + reason)
-                              | false -> Part.Text "MCP image contains invalid base64."
-                      | other -> Part.Text(describe other)
-                  yield! List.map Part.Text structured ]
+                                        Part.Image(context.save (name + extension) bytes, mediaType)
+                                    | Error reason -> Part.Text("MCP image could not be prepared. " + reason)
+                                | false -> Part.Text "MCP image contains invalid base64."
+                        | other -> Part.Text(describe other)
+                    yield! List.map Part.Text structured
+                ]
 
             Outcome.Returned(
                 if parts.IsEmpty then
@@ -434,69 +440,71 @@ module McpToolAdapters =
         name
         (spec: ToolSpec)
         : ToolAdapter =
-        { spec = spec
-          source = ToolSource.External(options.prefix, "MCP (" + options.prefix + ")")
-          kind = ToolKind.External
-          inlineWait = fun _ -> TimeSpan.FromSeconds 30.
-          target = fun _ _ -> Ok Target.Nothing
-          run =
-            fun context arguments cancellation ->
-                task {
-                    match ToolJson.parseAnyObject arguments with
-                    | Error reason -> return Outcome.Failed reason
-                    | Ok arguments ->
-                        let parameters = Dictionary<string, obj>(StringComparer.Ordinal)
+        {
+            spec = spec
+            source = ToolSource.External(options.prefix, "MCP (" + options.prefix + ")")
+            kind = ToolKind.External
+            inlineWait = fun _ -> TimeSpan.FromSeconds 30.
+            target = fun _ _ -> Ok Target.Nothing
+            run =
+                fun context arguments cancellation ->
+                    task {
+                        match ToolJson.parseAnyObject arguments with
+                        | Error reason -> return Outcome.Failed reason
+                        | Ok arguments ->
+                            let parameters = Dictionary<string, obj>(StringComparer.Ordinal)
 
-                        for property in arguments.EnumerateObject() do
-                            parameters.Add(property.Name, box property.Value |> nonNull)
+                            for property in arguments.EnumerateObject() do
+                                parameters.Add(property.Name, box property.Value |> nonNull)
 
-                        use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
-                        deadline.CancelAfter options.callTimeout
+                            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                            deadline.CancelAfter options.callTimeout
 
-                        let mutable active = None
+                            let mutable active = None
 
-                        let! result =
-                            task {
-                                try
-                                    return!
-                                        connection.Call(
-                                            deadline.Token,
-                                            fun connected token ->
-                                                task {
-                                                    active <- Some connected
-                                                    token.ThrowIfCancellationRequested()
+                            let! result =
+                                task {
+                                    try
+                                        return!
+                                            connection.Call(
+                                                deadline.Token,
+                                                fun connected token ->
+                                                    task {
+                                                        active <- Some connected
+                                                        token.ThrowIfCancellationRequested()
 
-                                                    match context.CommitIfActive ignore with
-                                                    | Error reason -> return Error reason
-                                                    | Ok() ->
-                                                        let! response =
-                                                            connected.Client.CallToolAsync(
-                                                                name,
-                                                                parameters,
-                                                                cancellationToken = token
-                                                            )
+                                                        match context.CommitIfActive ignore with
+                                                        | Error reason -> return Error reason
+                                                        | Ok() ->
+                                                            let! response =
+                                                                connected.Client.CallToolAsync(
+                                                                    name,
+                                                                    parameters,
+                                                                    cancellationToken = token
+                                                                )
 
-                                                        return Ok response
-                                                }
-                                        )
-                                // boundary: MCP invocation maps external SDK and transport failures to a tool outcome.
-                                with failure ->
-                                    cancellation.ThrowIfCancellationRequested()
+                                                            return Ok response
+                                                    }
+                                            )
+                                    // boundary: MCP invocation maps external SDK and transport failures to a tool outcome.
+                                    with failure ->
+                                        cancellation.ThrowIfCancellationRequested()
 
-                                    if isConnectionFailure failure then
-                                        active |> Option.iter _.Retire()
+                                        if isConnectionFailure failure then
+                                            active |> Option.iter _.Retire()
 
-                                    return Error(failureReason (responseLimit options.transport) failure)
-                            }
+                                        return Error(failureReason (responseLimit options.transport) failure)
+                                }
 
-                        cancellation.ThrowIfCancellationRequested()
+                            cancellation.ThrowIfCancellationRequested()
 
-                        return
-                            match result with
-                            | Ok response -> outcome prepareImage context name response
-                            | Error reason -> Outcome.Failed reason
-                }
-                |> ToolResult.fromTask }
+                            return
+                                match result with
+                                | Ok response -> outcome prepareImage context name response
+                                | Error reason -> Outcome.Failed reason
+                    }
+                    |> ToolResult.fromTask
+        }
 
     let private discover (client: McpClient) cancellation =
         task {
@@ -553,13 +561,17 @@ module McpToolAdapters =
                     StrictJson.parseObject "MCP input schema" schema
                     |> Result.map (fun parsed ->
                         tool.Name,
-                        { name = name
-                          description = tool.Description |> Option.ofObj |> Option.defaultValue tool.Name
-                          schema = JsonSerializer.Serialize parsed }))
+                        {
+                            name = name
+                            description = tool.Description |> Option.ofObj |> Option.defaultValue tool.Name
+                            schema = JsonSerializer.Serialize parsed
+                        }))
 
     type Mount =
-        { tools: ToolAdapter list
-          close: unit -> Task }
+        {
+            tools: ToolAdapter list
+            close: unit -> Task
+        }
 
         interface IAsyncDisposable with
             member this.DisposeAsync() = ValueTask(this.close ())
@@ -598,10 +610,12 @@ module McpToolAdapters =
 
                     return
                         Ok
-                            { tools =
-                                declarations
-                                |> List.map (fun (name, spec) -> adapter prepareImage options connection name spec)
-                              close = connection.Close }
+                            {
+                                tools =
+                                    declarations
+                                    |> List.map (fun (name, spec) -> adapter prepareImage options connection name spec)
+                                close = connection.Close
+                            }
             // boundary: MCP initialization and discovery turn external failures into mount errors.
             with failure ->
                 cancellation.ThrowIfCancellationRequested()

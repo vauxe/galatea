@@ -77,17 +77,19 @@ let zipFiles (entries: (string * byte array * int option) list) =
 
 let packZip (fixture: PackFixture) prefix =
     Directory.GetFiles fixture.Root
-    |> Array.map (fun file -> prefix + (Path.GetFileName file |> nonNull), File.ReadAllBytes file, None)
+    |> Array.map (fun file -> prefix + Path.GetFileName file, File.ReadAllBytes file, None)
     |> Array.toList
     |> zipFiles
 
 let release (bytes: byte array) =
-    { Id = "deepseek"
-      Version = "1.0"
-      DisplayName = "DeepSeek"
-      Author = "Fixture author"
-      Bytes = bytes.LongLength
-      ModelMatch = [ "deepseek" ]
-      ArchiveUri = Uri "https://example.invalid/pack.zip"
-      Sha256 = Convert.ToHexString(SHA256.HashData bytes)
-      License = "CC BY-NC-SA 4.0" }
+    {
+        Id = "deepseek"
+        Version = "1.0"
+        DisplayName = "DeepSeek"
+        Author = "Fixture author"
+        Bytes = bytes.LongLength
+        ModelMatch = [ "deepseek" ]
+        ArchiveUri = Uri "https://example.invalid/pack.zip"
+        Sha256 = Convert.ToHexString(SHA256.HashData bytes)
+        License = "CC BY-NC-SA 4.0"
+    }

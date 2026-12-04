@@ -9,24 +9,30 @@ open Galatea.App.Common
 /// Explicit and authored bone springs for secondary motion; independent of lighting and material names.
 module SecondaryMotion =
     type Spring =
-        { Bone: int
-          Tip: Vector3
-          Stiffness: float32
-          Damping: float32
-          Gravity: Vector3
-          Radius: float32
-          MaxAngle: float32 }
+        {
+            Bone: int
+            Tip: Vector3
+            Stiffness: float32
+            Damping: float32
+            Gravity: Vector3
+            Radius: float32
+            MaxAngle: float32
+        }
 
     type Collider =
-        { Bone: int
-          Start: Vector3
-          End: Vector3
-          Radius: float32 }
+        {
+            Bone: int
+            Start: Vector3
+            End: Vector3
+            Radius: float32
+        }
 
     type Profile =
-        { Springs: Spring array
-          Colliders: Collider array
-          ExplicitJson: bool }
+        {
+            Springs: Spring array
+            Colliders: Collider array
+            ExplicitJson: bool
+        }
 
     let private boneOrAncestorMatches (bones: Bone array) predicate start =
         let mutable bone = start
@@ -119,9 +125,11 @@ module SecondaryMotion =
             || not (Single.IsFinite model.Height)
             || model.Height <= 0.f
         then
-            { Springs = [||]
-              Colliders = [||]
-              ExplicitJson = false }
+            {
+                Springs = [||]
+                Colliders = [||]
+                ExplicitJson = false
+            }
         else
             let h = model.Height
 
@@ -312,13 +320,15 @@ module SecondaryMotion =
                             Math.Clamp(d, 5.f, 36.f)
 
                         springs.Add
-                            { Bone = rb.Bone
-                              Tip = tipDir * tipLen
-                              Stiffness = stiffness
-                              Damping = damping
-                              Gravity = Vector3(0.f, -gravityMag, 0.f)
-                              Radius = radius
-                              MaxAngle = maxAngle }
+                            {
+                                Bone = rb.Bone
+                                Tip = tipDir * tipLen
+                                Stiffness = stiffness
+                                Damping = damping
+                                Gravity = Vector3(0.f, -gravityMag, 0.f)
+                                Radius = radius
+                                MaxAngle = maxAngle
+                            }
 
             let colliders = ResizeArray<Collider>()
             let excludedGroups = Array.zeroCreate<uint16> model.Bones.Length
@@ -396,10 +406,12 @@ module SecondaryMotion =
 
                             if p0.Length() <= h * 0.90f && p1.Length() <= h * 0.90f then
                                 colliders.Add
-                                    { Bone = rb.Bone
-                                      Start = p0
-                                      End = p1
-                                      Radius = radius }
+                                    {
+                                        Bone = rb.Bone
+                                        Start = p0
+                                        End = p1
+                                        Radius = radius
+                                    }
 
             let selectedColliders =
                 colliders
@@ -413,9 +425,11 @@ module SecondaryMotion =
                 true
                 model.Bones
                 model.Height
-                { Springs = springs.ToArray()
-                  Colliders = selectedColliders
-                  ExplicitJson = false }
+                {
+                    Springs = springs.ToArray()
+                    Colliders = selectedColliders
+                    ExplicitJson = false
+                }
 
     let private readProfile (model: Model) path =
         if path = "authored" then
@@ -493,39 +507,47 @@ module SecondaryMotion =
                 array "springs" 64
                 |> Array.map (fun e ->
                     fields
-                        [ "bone"
-                          "name"
-                          "tip"
-                          "stiffness"
-                          "damping"
-                          "gravity"
-                          "radius"
-                          "maxAngle" ]
+                        [
+                            "bone"
+                            "name"
+                            "tip"
+                            "stiffness"
+                            "damping"
+                            "gravity"
+                            "radius"
+                            "maxAngle"
+                        ]
                         e
 
-                    { Bone = binding e
-                      Tip = vector "tip" e
-                      Stiffness = number "stiffness" e
-                      Damping = number "damping" e
-                      Gravity = vector "gravity" e
-                      Radius = number "radius" e
-                      MaxAngle = number "maxAngle" e })
+                    {
+                        Bone = binding e
+                        Tip = vector "tip" e
+                        Stiffness = number "stiffness" e
+                        Damping = number "damping" e
+                        Gravity = vector "gravity" e
+                        Radius = number "radius" e
+                        MaxAngle = number "maxAngle" e
+                    })
 
             let colliders =
                 array "colliders" 32
                 |> Array.map (fun e ->
                     fields [ "bone"; "name"; "start"; "end"; "radius" ] e
 
-                    { Bone = binding e
-                      Start = vector "start" e
-                      End = vector "end" e
-                      Radius = number "radius" e })
+                    {
+                        Bone = binding e
+                        Start = vector "start" e
+                        End = vector "end" e
+                        Radius = number "radius" e
+                    })
 
             validate
                 model
-                { Springs = springs
-                  Colliders = colliders
-                  ExplicitJson = true }
+                {
+                    Springs = springs
+                    Colliders = colliders
+                    ExplicitJson = true
+                }
 
     let tryLoad model path =
         try

@@ -54,21 +54,25 @@ type OutcomeKind =
 /// One tool call as the model issued it. `subject` is what the call acts on, extracted by its tool for display.
 /// `arguments` is cut at the record text limit when `arguments_complete` is false.
 type CallRecord =
-    { id: string
-      name: string
-      arguments: string
-      arguments_complete: bool
-      subject: string option }
+    {
+        id: string
+        name: string
+        arguments: string
+        arguments_complete: bool
+        subject: string option
+    }
 
 type TextPreview = { text: string; complete: bool }
 
 /// The capped preview of a finished tool call.
 type OutcomeRecord =
-    { kind: OutcomeKind
-      text: string
-      complete: bool
-      diff: TextPreview option
-      summary: string option }
+    {
+        kind: OutcomeKind
+        text: string
+        complete: bool
+        diff: TextPreview option
+        summary: string option
+    }
 
 [<RequireQualifiedAccess>]
 type ToolReply =
@@ -76,9 +80,11 @@ type ToolReply =
     | Started of task: string
 
 type PartsPreview =
-    { parts: HistoryPart list
-      part_count: int
-      complete: bool }
+    {
+        parts: HistoryPart list
+        part_count: int
+        complete: bool
+    }
 
 [<RequireQualifiedAccess>]
 type MessageContent =
@@ -89,11 +95,13 @@ type MessageContent =
     | Notice of content: TextPreview
 
 type MessageSnapshot =
-    { session: string
-      id: string
-      parent: string option
-      sequence: int64
-      body: MessageContent }
+    {
+        session: string
+        id: string
+        parent: string option
+        sequence: int64
+        body: MessageContent
+    }
 
     [<JsonIgnore>]
     member this.queued =
@@ -117,12 +125,14 @@ type TaskRunState =
 type TaskFactsSnapshot = Shell of exit_code: int option * timed_out: bool
 
 type TaskSnapshot =
-    { session: string
-      id: string
-      call_id: string
-      name: string
-      arguments: string
-      state: TaskRunState
-      facts: TaskFactsSnapshot option
-      started_at_ms: int64 option
-      summary: ToolSummary }
+    {
+        session: string
+        id: string
+        call_id: string
+        name: string
+        arguments: string
+        state: TaskRunState
+        facts: TaskFactsSnapshot option
+        started_at_ms: int64 option
+        summary: ToolSummary
+    }

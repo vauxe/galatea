@@ -26,11 +26,13 @@ type MouseAction =
 
 /// A pointer event at a zero-based column and row.
 type MouseEvent =
-    { Button: MouseButton
-      Action: MouseAction
-      Column: int
-      Row: int
-      Modifiers: Modifiers }
+    {
+        Button: MouseButton
+        Action: MouseAction
+        Column: int
+        Row: int
+        Modifiers: Modifiers
+    }
 
 [<RequireQualifiedAccess>]
 type TerminalColor =
@@ -112,8 +114,10 @@ type InputDecoder() =
             | other -> other
 
         KeyInput
-            { Key = resolved
-              Modifiers = modifiers }
+            {
+                Key = resolved
+                Modifiers = modifiers
+            }
 
     /// The key for a C0 control byte, as legacy terminals report Ctrl chords.
     static let controlKey (value: byte) modifiers =
@@ -126,7 +130,7 @@ type InputDecoder() =
         | 0x1buy -> key Key.Escape modifiers
         | 0x00uy -> key Key.Space (modifiers ||| Modifiers.Ctrl)
         | value when value >= 0x01uy && value <= 0x1auy ->
-            key (Key.Character(string<char> (char (int 'A' + int value - 1)))) (modifiers ||| Modifiers.Ctrl)
+            key (Key.Character(string<char>(char (int 'A' + int value - 1)))) (modifiers ||| Modifiers.Ctrl)
         | 0x1cuy -> key (Key.Character "\\") (modifiers ||| Modifiers.Ctrl)
         | 0x1duy -> key (Key.Character "]") (modifiers ||| Modifiers.Ctrl)
         | 0x1euy -> key (Key.Character "^") (modifiers ||| Modifiers.Ctrl)
@@ -281,11 +285,13 @@ type InputDecoder() =
 
             Some(
                 MouseInput
-                    { Button = button
-                      Action = action
-                      Column = column - 1
-                      Row = row - 1
-                      Modifiers = modifiers }
+                    {
+                        Button = button
+                        Action = action
+                        Column = column - 1
+                        Row = row - 1
+                        Modifiers = modifiers
+                    }
             )
         | _ -> None
 

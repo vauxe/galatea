@@ -4,8 +4,10 @@ open Galatea.Tui
 open Galatea.Avatar
 
 type Observation =
-    { snapshot: ClientSnapshot option
-      input: Galatea.Avatar.DirectorInput option }
+    {
+        snapshot: ClientSnapshot option
+        input: Galatea.Avatar.DirectorInput option
+    }
 
     member this.LastModelActivityAt =
         this.snapshot
@@ -52,7 +54,8 @@ let observe now clickRevision inactivitySeconds sleepSeconds snapshot previous =
             director =
                 previous.snapshot
                 |> Option.map _.director
-                |> Option.defaultValue DirectorSignals.empty }
+                |> Option.defaultValue DirectorSignals.empty
+        }
 
     let committed = advance (int64 (now * 1000.)) previous.snapshot snapshot
 
@@ -66,8 +69,10 @@ let observe now clickRevision inactivitySeconds sleepSeconds snapshot previous =
             (DirectorInput.project committed)
 
     input,
-    { snapshot = Some committed
-      input = Some input }
+    {
+        snapshot = Some committed
+        input = Some input
+    }
 
 let step input previous current director =
     let identity observation =
@@ -94,7 +99,8 @@ let private prepareScenario owner snapshot =
             director =
                 previous.Value
                 |> Option.map _.director
-                |> Option.defaultValue DirectorSignals.empty }
+                |> Option.defaultValue DirectorSignals.empty
+        }
 
     let next = advance Environment.TickCount64 previous.Value snapshot
 

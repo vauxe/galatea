@@ -19,6 +19,7 @@ module internal SetupCommand =
         try
             action ()
         with
+        | :? InvalidDataException
         | :? IOException
         | :? UnauthorizedAccessException as failure -> Error failure.Message
 
@@ -37,14 +38,15 @@ module internal SetupCommand =
         }
 
     let private offlineSettings directory =
-        if
-            File.Exists(Config.configurationPath directory)
-            || File.Exists(Path.Combine(Config.storeDirectory directory, "agent.sqlite"))
-        then
-            Config.load directory
-            |> Result.bind (fun config -> ClientSettings.State(directory, config).Get None)
-        else
-            ClientSettings.initial directory
+        io (fun () ->
+            if
+                Galatea.HostPaths.hasDatabase (Config.storeDirectory directory)
+                || File.Exists(Config.configurationPath directory)
+            then
+                Config.load directory
+                |> Result.bind (fun config -> ClientSettings.State(directory, config).Get None)
+            else
+                ClientSettings.initial directory)
 
     let private withRunning directory (cancellation: CancellationToken) work =
         task {
@@ -56,7 +58,8 @@ module internal SetupCommand =
             | Ok connection ->
                 use _owned =
                     { new IAsyncDisposable with
-                        member _.DisposeAsync() = ValueTask(connection.Close()) }
+                        member _.DisposeAsync() = ValueTask(connection.Close())
+                    }
 
                 return! work connection deadline.Token
         }
@@ -83,8 +86,10 @@ module internal SetupCommand =
                             ->
                             let! refreshed = getSettings connection cancellation
                             return Ok(Error(SaveFailure.Conflict refreshed))
-                        | Error(CliRequest.ExchangeError.HostProblem { code = ProblemCode.Refused | ProblemCode.InvalidRequest | ProblemCode.TooLarge
-                                                                       text = reason })
+                        | Error(CliRequest.ExchangeError.HostProblem {
+                                                                         code = ProblemCode.Refused | ProblemCode.InvalidRequest | ProblemCode.TooLarge
+                                                                         text = reason
+                                                                     })
                         | Error(CliRequest.ExchangeError.NotSent reason) ->
                             return Ok(Error(SaveFailure.Refused reason))
                         | Error failure -> return Ok(Error(SaveFailure.Uncertain failure.text))
@@ -135,9 +140,11 @@ module internal SetupCommand =
             | ChatGptCredentials.LocalState.Invalid -> Invalid, "Couldn’t read saved sign-in"
             | ChatGptCredentials.LocalState.Ready -> Ready, "Signed in"
 
-        { state = state
-          description = description
-          email = status.email }
+        {
+            state = state
+            description = description
+            email = status.email
+        }
 
     let private registrationPath directory custom =
         defaultArg custom (AgentDirectory.chatGptAuthPath directory)
@@ -239,53 +246,58 @@ module internal SetupCommand =
 
         let registration = registrationPath directory
 
-        { settings = read directory attached
-          writeKey = ApiKeyStore.write directory
-          discardKey = ApiKeyStore.discard
-          chatGptStatus = registration >> chatGptStatus
-          chatGptLogin =
-            fun onPrompt path ->
-                let show (prompt: ChatGptLogin.LoginPrompt) =
-                    onPrompt
-                        { url = prompt.url
-                          sshCommand = prompt.sshCommand
-                          browserOpened = prompt.browserOpened }
+        {
+            settings = read directory attached
+            writeKey = ApiKeyStore.write directory
+            discardKey = ApiKeyStore.discard
+            chatGptStatus = registration >> chatGptStatus
+            chatGptLogin =
+                fun onPrompt path ->
+                    let show (prompt: ChatGptLogin.LoginPrompt) =
+                        onPrompt
+                            {
+                                url = prompt.url
+                                sshCommand = prompt.sshCommand
+                                browserOpened = prompt.browserOpened
+                            }
 
-                loginWith ChatGptLogin.loginInteractive show directory (registration path)
-          models = discoverModels directory registration
-          companionPacks = fun () -> CompanionCatalog.discover companions
-          install = CompanionPackInstaller.installFromReleaseWithProgress companions
-          save =
-            if attached then
-                saveOnHost directory
-            else
-                saveOfflineOrHost directory
-          saveCompanion =
-            fun baseline edited ->
-                ClientPreferences.update prefs (fun disk ->
-                    ClientPreferences.mergeEdit
-                        { disk with companion = baseline }
-                        { disk with companion = edited }
-                        disk)
-          sandboxHint =
-            fun () ->
+                    loginWith ChatGptLogin.loginInteractive show directory (registration path)
+            models = discoverModels directory registration
+            companionPacks = fun () -> CompanionCatalog.discover companions
+            install = CompanionPackInstaller.installFromReleaseWithProgress companions
+            save =
                 if attached then
-                    None
+                    saveOnHost directory
                 else
-                    Sandbox.require directory
-                    |> Result.toOption
-                    |> Option.isNone
-                    |> function
-                        | true when OperatingSystem.IsLinux() ->
-                            Some "Install bubblewrap (bwrap) before opening the workspace."
-                        | true when OperatingSystem.IsMacOS() -> Some "The workspace needs /usr/bin/sandbox-exec."
-                        | _ -> None }
+                    saveOfflineOrHost directory
+            saveCompanion =
+                fun baseline edited ->
+                    ClientPreferences.update prefs (fun disk ->
+                        ClientPreferences.mergeEdit
+                            { disk with companion = baseline }
+                            { disk with companion = edited }
+                            disk)
+            sandboxHint =
+                fun () ->
+                    if attached then
+                        None
+                    else
+                        Sandbox.require directory
+                        |> Result.toOption
+                        |> Option.isNone
+                        |> function
+                            | true when OperatingSystem.IsLinux() ->
+                                Some "Install bubblewrap (bwrap) before opening the workspace."
+                            | true when OperatingSystem.IsMacOS() -> Some "The workspace needs /usr/bin/sandbox-exec."
+                            | _ -> None
+        }
 
     let standaloneServices directory =
         BackendDiscovery.running directory
         |> Result.map (fun running ->
             { services directory running.IsSome with
-                save = saveOfflineOrHost directory })
+                save = saveOfflineOrHost directory
+            })
 
     let run cancellation =
         if Console.IsInputRedirected || Console.IsOutputRedirected then

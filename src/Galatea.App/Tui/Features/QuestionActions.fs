@@ -23,14 +23,17 @@ module internal QuestionActions =
                     match panel.state with
                     | PanelPage.Question _ ->
                         { panel with
-                            state = PanelPage.Question(QuestionModel.Group(Some key)) }
+                            state = PanelPage.Question(QuestionModel.Group(Some key))
+                        }
                     | _ -> panel)
                 state
 
         { next with
             interaction =
                 { next.interaction with
-                    focusIntent = FocusIntent.PanelOpened PanelKind.Question } }
+                    focusIntent = FocusIntent.PanelOpened PanelKind.Question
+                }
+        }
 
     let openQuestion sid (state: ClientSnapshot) =
         match questions state |> List.tryFind (fun (session, _, _) -> session = sid) with
@@ -60,7 +63,8 @@ module internal QuestionActions =
             |> Option.exists (fun row -> questionKey row = (sid, question))
         then
             { state with
-                groupAnswerOptions = state.groupAnswerOptions.Add((state.active.target, sid, question), value) },
+                groupAnswerOptions = state.groupAnswerOptions.Add((state.active.target, sid, question), value)
+            },
             []
         else
             state, []

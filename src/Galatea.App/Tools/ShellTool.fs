@@ -82,10 +82,12 @@ module ShellTool =
 
     /// A command and its optional hard time bound; without one it runs until it ends or is stopped.
     type internal Request =
-        { command: string
-          timeoutMs: int option
-          background: bool
-          launch: ShellLaunch }
+        {
+            command: string
+            timeoutMs: int option
+            background: bool
+            launch: ShellLaunch
+        }
 
     // ---- pure core ----
 
@@ -148,10 +150,12 @@ module ShellTool =
             do! check (not (command.Contains '\000')) "'command' must not contain NUL characters."
 
             return
-                { command = command
-                  timeoutMs = timeout
-                  background = background
-                  launch = launch }
+                {
+                    command = command
+                    timeoutMs = timeout
+                    background = background
+                    launch = launch
+                }
         }
 
     let internal target allowUnsandboxed shellAccess arguments =
@@ -221,7 +225,8 @@ module ShellTool =
                             try
                                 child.release ()
                             finally
-                                removeTemp () })
+                                removeTemp ()
+                })
         finally
             if not launched then
                 removeTemp ()
@@ -231,7 +236,7 @@ module ShellTool =
         task {
             let decoder = UTF8Encoding(false).GetDecoder()
             let bytes = Array.zeroCreate<byte> 8192
-            let chars = Array.zeroCreate<char> (Encoding.UTF8.GetMaxCharCount bytes.Length)
+            let chars = Array.zeroCreate<char>(Encoding.UTF8.GetMaxCharCount bytes.Length)
             let mutable reading = true
 
             while reading do
@@ -318,8 +323,10 @@ module ShellTool =
             match started with
             | Error reason ->
                 return
-                    { outcome = Outcome.Failed reason
-                      facts = Some(TaskFacts.Shell(None, false)) }
+                    {
+                        outcome = Outcome.Failed reason
+                        facts = Some(TaskFacts.Shell(None, false))
+                    }
             | Ok child ->
                 let release =
                     lazy
@@ -400,8 +407,10 @@ module ShellTool =
                         | ShellEnd.ProcessFailed _ -> TaskFacts.Shell(None, false)
 
                     return
-                        { outcome = outcome capture.Text captured ending
-                          facts = Some facts }
+                        {
+                            outcome = outcome capture.Text captured ending
+                            facts = Some facts
+                        }
                 finally
                     release.Value |> ignore
         }
@@ -427,53 +436,61 @@ module ShellTool =
                 + ""","unsandboxed":{"type":"boolean","description":"Run directly as the host user outside the OS sandbox when host access is required. Requires a nonblank description and cannot be combined with network."}"""
             | _ -> sandboxDescription, properties
 
-        { spec =
-            { name = "shell"
-              description =
-                description
-                + " stdout and stderr are combined. "
-                + "Input is closed. Use background: true to return a task handle immediately. In the final tool batch, commands still running after 3 seconds continue in the background. "
-                + "Read the task output file with `read` and stop it with `task_stop`. "
-                + "Without `timeout_ms` the command runs until it ends or is stopped; "
-                + "with it, the process tree is terminated at the timeout."
-              schema =
-                """{"type":"object","properties":{"command":{"type":"string","description":"The command to run."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional hard timeout in milliseconds."},"description":{"type":"string","description":"What the command does, in a few words."},"background":{"type":"boolean","description":"Run in the background immediately and report completion as a notification."}"""
-                + properties
-                + """},"required":["command"],"additionalProperties":false}""" }
-          source = ToolSource.Local "Galatea"
-          kind = ToolKind.Shell
-          inlineWait =
-            fun arguments ->
-                match parse (allowUnsandboxed ()) shellAccess arguments with
-                | Ok request when request.background -> TimeSpan.Zero
-                | _ -> TimeSpan.FromSeconds 3.
-          target = fun _ arguments -> target (allowUnsandboxed ()) shellAccess arguments
-          run =
-            fun context arguments cancellation ->
-                match parse (allowUnsandboxed ()) shellAccess arguments with
-                | Error reason ->
-                    Task.FromResult
-                        { outcome = Outcome.Failed reason
-                          facts = Some(TaskFacts.Shell(None, false)) }
-                | Ok request ->
-                    task {
-                        try
-                            return!
-                                execute
-                                    sandbox
-                                    allowUnsandboxed
-                                    (environment context.settings)
-                                    context
-                                    request
-                                    cancellation
-                        // boundary: Shell process failures settle with unknown effects and no observed exit code.
-                        with error ->
-                            cancellation.ThrowIfCancellationRequested()
+        {
+            spec =
+                {
+                    name = "shell"
+                    description =
+                        description
+                        + " stdout and stderr are combined. "
+                        + "Input is closed. Use background: true to return a task handle immediately. In the final tool batch, commands still running after 3 seconds continue in the background. "
+                        + "Read the task output file with `read` and stop it with `task_stop`. "
+                        + "Without `timeout_ms` the command runs until it ends or is stopped; "
+                        + "with it, the process tree is terminated at the timeout."
+                    schema =
+                        """{"type":"object","properties":{"command":{"type":"string","description":"The command to run."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional hard timeout in milliseconds."},"description":{"type":"string","description":"What the command does, in a few words."},"background":{"type":"boolean","description":"Run in the background immediately and report completion as a notification."}"""
+                        + properties
+                        + """},"required":["command"],"additionalProperties":false}"""
+                }
+            source = ToolSource.Local "Galatea"
+            kind = ToolKind.Shell
+            inlineWait =
+                fun arguments ->
+                    match parse (allowUnsandboxed ()) shellAccess arguments with
+                    | Ok request when request.background -> TimeSpan.Zero
+                    | _ -> TimeSpan.FromSeconds 3.
+            target = fun _ arguments -> target (allowUnsandboxed ()) shellAccess arguments
+            run =
+                fun context arguments cancellation ->
+                    match parse (allowUnsandboxed ()) shellAccess arguments with
+                    | Error reason ->
+                        Task.FromResult
+                            {
+                                outcome = Outcome.Failed reason
+                                facts = Some(TaskFacts.Shell(None, false))
+                            }
+                    | Ok request ->
+                        task {
+                            try
+                                return!
+                                    execute
+                                        sandbox
+                                        allowUnsandboxed
+                                        (environment context.settings)
+                                        context
+                                        request
+                                        cancellation
+                            // boundary: Shell process failures settle with unknown effects and no observed exit code.
+                            with error ->
+                                cancellation.ThrowIfCancellationRequested()
 
-                            return
-                                { outcome = Outcome.Unknown error.Message
-                                  facts = Some(TaskFacts.Shell(None, false)) }
-                    } }
+                                return
+                                    {
+                                        outcome = Outcome.Unknown error.Message
+                                        facts = Some(TaskFacts.Shell(None, false))
+                                    }
+                        }
+        }
 
     let create sandbox environment allowUnsandboxed shellAccess =
         createWithPolicy (allowUnsandboxed ()) sandbox environment allowUnsandboxed shellAccess

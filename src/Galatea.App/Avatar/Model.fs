@@ -8,81 +8,97 @@ open System.Security.Cryptography
 
 [<Struct>]
 type Sdef =
-    { Center: Vector3
-      Radius0: Vector3
-      Radius1: Vector3 }
+    {
+        Center: Vector3
+        Radius0: Vector3
+        Radius1: Vector3
+    }
 
 [<Struct>]
 type Vertex =
-    { Position: Vector3
-      Normal: Vector3
-      UV: Vector2
-      Bones: int array
-      Weights: float32 array
-      Sdef: Sdef option
-      EdgeScale: float32 }
+    {
+        Position: Vector3
+        Normal: Vector3
+        UV: Vector2
+        Bones: int array
+        Weights: float32 array
+        Sdef: Sdef option
+        EdgeScale: float32
+    }
 
 type Material =
-    { Name: string
-      Diffuse: Vector4
-      Texture: int
-      Specular: Vector3
-      Shininess: float32
-      Ambient: Vector3
-      SphereTexture: int
-      SphereMode: int
-      ToonTexture: int
-      First: int
-      Count: int
-      DoubleSided: bool
-      EdgeEnabled: bool
-      EdgeSize: float32
-      EdgeColor: Vector4 }
+    {
+        Name: string
+        Diffuse: Vector4
+        Texture: int
+        Specular: Vector3
+        Shininess: float32
+        Ambient: Vector3
+        SphereTexture: int
+        SphereMode: int
+        ToonTexture: int
+        First: int
+        Count: int
+        DoubleSided: bool
+        EdgeEnabled: bool
+        EdgeSize: float32
+        EdgeColor: Vector4
+    }
 
 [<Struct>]
 type IkLink =
-    { Bone: int
-      HasLimits: bool
-      MinimumAngle: Vector3
-      MaximumAngle: Vector3 }
+    {
+        Bone: int
+        HasLimits: bool
+        MinimumAngle: Vector3
+        MaximumAngle: Vector3
+    }
 
 type IkChain =
-    { Target: int
-      LoopCount: int
-      LimitAngle: float32
-      Links: IkLink array }
+    {
+        Target: int
+        LoopCount: int
+        LimitAngle: float32
+        Links: IkLink array
+    }
 
 type Bone =
-    { Name: string
-      Position: Vector3
-      Parent: int
-      DeformLayer: int
-      AfterPhysics: bool
-      RotationSource: int
-      RotationWeight: float32
-      TranslationSource: int
-      TranslationWeight: float32
-      TailOffset: Vector3
-      TailBone: int
-      Ik: IkChain option }
+    {
+        Name: string
+        Position: Vector3
+        Parent: int
+        DeformLayer: int
+        AfterPhysics: bool
+        RotationSource: int
+        RotationWeight: float32
+        TranslationSource: int
+        TranslationWeight: float32
+        TailOffset: Vector3
+        TailBone: int
+        Ik: IkChain option
+    }
 
 [<Struct>]
 type BoneMorphOffset =
-    { Bone: int
-      Translation: Vector3
-      Rotation: Quaternion }
+    {
+        Bone: int
+        Translation: Vector3
+        Rotation: Quaternion
+    }
 
 [<Struct>]
 type MaterialMorphOffset =
-    { Material: int
-      IsAdditive: bool
-      Diffuse: Vector4
-      Specular: Vector3
-      Shininess: float32
-      Ambient: Vector3
-      EdgeColor: Vector4
-      EdgeSize: float32
-      TextureTint: Vector4 }
+    {
+        Material: int
+        IsAdditive: bool
+        Diffuse: Vector4
+        Specular: Vector3
+        Shininess: float32
+        Ambient: Vector3
+        EdgeColor: Vector4
+        EdgeSize: float32
+        TextureTint: Vector4
+    }
 
 [<RequireQualifiedAccess>]
 type MorphData =
@@ -98,88 +114,104 @@ type Morph = { Name: string; Data: MorphData }
 
 [<Struct>]
 type RigidBody =
-    { Name: string
-      Bone: int
-      Group: byte
-      CollisionMask: uint16
-      Shape: byte
-      Size: Vector3
-      Position: Vector3
-      Rotation: Vector3
-      Mass: float32
-      LinearDamping: float32
-      AngularDamping: float32
-      Mode: byte }
+    {
+        Name: string
+        Bone: int
+        Group: byte
+        CollisionMask: uint16
+        Shape: byte
+        Size: Vector3
+        Position: Vector3
+        Rotation: Vector3
+        Mass: float32
+        LinearDamping: float32
+        AngularDamping: float32
+        Mode: byte
+    }
 
 [<Struct>]
 type RigidJoint =
-    { Name: string
-      BodyA: int
-      BodyB: int
-      Position: Vector3
-      Rotation: Vector3
-      RotationMin: Vector3
-      RotationMax: Vector3
-      SpringRotation: Vector3 }
+    {
+        Name: string
+        BodyA: int
+        BodyB: int
+        Position: Vector3
+        Rotation: Vector3
+        RotationMin: Vector3
+        RotationMax: Vector3
+        SpringRotation: Vector3
+    }
 
 type Model =
-    { Name: string
-      SourceSha256: string option
-      Vertices: Vertex array
-      Indices: int array
-      Textures: TextureImage array
-      Materials: Material array
-      Bones: Bone array
-      Morphs: Morph array
-      RigidBodies: RigidBody array
-      Joints: RigidJoint array
-      Height: float32 }
+    {
+        Name: string
+        SourceSha256: string option
+        Vertices: Vertex array
+        Indices: int array
+        Textures: TextureImage array
+        Materials: Material array
+        Bones: Bone array
+        Morphs: Morph array
+        RigidBodies: RigidBody array
+        Joints: RigidJoint array
+        Height: float32
+    }
 
 type internal RuntimeRig =
-    { Bones: Bone array
-      Height: float32
-      Morphs: Morph array
-      RigidBodies: RigidBody array
-      Joints: RigidJoint array }
+    {
+        Bones: Bone array
+        Height: float32
+        Morphs: Morph array
+        RigidBodies: RigidBody array
+        Joints: RigidJoint array
+    }
 
 module internal RuntimeRig =
     let ofModel (model: Model) =
-        { Bones = model.Bones
-          Height = model.Height
-          // Name lookups, group targets, and GPU weights all use the original PMX slots.
-          Morphs =
-            model.Morphs
-            |> Array.map (fun morph ->
-                match morph.Data with
-                | MorphData.Vertex _ ->
-                    { morph with
-                        Data = MorphData.Vertex Array.empty }
-                | MorphData.Uv _ ->
-                    { morph with
-                        Data = MorphData.Uv Array.empty }
-                | _ -> morph)
-          RigidBodies = model.RigidBodies
-          Joints = model.Joints }
+        {
+            Bones = model.Bones
+            Height = model.Height
+            // Name lookups, group targets, and GPU weights all use the original PMX slots.
+            Morphs =
+                model.Morphs
+                |> Array.map (fun morph ->
+                    match morph.Data with
+                    | MorphData.Vertex _ ->
+                        { morph with
+                            Data = MorphData.Vertex Array.empty
+                        }
+                    | MorphData.Uv _ ->
+                        { morph with
+                            Data = MorphData.Uv Array.empty
+                        }
+                    | _ -> morph)
+            RigidBodies = model.RigidBodies
+            Joints = model.Joints
+        }
 
 module Bone =
     let simple name position parent =
-        { Name = name
-          Position = position
-          Parent = parent
-          DeformLayer = 0
-          AfterPhysics = false
-          RotationSource = -1
-          RotationWeight = 0.f
-          TranslationSource = -1
-          TranslationWeight = 0.f
-          TailOffset = Vector3.Zero
-          TailBone = -1
-          Ik = None }
+        {
+            Name = name
+            Position = position
+            Parent = parent
+            DeformLayer = 0
+            AfterPhysics = false
+            RotationSource = -1
+            RotationWeight = 0.f
+            TranslationSource = -1
+            TranslationWeight = 0.f
+            TailOffset = Vector3.Zero
+            TailBone = -1
+            Ik = None
+        }
 
 module Morph =
     let vertex name offsets =
-        { Name = name
-          Data = MorphData.Vertex offsets }
+        {
+            Name = name
+            Data = MorphData.Vertex offsets
+        }
 
     let vertices morph =
         match morph.Data with
@@ -218,23 +250,25 @@ module Model =
     let private toonHeight = 256
 
     let private toonShadows =
-        [| 210, 202, 204
-           202, 204, 216
-           211, 194, 184
-           195, 197, 207
-           191, 183, 201
-           192, 178, 173
-           173, 182, 195
-           175, 169, 186
-           167, 158, 155
-           150, 153, 168 |]
+        [|
+            210, 202, 204
+            202, 204, 216
+            211, 194, 184
+            195, 197, 207
+            191, 183, 201
+            192, 178, 173
+            173, 182, 195
+            175, 169, 186
+            167, 158, 155
+            150, 153, 168
+        |]
 
     let private defaultToon slot =
         let red, green, blue = toonShadows[slot]
         let width = 0.8 - 0.075 * float slot
         let start = 0.54 - width * 0.5
 
-        let rgba = Array.zeroCreate<byte> (toonHeight * 4)
+        let rgba = Array.zeroCreate<byte>(toonHeight * 4)
 
         for row = 0 to toonHeight - 1 do
             let position = float row / float (toonHeight - 1)
@@ -250,9 +284,11 @@ module Model =
             rgba[offset + 2] <- channel blue
             rgba[offset + 3] <- 255uy
 
-        { Width = 1
-          Height = toonHeight
-          Rgba = rgba }
+        {
+            Width = 1
+            Height = toonHeight
+            Rgba = rgba
+        }
 
     let private findTexture (path: string) =
         let exact =
@@ -438,9 +474,11 @@ module Model =
 
                             sdef <-
                                 Some
-                                    { Center = center
-                                      Radius0 = r0
-                                      Radius1 = r1 }
+                                    {
+                                        Center = center
+                                        Radius0 = r0
+                                        Radius1 = r1
+                                    }
 
                         [| a; b |], [| weight; 1.f - weight |]
                     | 2uy ->
@@ -450,13 +488,15 @@ module Model =
 
                 let edgeScale = Math.Clamp(vertexSingle (), 0.f, 4.f)
 
-                { Position = position
-                  Normal = normal
-                  UV = uv
-                  Bones = bones
-                  Weights = weights
-                  Sdef = sdef
-                  EdgeScale = edgeScale })
+                {
+                    Position = position
+                    Normal = normal
+                    UV = uv
+                    Bones = bones
+                    Weights = weights
+                    Sdef = sdef
+                    EdgeScale = edgeScale
+                })
 
         let mutable minY = Single.PositiveInfinity
         let mutable maxY = Single.NegativeInfinity
@@ -570,21 +610,23 @@ module Model =
                     invalid "Invalid PMX material triangle range."
 
                 let material =
-                    { Name = name
-                      Diffuse = diffuse
-                      Texture = texture
-                      Specular = specular
-                      Shininess = shininess
-                      Ambient = ambient
-                      SphereTexture = sphereTexture
-                      SphereMode = sphereMode
-                      ToonTexture = toonTexture
-                      First = first
-                      Count = n
-                      DoubleSided = flags &&& 1uy <> 0uy
-                      EdgeEnabled = flags &&& 16uy <> 0uy
-                      EdgeSize = edgeSize
-                      EdgeColor = edgeColor }
+                    {
+                        Name = name
+                        Diffuse = diffuse
+                        Texture = texture
+                        Specular = specular
+                        Shininess = shininess
+                        Ambient = ambient
+                        SphereTexture = sphereTexture
+                        SphereMode = sphereMode
+                        ToonTexture = toonTexture
+                        First = first
+                        Count = n
+                        DoubleSided = flags &&& 1uy <> 0uy
+                        EdgeEnabled = flags &&& 16uy <> 0uy
+                        EdgeSize = edgeSize
+                        EdgeColor = edgeColor
+                    }
 
                 first <- first + n
                 material)
@@ -650,34 +692,40 @@ module Model =
                                     else
                                         false, Vector3.Zero, Vector3.Zero
 
-                                { Bone = linkBone
-                                  HasLimits = validLimits
-                                  MinimumAngle = lo
-                                  MaximumAngle = hi })
+                                {
+                                    Bone = linkBone
+                                    HasLimits = validLimits
+                                    MinimumAngle = lo
+                                    MaximumAngle = hi
+                                })
 
                         if target >= 0 && loops > 0 && Single.IsFinite limitAngle && limitAngle > 0.f then
                             Some
-                                { Target = target
-                                  LoopCount = min 40 loops
-                                  LimitAngle = Math.Clamp(limitAngle, 0.001f, MathF.PI)
-                                  Links = links }
+                                {
+                                    Target = target
+                                    LoopCount = min 40 loops
+                                    LimitAngle = Math.Clamp(limitAngle, 0.001f, MathF.PI)
+                                    Links = links
+                                }
                         else
                             None
                     else
                         None
 
-                { Name = name
-                  Position = position
-                  Parent = parent
-                  DeformLayer = deformLayer
-                  AfterPhysics = flags &&& 4096 <> 0
-                  RotationSource = (if flags &&& 256 <> 0 then source else -1)
-                  RotationWeight = (if flags &&& 256 <> 0 then weight else 0.f)
-                  TranslationSource = (if flags &&& 512 <> 0 then source else -1)
-                  TranslationWeight = (if flags &&& 512 <> 0 then weight else 0.f)
-                  TailOffset = tailOffset
-                  TailBone = tailBone
-                  Ik = ik })
+                {
+                    Name = name
+                    Position = position
+                    Parent = parent
+                    DeformLayer = deformLayer
+                    AfterPhysics = flags &&& 4096 <> 0
+                    RotationSource = (if flags &&& 256 <> 0 then source else -1)
+                    RotationWeight = (if flags &&& 256 <> 0 then weight else 0.f)
+                    TranslationSource = (if flags &&& 512 <> 0 then source else -1)
+                    TranslationWeight = (if flags &&& 512 <> 0 then weight else 0.f)
+                    TailOffset = tailOffset
+                    TailBone = tailBone
+                    Ik = ik
+                })
 
         section.Value <- "morphs"
 
@@ -741,9 +789,11 @@ module Model =
                                     Quaternion.Identity
 
                             boneOffsets[entries] <-
-                                { Bone = b
-                                  Translation = translation
-                                  Rotation = normQ }
+                                {
+                                    Bone = b
+                                    Translation = translation
+                                    Rotation = normQ
+                                }
 
                             entries <- entries + 1
                     | MorphData.Uv uvOffsets ->
@@ -789,27 +839,31 @@ module Model =
                             && finiteVec4 textureTint
                         then
                             materialOffsets[entries] <-
-                                { Material = targetMaterial
-                                  IsAdditive = (op = 1uy)
-                                  Diffuse = diffuse
-                                  Specular = specular
-                                  Shininess = shininess
-                                  Ambient = ambient
-                                  EdgeColor = edgeColor
-                                  EdgeSize = edgeSize
-                                  TextureTint = textureTint }
+                                {
+                                    Material = targetMaterial
+                                    IsAdditive = (op = 1uy)
+                                    Diffuse = diffuse
+                                    Specular = specular
+                                    Shininess = shininess
+                                    Ambient = ambient
+                                    EdgeColor = edgeColor
+                                    EdgeSize = edgeSize
+                                    TextureTint = textureTint
+                                }
 
                             entries <- entries + 1
 
-                { Name = name
-                  Data =
-                    match data with
-                    | MorphData.Group offsets -> MorphData.Group offsets[.. entries - 1]
-                    | MorphData.Vertex offsets -> MorphData.Vertex offsets
-                    | MorphData.Bone offsets -> MorphData.Bone offsets[.. entries - 1]
-                    | MorphData.Uv offsets -> MorphData.Uv offsets[.. entries - 1]
-                    | MorphData.Material offsets -> MorphData.Material offsets[.. entries - 1]
-                    | MorphData.AdditionalUv -> data })
+                {
+                    Name = name
+                    Data =
+                        match data with
+                        | MorphData.Group offsets -> MorphData.Group offsets[.. entries - 1]
+                        | MorphData.Vertex offsets -> MorphData.Vertex offsets
+                        | MorphData.Bone offsets -> MorphData.Bone offsets[.. entries - 1]
+                        | MorphData.Uv offsets -> MorphData.Uv offsets[.. entries - 1]
+                        | MorphData.Material offsets -> MorphData.Material offsets[.. entries - 1]
+                        | MorphData.AdditionalUv -> data
+                })
 
         // Optional trailing PMX sections: DisplayFrames, RigidBodies, Joints.
         section.Value <- "display frames"
@@ -850,18 +904,20 @@ module Model =
                     let _friction = r.ReadSingle()
                     let mode = r.ReadByte()
 
-                    { Name = bodyName
-                      Bone = bone
-                      Group = group
-                      CollisionMask = mask
-                      Shape = shape
-                      Size = size
-                      Position = pos
-                      Rotation = rot
-                      Mass = mass
-                      LinearDamping = linDamp
-                      AngularDamping = angDamp
-                      Mode = mode })
+                    {
+                        Name = bodyName
+                        Bone = bone
+                        Group = group
+                        CollisionMask = mask
+                        Shape = shape
+                        Size = size
+                        Position = pos
+                        Rotation = rot
+                        Mass = mass
+                        LinearDamping = linDamp
+                        AngularDamping = angDamp
+                        Mode = mode
+                    })
             else
                 [||]
 
@@ -889,14 +945,16 @@ module Model =
                     let _springTrans = v3 ()
                     let springRot = v3 ()
 
-                    { Name = jointName
-                      BodyA = bodyA
-                      BodyB = bodyB
-                      Position = pos
-                      Rotation = rot
-                      RotationMin = rotMin
-                      RotationMax = rotMax
-                      SpringRotation = springRot })
+                    {
+                        Name = jointName
+                        BodyA = bodyA
+                        BodyB = bodyB
+                        Position = pos
+                        Rotation = rot
+                        RotationMin = rotMin
+                        RotationMax = rotMax
+                        SpringRotation = springRot
+                    })
             else
                 [||]
 
@@ -1046,19 +1104,22 @@ module Model =
                         if m.SphereMode = 0 then
                             sourceIndex m.SphereTexture
                         else
-                            opaqueIndex m.SphereTexture })
+                            opaqueIndex m.SphereTexture
+                })
 
-        { Name = name
-          SourceSha256 = Some sourceSha256
-          Vertices = vertices
-          Indices = indices
-          Textures = textures.ToArray()
-          Materials = materials
-          Bones = bones
-          Morphs = morphs
-          RigidBodies = rigidBodies
-          Joints = joints
-          Height = height }
+        {
+            Name = name
+            SourceSha256 = Some sourceSha256
+            Vertices = vertices
+            Indices = indices
+            Textures = textures.ToArray()
+            Materials = materials
+            Bones = bones
+            Morphs = morphs
+            RigidBodies = rigidBodies
+            Joints = joints
+            Height = height
+        }
 
     let load (path: string) =
         let fileBytes =
@@ -1067,7 +1128,7 @@ module Model =
             if input.Length > 128L * 1024L * 1024L then
                 invalidOp "PMX file exceeds 128 MiB."
 
-            let buf = Array.zeroCreate<byte> (int input.Length)
+            let buf = Array.zeroCreate<byte>(int input.Length)
             input.ReadExactly buf
             buf
 

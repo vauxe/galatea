@@ -18,14 +18,16 @@ module internal GroupRows =
         "m.group_id,m.session_id,m.handle,m.position,m.is_coordinator,m.muted,m.delivered_seq,m.joined_at"
 
     let memberRow (r: SqliteDataReader) : GroupMemberRecord =
-        { groupId = GroupId(r.GetString 0)
-          sessionId = SessionId(r.GetString 1)
-          handle = r.GetString 2
-          position = r.GetInt64 3
-          isCoordinator = r.GetBoolean 4
-          muted = r.GetBoolean 5
-          deliveredSeq = r.GetInt64 6
-          joinedAt = ofUnix (r.GetInt64 7) }
+        {
+            groupId = GroupId(r.GetString 0)
+            sessionId = SessionId(r.GetString 1)
+            handle = r.GetString 2
+            position = r.GetInt64 3
+            isCoordinator = r.GetBoolean 4
+            muted = r.GetBoolean 5
+            deliveredSeq = r.GetInt64 6
+            joinedAt = ofUnix (r.GetInt64 7)
+        }
 
     let members tx id =
         query
@@ -47,13 +49,15 @@ module internal GroupRows =
             (fun r -> r.GetString 0, r.GetBoolean 1, ofUnix (r.GetInt64 2), ofUnix (r.GetInt64 3), r.GetInt64 4)
         |> List.tryHead
         |> Option.map (fun (title, archived, created, updated, latest) ->
-            { GroupRecord.id = id
-              title = title
-              archived = archived
-              createdAt = created
-              updatedAt = updated
-              latestSeq = latest
-              members = members tx id })
+            {
+                GroupRecord.id = id
+                title = title
+                archived = archived
+                createdAt = created
+                updatedAt = updated
+                latestSeq = latest
+                members = members tx id
+            })
 
     let add tx id sid (handle: string) coordinator now =
         if not (Galatea.GroupHandle.isValid handle) then
@@ -73,34 +77,40 @@ module internal GroupRows =
                 execute
                     tx
                     """INSERT INTO group_members(group_id,session_id,handle,position,is_coordinator,joined_at)
-                          SELECT @group,id,@handle,@position,@coordinator,@now FROM sessions WHERE id=@session AND parent_id IS NULL"""
-                    [ group id
-                      session sid
-                      "@position", box position
-                      "@handle", box handle
-                      "@coordinator", box coordinator
-                      "@now", box (toUnix now) ]
+                          SELECT @group,id,@handle,@position,@coordinator,@now FROM sessions WHERE id=@session AND parent_id IS NULL
+                          ON CONFLICT(group_id,handle) DO NOTHING
+                          ON CONFLICT(group_id) WHERE is_coordinator=1 DO NOTHING"""
+                    [
+                        group id
+                        session sid
+                        "@position", box position
+                        "@handle", box handle
+                        "@coordinator", box coordinator
+                        "@now", box (toUnix now)
+                    ]
 
             if added = 1 then
                 Ok()
             else
-                Error "Only a Root Session can join a Group."
+                Error "The Group needs an available Root Session, a unique handle and at most one coordinator."
 
     let columns = "id,seq,group_id,sender_kind,session_id,handle,content,created_at"
 
     let message (r: SqliteDataReader) : GroupMessageRecord =
-        { GroupMessageRecord.id = r.GetString 0
-          seq = r.GetInt64 1
-          groupId = GroupId(r.GetString 2)
-          senderKind =
-            match r.GetString 3 with
-            | "agent" -> GroupActorKind.Agent
-            | "user" -> GroupActorKind.User
-            | _ -> GroupActorKind.System
-          sessionId = text r 4 |> Option.map SessionId
-          handle = r.GetString 5
-          content = r.GetString 6
-          createdAt = ofUnix (r.GetInt64 7) }
+        {
+            GroupMessageRecord.id = r.GetString 0
+            seq = r.GetInt64 1
+            groupId = GroupId(r.GetString 2)
+            senderKind =
+                match r.GetString 3 with
+                | "agent" -> GroupActorKind.Agent
+                | "user" -> GroupActorKind.User
+                | _ -> GroupActorKind.System
+            sessionId = text r 4 |> Option.map SessionId
+            handle = r.GetString 5
+            content = r.GetString 6
+            createdAt = ofUnix (r.GetInt64 7)
+        }
 
     let append tx id kind sid handle content (client: ClientRequest option) now =
         let record =
@@ -108,15 +118,17 @@ module internal GroupRows =
                 tx
                 ("INSERT INTO group_messages(id,group_id,sender_kind,session_id,handle,content,created_at,post_id,post_digest) VALUES(@id,@group,@kind,@sid,@handle,@content,@now,@post,@digest) RETURNING "
                  + columns)
-                [ group id
-                  "@id", box (newId ())
-                  "@kind", box kind
-                  "@sid", optional (sid |> Option.map (fun (SessionId s) -> s))
-                  "@handle", box handle
-                  "@content", box content
-                  "@now", box (toUnix now)
-                  "@post", optional (Option.map (fun (c: ClientRequest) -> c.id) client)
-                  "@digest", optional (Option.map _.digest client) ]
+                [
+                    group id
+                    "@id", box (newId ())
+                    "@kind", box kind
+                    "@sid", optional (sid |> Option.map (fun (SessionId s) -> s))
+                    "@handle", box handle
+                    "@content", box content
+                    "@now", box (toUnix now)
+                    "@post", optional (Option.map (fun (c: ClientRequest) -> c.id) client)
+                    "@digest", optional (Option.map _.digest client)
+                ]
                 message
             |> List.exactlyOne
 
@@ -152,16 +164,18 @@ module internal GroupRows =
              + limit)
             args
             (fun r ->
-                { GroupWake.inputId = MessageId(r.GetString 0)
-                  groupId = GroupId(r.GetString 1)
-                  sessionId = SessionId(r.GetString 2)
-                  kind =
-                    match r.GetString 3 with
-                    | "serial" -> GroupWakeKind.Serial(r.GetString 4, r.GetInt64 5)
-                    | "continue" -> GroupWakeKind.Continue
-                    | _ -> GroupWakeKind.Parallel
-                  triggerSeq = r.GetInt64 6
-                  attachedSeq = integer r 7 })
+                {
+                    GroupWake.inputId = MessageId(r.GetString 0)
+                    groupId = GroupId(r.GetString 1)
+                    sessionId = SessionId(r.GetString 2)
+                    kind =
+                        match r.GetString 3 with
+                        | "serial" -> GroupWakeKind.Serial(r.GetString 4, r.GetInt64 5)
+                        | "continue" -> GroupWakeKind.Continue
+                        | _ -> GroupWakeKind.Parallel
+                    triggerSeq = r.GetInt64 6
+                    attachedSeq = integer r 7
+                })
 
     let wakes tx predicate args = selectWakes tx predicate args ""
 
@@ -245,12 +259,14 @@ module internal GroupRows =
             tx
             """INSERT INTO group_wakes(input_id,group_id,session_id,kind,chain_id,step_no,trigger_seq,created_at)
                       VALUES(@input,@group,@session,@kind,@chain,@step,@seq,@now)"""
-            [ group id
-              session target.sessionId
-              "@input", box (newId ())
-              "@kind", box name
-              "@chain", optional chain
-              "@step", optional step
-              "@seq", box trigger
-              "@now", box (toUnix now) ]
+            [
+                group id
+                session target.sessionId
+                "@input", box (newId ())
+                "@kind", box name
+                "@chain", optional chain
+                "@step", optional step
+                "@seq", box trigger
+                "@now", box (toUnix now)
+            ]
         |> ignore

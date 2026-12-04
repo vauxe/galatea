@@ -7,7 +7,7 @@
 [English](../../README.md) · [简体中文](README.zh-CN.md) · **日本語** · [한국어](README.ko.md)
 
 [![CI](https://github.com/vauxe/galatea/actions/workflows/ci.yml/badge.svg)](https://github.com/vauxe/galatea/actions/workflows/ci.yml)
-![.NET 10 / F#](https://img.shields.io/badge/.NET%2010-F%23-512BD4?style=flat)
+![.NET 11 / F#](https://img.shields.io/badge/.NET%2011-F%23-512BD4?style=flat)
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20WSL2%20%7C%20macOS-0969da?style=flat)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?style=flat)](../../LICENSE)
 
@@ -17,7 +17,7 @@
 
 ## クイックスタート
 
-現在はソースから実行。Linux・WSL2・macOS、[global.json](../../global.json) の .NET 10.0 SDK（10.0.300+）、Linux/WSL2 では `bubblewrap` が必要。Linux のローカルクリップボード・画像貼り付けは `wl-clipboard` または `xclip`。3D アバター描画は `cmake` と C/C++ コンパイラ（[詳細](../avatar.md)）。
+現在はソースから実行。Linux・WSL2・macOS、[global.json](../../global.json) の .NET 11 SDK（11.0.100+）、Linux/WSL2 では `bubblewrap` が必要。Linux のローカルクリップボード・画像貼り付けは `wl-clipboard` または `xclip`。3D アバター描画は `cmake` と C/C++ コンパイラ（[詳細](../avatar.md)）。
 
 ```sh
 dotnet restore galatea.slnx --locked-mode

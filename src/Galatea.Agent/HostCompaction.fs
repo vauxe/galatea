@@ -6,15 +6,17 @@ open System.Threading
 open System.Threading.Tasks
 
 type internal HostCompactionPorts =
-    { store: Store
-      config: HostConfig
-      runtime: HostRuntime
-      catalog: ToolCatalog
-      append: SessionId -> MessageBody -> StoredMessage option
-      clearContext: SessionId -> unit
-      offeredTools: Map<string, ToolAdapter> -> Session -> ToolSpec list
-      renderPrefix: Session -> ToolSpec list -> string option -> string
-      isOpen: SessionId -> bool }
+    {
+        store: Store
+        config: HostConfig
+        runtime: HostRuntime
+        catalog: ToolCatalog
+        append: SessionId -> MessageBody -> StoredMessage option
+        clearContext: SessionId -> unit
+        offeredTools: Map<string, ToolAdapter> -> Session -> ToolSpec list
+        renderPrefix: Session -> ToolSpec list -> string option -> string
+        isOpen: SessionId -> bool
+    }
 
 module internal HostCompaction =
     let compact

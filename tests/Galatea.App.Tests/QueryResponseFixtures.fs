@@ -5,77 +5,95 @@ open System.Text.Json.Nodes
 open Galatea.Protocol
 
 let snapshot session : SessionSnapshot =
-    { group_id = None
-      instance = "fixture"
-      session = session
-      selector = session
-      title = None
-      preview = ""
-      parent = None
-      state = SessionRunState.Idle
-      stepping = false
-      binding =
-        { provider = None
-          model = "test"
-          reasoning_effort = None
-          tools = []
-          permission_mode = SessionPermissionMode.Ask }
-      todos = None
-      question = None
-      root = session
-      profile = None
-      workspace = WorkspaceSnapshot.Dir(TestPaths.absolutePath "/project", SnapshotAccess.ReadWrite)
-      head = None
-      budget_limit = None
-      tokens_charged = 0L
-      context =
-        { estimated_tokens = None
-          window_tokens = 1000L } }
+    {
+        group_id = None
+        instance = "fixture"
+        session = session
+        selector = session
+        title = None
+        preview = ""
+        parent = None
+        state = SessionRunState.Idle
+        stepping = false
+        binding =
+            {
+                provider = None
+                model = "test"
+                reasoning_effort = None
+                tools = []
+                permission_mode = SessionPermissionMode.Ask
+            }
+        todos = None
+        question = None
+        root = session
+        profile = None
+        workspace = WorkspaceSnapshot.Dir(TestPaths.absolutePath "/project", SnapshotAccess.ReadWrite)
+        head = None
+        budget_limit = None
+        tokens_charged = 0L
+        context =
+            {
+                estimated_tokens = None
+                window_tokens = 1000L
+            }
+    }
 
 let capabilities session : CapabilityPage =
-    { session_id = Some session
-      entries = []
-      cursor = None
-      inherited_tools = None }
+    {
+        session_id = Some session
+        entries = []
+        cursor = None
+        inherited_tools = None
+    }
 
 let hostStatus: HostStatusSnapshot =
-    { instance = "test-host"
-      pid = 42
-      uptime_ms = 2000L
-      connected_clients = 1
-      db_bytes = 1000L
-      wal_bytes = 0L
-      sessions_dir_bytes = 0L
-      leaf_tasks_running = 0
-      leaf_tasks_pending = 0
-      leaf_tasks_limit = 4
-      sessions = [] }
+    {
+        instance = "test-host"
+        pid = 42
+        uptime_ms = 2000L
+        connected_clients = 1
+        db_bytes = 1000L
+        wal_bytes = 0L
+        sessions_dir_bytes = 0L
+        leaf_tasks_running = 0
+        leaf_tasks_pending = 0
+        leaf_tasks_limit = 4
+        sessions = []
+    }
 
 let context: ContextBreakdownSnapshot =
-    { context_window = 1152L
-      reserved_output = 152L
-      usable_window = 1000L
-      estimated_input = 420L
-      anchored_to_reported = true
-      system_instructions_tokens = 100L
-      builtin_tools_tokens = 20L
-      mcp_tools_tokens = 60L
-      user_tokens = 10L
-      assistant_tokens = 30L
-      tool_results_tokens = 100L
-      summary_and_notices_tokens = 10L
-      microcompacted_results = 0
-      image_parts = 0
-      cache_audit = None
-      spent =
-        { input = 400L
-          output = 50L
-          cache_read = 100L
-          cache_write = 10L }
-      top_consumers =
-        [ { kind = "mcp"
-            label = "fixture"
-            estimated_tokens = 60L } ] }
+    {
+        context_window = 1152L
+        reserved_output = 152L
+        usable_window = 1000L
+        estimated_input = 420L
+        anchored_to_reported = true
+        system_instructions_tokens = 100L
+        builtin_tools_tokens = 20L
+        mcp_tools_tokens = 60L
+        user_tokens = 10L
+        assistant_tokens = 30L
+        tool_results_tokens = 100L
+        summary_and_notices_tokens = 10L
+        microcompacted_results = 0
+        image_parts = 0
+        cache_audit = None
+        spent =
+            {
+                input = 400L
+                output = 50L
+                cache_read = 100L
+                cache_write = 10L
+            }
+        top_consumers =
+            [
+                {
+                    kind = "mcp"
+                    label = "fixture"
+                    estimated_tokens = 60L
+                }
+            ]
+    }
 
 // Compact UI fixtures supply only the fields relevant to their interaction.
 // Complete snapshot fixtures retain missing synchronization fields for rejection tests.
@@ -165,7 +183,9 @@ let notification (kind, id, data: JsonElement) =
     | Ok response -> response
     | Error error ->
         Notification.Problem
-            { id = Some id
-              session = None
-              code = ProblemCode.Refused
-              text = error }
+            {
+                id = Some id
+                session = None
+                code = ProblemCode.Refused
+                text = error
+            }

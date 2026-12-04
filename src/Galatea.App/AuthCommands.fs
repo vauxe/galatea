@@ -85,11 +85,13 @@ module internal AuthCommands =
             | None ->
                 existing.Add(
                     name,
-                    { kind = ProviderKind.ChatGpt.key
-                      base_url = None
-                      key_env = None
-                      key_file = None
-                      auth_file = Some path }
+                    {
+                        kind = ProviderKind.ChatGpt.key
+                        base_url = None
+                        key_env = None
+                        key_file = None
+                        auth_file = Some path
+                    }
                 )
 
         let model =
@@ -97,20 +99,25 @@ module internal AuthCommands =
             |> Option.filter (fun binding -> binding.provider = name && reusable.IsSome)
             |> Option.map (fun binding -> { binding with model = slug })
             |> Option.defaultValue
-                { provider = name
-                  model = slug
-                  context_window = None
-                  max_tokens = None
-                  reasoning_effort = None
-                  reasoning_summary = None }
+                {
+                    provider = name
+                    model = slug
+                    context_window = None
+                    max_tokens = None
+                    reasoning_effort = None
+                    reasoning_summary = None
+                }
 
         Config.validate
             { config.document with
                 providers = Some providers
-                model = Some model }
+                model = Some model
+            }
         |> Result.map (fun _ ->
-            [ ConfigurationSection.Providers(Some providers)
-              ConfigurationSection.Model(Some model) ])
+            [
+                ConfigurationSection.Providers(Some providers)
+                ConfigurationSection.Model(Some model)
+            ])
 
     let private configBaseline directory =
         if
@@ -156,7 +163,8 @@ module internal AuthCommands =
                         | Ok connection ->
                             use _connection =
                                 { new IAsyncDisposable with
-                                    member _.DisposeAsync() = ValueTask(connection.Close()) }
+                                    member _.DisposeAsync() = ValueTask(connection.Close())
+                                }
 
                             let! outcome =
                                 CliRequest.exchange

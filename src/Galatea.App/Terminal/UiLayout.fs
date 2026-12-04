@@ -15,40 +15,48 @@ type Arranged =
 
 /// A focusable element in a frame, for focus requests and tests.
 type FocusTarget =
-    { Key: string
-      Region: string
-      Bounds: Rect
-      IsEditor: bool
-      SkipVerticalNavigation: bool }
+    {
+        Key: string
+        Region: string
+        Bounds: Rect
+        IsEditor: bool
+        SkipVerticalNavigation: bool
+    }
 
 /// View state the runtime keeps between frames, by element key: list
 /// positions and scroll offsets. It is presentation only.
 type UiViewState =
-    { Lists: Map<string, struct (int * int)>
-      Scrolls: Map<string, int>
-      ManualScrolls: Set<string>
-      Horizontal: Map<string, int>
-      EditorColumns: Map<string, int>
-      EditorSeen: Map<string, struct (int * int64 * int)> }
+    {
+        Lists: Map<string, struct (int * int)>
+        Scrolls: Map<string, int>
+        ManualScrolls: Set<string>
+        Horizontal: Map<string, int>
+        EditorColumns: Map<string, int>
+        EditorSeen: Map<string, struct (int * int64 * int)>
+    }
 
     static member Empty =
-        { Lists = Map.empty
-          Scrolls = Map.empty
-          ManualScrolls = Set.empty
-          Horizontal = Map.empty
-          EditorColumns = Map.empty
-          EditorSeen = Map.empty }
+        {
+            Lists = Map.empty
+            Scrolls = Map.empty
+            ManualScrolls = Set.empty
+            Horizontal = Map.empty
+            EditorColumns = Map.empty
+            EditorSeen = Map.empty
+        }
 
     member this.Prune(keep: string -> bool) =
         let filter values =
             Map.filter (fun key _ -> keep key) values
 
-        { Lists = filter this.Lists
-          Scrolls = filter this.Scrolls
-          ManualScrolls = Set.filter keep this.ManualScrolls
-          Horizontal = filter this.Horizontal
-          EditorColumns = filter this.EditorColumns
-          EditorSeen = filter this.EditorSeen }
+        {
+            Lists = filter this.Lists
+            Scrolls = filter this.Scrolls
+            ManualScrolls = Set.filter keep this.ManualScrolls
+            Horizontal = filter this.Horizontal
+            EditorColumns = filter this.EditorColumns
+            EditorSeen = filter this.EditorSeen
+        }
 
     member this.ListIndex(key: string, spec: ListSpec) =
         let key = spec.StateKey key
@@ -102,7 +110,8 @@ type UiViewState =
         let index = max 0 (min (spec.Items.Length - 1) index)
 
         { this with
-            Lists = this.Lists.Add(key, struct (spec.Selected, index)) },
+            Lists = this.Lists.Add(key, struct (spec.Selected, index))
+        },
         index
 
     member this.ListIndexAt(key: string, spec: ListSpec, localRow: int) =
@@ -111,30 +120,36 @@ type UiViewState =
 
     member this.WithScroll(key, offset) =
         { this with
-            Scrolls = this.Scrolls.Add(key, offset) }
+            Scrolls = this.Scrolls.Add(key, offset)
+        }
 
     member this.WithManualScroll(key, offset) =
         { this with
             Scrolls = this.Scrolls.Add(key, offset)
-            ManualScrolls = this.ManualScrolls.Add key }
+            ManualScrolls = this.ManualScrolls.Add key
+        }
 
     member this.ClearManualScrolls() = { this with ManualScrolls = Set.empty }
 
 /// Persistent interaction values supplied by the application. Layout preparation
 /// and input publish replacements; drawing only reads the prepared snapshot.
 type UiInteractionState =
-    { View: UiViewState
-      FocusedKey: string
-      FocusedRegion: string
-      FocusedBounds: Rect
-      Hover: struct (int * int) voption }
+    {
+        View: UiViewState
+        FocusedKey: string
+        FocusedRegion: string
+        FocusedBounds: Rect
+        Hover: struct (int * int) voption
+    }
 
     static member Empty =
-        { View = UiViewState.Empty
-          FocusedKey = ""
-          FocusedRegion = ""
-          FocusedBounds = Rect.Empty
-          Hover = ValueNone }
+        {
+            View = UiViewState.Empty
+            FocusedKey = ""
+            FocusedRegion = ""
+            FocusedBounds = Rect.Empty
+            Hover = ValueNone
+        }
 
 module internal UiLayout =
     let buttonText label = "[" + label + "]"
@@ -148,31 +163,38 @@ module internal UiLayout =
         let mutable endOffset = 0
 
         let ranges =
-            [| for part in line do
-                   endOffset <- endOffset + part.Text.Length
+            [|
+                for part in line do
+                    endOffset <- endOffset + part.Text.Length
 
-                   if part.Text <> "" then
-                       yield struct (endOffset, part) |]
+                    if part.Text <> "" then
+                        yield struct (endOffset, part)
+            |]
 
         let clusters =
-            [| let mutable range = 0
+            [|
+                let mutable range = 0
 
-               for struct (start, length) in TextWidth.clusters source do
-                   while range < ranges.Length - 1
-                         && (let struct (ending, _) = ranges[range] in start >= ending) do
-                       range <- range + 1
+                for struct (start, length) in TextWidth.clusters source do
+                    while range < ranges.Length - 1
+                          && (let struct (ending, _) = ranges[range] in start >= ending) do
+                        range <- range + 1
 
-                   let struct (_, span) = ranges[range]
-                   yield struct (start, start + length, span, TextWidth.cluster source start length) |]
+                    let struct (_, span) = ranges[range]
+                    yield struct (start, start + length, span, TextWidth.cluster source start length)
+            |]
 
         source, clusters
 
     let graphemeSpans line =
         let source, clusters = styledClusters line
 
-        [ for struct (start, finish, span, _) in clusters ->
-              { span with
-                  Text = source.Substring(start, finish - start) } ]
+        [
+            for struct (start, finish, span, _) in clusters ->
+                { span with
+                    Text = source.Substring(start, finish - start)
+                }
+        ]
 
     /// Wrap prose at spaces or grapheme boundaries, keeping Chinese punctuation
     /// with an adjacent character where the available cells allow it.
@@ -264,28 +286,30 @@ module internal UiLayout =
             add cluster
 
         let pieces =
-            [ let group = List<struct (int * int * Span * int)>()
-              let mutable spaces = false
-              let mutable groupSpan = Ui.span "" Style.Default
+            [
+                let group = List<struct (int * int * Span * int)>()
+                let mutable spaces = false
+                let mutable groupSpan = Ui.span "" Style.Default
 
-              for struct (start, finish, span, width) in clusters do
-                  let isSpace = finish - start = 1 && source[start] = ' '
+                for struct (start, finish, span, width) in clusters do
+                    let isSpace = finish - start = 1 && source[start] = ' '
 
-                  if
-                      group.Count > 0
-                      && (isSpace <> spaces
-                          || span.Style <> groupSpan.Style
-                          || span.NoSelect <> groupSpan.NoSelect)
-                  then
-                      yield List.ofSeq group, spaces
-                      group.Clear()
+                    if
+                        group.Count > 0
+                        && (isSpace <> spaces
+                            || span.Style <> groupSpan.Style
+                            || span.NoSelect <> groupSpan.NoSelect)
+                    then
+                        yield List.ofSeq group, spaces
+                        group.Clear()
 
-                  group.Add(struct (start, finish, span, width))
-                  spaces <- isSpace
-                  groupSpan <- span
+                    group.Add(struct (start, finish, span, width))
+                    spaces <- isSpace
+                    groupSpan <- span
 
-              if group.Count > 0 then
-                  yield List.ofSeq group, spaces ]
+                if group.Count > 0 then
+                    yield List.ofSeq group, spaces
+            ]
 
         for clusters, spaces in pieces do
             let width = clusters |> List.sumBy (fun struct (_, _, _, size) -> size)
@@ -468,18 +492,22 @@ module internal UiLayout =
         { arranged with
             Bounds =
                 { arranged.Bounds with
-                    Y = arranged.Bounds.Y + dy }
+                    Y = arranged.Bounds.Y + dy
+                }
             Clip =
                 { arranged.Clip with
-                    Y = arranged.Clip.Y + dy }
-            Children = arranged.Children |> List.map (translate dy) }
+                    Y = arranged.Clip.Y + dy
+                }
+            Children = arranged.Children |> List.map (translate dy)
+        }
 
     let rec clipTo (clip: Rect) (arranged: Arranged) =
         let visible = arranged.Clip.Intersect clip
 
         { arranged with
             Clip = visible
-            Children = arranged.Children |> List.map (clipTo visible) }
+            Children = arranged.Children |> List.map (clipTo visible)
+        }
 
     let rec tryFind predicate (arranged: Arranged) =
         if predicate arranged then
@@ -499,10 +527,12 @@ module internal UiLayout =
     /// a scrolling area visible.
     let rec arrange (state: UiViewState) (focused: string) (element: Element) (bounds: Rect) (clip: Rect) =
         let node children =
-            { Element = element
-              Bounds = bounds
-              Clip = bounds.Intersect clip
-              Children = children }
+            {
+                Element = element
+                Bounds = bounds
+                Clip = bounds.Intersect clip
+                Children = children
+            }
 
         let inner = bounds.Intersect clip
 
@@ -527,11 +557,13 @@ module internal UiLayout =
                         if axis = Vertical then
                             { bounds with
                                 Y = bounds.Y + offset
-                                Height = size }
+                                Height = size
+                            }
                         else
                             { bounds with
                                 X = bounds.X + offset
-                                Width = size }
+                                Width = size
+                            }
 
                     offset <- offset + size
                     arrange state focused child area inner)
@@ -541,58 +573,70 @@ module internal UiLayout =
         | Flow children ->
             let mutable x, y, rowHeight = 0, 0, 0
 
-            [ for child in children do
-                  let childWidth = min bounds.Width (naturalWidth child)
+            [
+                for child in children do
+                    let childWidth = min bounds.Width (naturalWidth child)
 
-                  if x > 0 && x + 1 + childWidth > bounds.Width then
-                      y <- y + rowHeight
-                      x <- 0
-                      rowHeight <- 0
+                    if x > 0 && x + 1 + childWidth > bounds.Width then
+                        y <- y + rowHeight
+                        x <- 0
+                        rowHeight <- 0
 
-                  if x > 0 then
-                      x <- x + 1
+                    if x > 0 then
+                        x <- x + 1
 
-                  let childHeight = heightFor child childWidth
+                    let childHeight = heightFor child childWidth
 
-                  yield
-                      arrange
-                          state
-                          focused
-                          child
-                          { X = bounds.X + x
-                            Y = bounds.Y + y
-                            Width = childWidth
-                            Height = childHeight }
-                          inner
+                    yield
+                        arrange
+                            state
+                            focused
+                            child
+                            {
+                                X = bounds.X + x
+                                Y = bounds.Y + y
+                                Width = childWidth
+                                Height = childHeight
+                            }
+                            inner
 
-                  x <- x + childWidth
-                  rowHeight <- max rowHeight childHeight ]
+                    x <- x + childWidth
+                    rowHeight <- max rowHeight childHeight
+            ]
             |> node
         | Layers layers ->
             layers
             |> List.map (fun layer -> arrange state focused layer.Content bounds clip)
             |> node
         | Padded(left, right, top, bottom, child) ->
-            [ arrange
-                  state
-                  focused
-                  child
-                  { X = bounds.X + left
-                    Y = bounds.Y + top
-                    Width = max 0 (bounds.Width - left - right)
-                    Height = max 0 (bounds.Height - top - bottom) }
-                  inner ]
+            [
+                arrange
+                    state
+                    focused
+                    child
+                    {
+                        X = bounds.X + left
+                        Y = bounds.Y + top
+                        Width = max 0 (bounds.Width - left - right)
+                        Height = max 0 (bounds.Height - top - bottom)
+                    }
+                    inner
+            ]
             |> node
         | Bordered(_, child) ->
-            [ arrange
-                  state
-                  focused
-                  child
-                  { X = bounds.X + 1
-                    Y = bounds.Y + 1
-                    Width = max 0 (bounds.Width - 2)
-                    Height = max 0 (bounds.Height - 2) }
-                  inner ]
+            [
+                arrange
+                    state
+                    focused
+                    child
+                    {
+                        X = bounds.X + 1
+                        Y = bounds.Y + 1
+                        Width = max 0 (bounds.Width - 2)
+                        Height = max 0 (bounds.Height - 2)
+                    }
+                    inner
+            ]
             |> node
         | Painted(_, child)
         | FrostedScrim(_, _, child) -> [ arrange state focused child bounds clip ] |> node
@@ -609,15 +653,19 @@ module internal UiLayout =
                 | Size.Fixed cells -> cells
                 | _ -> heightFor child width
 
-            [ arrange
-                  state
-                  focused
-                  child
-                  { X = bounds.X + column
-                    Y = bounds.Y + row
-                    Width = max 0 width
-                    Height = max 0 height }
-                  clip ]
+            [
+                arrange
+                    state
+                    focused
+                    child
+                    {
+                        X = bounds.X + column
+                        Y = bounds.Y + row
+                        Width = max 0 width
+                        Height = max 0 height
+                    }
+                    clip
+            ]
             |> node
         | Scroll child ->
             let contentHeight = max bounds.Height (heightFor child bounds.Width)
@@ -670,21 +718,25 @@ module internal UiLayout =
                    | Scroll _ -> true
                    | _ -> false
 
-            [ if
-                  isFocusable arranged.Element
-                  && (insideScroll || arranged.Clip.Width > 0 && arranged.Clip.Height > 0)
-              then
-                  yield
-                      { Key = arranged.Element.Key
-                        Region = region
-                        Bounds = arranged.Bounds
-                        IsEditor =
-                          match arranged.Element.Node with
-                          | Edit _ -> true
-                          | _ -> false
-                        SkipVerticalNavigation = arranged.Element.SkipVerticalNavigation }
-              for child in arranged.Children do
-                  yield! collect scrollContent child region ]
+            [
+                if
+                    isFocusable arranged.Element
+                    && (insideScroll || arranged.Clip.Width > 0 && arranged.Clip.Height > 0)
+                then
+                    yield
+                        {
+                            Key = arranged.Element.Key
+                            Region = region
+                            Bounds = arranged.Bounds
+                            IsEditor =
+                                match arranged.Element.Node with
+                                | Edit _ -> true
+                                | _ -> false
+                            SkipVerticalNavigation = arranged.Element.SkipVerticalNavigation
+                        }
+                for child in arranged.Children do
+                    yield! collect scrollContent child region
+            ]
 
         collect false arranged region
 
@@ -785,7 +837,8 @@ module internal UiPrepare =
 
                 { state with
                     Lists = state.Lists.Add(key, struct (spec.Selected, current))
-                    Scrolls = state.Scrolls.Add(key, top) }
+                    Scrolls = state.Scrolls.Add(key, top)
+                }
 
             | Edit(spec, masked) ->
                 let editor = spec.Editor
@@ -839,7 +892,8 @@ module internal UiPrepare =
                     EditorColumns = state.EditorColumns.Add(element.Key, columns)
                     EditorSeen = state.EditorSeen.Add(element.Key, seen)
                     Scrolls = state.Scrolls.Add(element.Key, top)
-                    Horizontal = state.Horizontal.Add(element.Key, left) }
+                    Horizontal = state.Horizontal.Add(element.Key, left)
+                }
             | Scroll _ when element.Key <> "" ->
                 match arranged.Children with
                 | child :: _ -> state.WithScroll(element.Key, arranged.Bounds.Y - child.Bounds.Y)

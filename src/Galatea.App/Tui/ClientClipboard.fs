@@ -49,10 +49,12 @@ module ClientClipboard =
             next
 
     let private powerShellArguments =
-        [ "-NoProfile"
-          "-NonInteractive"
-          "-Command"
-          "$ErrorActionPreference = 'Stop'; try { $stdinStream = [Console]::OpenStandardInput(); $memory = New-Object System.IO.MemoryStream; $stdinStream.CopyTo($memory); $value = [System.Text.Encoding]::UTF8.GetString($memory.ToArray()); Set-Clipboard -Value $value; exit 0 } catch { [Console]::Error.WriteLine($_.ToString()); exit 1 }" ]
+        [
+            "-NoProfile"
+            "-NonInteractive"
+            "-Command"
+            "$ErrorActionPreference = 'Stop'; try { $stdinStream = [Console]::OpenStandardInput(); $memory = New-Object System.IO.MemoryStream; $stdinStream.CopyTo($memory); $value = [System.Text.Encoding]::UTF8.GetString($memory.ToArray()); Set-Clipboard -Value $value; exit 0 } catch { [Console]::Error.WriteLine($_.ToString()); exit 1 }"
+        ]
 
     let private isSet (variable: string) =
         not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable variable))
@@ -63,12 +65,14 @@ module ClientClipboard =
         if isMacOS then
             [ "pbcopy", [] ]
         else
-            [ if isSet "WAYLAND_DISPLAY" then
-                  "wl-copy", []
-              if isSet "DISPLAY" then
-                  "xclip", [ "-selection"; "clipboard"; "-i" ]
-              if isWsl then
-                  "powershell.exe", powerShellArguments ]
+            [
+                if isSet "WAYLAND_DISPLAY" then
+                    "wl-copy", []
+                if isSet "DISPLAY" then
+                    "xclip", [ "-selection"; "clipboard"; "-i" ]
+                if isWsl then
+                    "powershell.exe", powerShellArguments
+            ]
 
     let private checkCopyText (text: string) =
         if text.Contains('\000') then
@@ -232,7 +236,7 @@ module ClientClipboard =
         | media -> invalidArg (nameof media) "Expected a supported image media type."
 
     let private stagingPrefix () =
-        "galatea-clip-" + string<uint32> (Native.geteuid ()) + "-"
+        "galatea-clip-" + string<uint32>(Native.geteuid ()) + "-"
 
     let internal deleteStaged path =
         let normalize (path: string) =
@@ -281,7 +285,7 @@ module ClientClipboard =
 
     let private stageFile (path: string) =
         let media =
-            match (Path.GetExtension path |> nonNull).ToLowerInvariant() with
+            match Path.GetExtension(path).ToLowerInvariant() with
             | ".png" -> Some "image/png"
             | ".jpg"
             | ".jpeg" -> Some "image/jpeg"
@@ -532,16 +536,18 @@ end run"""
                             |> Set.ofArray
 
                         let supported =
-                            [ "image/png"
-                              "image/webp"
-                              "image/jpeg"
-                              "image/gif"
-                              "text/uri-list"
-                              "x-special/gnome-copied-files"
-                              "text/plain;charset=utf-8"
-                              "text/plain; charset=utf-8"
-                              "text/plain"
-                              "UTF8_STRING" ]
+                            [
+                                "image/png"
+                                "image/webp"
+                                "image/jpeg"
+                                "image/gif"
+                                "text/uri-list"
+                                "x-special/gnome-copied-files"
+                                "text/plain;charset=utf-8"
+                                "text/plain; charset=utf-8"
+                                "text/plain"
+                                "UTF8_STRING"
+                            ]
 
                         match List.tryFind targets.Contains supported with
                         | None -> return Ok None

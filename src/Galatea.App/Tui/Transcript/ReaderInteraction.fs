@@ -21,13 +21,15 @@ type ReaderAction =
     | FinishDrag of origin: ReaderPointer * current: ReaderPointer
 
 and ReaderPointer =
-    { displayed: TranscriptState
-      column: int
-      row: int
-      width: int
-      height: int
-      topInset: int
-      screenPoint: struct (int * int) }
+    {
+        displayed: TranscriptState
+        column: int
+        row: int
+        width: int
+        height: int
+        topInset: int
+        screenPoint: struct (int * int)
+    }
 
 [<RequireQualifiedAccess>]
 type ReaderSignal =
@@ -187,8 +189,10 @@ module ReaderInteraction =
                     next
 
             next,
-            [ if vertical < 0 && next.AtStart then
-                  ReaderSignal.LoadEarlier ]
+            [
+                if vertical < 0 && next.AtStart then
+                    ReaderSignal.LoadEarlier
+            ]
         | _ -> (reader.ClearSelection()).WithDragPoint None, []
 
     let internal updateWithLayout layout action (reader: TranscriptState) =
@@ -196,8 +200,10 @@ module ReaderInteraction =
             let next = reader.Scroll amount
 
             next,
-            [ if amount < 0 && next.AtStart then
-                  ReaderSignal.LoadEarlier ]
+            [
+                if amount < 0 && next.AtStart then
+                    ReaderSignal.LoadEarlier
+            ]
 
         let pointer action point =
             let laidOut, topInset = layout point.width point.height reader

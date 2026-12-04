@@ -63,8 +63,10 @@ module internal ProfileActions =
         | DetailAction.ConfirmProfileDelete, PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _) } ->
             PanelRouter.openPanel (PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.ConfirmDelete name))) state,
             []
-        | DetailAction.DeleteProfile, PanelPage.ProfileDetail { mode = ProfileDetail.ConfirmDelete name } ->
-            profile (ProfileRequest.Delete name) state
+        | DetailAction.DeleteProfile,
+          PanelPage.ProfileDetail {
+                                      mode = ProfileDetail.ConfirmDelete name
+                                  } -> profile (ProfileRequest.Delete name) state
         | DetailAction.StartProfile browse, PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _) } ->
             if browse then
                 PanelPickers.openSetting (FormField.ProfileDirectory name) state

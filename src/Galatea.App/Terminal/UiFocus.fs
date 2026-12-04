@@ -50,7 +50,8 @@ module internal UiFocus =
             { state with
                 FocusedKey = target.Key
                 FocusedRegion = target.Region
-                FocusedBounds = target.Bounds }
+                FocusedBounds = target.Bounds
+            }
         | None when key <> state.FocusedKey -> { state with FocusedKey = key }
         | _ -> state
 
@@ -70,7 +71,8 @@ module internal UiFocus =
                 | None -> if direction > 0 then 0 else length - 1
 
             { state with
-                FocusedKey = targets[next].Key }
+                FocusedKey = targets[next].Key
+            }
 
     let moveHorizontal delta targets (state: UiInteractionState) =
         match target state.FocusedKey targets with
@@ -87,7 +89,8 @@ module internal UiFocus =
                 let next = wrap index delta length
 
                 { state with
-                    FocusedKey = rowPeers[next].Key }
+                    FocusedKey = rowPeers[next].Key
+                }
             else
                 state
         | _ -> state

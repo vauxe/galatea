@@ -3,53 +3,65 @@ namespace Galatea.App.Common
 open System
 
 type ProviderPreset =
-    { name: string
-      label: string
-      kind: ProviderKind
-      keyEnvironment: string option
-      baseUrl: string option
-      model: string option }
+    {
+        name: string
+        label: string
+        kind: ProviderKind
+        keyEnvironment: string option
+        baseUrl: string option
+        model: string option
+    }
 
 module ProviderPresets =
     let anthropic =
-        { name = "anthropic"
-          label = "Anthropic"
-          kind = ProviderKind.Anthropic
-          keyEnvironment = Some "ANTHROPIC_API_KEY"
-          baseUrl = None
-          model = Some "claude-opus-5-5" }
+        {
+            name = "anthropic"
+            label = "Anthropic"
+            kind = ProviderKind.Anthropic
+            keyEnvironment = Some "ANTHROPIC_API_KEY"
+            baseUrl = None
+            model = Some "claude-opus-5-5"
+        }
 
     let openAi =
-        { name = "openai"
-          label = "OpenAI"
-          kind = ProviderKind.OpenAi
-          keyEnvironment = Some "OPENAI_API_KEY"
-          baseUrl = None
-          model = Some "gpt-6.2-astra" }
+        {
+            name = "openai"
+            label = "OpenAI"
+            kind = ProviderKind.OpenAi
+            keyEnvironment = Some "OPENAI_API_KEY"
+            baseUrl = None
+            model = Some "gpt-6.2-astra"
+        }
 
     let compatible =
-        { name = "openai-compat"
-          label = "OpenAI-Compatible"
-          kind = ProviderKind.OpenAiCompat
-          keyEnvironment = None
-          baseUrl = None
-          model = None }
+        {
+            name = "openai-compat"
+            label = "OpenAI-Compatible"
+            kind = ProviderKind.OpenAiCompat
+            keyEnvironment = None
+            baseUrl = None
+            model = None
+        }
 
     let chatGpt =
-        { name = "chatgpt"
-          label = "ChatGPT"
-          kind = ProviderKind.ChatGpt
-          keyEnvironment = None
-          baseUrl = None
-          model = Some "gpt-6.2-astra" }
+        {
+            name = "chatgpt"
+            label = "ChatGPT"
+            kind = ProviderKind.ChatGpt
+            keyEnvironment = None
+            baseUrl = None
+            model = Some "gpt-6.2-astra"
+        }
 
     let private compatiblePreset name label endpoint environment model =
-        { name = name
-          label = label
-          kind = ProviderKind.OpenAiCompat
-          baseUrl = Some endpoint
-          keyEnvironment = Some environment
-          model = Some model }
+        {
+            name = name
+            label = label
+            kind = ProviderKind.OpenAiCompat
+            baseUrl = Some endpoint
+            keyEnvironment = Some environment
+            model = Some model
+        }
 
     let deepSeek =
         compatiblePreset "deepseek" "DeepSeek" "https://api.deepseek.com/v1" "DEEPSEEK_API_KEY" "deepseek-flash"
@@ -80,16 +92,18 @@ module ProviderPresets =
         compatiblePreset "grok" "Grok" "https://api.x.ai/v1" "XAI_API_KEY" "grok-4.7"
 
     let all =
-        [ anthropic
-          chatGpt
-          deepSeek
-          gemini
-          glm
-          grok
-          kimi
-          openAi
-          qwen
-          compatible ]
+        [
+            anthropic
+            chatGpt
+            deepSeek
+            gemini
+            glm
+            grok
+            kimi
+            openAi
+            qwen
+            compatible
+        ]
 
     let private officialCompatible =
         all

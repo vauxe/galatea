@@ -42,16 +42,19 @@ module internal ModelPicker =
                         |> Option.bind _.config.model
                         |> Option.filter (fun dto -> Some dto.provider = provider)
                         |> Option.defaultValue
-                            { provider = defaultArg provider ""
-                              model = model
-                              reasoning_effort = None
-                              reasoning_summary = None
-                              max_tokens = None
-                              context_window = None }
+                            {
+                                provider = defaultArg provider ""
+                                model = model
+                                reasoning_effort = None
+                                reasoning_summary = None
+                                max_tokens = None
+                                context_window = None
+                            }
                         |> fun dto ->
                             { dto with
                                 model = model
-                                reasoning_effort = effort }
+                                reasoning_effort = effort
+                            }
 
                     let next, effects =
                         match view.session with
@@ -60,7 +63,8 @@ module internal ModelPicker =
                                 { BindingRequest.empty with
                                     provider = provider
                                     model = Some model
-                                    reasoning_effort = Some effort }
+                                    reasoning_effort = Some effort
+                                }
 
                             let id, next = requestId state
 
@@ -128,7 +132,8 @@ module internal ModelPicker =
                     PanelRouter.update
                         (fun panel ->
                             { panel with
-                                state = PanelPage.ModelPicker { local with effort = Some value } })
+                                state = PanelPage.ModelPicker { local with effort = Some value }
+                            })
                         state,
                     []
                 | _ -> state, []
@@ -146,7 +151,9 @@ module internal ModelPicker =
                                 state =
                                     PanelPage.ModelPicker
                                         { local with
-                                            customModel = Some(provider, Galatea.Terminal.TextEditor value) } })
+                                            customModel = Some(provider, Galatea.Terminal.TextEditor value)
+                                        }
+                            })
                         state
 
                 ClientPanelUpdate.update
@@ -162,7 +169,9 @@ module internal ModelPicker =
                             state =
                                 PanelPage.ModelPicker
                                     { local with
-                                        saveDefault = not alsoSaveDefault } })
+                                        saveDefault = not alsoSaveDefault
+                                    }
+                        })
                     state,
                 []
         | _ -> state, []
@@ -204,28 +213,35 @@ module internal ModelPicker =
                     panel =
                         selected
                         |> Option.map (fun key -> PanelInteraction.update (PanelAction.SelectList(listKey, key)) panel)
-                        |> Option.defaultValue panel }
+                        |> Option.defaultValue panel
+                }
 
         let groups =
-            [ for provider, models in rows do
-                  defaultArg provider "Current provider",
-                  [ for model, label in models do
-                        let marker =
-                            if provider = activeProvider && Some model = activeModel then
-                                " · ✓"
-                            else
-                                ""
+            [
+                for provider, models in rows do
+                    defaultArg provider "Current provider",
+                    [
+                        for model, label in models do
+                            let marker =
+                                if provider = activeProvider && Some model = activeModel then
+                                    " · ✓"
+                                else
+                                    ""
 
-                        modelKey provider model,
-                        label + marker,
-                        fun () -> act (ModelPickerAction.ApplyProvider(provider, model))
-                    if not filtering then
-                        customKey provider, "Custom model…", fun () -> act (ModelPickerAction.EditCustom provider) ]
-              if not filtering then
-                  "",
-                  [ "advanced",
-                    "Model limits & advanced…",
-                    fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Advanced) ] ]
+                            modelKey provider model,
+                            label + marker,
+                            fun () -> act (ModelPickerAction.ApplyProvider(provider, model))
+                        if not filtering then
+                            customKey provider, "Custom model…", fun () -> act (ModelPickerAction.EditCustom provider)
+                    ]
+                if not filtering then
+                    "",
+                    [
+                        "advanced",
+                        "Model limits & advanced…",
+                        fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Advanced)
+                    ]
+            ]
 
         let discovery =
             availableModelsTarget panel frame.state
@@ -337,10 +353,12 @@ module internal ModelPicker =
                         ""
                         listHeight
                         None
-                        [ "setup", "Setup…", fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Setup)
-                          "advanced",
-                          "Model limits & advanced…",
-                          fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Advanced) ]
+                        [
+                            "setup", "Setup…", fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Setup)
+                            "advanced",
+                            "Model limits & advanced…",
+                            fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Advanced)
+                        ]
             else
                 yield modelList
 

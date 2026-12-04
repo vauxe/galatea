@@ -6,20 +6,24 @@ open Galatea.Protocol
 // Record builders: the host sends stored messages and tasks; the client derives display items from them.
 
 let private message session id parent sequence body : MessageSnapshot =
-    { session = session
-      id = id
-      parent = parent
-      sequence = sequence
-      body = body }
+    {
+        session = session
+        id = id
+        parent = parent
+        sequence = sequence
+        body = body
+    }
 
 let textPart = HistoryPart.Text
 
 let private textParts text =
     let parts = if text = "" then [] else [ textPart text ]
 
-    { parts = parts
-      part_count = parts.Length
-      complete = true }
+    {
+        parts = parts
+        part_count = parts.Length
+        complete = true
+    }
 
 let private input session id parent sequence source text =
     message session id parent sequence (MessageContent.Input(source, textParts text, false))
@@ -32,22 +36,26 @@ let queuedUser session id sequence text =
     message session id None sequence (MessageContent.Input(InputSource.User, textParts text, true))
 
 let call id name arguments : CallRecord =
-    { id = id
-      name = name
-      arguments = arguments
-      arguments_complete = true
-      subject = None }
+    {
+        id = id
+        name = name
+        arguments = arguments
+        arguments_complete = true
+        subject = None
+    }
 
 /// A model turn after message `after`; its text item is `stream:<after>` and each call item is `call:<id>/<call>`.
 let assistant session id (after: string option) sequence text (calls: CallRecord list) =
     message session id after sequence (MessageContent.Assistant(textParts text, None, calls))
 
 let outcome kind text : OutcomeRecord =
-    { kind = kind
-      text = text
-      complete = true
-      diff = None
-      summary = None }
+    {
+        kind = kind
+        text = text
+        complete = true
+        diff = None
+        summary = None
+    }
 
 let finished session id parent sequence callId (result: OutcomeRecord) =
     message session id parent sequence (MessageContent.Result(callId, ToolReply.Finished result))
@@ -64,18 +72,22 @@ let task session id callId name state : TaskSnapshot =
         | TaskRunState.Done outcome -> Some outcome.text
         | _ -> None
 
-    { session = session
-      id = id
-      call_id = callId
-      name = name
-      arguments = "{}"
-      state = state
-      facts = None
-      started_at_ms = Some 0L
-      summary =
-        { action = name
-          subject = None
-          outcome = result } }
+    {
+        session = session
+        id = id
+        call_id = callId
+        name = name
+        arguments = "{}"
+        state = state
+        facts = None
+        started_at_ms = Some 0L
+        summary =
+            {
+                action = name
+                subject = None
+                outcome = result
+            }
+    }
 
 /// The stored reply of the model step after `after`, as a live notification.
 let reply session after sequence text =
@@ -83,10 +95,12 @@ let reply session after sequence text =
 
 let page (messages: MessageSnapshot list) (tasks: TaskSnapshot list) (cursor: string option) =
     HistoryReply.Conversation
-        { snapshot = None
-          messages = messages
-          tasks = tasks
-          cursor = cursor }
+        {
+            snapshot = None
+            messages = messages
+            tasks = tasks
+            cursor = cursor
+        }
 
 let private stringMember (item: JsonElement) (name: string) =
     match item.TryGetProperty name with
@@ -135,9 +149,11 @@ let rec private recordsOf session (item: JsonElement) =
     let preview (content: PartsPreview) =
         match parts with
         | Some values ->
-            { parts = values
-              part_count = values.Length
-              complete = complete }
+            {
+                parts = values
+                part_count = values.Length
+                complete = complete
+            }
         | None -> { content with complete = complete }
 
     messages
@@ -165,14 +181,19 @@ and private recordsOfItem session (item: JsonElement) =
         match kind with
         | "notice" -> [ notice session messageId None sequence text ], []
         | "message" ->
-            [ input session messageId None sequence (InputSource.Peer(OriginKind.Session, "child")) text ], []
+            [
+                input session messageId None sequence (InputSource.Peer(OriginKind.Session, "child")) text
+            ],
+            []
         | "context" -> [ input session messageId None sequence (InputSource.System "context") text ], []
         | _ -> [ user session messageId None sequence text ], []
     elif id.StartsWith "stream:" && id.EndsWith ":reasoning" then
         let after =
             id.Substring("stream:".Length, id.Length - "stream:".Length - ":reasoning".Length)
 
-        [ message session ("m-" + after) (Some after) sequence (MessageContent.Assistant(textParts "", Some text, [])) ],
+        [
+            message session ("m-" + after) (Some after) sequence (MessageContent.Assistant(textParts "", Some text, []))
+        ],
         []
     elif id.StartsWith "stream:" then
         let after = id.Substring "stream:".Length
@@ -187,14 +208,16 @@ and private recordsOfItem session (item: JsonElement) =
             |> Option.orElse (stringMember item "label")
             |> Option.defaultValue "tool"
 
-        [ assistant session assistantId None sequence "" [ call callId name "{}" ]
-          finished
-              session
-              (assistantId + "-result")
-              (Some assistantId)
-              sequence
-              callId
-              (outcome OutcomeKind.Returned text) ],
+        [
+            assistant session assistantId None sequence "" [ call callId name "{}" ]
+            finished
+                session
+                (assistantId + "-result")
+                (Some assistantId)
+                sequence
+                callId
+                (outcome OutcomeKind.Returned text)
+        ],
         []
     else
         failwithf "Fixture item %s has no record form; build its records directly." id
@@ -229,7 +252,8 @@ let notification (id, data: JsonElement) =
                                     Option.orElse earlierReasoning laterReasoning,
                                     calls
                                 )
-                            sequence = max first.sequence next.sequence }
+                            sequence = max first.sequence next.sequence
+                        }
                     | _ -> next))
 
         let cursor = stringMember data "cursor"
@@ -239,10 +263,12 @@ let notification (id, data: JsonElement) =
         Notification.History(
             id,
             HistoryReply.Conversation
-                { snapshot = snapshot
-                  messages = messages
-                  tasks = List.concat tasks
-                  cursor = cursor }
+                {
+                    snapshot = snapshot
+                    messages = messages
+                    tasks = List.concat tasks
+                    cursor = cursor
+                }
         )
     else
         let reply =
@@ -255,7 +281,9 @@ let notification (id, data: JsonElement) =
         | Ok reply -> Notification.History(id, reply)
         | Error error ->
             Notification.Problem
-                { id = Some id
-                  session = None
-                  code = ProblemCode.Refused
-                  text = error }
+                {
+                    id = Some id
+                    session = None
+                    code = ProblemCode.Refused
+                    text = error
+                }

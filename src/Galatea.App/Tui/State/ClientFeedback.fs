@@ -114,11 +114,13 @@ type FeedbackOwner =
 
 /// One unresolved condition per owning operation surface, not a notification history.
 type ClientCondition =
-    { occurrence: string
-      target: string option
-      text: string
-      dismissed: bool
-      order: int64 }
+    {
+        occurrence: string
+        target: string option
+        text: string
+        dismissed: bool
+        order: int64
+    }
 
 [<RequireQualifiedAccess>]
 type NoticeSeverity =
@@ -127,16 +129,20 @@ type NoticeSeverity =
     | Attention
 
 type ClientProgress =
-    { text: string
-      details: bool
-      severity: NoticeSeverity }
+    {
+        text: string
+        details: bool
+        severity: NoticeSeverity
+    }
 
 type ClientFeedback =
-    { conditions: Map<FeedbackOwner, ClientCondition>
-      actionOwner: FeedbackOwner option
-      current: FeedbackOwner option
-      progress: ClientProgress option
-      sequence: int64 }
+    {
+        conditions: Map<FeedbackOwner, ClientCondition>
+        actionOwner: FeedbackOwner option
+        current: FeedbackOwner option
+        progress: ClientProgress option
+        sequence: int64
+    }
 
     member this.transient = this.progress |> Option.map _.text
 
@@ -158,11 +164,13 @@ module ClientFeedback =
         |> Option.filter (fun t -> t <> "" && t <> unconfiguredModelHint)
 
     let empty =
-        { conditions = Map.empty
-          actionOwner = None
-          current = None
-          progress = None
-          sequence = 0L }
+        {
+            conditions = Map.empty
+            actionOwner = None
+            current = None
+            progress = None
+            sequence = 0L
+        }
 
     let report owner occurrence target text feedback =
         let same =
@@ -172,36 +180,46 @@ module ClientFeedback =
         let sequence = feedback.sequence + 1L
 
         let condition =
-            { occurrence = occurrence
-              target = target
-              text = text
-              dismissed = same |> Option.exists _.dismissed
-              order = same |> Option.map _.order |> Option.defaultValue sequence }
+            {
+                occurrence = occurrence
+                target = target
+                text = text
+                dismissed = same |> Option.exists _.dismissed
+                order = same |> Option.map _.order |> Option.defaultValue sequence
+            }
 
         { feedback with
             conditions = feedback.conditions.Add(owner, condition)
             sequence = sequence
-            progress = None }
+            progress = None
+        }
 
     let resolve owner feedback =
         { feedback with
-            conditions = feedback.conditions.Remove owner }
+            conditions = feedback.conditions.Remove owner
+        }
 
     let progress text feedback =
         { feedback with
             progress =
                 Some
-                    { text = text
-                      details = true
-                      severity = NoticeSeverity.InProgress } }
+                    {
+                        text = text
+                        details = true
+                        severity = NoticeSeverity.InProgress
+                    }
+        }
 
     let attention text feedback =
         { feedback with
             progress =
                 Some
-                    { text = text
-                      details = true
-                      severity = NoticeSeverity.Attention } }
+                    {
+                        text = text
+                        details = true
+                        severity = NoticeSeverity.Attention
+                    }
+        }
 
     let private confirmation details text feedback =
         let id = feedback.sequence + 1L
@@ -210,9 +228,12 @@ module ClientFeedback =
             sequence = id
             progress =
                 Some
-                    { text = text
-                      details = details
-                      severity = NoticeSeverity.Confirmation id } }
+                    {
+                        text = text
+                        details = details
+                        severity = NoticeSeverity.Confirmation id
+                    }
+        }
 
     let confirm text feedback = confirmation true text feedback
 
@@ -244,7 +265,8 @@ module ClientFeedback =
                 conditions =
                     feedback.conditions
                     |> Map.change owner (Option.map (fun c -> { c with dismissed = true }))
-                progress = None }
+                progress = None
+            }
         | None -> { feedback with progress = None }
 
     let selectWhere visible target feedback =
@@ -270,7 +292,8 @@ module ClientFeedback =
             |> List.tryHead
 
         { feedback with
-            current = selected |> Option.map fst }
+            current = selected |> Option.map fst
+        }
 
     let select target feedback =
         selectWhere (fun _ -> true) target feedback

@@ -34,9 +34,11 @@ type Target =
     | Nothing
 
 type Subject =
-    { tool: string
-      kind: ToolKind
-      target: Target }
+    {
+        tool: string
+        kind: ToolKind
+        target: Target
+    }
 
 /// `Tool` or `Tool(pattern)`. Path patterns use `**` and `*`; `//` is absolute, `~/` is the
 /// home directory, and other patterns are relative to the working directory.
@@ -45,19 +47,23 @@ type Rule =
     { tool: string; pattern: string option }
 
 type Rules =
-    { deny: Rule list
-      ask: Rule list
-      allow: Rule list }
+    {
+        deny: Rule list
+        ask: Rule list
+        allow: Rule list
+    }
 
 /// Where relative paths and `~/` patterns resolve. Reads inside the working directory or the
 /// Session's own storage directory (task outputs, saved results) need no prompt.
 type Scope =
-    { directory: string option
-      sessionDirectory: string
-      worktreeRoot: string option
-      readablePaths: string list
-      protectedPaths: string list
-      home: string }
+    {
+        directory: string option
+        sessionDirectory: string
+        worktreeRoot: string option
+        readablePaths: string list
+        protectedPaths: string list
+        home: string
+    }
 
 [<RequireQualifiedAccess>]
 type Decision =
@@ -80,8 +86,10 @@ module Rule =
             Error $"Permission rule '%s{text}' must be Tool or Tool(pattern)."
         else
             Ok
-                { tool = text.Substring(0, open')
-                  pattern = Some(text.Substring(open' + 1, text.Length - open' - 2)) }
+                {
+                    tool = text.Substring(0, open')
+                    pattern = Some(text.Substring(open' + 1, text.Length - open' - 2))
+                }
 
 module Permissions =
     let empty = { deny = []; ask = []; allow = [] }
@@ -94,20 +102,11 @@ module Permissions =
 
     /// Glob matching. With `pathSegments`, `*` stops at `/` and `**` crosses it.
     let glob pathSegments (pattern: string) (text: string) =
-        let pattern, text =
-            if
-                pathSegments
-                && Galatea.HostPaths.comparison = StringComparison.OrdinalIgnoreCase
-            then
-                pattern.ToUpperInvariant(), text.ToUpperInvariant()
-            else
-                pattern, text
-
         if not (pattern.Contains '*') then
             String.Equals(pattern, text, StringComparison.Ordinal)
         else
             // reachable[i] means the pattern so far matches the first i characters of text.
-            let reachable = Array.zeroCreate<bool> (text.Length + 1)
+            let reachable = Array.zeroCreate<bool>(text.Length + 1)
             reachable[0] <- true
             let mutable p = 0
 
@@ -283,20 +282,22 @@ module Permissions =
 
     let private compoundWords =
         set
-            [ "!"
-              "if"
-              "then"
-              "elif"
-              "else"
-              "for"
-              "select"
-              "while"
-              "until"
-              "do"
-              "case"
-              "time"
-              "function"
-              "coproc" ]
+            [
+                "!"
+                "if"
+                "then"
+                "elif"
+                "else"
+                "for"
+                "select"
+                "while"
+                "until"
+                "do"
+                "case"
+                "time"
+                "function"
+                "coproc"
+            ]
 
     let private shellParts (command: string) =
         let parts = ResizeArray<string>()
@@ -500,37 +501,42 @@ module Permissions =
         String.Equals(rule.tool, subject.tool, StringComparison.Ordinal)
 
     /// Whether a path lies within a directory, after normalization.
-    let within directory path =
-        Galatea.HostPaths.within Galatea.HostPaths.comparison directory path
+    let within directory path = Galatea.HostPaths.within directory path
 
-    let private matches (scope: Scope) opaque parts (subject: Subject) (rule: Rule) =
+    let private matches restrictive (scope: Scope) opaque parts (subject: Subject) (rule: Rule) =
         toolMatches rule subject
         && match rule.pattern, subject.target with
            | None, _ -> true
            | Some pattern, Target.Path path ->
                resolvePattern scope pattern
-               |> Option.exists (fun pattern -> glob true pattern (normalize (Path.GetFullPath path)))
+               |> Option.exists (fun pattern ->
+                   let name = normalize (Path.GetFullPath path)
+
+                   glob true pattern name
+                   || (restrictive
+                       && OperatingSystem.IsMacOS()
+                       && glob true (pattern.ToUpperInvariant()) (name.ToUpperInvariant())))
            // An unresolved command could contain a match, even in Bypass or Auto.
            | Some pattern, Target.Command _ -> opaque || List.exists (glob false pattern) parts
            | Some pattern, Target.Url url -> urlMatches pattern url
            | Some _, Target.Nothing -> false
 
     let private modeDefault (mode: PermissionMode) (scope: Scope) (subject: Subject) =
-        let under directory =
+        let under contains directory =
             match subject.target with
-            | Target.Path path -> within directory path
+            | Target.Path path -> contains directory path
             | Target.Command _
             | Target.Url _
             | Target.Nothing -> false
 
         let readable =
-            (Option.exists under scope.directory)
-            || under scope.sessionDirectory
-            || List.exists under scope.readablePaths
+            (Option.exists (under within) scope.directory)
+            || under within scope.sessionDirectory
+            || List.exists (under within) scope.readablePaths
 
         let editable =
-            (Option.exists under scope.directory)
-            && not (List.exists under scope.protectedPaths)
+            (Option.exists (under within) scope.directory)
+            && not (List.exists (under Galatea.HostPaths.protects) scope.protectedPaths)
 
         match mode, subject.kind with
         | _, ToolKind.Harness
@@ -552,8 +558,10 @@ module Permissions =
     /// pattern would read as a wildcard, or when a path has no `//` form on this platform.
     let suggest (subject: Subject) =
         let rule pattern =
-            { tool = subject.tool
-              pattern = pattern }
+            {
+                tool = subject.tool
+                pattern = pattern
+            }
 
         match subject.target with
         | Target.Nothing -> Some [ rule None ]
@@ -586,8 +594,9 @@ module Permissions =
             | Target.Command(_, command) -> shellParts command
             | _ -> [], true, false, []
 
-        let any list =
-            list |> List.exists (matches scope opaque (parts @ restricted) subject)
+        let any restrictive list =
+            list
+            |> List.exists (matches restrictive scope opaque (parts @ restricted) subject)
 
         // Each part of a compound command must be covered by some allow rule; other targets need one rule.
         let allowed (list: Rule list) =
@@ -604,10 +613,10 @@ module Permissions =
                            && Option.forall (fun p -> glob false p part) rule.pattern))
             | Target.Path _
             | Target.Url _
-            | Target.Nothing -> any list
+            | Target.Nothing -> any false list
 
         match mode, subject.kind, subject.target with
-        | _ when any rules.deny -> Decision.Deny $"A deny rule blocks %s{subject.tool}."
+        | _ when any true rules.deny -> Decision.Deny $"A deny rule blocks %s{subject.tool}."
         | PermissionMode.Plan, ToolKind.Edit, _ ->
             Decision.Deny "Plan mode is read-only. Switch out of Plan mode to modify files."
         | PermissionMode.Plan, _, Target.Command((CommandScope.NetworkSandbox | CommandScope.Unsandboxed), _) ->
@@ -615,6 +624,6 @@ module Permissions =
         | PermissionMode.Plan, ToolKind.External, _ -> Decision.Ask
         | PermissionMode.Bypass, _, _ when subject.tool <> BuiltInTool.Todo && subject.tool <> BuiltInTool.ToolSearch ->
             Decision.Allow
-        | _ when subject.tool <> BuiltInTool.AskUser && any rules.ask -> Decision.Ask
+        | _ when subject.tool <> BuiltInTool.AskUser && any true rules.ask -> Decision.Ask
         | _ when allowed rules.allow -> Decision.Allow
         | _ -> modeDefault mode scope subject

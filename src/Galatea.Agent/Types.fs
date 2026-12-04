@@ -78,9 +78,11 @@ module internal Part =
 
 /// One tool call as the provider issued it.
 type ToolCall =
-    { id: string
-      name: string
-      arguments: string }
+    {
+        id: string
+        name: string
+        arguments: string
+    }
 
 [<RequireQualifiedAccess>]
 type Outcome =
@@ -119,23 +121,29 @@ type StopReason =
 /// Token counts as providers report them. `input` counts all input tokens, including cached
 /// ones; `cacheRead` and `cacheWrite` are subsets of it.
 type Usage =
-    { input: int64
-      output: int64
-      cacheRead: int64
-      cacheWrite: int64 }
+    {
+        input: int64
+        output: int64
+        cacheRead: int64
+        cacheWrite: int64
+    }
 
 module Usage =
     let zero =
-        { input = 0L
-          output = 0L
-          cacheRead = 0L
-          cacheWrite = 0L }
+        {
+            input = 0L
+            output = 0L
+            cacheRead = 0L
+            cacheWrite = 0L
+        }
 
     let add a b =
-        { input = a.input + b.input
-          output = a.output + b.output
-          cacheRead = a.cacheRead + b.cacheRead
-          cacheWrite = a.cacheWrite + b.cacheWrite }
+        {
+            input = a.input + b.input
+            output = a.output + b.output
+            cacheRead = a.cacheRead + b.cacheRead
+            cacheWrite = a.cacheWrite + b.cacheWrite
+        }
 
     /// Tokens charged against a Session budget.
     let spent usage = usage.input + usage.output
@@ -181,7 +189,8 @@ module internal AssistantTurn =
                     if turn.stop = StopReason.Natural then
                         StopReason.Other reason
                     else
-                        turn.stop },
+                        turn.stop
+            },
             completion
         | _ -> turn, completion
 
@@ -244,11 +253,13 @@ module internal ChildReport =
             | Error reason -> [ Part.Text reason ])
 
 type Message =
-    { id: MessageId
-      session: SessionId
-      parent: MessageId option
-      at: DateTimeOffset
-      body: MessageBody }
+    {
+        id: MessageId
+        session: SessionId
+        parent: MessageId option
+        at: DateTimeOffset
+        body: MessageBody
+    }
 
 [<RequireQualifiedAccess>]
 type PermissionMode =
@@ -274,10 +285,12 @@ type WorkspaceAccess =
     | ReadWrite
 
 type WorktreeRef =
-    { id: string
-      repoRoot: string
-      path: string
-      baseCommit: string }
+    {
+        id: string
+        repoRoot: string
+        path: string
+        baseCommit: string
+    }
 
 [<RequireQualifiedAccess>]
 type WorktreeState =
@@ -288,25 +301,31 @@ type WorktreeState =
     | Reclaimed
 
 type WorktreeSeal =
-    { diffSummary: string option
-      clean: bool }
+    {
+        diffSummary: string option
+        clean: bool
+    }
 
 type WorktreeRecord =
-    { id: string
-      ownerSession: SessionId option
-      repoRoot: string
-      path: string
-      baseCommit: string
-      state: WorktreeState
-      diffSummary: string option
-      createdAt: DateTimeOffset
-      updatedAt: DateTimeOffset }
+    {
+        id: string
+        ownerSession: SessionId option
+        repoRoot: string
+        path: string
+        baseCommit: string
+        state: WorktreeState
+        diffSummary: string option
+        createdAt: DateTimeOffset
+        updatedAt: DateTimeOffset
+    }
 
     member this.reference: WorktreeRef =
-        { id = this.id
-          repoRoot = this.repoRoot
-          path = this.path
-          baseCommit = this.baseCommit }
+        {
+            id = this.id
+            repoRoot = this.repoRoot
+            path = this.path
+            baseCommit = this.baseCommit
+        }
 
 [<RequireQualifiedAccess>]
 type Workspace =
@@ -370,15 +389,17 @@ module SpawnContext =
         | _ -> None
 
 type Settings =
-    { providerProfile: string option
-      instructions: string option
-      model: string
-      effort: string option
-      workspace: Workspace
-      profile: string option
-      rawPrompt: bool
-      tools: Set<string>
-      mode: PermissionMode }
+    {
+        providerProfile: string option
+        instructions: string option
+        model: string
+        effort: string option
+        workspace: Workspace
+        profile: string option
+        rawPrompt: bool
+        tools: Set<string>
+        mode: PermissionMode
+    }
 
     member this.directory = Workspace.directory this.workspace
 
@@ -402,44 +423,52 @@ type GroupActorKind =
 
 [<RequireQualifiedAccess>]
 type GroupMemberRecord =
-    { groupId: GroupId
-      sessionId: SessionId
-      handle: string
-      position: int64
-      isCoordinator: bool
-      muted: bool
-      deliveredSeq: int64
-      joinedAt: DateTimeOffset }
+    {
+        groupId: GroupId
+        sessionId: SessionId
+        handle: string
+        position: int64
+        isCoordinator: bool
+        muted: bool
+        deliveredSeq: int64
+        joinedAt: DateTimeOffset
+    }
 
 [<RequireQualifiedAccess>]
 type GroupRecord =
-    { id: GroupId
-      title: string
-      archived: bool
-      createdAt: DateTimeOffset
-      updatedAt: DateTimeOffset
-      latestSeq: int64
-      members: GroupMemberRecord list }
+    {
+        id: GroupId
+        title: string
+        archived: bool
+        createdAt: DateTimeOffset
+        updatedAt: DateTimeOffset
+        latestSeq: int64
+        members: GroupMemberRecord list
+    }
 
 [<RequireQualifiedAccess>]
 type GroupSummaryRecord =
-    { id: GroupId
-      title: string
-      archived: bool
-      updatedAt: DateTimeOffset
-      coordinator: string option
-      handles: string list }
+    {
+        id: GroupId
+        title: string
+        archived: bool
+        updatedAt: DateTimeOffset
+        coordinator: string option
+        handles: string list
+    }
 
 [<RequireQualifiedAccess>]
 type GroupMessageRecord =
-    { id: string
-      seq: int64
-      groupId: GroupId
-      senderKind: GroupActorKind
-      sessionId: SessionId option
-      handle: string
-      content: string
-      createdAt: DateTimeOffset }
+    {
+        id: string
+        seq: int64
+        groupId: GroupId
+        senderKind: GroupActorKind
+        sessionId: SessionId option
+        handle: string
+        content: string
+        createdAt: DateTimeOffset
+    }
 
 [<RequireQualifiedAccess>]
 type GroupWakeKind =
@@ -449,12 +478,14 @@ type GroupWakeKind =
 
 [<RequireQualifiedAccess>]
 type GroupWake =
-    { inputId: MessageId
-      groupId: GroupId
-      sessionId: SessionId
-      kind: GroupWakeKind
-      triggerSeq: int64
-      attachedSeq: int64 option }
+    {
+        inputId: MessageId
+        groupId: GroupId
+        sessionId: SessionId
+        kind: GroupWakeKind
+        triggerSeq: int64
+        attachedSeq: int64 option
+    }
 
 [<RequireQualifiedAccess>]
 type GroupMemberSession =
@@ -469,10 +500,12 @@ type GroupMemberEdit =
     | SetCoordinator of SessionId
 
 type GroupEdit =
-    { title: string option
-      clearCoordinator: bool
-      archived: bool option
-      members: GroupMemberEdit list }
+    {
+        title: string option
+        clearCoordinator: bool
+        archived: bool option
+        members: GroupMemberEdit list
+    }
 
 [<RequireQualifiedAccess>]
 type SessionLineage =
@@ -480,17 +513,19 @@ type SessionLineage =
     | Child of parent: SessionId * origin: MessageId
 
 type Session =
-    { id: SessionId
-      lineage: SessionLineage
-      title: string option
-      head: MessageId option
-      settings: Settings
-      spent: Usage
-      budget: int64 option
-      closed: bool
-      autoClose: bool
-      activatedTools: Set<string>
-      createdAt: DateTimeOffset }
+    {
+        id: SessionId
+        lineage: SessionLineage
+        title: string option
+        head: MessageId option
+        settings: Settings
+        spent: Usage
+        budget: int64 option
+        closed: bool
+        autoClose: bool
+        activatedTools: Set<string>
+        createdAt: DateTimeOffset
+    }
 
     member this.parent =
         match this.lineage with
@@ -547,14 +582,14 @@ module internal BuiltInTool =
     let rootOnly = Set.union delegation automatic
 
 module internal TextBoundary =
-    let beforeSurrogatePair (text: string) index =
-        if index > 0 && index < text.Length && Char.IsSurrogatePair(text, index - 1) then
-            index - 1
-        else
-            index
-
+    /// A UTF-16 prefix never ends with an unmatched high surrogate, including at end of input.
     let prefix limit (text: string) =
-        text.Substring(0, beforeSurrogatePair text (min limit text.Length))
+        let mutable length = min limit text.Length
+
+        while length > 0 && Char.IsHighSurrogate text[length - 1] do
+            length <- length - 1
+
+        text.Substring(0, length)
 
 /// Display state derived from the Session, its tasks, and its loop. It is never stored.
 [<RequireQualifiedAccess>]

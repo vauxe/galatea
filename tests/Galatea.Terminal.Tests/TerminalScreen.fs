@@ -15,7 +15,9 @@ let canonical (cell: Cell) =
             Style =
                 { cell.Style with
                     Underline = UnderlineStyle.Single
-                    UnderlineColor = Default } }
+                    UnderlineColor = Default
+                }
+        }
 
 /// A strict terminal model for renderer output. It accepts only the sequences
 /// the renderer is meant to emit and fails on anything else, including raw
@@ -24,7 +26,8 @@ type Screen(width: int, height: int) =
     let stale =
         { Cell.space Style.Default with
             Text = "?"
-            Width = 1 }
+            Width = 1
+        }
 
     let cells = Array.create (width * height) Cell.blank
     let mutable column, row = 0, 0
@@ -63,7 +66,8 @@ type Screen(width: int, height: int) =
             let add flag =
                 style <-
                     { style with
-                        Attributes = style.Attributes ||| flag }
+                        Attributes = style.Attributes ||| flag
+                    }
 
             match value with
             | "0" -> style <- { Style.Default with Link = style.Link }
@@ -75,13 +79,15 @@ type Screen(width: int, height: int) =
 
                 style <-
                     { style with
-                        Underline = UnderlineStyle.Single }
+                        Underline = UnderlineStyle.Single
+                    }
             | _ when value.StartsWith("4:", StringComparison.Ordinal) ->
                 add TextAttributes.Underline
 
                 style <-
                     { style with
-                        Underline = enum<UnderlineStyle> (parseInt (value.Substring 2)) }
+                        Underline = enum<UnderlineStyle>(parseInt (value.Substring 2))
+                    }
             | "7" -> add TextAttributes.Reverse
             | "9" -> add TextAttributes.Strikethrough
             | "39" -> style <- { style with Foreground = Default }
@@ -89,34 +95,41 @@ type Screen(width: int, height: int) =
             | "38" ->
                 style <-
                     { style with
-                        Foreground = color parameters &position }
+                        Foreground = color parameters &position
+                    }
             | "48" ->
                 style <-
                     { style with
-                        Background = color parameters &position }
+                        Background = color parameters &position
+                    }
             | "58" ->
                 style <-
                     { style with
-                        UnderlineColor = color parameters &position }
+                        UnderlineColor = color parameters &position
+                    }
             | _ ->
                 let code = parseInt value
 
                 if code >= 30 && code <= 37 then
                     style <-
                         { style with
-                            Foreground = Indexed(byte (code - 30)) }
+                            Foreground = Indexed(byte (code - 30))
+                        }
                 elif code >= 90 && code <= 97 then
                     style <-
                         { style with
-                            Foreground = Indexed(byte (code - 90 + 8)) }
+                            Foreground = Indexed(byte (code - 90 + 8))
+                        }
                 elif code >= 40 && code <= 47 then
                     style <-
                         { style with
-                            Background = Indexed(byte (code - 40)) }
+                            Background = Indexed(byte (code - 40))
+                        }
                 elif code >= 100 && code <= 107 then
                     style <-
                         { style with
-                            Background = Indexed(byte (code - 100 + 8)) }
+                            Background = Indexed(byte (code - 100 + 8))
+                        }
                 else
                     failtestf "unexpected SGR parameter %s" value
 
@@ -165,13 +178,15 @@ type Screen(width: int, height: int) =
         cells[index column row] <-
             { Cell.space drawn with
                 Text = text.Substring(start, length)
-                Width = columns }
+                Width = columns
+            }
 
         if columns = 2 then
             cells[index (column + 1) row] <-
                 { Cell.space drawn with
                     Text = ""
-                    Width = 0 }
+                    Width = 0
+                }
 
         column <- column + columns
         joinable <- printed

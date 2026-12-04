@@ -74,21 +74,25 @@ module ClientTheme =
         | _ -> Error "$.theme must be auto, dark, light, or a valid theme name."
 
 type ClientPreferences =
-    { companion: CompanionOptions
-      avatar: AvatarOptions option
-      theme: ClientTheme
-      notifications: NotificationMode
-      backdropDim: int }
+    {
+        companion: CompanionOptions
+        avatar: AvatarOptions option
+        theme: ClientTheme
+        notifications: NotificationMode
+        backdropDim: int
+    }
 
 /// Local presentation preferences, read at startup and saved atomically on edit.
 /// Callers choose the exact path; this module never discovers application data on its own.
 module ClientPreferences =
     let defaults: ClientPreferences =
-        { companion = CompanionOptions.defaults
-          avatar = None
-          theme = ClientTheme.Auto
-          notifications = NotificationMode.Desktop
-          backdropDim = 60 }
+        {
+            companion = CompanionOptions.defaults
+            avatar = None
+            theme = ClientTheme.Auto
+            notifications = NotificationMode.Desktop
+            backdropDim = 60
+        }
 
     let private gate = obj ()
 
@@ -99,11 +103,13 @@ module ClientPreferences =
         value
 
     type File =
-        { companion: JsonElement option
-          avatar: JsonElement option
-          theme: string option
-          notifications: string option
-          backdrop_dim: int option }
+        {
+            companion: JsonElement option
+            avatar: JsonElement option
+            theme: string option
+            notifications: string option
+            backdrop_dim: int option
+        }
 
     let validBackdropDim value = value >= 0 && value <= 100
 
@@ -156,17 +162,20 @@ module ClientPreferences =
                 |> Option.defaultValue defaults.notifications.key
                 |> NotificationMode.parse
 
-            let! theme = file.theme |> Option.defaultValue defaults.theme.key |> ClientTheme.parse
+            let! theme =
+                file.theme |> Option.defaultValue defaults.theme.key |> ClientTheme.parse
 
             let dim = defaultArg file.backdrop_dim defaults.backdropDim
             do! check (validBackdropDim dim) backdropDimError
 
             return
-                { companion = companion
-                  avatar = avatar
-                  theme = theme
-                  notifications = mode
-                  backdropDim = dim }
+                {
+                    companion = companion
+                    avatar = avatar
+                    theme = theme
+                    notifications = mode
+                    backdropDim = dim
+                }
         }
 
     let private parse text =
@@ -243,27 +252,29 @@ module ClientPreferences =
 
             let serialized =
                 let file: File =
-                    { companion =
-                        if companion = defaults.companion then
-                            None
-                        else
-                            Some(CompanionOptions.toJson companion)
-                      avatar = validatedAvatar |> Option.map (Some >> AvatarOptions.toJson)
-                      theme =
-                        if preferences.theme = ClientTheme.Auto then
-                            None
-                        else
-                            Some preferences.theme.key
-                      notifications =
-                        if preferences.notifications = defaults.notifications then
-                            None
-                        else
-                            Some preferences.notifications.key
-                      backdrop_dim =
-                        if preferences.backdropDim = defaults.backdropDim then
-                            None
-                        else
-                            Some preferences.backdropDim }
+                    {
+                        companion =
+                            if companion = defaults.companion then
+                                None
+                            else
+                                Some(CompanionOptions.toJson companion)
+                        avatar = validatedAvatar |> Option.map (Some >> AvatarOptions.toJson)
+                        theme =
+                            if preferences.theme = ClientTheme.Auto then
+                                None
+                            else
+                                Some preferences.theme.key
+                        notifications =
+                            if preferences.notifications = defaults.notifications then
+                                None
+                            else
+                                Some preferences.notifications.key
+                        backdrop_dim =
+                            if preferences.backdropDim = defaults.backdropDim then
+                                None
+                            else
+                                Some preferences.backdropDim
+                    }
 
                 JsonSerializer.Serialize(file, writeOptions) + "\n"
 
@@ -394,15 +405,19 @@ module ClientPreferences =
 
         let before, after, current = baseline.companion, edited.companion, latest.companion
 
-        { avatar = field baseline.avatar edited.avatar latest.avatar
-          theme = field baseline.theme edited.theme latest.theme
-          notifications = field baseline.notifications edited.notifications latest.notifications
-          backdropDim = field baseline.backdropDim edited.backdropDim latest.backdropDim
-          companion =
-            { Mode = field before.Mode after.Mode current.Mode
-              Display = field before.Display after.Display current.Display
-              Color = field before.Color after.Color current.Color
-              Emotes = field before.Emotes after.Emotes current.Emotes } }
+        {
+            avatar = field baseline.avatar edited.avatar latest.avatar
+            theme = field baseline.theme edited.theme latest.theme
+            notifications = field baseline.notifications edited.notifications latest.notifications
+            backdropDim = field baseline.backdropDim edited.backdropDim latest.backdropDim
+            companion =
+                {
+                    Mode = field before.Mode after.Mode current.Mode
+                    Display = field before.Display after.Display current.Display
+                    Color = field before.Color after.Color current.Color
+                    Emotes = field before.Emotes after.Emotes current.Emotes
+                }
+        }
 
     /// Only the UI loop submits writes. Queue their replies in the same order as their disk updates.
     type internal Writer() =

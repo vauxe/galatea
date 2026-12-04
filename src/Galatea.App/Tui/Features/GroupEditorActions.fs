@@ -10,7 +10,8 @@ module internal GroupEditorActions =
 
     let private edit editor (panel: ClientPanel) =
         { panel with
-            state = PanelPage.GroupEditor(GroupDetail.Edit editor) }
+            state = PanelPage.GroupEditor(GroupDetail.Edit editor)
+        }
 
     let private update editor = PanelRouter.update (edit editor)
 
@@ -18,7 +19,9 @@ module internal GroupEditorActions =
         let editor = GroupEditorModel.Empty GroupEditorMode.Create
 
         let fields =
-            [ GroupField.Group GroupHeaderField.TargetDirectory, (ClientState.conversation state).workdir ]
+            [
+                GroupField.Group GroupHeaderField.TargetDirectory, (ClientState.conversation state).workdir
+            ]
 
         PanelRouter.openPanel (PanelPage.GroupEditor(GroupDetail.Edit(GroupEditorModel.seed fields editor))) state, []
 
@@ -61,14 +64,18 @@ module internal GroupEditorActions =
                 if previous = value then None else Some value
 
             let changes =
-                { title = changed group.title title
-                  archived = changed group.archived archived
-                  clear_coordinator = editor.coordinatorChange = Some None
-                  additions = additions
-                  members =
-                    [ yield! Map.values editor.members
-                      for sid in editor.coordinatorChange |> Option.flatten |> Option.toList do
-                          yield GroupMemberEdit.SetCoordinator sid ] }
+                {
+                    title = changed group.title title
+                    archived = changed group.archived archived
+                    clear_coordinator = editor.coordinatorChange = Some None
+                    additions = additions
+                    members =
+                        [
+                            yield! Map.values editor.members
+                            for sid in editor.coordinatorChange |> Option.flatten |> Option.toList do
+                                yield GroupMemberEdit.SetCoordinator sid
+                        ]
+                }
 
             submit (GroupRequest.Edit(group.group_id, changes)) state
 
@@ -94,9 +101,11 @@ module internal GroupEditorActions =
 
             presetRequest
                 (GroupPresetRequest.Save
-                    { name = (GroupForms.read panel (GroupField.Group GroupHeaderField.PresetName)).Trim()
-                      title = title
-                      members = members })
+                    {
+                        name = (GroupForms.read panel (GroupField.Group GroupHeaderField.PresetName)).Trim()
+                        title = title
+                        members = members
+                    })
                 state
 
     let private actEditor action (editor: GroupEditorModel) panel state =
@@ -127,7 +136,8 @@ module internal GroupEditorActions =
             | Some _ ->
                 update
                     { editor with
-                        confirmPresetDelete = true }
+                        confirmPresetDelete = true
+                    }
                     state,
                 []
             | None -> state, []
@@ -144,7 +154,8 @@ module internal GroupEditorActions =
                     drafts = editor.drafts @ [ index ]
                     nextDraft = index + 1
                     selection = Some(GroupEditorSelection.Inline index)
-                    profiles = None }
+                    profiles = None
+                }
 
             update (GroupEditorModel.seed fields next) state, []
         | GroupAction.SelectInline index, _ when List.contains index editor.drafts ->
@@ -157,7 +168,8 @@ module internal GroupEditorActions =
             update
                 { editor with
                     selection = selection
-                    profiles = None }
+                    profiles = None
+                }
                 state,
             []
         | GroupAction.ChooseDirectory index, _ when inlineSelected index editor ->
@@ -179,13 +191,15 @@ module internal GroupEditorActions =
         | GroupAction.RemoveDraftMember index, _ when List.contains index editor.drafts ->
             let next =
                 { editor with
-                    drafts = List.filter ((<>) index) editor.drafts }
+                    drafts = List.filter ((<>) index) editor.drafts
+                }
 
             let next =
                 if inlineSelected index editor then
                     { next with
                         selection = None
-                        profiles = None }
+                        profiles = None
+                    }
                 else
                     next
 
@@ -205,7 +219,8 @@ module internal GroupEditorActions =
         | GroupAction.PickExisting cursor, _ when cursor.IsNone || editor.nextSession = cursor ->
             update
                 { editor with
-                    selection = Some GroupEditorSelection.ExistingSessions }
+                    selection = Some GroupEditorSelection.ExistingSessions
+                }
                 state
             |> fun next ->
                 if next.connected then
@@ -233,7 +248,8 @@ module internal GroupEditorActions =
             ->
             update
                 { editor with
-                    selection = Some(GroupEditorSelection.Member id) }
+                    selection = Some(GroupEditorSelection.Member id)
+                }
                 state,
             []
         | GroupAction.ConfirmDelete, GroupEditorMode.Manage group ->
@@ -249,7 +265,8 @@ module internal GroupEditorActions =
 
             update
                 { editor with
-                    coordinatorChange = Some selected }
+                    coordinatorChange = Some selected
+                }
                 state,
             []
         | (GroupAction.RemoveMember id | GroupAction.ToggleMuted id), GroupEditorMode.Manage group ->
@@ -269,7 +286,8 @@ module internal GroupEditorActions =
                             if action = GroupAction.RemoveMember id && editor.coordinatorChange = Some(Some id) then
                                 None
                             else
-                                editor.coordinatorChange }
+                                editor.coordinatorChange
+                    }
                     state,
                 []
             | None -> state, []
@@ -286,11 +304,15 @@ module internal GroupEditorActions =
             ->
             ClientGroups.openGroup cid state
         | _,
-          Some({ state = PanelPage.GroupEditor(GroupDetail.Edit editor)
-                 request = None } as panel) -> actEditor action editor panel state
+          Some({
+                   state = PanelPage.GroupEditor(GroupDetail.Edit editor)
+                   request = None
+               } as panel) -> actEditor action editor panel state
         | GroupAction.Save,
-          Some { state = PanelPage.GroupEditor(GroupDetail.ConfirmDelete(cid, _))
-                 request = None } -> submit (GroupRequest.Delete cid) state
+          Some {
+                   state = PanelPage.GroupEditor(GroupDetail.ConfirmDelete(cid, _))
+                   request = None
+               } -> submit (GroupRequest.Delete cid) state
         | GroupAction.Manage cid, None ->
             match state.activeGroup with
             | Some view when view.snapshot.group_id = cid -> ClientGroups.manageGroup view state

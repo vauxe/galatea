@@ -37,38 +37,46 @@ type Key =
 /// A key with its modifiers, such as Ctrl+C or Shift+Tab.
 [<Struct>]
 type KeyPress =
-    { Key: Key
-      Modifiers: Modifiers }
+    {
+        Key: Key
+        Modifiers: Modifiers
+    }
 
     static member Of(key, ?modifiers) =
-        { Key = key
-          Modifiers = defaultArg modifiers Modifiers.None }
+        {
+            Key = key
+            Modifiers = defaultArg modifiers Modifiers.None
+        }
 
 /// The text form of key presses, as written in key-binding preferences:
 /// modifiers in the order Ctrl, Alt, Shift, Super, then the key name.
 module KeyChord =
     let private names =
-        [ Key.Enter, "Enter"
-          Key.Tab, "Tab"
-          Key.Backspace, "Backspace"
-          Key.Escape, "Esc"
-          Key.Space, "Space"
-          Key.Up, "Up"
-          Key.Down, "Down"
-          Key.Left, "Left"
-          Key.Right, "Right"
-          Key.Home, "Home"
-          Key.End, "End"
-          Key.PageUp, "PageUp"
-          Key.PageDown, "PageDown"
-          Key.Insert, "Insert"
-          Key.Delete, "Delete" ]
+        [
+            Key.Enter, "Enter"
+            Key.Tab, "Tab"
+            Key.Backspace, "Backspace"
+            Key.Escape, "Esc"
+            Key.Space, "Space"
+            Key.Up, "Up"
+            Key.Down, "Down"
+            Key.Left, "Left"
+            Key.Right, "Right"
+            Key.Home, "Home"
+            Key.End, "End"
+            Key.PageUp, "PageUp"
+            Key.PageDown, "PageDown"
+            Key.Insert, "Insert"
+            Key.Delete, "Delete"
+        ]
 
     let private modifierNames =
-        [ Modifiers.Ctrl, "Ctrl"
-          Modifiers.Alt, "Alt"
-          Modifiers.Shift, "Shift"
-          Modifiers.Super, "Super" ]
+        [
+            Modifiers.Ctrl, "Ctrl"
+            Modifiers.Alt, "Alt"
+            Modifiers.Shift, "Shift"
+            Modifiers.Super, "Super"
+        ]
 
     /// The canonical character for a key: uppercase for ASCII letters.
     let character (text: string) =

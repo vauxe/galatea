@@ -35,41 +35,49 @@ module VsCodeTheme =
         | 5
         | 7
         | 9 ->
-            { Color = Rgb(channel 0, channel 1, channel 2)
-              Alpha =
-                if value.Length = 5 || value.Length = 9 then
-                    float (channel 3) / 255.
-                else
-                    1. }
+            {
+                Color = Rgb(channel 0, channel 1, channel 2)
+                Alpha =
+                    if value.Length = 5 || value.Length = 9 then
+                        float (channel 3) / 255.
+                    else
+                        1.
+            }
         | _ -> invalid ()
 
     let composite background swatch =
         ColorPalette.blend background swatch.Color swatch.Alpha
 
     type ThemeData =
-        { IsLight: bool
-          Name: string option
-          Colors: Map<string, Swatch>
-          Scopes: Map<string, Swatch>
-          GlobalForeground: Swatch option
-          GlobalBackground: Swatch option
-          SemanticTokens: Map<string, Swatch> }
+        {
+            IsLight: bool
+            Name: string option
+            Colors: Map<string, Swatch>
+            Scopes: Map<string, Swatch>
+            GlobalForeground: Swatch option
+            GlobalBackground: Swatch option
+            SemanticTokens: Map<string, Swatch>
+        }
 
     type CustomTheme =
-        { Id: string
-          Name: string
-          IsLight: bool
-          FileName: string
-          Data: ThemeData }
+        {
+            Id: string
+            Name: string
+            IsLight: bool
+            FileName: string
+            Data: ThemeData
+        }
 
     let private empty =
-        { IsLight = false
-          Name = None
-          Colors = Map.empty
-          Scopes = Map.empty
-          GlobalForeground = None
-          GlobalBackground = None
-          SemanticTokens = Map.empty }
+        {
+            IsLight = false
+            Name = None
+            Colors = Map.empty
+            Scopes = Map.empty
+            GlobalForeground = None
+            GlobalBackground = None
+            SemanticTokens = Map.empty
+        }
 
     let private property (name: string) (element: JsonElement) =
         match element.ValueKind with
@@ -189,7 +197,8 @@ module VsCodeTheme =
             Scopes = scopes
             SemanticTokens = semantic
             GlobalForeground = globalFg
-            GlobalBackground = globalBg },
+            GlobalBackground = globalBg
+        },
         kind,
         hasTokens || tokens.IsSome
 
@@ -210,9 +219,8 @@ module VsCodeTheme =
                     data.Colors.TryFind "editor.background"
                     |> Option.orElse data.GlobalBackground
                     |> Option.exists (fun bg ->
-                        ColorPalette.contrast (Rgb(0uy, 0uy, 0uy)) bg.Color > ColorPalette.contrast
-                            (Rgb(255uy, 255uy, 255uy))
-                            bg.Color))
+                        ColorPalette.contrast (Rgb(0uy, 0uy, 0uy)) bg.Color >
+                            ColorPalette.contrast (Rgb(255uy, 255uy, 255uy)) bg.Color))
 
             Ok { data with IsLight = light }
 
@@ -354,7 +362,7 @@ module VsCodeTheme =
 
                     for file in files do
                         if not (file.StartsWith("_", StringComparison.Ordinal)) then
-                            let id = (Path.GetFileNameWithoutExtension file |> nonNull).ToLowerInvariant()
+                            let id = Path.GetFileNameWithoutExtension(file).ToLowerInvariant()
 
                             let loaded =
                                 if not (ClientTheme.validCustomId id) then
@@ -369,11 +377,13 @@ module VsCodeTheme =
                                 ids.Add id |> ignore
 
                                 found.Add
-                                    { Id = id
-                                      Name = defaultArg data.Name id
-                                      IsLight = data.IsLight
-                                      FileName = file
-                                      Data = data }
+                                    {
+                                        Id = id
+                                        Name = defaultArg data.Name id
+                                        IsLight = data.IsLight
+                                        FileName = file
+                                        Data = data
+                                    }
                             | Error problem -> diagnostics.Add(singleLine file + ": " + problem)
 
                     Ok(List.ofSeq found, List.ofSeq diagnostics))

@@ -16,7 +16,8 @@ module internal UiDraw =
                 if style.Background = Default then
                     inherited.Background
                 else
-                    style.Background }
+                    style.Background
+        }
 
     let private borderGlyphs = "╭", "╮", "╰", "╯", "─", "│"
 
@@ -45,22 +46,25 @@ module internal UiDraw =
             let mutable remaining = max 0 (width - TextWidth.measure marker)
 
             let kept =
-                [ for part in UiLayout.graphemeSpans line do
-                      if remaining > 0 then
-                          let struct (finish, used) = fittingPrefix part.Text remaining
+                [
+                    for part in UiLayout.graphemeSpans line do
+                        if remaining > 0 then
+                            let struct (finish, used) = fittingPrefix part.Text remaining
 
-                          if finish = part.Text.Length then
-                              remaining <- remaining - used
+                            if finish = part.Text.Length then
+                                remaining <- remaining - used
 
-                              if finish > 0 then
-                                  yield part
-                          else
-                              remaining <- 0
+                                if finish > 0 then
+                                    yield part
+                            else
+                                remaining <- 0
 
-                              if finish > 0 then
-                                  yield
-                                      { part with
-                                          Text = part.Text.Substring(0, finish) } ]
+                                if finish > 0 then
+                                    yield
+                                        { part with
+                                            Text = part.Text.Substring(0, finish)
+                                        }
+                ]
 
             let style =
                 match List.tryLast line with
@@ -186,10 +190,12 @@ module internal UiDraw =
                     if isFocused then
                         { normal with
                             Background = Default
-                            Attributes = normal.Attributes ||| TextAttributes.Bold ||| TextAttributes.Underline }
+                            Attributes = normal.Attributes ||| TextAttributes.Bold ||| TextAttributes.Underline
+                        }
                     elif hovered then
                         { normal with
-                            Attributes = normal.Attributes ||| TextAttributes.Underline }
+                            Attributes = normal.Attributes ||| TextAttributes.Underline
+                        }
                     else
                         normal
 
@@ -280,7 +286,8 @@ module internal UiDraw =
                             Foreground = theme.SecondaryAccent.Foreground
                             Attributes =
                                 (style.Attributes ||| theme.SecondaryAccent.Attributes)
-                                &&& ~~~TextAttributes.Reverse }
+                                &&& ~~~TextAttributes.Reverse
+                        }
                     )
                     |> ignore
 
@@ -317,7 +324,8 @@ module internal UiDraw =
                                     | Rgb _ as bg, (Rgb _ as fg) ->
                                         { highlighted with
                                             Foreground = ColorPalette.ensureReadable bg style.Foreground fg
-                                            Background = bg }
+                                            Background = bg
+                                        }
                                     | Default, _ -> highlighted
                                     | background, _ when not (selected && isFocused) ->
                                         highlighted |> Style.withBackground background
@@ -335,10 +343,12 @@ module internal UiDraw =
                             | _ when selected && isFocused ->
                                 if tone = ListValueTone.Attention then
                                     { (resolve inherited theme.Attention) with
-                                        Attributes = TextAttributes.Bold }
+                                        Attributes = TextAttributes.Bold
+                                    }
                                 elif theme.SecondaryAccent.Foreground <> Default then
                                     { (resolve inherited theme.SecondaryAccent) with
-                                        Attributes = TextAttributes.Bold }
+                                        Attributes = TextAttributes.Bold
+                                    }
                                 else
                                     style
                             | ListValueTone.Attention -> resolve inherited theme.Attention

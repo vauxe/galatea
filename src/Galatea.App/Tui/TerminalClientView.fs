@@ -7,16 +7,18 @@ open Galatea.Terminal
 
 module internal TerminalClientView =
     type FrameInputs =
-        { columns: int
-          lines: int
-          palette: TerminalPalette
-          terminalLink: string option
-          pulse: int
-          dispatch: ClientAction -> unit
+        {
+            columns: int
+            lines: int
+            palette: TerminalPalette
+            terminalLink: string option
+            pulse: int
+            dispatch: ClientAction -> unit
 
-          nextCompanionDisplay: CellDisplay -> CellDisplay
-          nextCompanionCharacter: string option
-          renderAvatar: (int -> int -> AvatarInteraction -> (Element * Element option) option) option }
+            nextCompanionDisplay: CellDisplay -> CellDisplay
+            nextCompanionCharacter: string option
+            renderAvatar: (int -> int -> AvatarInteraction -> (Element * Element option) option) option
+        }
 
     let private frost (palette: TerminalPalette) (preferences: ClientPreferences) child =
         if preferences.backdropDim = 0 then
@@ -30,17 +32,21 @@ module internal TerminalClientView =
         match dockedGate with
         | Some panel ->
             Ui.vertical
-                [ if effectiveWorkRows > dockedGateRows then
-                      yield conversationView |> Ui.fill
-                  yield panel |> Ui.key "compact.dock" |> Ui.fixedHeight dockedGateRows |> scrim ]
+                [
+                    if effectiveWorkRows > dockedGateRows then
+                        yield conversationView |> Ui.fill
+                    yield panel |> Ui.key "compact.dock" |> Ui.fixedHeight dockedGateRows |> scrim
+                ]
             |> Ui.fill
         | _ ->
             match drawer with
             | Some(_, panel, rows) ->
                 Ui.vertical
-                    [ if conversationRows > 0 then
-                          yield conversationView |> Ui.fill
-                      yield panel |> Ui.key "inspector.sheet" |> Ui.fixedHeight rows |> scrim ]
+                    [
+                        if conversationRows > 0 then
+                            yield conversationView |> Ui.fill
+                        yield panel |> Ui.key "inspector.sheet" |> Ui.fixedHeight rows |> scrim
+                    ]
                 |> Ui.fill
             | None -> conversationView
 
@@ -61,22 +67,24 @@ module internal TerminalClientView =
         if tooSmall then
             [ Ui.layer (Ui.wrapped "Resize terminal to continue." |> Ui.fill) ]
         else
-            [ yield Ui.layer screen
-              if snapshot.interaction.omniPalette.IsNone then
-                  yield!
-                      ComposerTray.overlays
-                          inputs.palette
-                          layout
-                          columns
-                          lines
-                          cardSurface
-                          scrim
-                          snapshot
-                          inputs.dispatch
-              elif lines >= 6 then
-                  yield!
-                      OmniPalette.overlay inputs.palette cardSurface inputs.dispatch columns lines snapshot
-                      |> Option.toList ]
+            [
+                yield Ui.layer screen
+                if snapshot.interaction.omniPalette.IsNone then
+                    yield!
+                        ComposerTray.overlays
+                            inputs.palette
+                            layout
+                            columns
+                            lines
+                            cardSurface
+                            scrim
+                            snapshot
+                            inputs.dispatch
+                elif lines >= 6 then
+                    yield!
+                        OmniPalette.overlay inputs.palette cardSurface inputs.dispatch columns lines snapshot
+                        |> Option.toList
+            ]
 
     let private agentLayers (inputs: FrameInputs) (snapshot: ClientSnapshot) columns lines backdropActive =
         let dispatch = inputs.dispatch
@@ -198,7 +206,8 @@ module internal TerminalClientView =
         let inputs =
             if backdrop.IsSome then
                 { inputs with
-                    palette = TerminalTheme.transparentChrome inputs.palette }
+                    palette = TerminalTheme.transparentChrome inputs.palette
+                }
             else
                 inputs
 
@@ -229,12 +238,14 @@ module internal TerminalClientView =
                     snapshot
             | _ ->
                 Ui.layers
-                    [ match backdrop with
-                      | Some(character, diagnostics) ->
-                          yield character
-                          yield! diagnostics |> Option.map Ui.layer |> Option.toList
-                      | None -> ()
-                      yield! layers ]
+                    [
+                        match backdrop with
+                        | Some(character, diagnostics) ->
+                            yield character
+                            yield! diagnostics |> Option.map Ui.layer |> Option.toList
+                        | None -> ()
+                        yield! layers
+                    ]
                 |> Ui.bind (fun bindings ->
                     TerminalKeys.configureNavigation bindings
 
@@ -251,7 +262,9 @@ module internal TerminalClientView =
                     bindAction bindings KeyActionId.ComposerInterrupt (fun () ->
                         dispatch ClientAction.DismissOrInterrupt))
 
-        { element = TerminalTheme.canvas backdrop.IsSome inputs.palette element
-          readers = readers }
+        {
+            element = TerminalTheme.canvas backdrop.IsSome inputs.palette element
+            readers = readers
+        }
 
     let render inputs snapshot = (prepare inputs snapshot).element

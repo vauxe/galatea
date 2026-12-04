@@ -20,452 +20,497 @@ let private keyFileConfig kind path fields =
 let private keyFileTests =
     testList
         "API key files"
-        [ testCase "configuration accepts one file reference for API key providers"
-          <| fun () ->
-              Fixtures.withDirectorySync "galatea-key-config-" (fun directory ->
-                  let path = AgentDirectory.apiKeyPath directory "main" |> ok
+        [
+            testCase "configuration accepts one file reference for API key providers"
+            <| fun () ->
+                Fixtures.withDirectorySync "galatea-key-config-" (fun directory ->
+                    let path = AgentDirectory.apiKeyPath directory "main" |> ok
 
-                  for kind in [ "anthropic"; "openai"; "openai-compat" ] do
-                      let configured = Config.parse (keyFileConfig kind path "") |> ok
-                      Expect.equal configured.providers["main"].auth (ProviderAuth.ApiKeyFile path) kind
+                    for kind in [ "anthropic"; "openai"; "openai-compat" ] do
+                        let configured = Config.parse (keyFileConfig kind path "") |> ok
+                        Expect.equal configured.providers["main"].auth (ProviderAuth.ApiKeyFile path) kind
 
-                      let settings: Galatea.Agent.Settings =
-                          { providerProfile = Config.snapshotModel configured.model
-                            instructions = None
-                            model = "test"
-                            effort = None
-                            workspace = Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
-                            profile = None
-                            rawPrompt = false
-                            tools = Set.empty
-                            mode = Galatea.Agent.PermissionMode.Auto }
+                        let settings: Galatea.Agent.Settings =
+                            {
+                                providerProfile = Config.snapshotModel configured.model
+                                instructions = None
+                                model = "test"
+                                effort = None
+                                workspace =
+                                    Galatea.Agent.Workspace.Dir(directory, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                profile = None
+                                rawPrompt = false
+                                tools = Set.empty
+                                mode = Galatea.Agent.PermissionMode.Auto
+                            }
 
-                      Expect.equal
-                          ((Config.sessionModel settings |> ok |> Option.get).keyFile)
-                          (Some path)
-                          "saved profile"
+                        Expect.equal
+                            ((Config.sessionModel settings |> ok |> Option.get).keyFile)
+                            (Some path)
+                            "saved profile"
 
-                  for kind, file, fields in
-                      [ "openai", path, ""","key_env":"KEY" """
-                        "anthropic", path, ""","auth_file":"/auth.json" """
-                        "chatgpt", path, ""
-                        "openai-compat", "relative.key", ""
-                        "openai", path + "\u0000", "" ] do
-                      Expect.isError (Config.parse (keyFileConfig kind file fields)) "invalid credential reference"
+                    for kind, file, fields in
+                        [
+                            "openai", path, ""","key_env":"KEY" """
+                            "anthropic", path, ""","auth_file":"/auth.json" """
+                            "chatgpt", path, ""
+                            "openai-compat", "relative.key", ""
+                            "openai", path + "\u0000", ""
+                        ] do
+                        Expect.isError (Config.parse (keyFileConfig kind file fields)) "invalid credential reference"
 
-                  Expect.isError
-                      (Config.parse """{"providers":{"main":{"kind":"openai"}}}""")
-                      "missing credential source"
+                    Expect.isError
+                        (Config.parse """{"providers":{"main":{"kind":"openai"}}}""")
+                        "missing credential source"
 
-                  let alias = Path.Combine(directory, "alias.key")
-                  File.CreateSymbolicLink(alias, path) |> ignore
-                  Expect.isError (Config.parse (keyFileConfig "openai" alias "")) "dangling symbolic link")
+                    let alias = Path.Combine(directory, "alias.key")
+                    File.CreateSymbolicLink(alias, path) |> ignore
+                    Expect.isError (Config.parse (keyFileConfig "openai" alias "")) "dangling symbolic link")
 
-          testCase "API key writes create distinct private files and reject unsafe input"
-          <| fun () ->
-              Fixtures.withDirectorySync "galatea-key-file-" (fun directory ->
-                  let privateMode = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
-                  let write = ApiKeyStore.write directory "main"
-                  let path = write "  test-original  " |> ok
-                  Expect.equal (Path.GetDirectoryName path) (Path.Combine(directory, "keys")) "managed directory"
-                  Expect.equal (File.GetUnixFileMode path) privateMode "mode 0600"
-                  let parent = Path.GetDirectoryName path |> nonNull
-                  Expect.equal (File.GetUnixFileMode parent) (privateMode ||| UnixFileMode.UserExecute) "mode 0700"
-                  let pending = write "test-replacement" |> ok
-                  Expect.notEqual pending path "each attempt owns a fresh file"
-                  Expect.equal (ApiKeyStore.read path |> ok) "test-original" "live reference still reads original"
-                  Expect.equal (ApiKeyStore.read pending |> ok) "test-replacement" "pending reference reads new key"
+            testCase "API key writes create distinct private files and reject unsafe input"
+            <| fun () ->
+                Fixtures.withDirectorySync "galatea-key-file-" (fun directory ->
+                    let privateMode = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
+                    let write = ApiKeyStore.write directory "main"
+                    let path = write "  test-original  " |> ok
+                    Expect.equal (Path.GetDirectoryName path) (Path.Combine(directory, "keys")) "managed directory"
+                    Expect.equal (File.GetUnixFileMode path) privateMode "mode 0600"
+                    let parent = Path.GetDirectoryName path |> nonNull
+                    Expect.equal (File.GetUnixFileMode parent) (privateMode ||| UnixFileMode.UserExecute) "mode 0700"
+                    let pending = write "test-replacement" |> ok
+                    Expect.notEqual pending path "each attempt owns a fresh file"
+                    Expect.equal (ApiKeyStore.read path |> ok) "test-original" "live reference still reads original"
+                    Expect.equal (ApiKeyStore.read pending |> ok) "test-replacement" "pending reference reads new key"
 
-                  for name in [ ""; "."; "../../outside"; "/outside"; "sub/file"; String.replicate 65 "a" ] do
-                      Expect.isError (AgentDirectory.apiKeyPath directory name) "provider cannot escape keys"
+                    for name in [ ""; "."; "../../outside"; "/outside"; "sub/file"; String.replicate 65 "a" ] do
+                        Expect.isError (AgentDirectory.apiKeyPath directory name) "provider cannot escape keys"
 
-                  for key in [ "  "; "test\u0000secret"; "test\nsecret"; String.replicate 8193 "é" ] do
-                      Expect.isError (write key) "invalid key leaves current file intact"
+                    for key in [ "  "; "test\u0000secret"; "test\nsecret"; String.replicate 8193 "é" ] do
+                        Expect.isError (write key) "invalid key leaves current file intact"
 
-                  Expect.equal (ApiKeyStore.read path |> ok) "test-original" "invalid writes leave original intact"
+                    Expect.equal (ApiKeyStore.read path |> ok) "test-original" "invalid writes leave original intact"
 
-                  File.SetUnixFileMode(path, UnixFileMode.UserRead)
-                  Expect.isOk (ApiKeyStore.check path) "owner read-only is accepted"
-                  File.SetUnixFileMode(path, privateMode ||| UnixFileMode.GroupRead)
-                  Expect.isError (ApiKeyStore.check path) "group-readable file is refused"
-                  File.SetUnixFileMode(path, privateMode ||| UnixFileMode.UserExecute)
-                  Expect.isError (ApiKeyStore.check path) "executable file is refused"
-                  File.SetUnixFileMode(path, privateMode)
-                  Expect.isError (ApiKeyStore.check parent) "directory is refused"
+                    File.SetUnixFileMode(path, UnixFileMode.UserRead)
+                    Expect.isOk (ApiKeyStore.check path) "owner read-only is accepted"
+                    File.SetUnixFileMode(path, privateMode ||| UnixFileMode.GroupRead)
+                    Expect.isError (ApiKeyStore.check path) "group-readable file is refused"
+                    File.SetUnixFileMode(path, privateMode ||| UnixFileMode.UserExecute)
+                    Expect.isError (ApiKeyStore.check path) "executable file is refused"
+                    File.SetUnixFileMode(path, privateMode)
+                    Expect.isError (ApiKeyStore.check parent) "directory is refused"
 
-                  let alias = Path.Combine(directory, "alias")
-                  Directory.CreateSymbolicLink(alias, parent) |> ignore
+                    let alias = Path.Combine(directory, "alias")
+                    Directory.CreateSymbolicLink(alias, parent) |> ignore
 
-                  let linkError =
-                      Error "API key file must not traverse symbolic links or reparse points."
+                    let linkError =
+                        Error "API key file must not traverse symbolic links or reparse points."
 
-                  let aliased = Path.Combine(alias, Path.GetFileName path |> nonNull)
-                  Expect.equal (ApiKeyStore.read aliased) linkError "read refuses linked parent of an existing key"
+                    let aliased = Path.Combine(alias, Path.GetFileName path)
+                    Expect.equal (ApiKeyStore.read aliased) linkError "read refuses linked parent of an existing key"
 
-                  let linkedHome = Path.Combine(directory, "linked-home")
-                  Directory.CreateSymbolicLink(linkedHome, directory) |> ignore
-                  Expect.isError (ApiKeyStore.write linkedHome "other" "test-key") "write refuses linked ancestor"
+                    let linkedHome = Path.Combine(directory, "linked-home")
+                    Directory.CreateSymbolicLink(linkedHome, directory) |> ignore
+                    Expect.isError (ApiKeyStore.write linkedHome "other" "test-key") "write refuses linked ancestor"
 
-                  let linked = Path.Combine(parent, "linked.key")
-                  File.CreateSymbolicLink(linked, path) |> ignore
-                  Expect.equal (ApiKeyStore.read linked) linkError "linked key is refused"
+                    let linked = Path.Combine(parent, "linked.key")
+                    File.CreateSymbolicLink(linked, path) |> ignore
+                    Expect.equal (ApiKeyStore.read linked) linkError "linked key is refused"
 
-                  for entry in [ linked; aliased ] do
-                      match
-                          BoundedIO.tryFile (fun () ->
-                              use stream = BoundedIO.openDirectNoFollowPath entry in stream.Length)
-                      with
-                      | Error failure -> Expect.isTrue (BoundedIO.isSymlinkLoop failure) "descriptor walk refuses link"
-                      | Ok _ -> failtest "descriptor walk followed a link"
+                    for entry in [ linked; aliased ] do
+                        match
+                            BoundedIO.tryFile (fun () ->
+                                use stream = BoundedIO.openDirectNoFollowPath entry in stream.Length)
+                        with
+                        | Error failure ->
+                            Expect.isTrue (BoundedIO.isSymlinkLoop failure) "descriptor walk refuses link"
+                        | Ok _ -> failtest "descriptor walk followed a link"
 
-                  Expect.isError (ApiKeyStore.discard linked) "unsafe cleanup reports refusal"
-                  Expect.isError (ApiKeyStore.discard parent) "deletion failure reaches caller"
+                    Expect.isError (ApiKeyStore.discard linked) "unsafe cleanup reports refusal"
+                    Expect.isError (ApiKeyStore.discard parent) "deletion failure reaches caller"
 
-                  Expect.equal
-                      (ApiKeyStore.discard (Path.Combine(parent, "missing")))
-                      (Ok())
-                      "missing key is already discarded"
+                    Expect.equal
+                        (ApiKeyStore.discard (Path.Combine(parent, "missing")))
+                        (Ok())
+                        "missing key is already discarded"
 
-                  Expect.isOk (ApiKeyStore.write directory "linked" "test-key") "fresh path avoids the legacy link"
-                  Expect.equal (ApiKeyStore.read path |> ok) "test-original" "target was untouched"
+                    Expect.isOk (ApiKeyStore.write directory "linked" "test-key") "fresh path avoids the legacy link"
+                    Expect.equal (ApiKeyStore.read path |> ok) "test-original" "target was untouched"
 
-                  for bytes in
-                      [ [| 0xffuy |]
-                        Utf8.encode "   "
-                        Utf8.encode "test\rsecret"
-                        Array.zeroCreate 16385 ] do
-                      File.WriteAllBytes(path, bytes)
-                      Expect.isError (ApiKeyStore.check path) "invalid contents are refused")
+                    for bytes in
+                        [
+                            [| 0xffuy |]
+                            Utf8.encode "   "
+                            Utf8.encode "test\rsecret"
+                            Array.zeroCreate 16385
+                        ] do
+                        File.WriteAllBytes(path, bytes)
+                        Expect.isError (ApiKeyStore.check path) "invalid contents are refused")
 
-          testCase "settings reports live local readiness and serializes only references"
-          <| fun () ->
-              Fixtures.withDirectorySync "galatea-key-settings-" (fun directory ->
-                  let path = AgentDirectory.apiKeyPath directory "main" |> ok
-                  let raw = keyFileConfig "openai" path ""
-                  File.WriteAllText(Config.configurationPath directory, raw)
-                  let settings = ClientSettings.State(directory, Config.parse raw |> ok)
-                  let snapshot () = settings.Get None |> ok
+            testCase "settings reports live local readiness and serializes only references"
+            <| fun () ->
+                Fixtures.withDirectorySync "galatea-key-settings-" (fun directory ->
+                    let path = AgentDirectory.apiKeyPath directory "main" |> ok
+                    let raw = keyFileConfig "openai" path ""
+                    File.WriteAllText(Config.configurationPath directory, raw)
+                    let settings = ClientSettings.State(directory, Config.parse raw |> ok)
+                    let snapshot () = settings.Get None |> ok
 
-                  let readiness () =
-                      (snapshot ()).provider_readiness["main"]
+                    let readiness () =
+                        (snapshot ()).provider_readiness["main"]
 
-                  Expect.isFalse (readiness ()).credential_present "file starts missing"
+                    Expect.isFalse (readiness ()).credential_present "file starts missing"
 
-                  let secret = "fixture-internal-secret"
-                  File.Move(ApiKeyStore.write directory "main" secret |> ok, path)
-                  let ready = snapshot ()
-                  Expect.isTrue ready.provider_readiness["main"].credential_present "local read check succeeds"
-                  Expect.equal (ready.saved |> Option.bind _.key_file) (Some path) "only the file reference is sent"
-                  let encoded = HostJson.serialize ready
+                    let secret = "fixture-internal-secret"
+                    File.Move(ApiKeyStore.write directory "main" secret |> ok, path)
+                    let ready = snapshot ()
+                    Expect.isTrue ready.provider_readiness["main"].credential_present "local read check succeeds"
+                    Expect.equal (ready.saved |> Option.bind _.key_file) (Some path) "only the file reference is sent"
+                    let encoded = HostJson.serialize ready
 
-                  Expect.isFalse
-                      (encoded.Contains(secret, StringComparison.Ordinal))
-                      "serialized settings omit the key"
+                    Expect.isFalse
+                        (encoded.Contains(secret, StringComparison.Ordinal))
+                        "serialized settings omit the key"
 
-                  File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.OtherRead)
-                  Expect.isFalse (readiness ()).credential_present "permission changes invalidate readiness") ]
+                    File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.OtherRead)
+                    Expect.isFalse (readiness ()).credential_present "permission changes invalidate readiness")
+        ]
 
 let tests =
     testList
         "host configuration"
-        [ testList
-              "unit"
-              [ keyFileTests
-                testCase "Session model resolution refuses invalid profiles and retains each binding"
-                <| fun () ->
-                    let settings: Galatea.Agent.Settings =
-                        { providerProfile = Some "invalid JSON"
-                          instructions = None
-                          model = "first"
-                          effort = Some "low"
-                          workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
-                          profile = None
-                          rawPrompt = false
-                          tools = Set.empty
-                          mode = Galatea.Agent.PermissionMode.Auto }
-
-                    Expect.isError (Config.sessionModel settings) "malformed storage is a refusal"
-
-                    let config =
-                        Config.parse
-                            """{"providers":{"main":{"kind":"openai","key_env":"KEY"}},"model":{"provider":"main","model":"default"}}"""
-                        |> ok
-
-                    let profile = Config.snapshotModel config.model
-
-                    let first =
-                        { settings with
-                            providerProfile = profile }
-
-                    let second =
-                        { first with
-                            model = "second"
-                            effort = Some "high" }
-
-                    let resolve settings =
-                        Config.sessionModel settings |> ok |> Option.get
-
-                    Expect.equal
-                        ((resolve first).model, (resolve first).reasoningEffort)
-                        ("first", Some "low")
-                        "first binding"
-
-                    Expect.equal
-                        ((resolve second).model, (resolve second).reasoningEffort)
-                        ("second", Some "high")
-                        "shared profile retains new overrides"
-
-                testCase "unmarked v1 profiles and explicit 128000 remain explicit on model switches"
-                <| fun () ->
-                    let raw =
-                        """{"providers":{"main":{"kind":"openai","key_env":"KEY"}},"model":{"provider":"main","model":"gpt-5.4","context_window":128000}}"""
-
-                    let config = Config.parse raw |> ok
-                    let profile = Config.snapshotModel config.model |> Option.get
-                    Expect.isFalse (profile.Contains "context_window_auto") "explicit profile keeps the v1 shape"
-
-                    for stored in
-                        [ profile
-                          profile.Replace("\"context_window\"", "\"context_window_auto\":false,\"context_window\"") ] do
+        [
+            testList
+                "unit"
+                [
+                    keyFileTests
+                    testCase "Session model resolution refuses invalid profiles and retains each binding"
+                    <| fun () ->
                         let settings: Galatea.Agent.Settings =
-                            { providerProfile = Some stored
-                              instructions = None
-                              model = "gpt-5.4"
-                              effort = None
-                              workspace = Galatea.Agent.Workspace.None
-                              profile = None
-                              rawPrompt = false
-                              tools = Set.empty
-                              mode = Galatea.Agent.PermissionMode.Auto }
+                            {
+                                providerProfile = Some "invalid JSON"
+                                instructions = None
+                                model = "first"
+                                effort = Some "low"
+                                workspace = Galatea.Agent.Workspace.Dir("/tmp", Galatea.Agent.WorkspaceAccess.ReadWrite)
+                                profile = None
+                                rawPrompt = false
+                                tools = Set.empty
+                                mode = Galatea.Agent.PermissionMode.Auto
+                            }
 
-                        let frozen = Config.sessionModel settings |> ok
+                        Expect.isError (Config.sessionModel settings) "malformed storage is a refusal"
 
-                        let changed =
-                            Config.selectModel (fun _ _ -> Some 777_777L) config frozen None (Some "gpt-6.2-sol") None
+                        let config =
+                            Config.parse
+                                """{"providers":{"main":{"kind":"openai","key_env":"KEY"}},"model":{"provider":"main","model":"default"}}"""
                             |> ok
-                            |> Option.get
+
+                        let profile = Config.snapshotModel config.model
+
+                        let first =
+                            { settings with
+                                providerProfile = profile
+                            }
+
+                        let second =
+                            { first with
+                                model = "second"
+                                effort = Some "high"
+                            }
+
+                        let resolve settings =
+                            Config.sessionModel settings |> ok |> Option.get
 
                         Expect.equal
-                            changed.window
-                            (ContextWindow.Explicit 128_000L)
-                            "explicit survives advertised and official defaults"
-                testCase "offline windows require an official endpoint and match product-specific families"
-                <| fun () ->
-                    let check (preset: ProviderPreset) endpoint slug expected =
+                            ((resolve first).model, (resolve first).reasoningEffort)
+                            ("first", Some "low")
+                            "first binding"
+
                         Expect.equal
-                            (ModelWindows.officialDefault preset.kind endpoint slug)
-                            expected
-                            (endpoint + " " + slug)
+                            ((resolve second).model, (resolve second).reasoningEffort)
+                            ("second", Some "high")
+                            "shared profile retains new overrides"
 
-                    for preset, slug, total in
-                        [ ProviderPresets.chatGpt, "gpt-daybreak-red-latest", 372_000L
-                          ProviderPresets.chatGpt, "gpt-6.2-sol", 272_000L
-                          ProviderPresets.chatGpt, "gpt-6.1-terra", 500_000L
-                          ProviderPresets.openAi, "gpt-6.1-terra", 1_050_000L
-                          ProviderPresets.openAi, "gpt-5.4-2026-09-01", 1_050_000L
-                          ProviderPresets.openAi, "gpt-5.5-2026-04-23", 1_050_000L
-                          ProviderPresets.openAi, "gpt-5.4-prototype", 128_000L
-                          ProviderPresets.openAi, "gpt-5.5-2026-02-30", 128_000L
-                          ProviderPresets.anthropic, "claude-opus-4-5-20251101", 200_000L
-                          ProviderPresets.anthropic, "claude-opus-4-6-invented", 128_000L
-                          ProviderPresets.openAi, "gpt-5.4-mini", 400_000L
-                          ProviderPresets.openAi, "gpt-5.4-invented", 128_000L
-                          ProviderPresets.openAi, "gpt-4.1-mini", 1_047_576L
-                          ProviderPresets.openAi, "o3-pro", 200_000L
-                          ProviderPresets.anthropic, "claude-opus-4-6", 1_000_000L
-                          ProviderPresets.anthropic, "claude-opus-4-5", 200_000L
-                          ProviderPresets.deepSeek, "deepseek-flash", 1_048_576L
-                          ProviderPresets.gemini, "gemini-3.8-flash", 1_048_576L
-                          ProviderPresets.qwen, "qwen-plus", 131_072L
-                          ProviderPresets.qwen, "qwen3.8-pro", 1_048_576L
-                          ProviderPresets.kimi, "kimi-k2.5", 262_144L
-                          ProviderPresets.glm, "glm-5.4", 1_000_000L
-                          ProviderPresets.grok, "grok-4.7", 500_000L
-                          ProviderPresets.grok, "grok-4-0709", 256_000L ] do
-                        for endpoint in
-                            [ defaultArg preset.baseUrl preset.kind.defaultBaseUrl
-                              yield! ProviderPresets.internationalEndpoint preset |> Option.toList ] do
-                            check preset endpoint slug total
-                            check preset (endpoint + "/custom") slug 128_000L
+                    testCase "unmarked v1 profiles and explicit 128000 remain explicit on model switches"
+                    <| fun () ->
+                        let raw =
+                            """{"providers":{"main":{"kind":"openai","key_env":"KEY"}},"model":{"provider":"main","model":"gpt-5.4","context_window":128000}}"""
 
-                        check preset "https://private.example/v1" slug 128_000L
+                        let config = Config.parse raw |> ok
+                        let profile = Config.snapshotModel config.model |> Option.get
+                        Expect.isFalse (profile.Contains "context_window_auto") "explicit profile keeps the v1 shape"
 
-                testCase "fixed host limits use their constants"
-                <| fun () ->
-                    let config = Config.parse """{}""" |> ok
-                    Expect.equal config.maxClients HostLimits.maxClients "client bound"
-                testCase "unsandboxed command policy accepts strict booleans and reloads in existing settings"
-                <| fun () ->
-                    for source in
-                        [ "{}"
-                          """{"permissions":{}}"""
-                          """{"permissions":{"allow_unsandboxed":true}}""" ] do
-                        Expect.isTrue (Config.parse source |> ok).permissions.allowUnsandboxed source
+                        for stored in
+                            [
+                                profile
+                                profile.Replace(
+                                    "\"context_window\"",
+                                    "\"context_window_auto\":false,\"context_window\""
+                                )
+                            ] do
+                            let settings: Galatea.Agent.Settings =
+                                {
+                                    providerProfile = Some stored
+                                    instructions = None
+                                    model = "gpt-5.4"
+                                    effort = None
+                                    workspace = Galatea.Agent.Workspace.None
+                                    profile = None
+                                    rawPrompt = false
+                                    tools = Set.empty
+                                    mode = Galatea.Agent.PermissionMode.Auto
+                                }
 
-                    let disabled = """{"permissions":{"allow_unsandboxed":false}}"""
-                    Expect.isFalse (Config.parse disabled |> ok).permissions.allowUnsandboxed "explicitly disabled"
+                            let frozen = Config.sessionModel settings |> ok
 
-                    for invalid in [ "null"; "0"; "\"false\""; "[]"; "{}" ] do
-                        Expect.isError
-                            (Config.parse ("""{"permissions":{"allow_unsandboxed":""" + invalid + "}}"))
-                            invalid
+                            let changed =
+                                Config.selectModel
+                                    (fun _ _ -> Some 777_777L)
+                                    config
+                                    frozen
+                                    None
+                                    (Some "gpt-6.2-sol")
+                                    None
+                                |> ok
+                                |> Option.get
 
-                    Fixtures.withDirectorySync "galatea-command-scope-" (fun data ->
-                        let state = ClientSettings.State(data, Config.parse "{}" |> ok)
+                            Expect.equal
+                                changed.window
+                                (ContextWindow.Explicit 128_000L)
+                                "explicit survives advertised and official defaults"
+                    testCase "offline windows require an official endpoint and match product-specific families"
+                    <| fun () ->
+                        let check (preset: ProviderPreset) endpoint slug expected =
+                            Expect.equal
+                                (ModelWindows.officialDefault preset.kind endpoint slug)
+                                expected
+                                (endpoint + " " + slug)
 
-                        let save (text: string) =
-                            File.WriteAllText(Path.Combine(data, "config.json"), text)
+                        for preset, slug, total in
+                            [
+                                ProviderPresets.chatGpt, "gpt-daybreak-red-latest", 372_000L
+                                ProviderPresets.chatGpt, "gpt-6.2-sol", 272_000L
+                                ProviderPresets.chatGpt, "gpt-6.1-terra", 500_000L
+                                ProviderPresets.openAi, "gpt-6.1-terra", 1_050_000L
+                                ProviderPresets.openAi, "gpt-5.4-2026-09-01", 1_050_000L
+                                ProviderPresets.openAi, "gpt-5.5-2026-04-23", 1_050_000L
+                                ProviderPresets.openAi, "gpt-5.4-prototype", 128_000L
+                                ProviderPresets.openAi, "gpt-5.5-2026-02-30", 128_000L
+                                ProviderPresets.anthropic, "claude-opus-4-5-20251101", 200_000L
+                                ProviderPresets.anthropic, "claude-opus-4-6-invented", 128_000L
+                                ProviderPresets.openAi, "gpt-5.4-mini", 400_000L
+                                ProviderPresets.openAi, "gpt-5.4-invented", 128_000L
+                                ProviderPresets.openAi, "gpt-4.1-mini", 1_047_576L
+                                ProviderPresets.openAi, "o3-pro", 200_000L
+                                ProviderPresets.anthropic, "claude-opus-4-6", 1_000_000L
+                                ProviderPresets.anthropic, "claude-opus-4-5", 200_000L
+                                ProviderPresets.deepSeek, "deepseek-flash", 1_048_576L
+                                ProviderPresets.gemini, "gemini-3.8-flash", 1_048_576L
+                                ProviderPresets.qwen, "qwen-plus", 131_072L
+                                ProviderPresets.qwen, "qwen3.8-pro", 1_048_576L
+                                ProviderPresets.kimi, "kimi-k2.5", 262_144L
+                                ProviderPresets.glm, "glm-5.4", 1_000_000L
+                                ProviderPresets.grok, "grok-4.7", 500_000L
+                                ProviderPresets.grok, "grok-4-0709", 256_000L
+                            ] do
+                            for endpoint in
+                                [
+                                    defaultArg preset.baseUrl preset.kind.defaultBaseUrl
+                                    yield! ProviderPresets.internationalEndpoint preset |> Option.toList
+                                ] do
+                                check preset endpoint slug total
+                                check preset (endpoint + "/custom") slug 128_000L
 
-                        save disabled
-                        state.Reload() |> ok |> ignore
+                            check preset "https://private.example/v1" slug 128_000L
 
-                        Expect.isFalse
-                            state.Current.permissions.allowUnsandboxed
-                            "live snapshot reflects the strict switch"
+                    testCase "fixed host limits use their constants"
+                    <| fun () ->
+                        let config = Config.parse """{}""" |> ok
+                        Expect.equal config.maxClients HostLimits.maxClients "client bound"
+                    testCase "unsandboxed command policy accepts strict booleans and reloads in existing settings"
+                    <| fun () ->
+                        for source in
+                            [
+                                "{}"
+                                """{"permissions":{}}"""
+                                """{"permissions":{"allow_unsandboxed":true}}"""
+                            ] do
+                            Expect.isTrue (Config.parse source |> ok).permissions.allowUnsandboxed source
 
-                        save "{}"
-                        state.Reload() |> ok |> ignore
+                        let disabled = """{"permissions":{"allow_unsandboxed":false}}"""
+                        Expect.isFalse (Config.parse disabled |> ok).permissions.allowUnsandboxed "explicitly disabled"
 
-                        Expect.isTrue
-                            state.Current.permissions.allowUnsandboxed
-                            "removing the switch restores its default")
+                        for invalid in [ "null"; "0"; "\"false\""; "[]"; "{}" ] do
+                            Expect.isError
+                                (Config.parse ("""{"permissions":{"allow_unsandboxed":""" + invalid + "}}"))
+                                invalid
 
-                testCase "user hook lists default to empty and accept only the lifecycle fields"
-                <| fun () ->
-                    Expect.equal (Config.parse "{}" |> ok).hooks HooksConfiguration.empty "default hooks"
+                        Fixtures.withDirectorySync "galatea-command-scope-" (fun data ->
+                            let state = ClientSettings.State(data, Config.parse "{}" |> ok)
 
-                    let parsed =
-                        Config.parse
-                            """{"hooks":{"pre_tool_use":[{"matcher":"edit | write","command":"true","timeout_ms":1}],"post_tool_use":[{"command":"true"}],"stop":[{"command":"test","timeout_ms":300000}]}}"""
-                        |> ok
-                        |> _.hooks
+                            let save (text: string) =
+                                File.WriteAllText(Path.Combine(data, "config.json"), text)
 
-                    Expect.equal
-                        parsed.preToolUse
-                        [ { matcher = Some "edit | write"
-                            command = "true"
-                            timeoutMs = 1 } ]
-                        "tool matcher and minimum timeout"
+                            save disabled
+                            state.Reload() |> ok |> ignore
 
-                    Expect.equal parsed.postToolUse.Head.timeoutMs 15_000 "omitted timeout"
-                    Expect.equal parsed.stop.Head.timeoutMs 300_000 "maximum timeout"
+                            Expect.isFalse
+                                state.Current.permissions.allowUnsandboxed
+                                "live snapshot reflects the strict switch"
 
-                testCase "invalid hook values fail strictly with the JSON path"
-                <| fun () ->
-                    for event, hook, field in
-                        [ "pre_tool_use", """{"command":" "}""", "command"
-                          "pre_tool_use", """{"command":"script\u0000"}""", "command"
-                          "post_tool_use", """{"command":"true","matcher":" "}""", "matcher"
-                          "post_tool_use", """{"command":"true","timeout_ms":0}""", "timeout_ms"
-                          "post_tool_use", """{"command":"true","timeout_ms":300001}""", "timeout_ms"
-                          "post_tool_use", """{"command":"true","timeout_ms":1.5}""", "timeout_ms"
-                          "stop", """{"command":"true","matcher":"*"}""", "matcher"
-                          "pre_tool_use", """{"command":"true","shell":"/bin/bash"}""", "shell" ] do
-                        let raw = $"""{{"hooks":{{"%s{event}":[%s{hook}]}}}}"""
+                            save "{}"
+                            state.Reload() |> ok |> ignore
 
-                        match Config.parse raw with
-                        | Error reason -> Expect.stringStarts reason $"$.hooks.%s{event}[0].%s{field}" raw
-                        | Ok _ -> failtestf "Accepted invalid hook %s." raw
+                            Expect.isTrue
+                                state.Current.permissions.allowUnsandboxed
+                                "removing the switch restores its default")
 
-                    Expect.equal
-                        (Config.parse """{"hooks":{"before":[]}}""" |> Result.map ignore)
-                        (Error "$.hooks.before is not a known field")
-                        "unknown lifecycle name"
+                    testCase "user hook lists default to empty and accept only the lifecycle fields"
+                    <| fun () ->
+                        Expect.equal (Config.parse "{}" |> ok).hooks HooksConfiguration.empty "default hooks"
 
-                testCase "project configuration cannot declare hooks"
-                <| fun () ->
-                    Fixtures.withDirectorySync "galatea-project-hooks-" (fun root ->
-                        let project = Directory.CreateDirectory(Path.Combine(root, ".galatea")).FullName
+                        let parsed =
+                            Config.parse
+                                """{"hooks":{"pre_tool_use":[{"matcher":"edit | write","command":"true","timeout_ms":1}],"post_tool_use":[{"command":"true"}],"stop":[{"command":"test","timeout_ms":300000}]}}"""
+                            |> ok
+                            |> _.hooks
 
-                        File.WriteAllText(
-                            Path.Combine(project, "config.json"),
-                            """{"hooks":{"stop":[{"command":"true"}]}}"""
-                        )
+                        Expect.equal
+                            parsed.preToolUse
+                            [
+                                {
+                                    matcher = Some "edit | write"
+                                    command = "true"
+                                    timeoutMs = 1
+                                }
+                            ]
+                            "tool matcher and minimum timeout"
 
-                        let data = Path.Combine(root, "data")
+                        Expect.equal parsed.postToolUse.Head.timeoutMs 15_000 "omitted timeout"
+                        Expect.equal parsed.stop.Head.timeoutMs 300_000 "maximum timeout"
 
-                        match Config.projectModel data root (Config.parse "{}" |> ok) with
-                        | Error reason ->
-                            Expect.stringContains reason "$.hooks is not a known field" "user config owns hooks"
-                        | Ok _ -> failtest "project hooks were accepted")
+                    testCase "invalid hook values fail strictly with the JSON path"
+                    <| fun () ->
+                        for event, hook, field in
+                            [
+                                "pre_tool_use", """{"command":" "}""", "command"
+                                "pre_tool_use", """{"command":"script\u0000"}""", "command"
+                                "post_tool_use", """{"command":"true","matcher":" "}""", "matcher"
+                                "post_tool_use", """{"command":"true","timeout_ms":0}""", "timeout_ms"
+                                "post_tool_use", """{"command":"true","timeout_ms":300001}""", "timeout_ms"
+                                "post_tool_use", """{"command":"true","timeout_ms":1.5}""", "timeout_ms"
+                                "stop", """{"command":"true","matcher":"*"}""", "matcher"
+                                "pre_tool_use", """{"command":"true","shell":"/bin/bash"}""", "shell"
+                            ] do
+                            let raw = $"""{{"hooks":{{"%s{event}":[%s{hook}]}}}}"""
 
-                testCase "configuration rejects removed fields as unknown"
-                <| fun () ->
-                    for section, field in
-                        [ "tools", "checks"
-                          "tools", "result_window_ms"
-                          "tools", "inline_result_bytes"
-                          "tools", "host_approval"
-                          "tools", "host_review"
-                          "tools", "review"
-                          "tools", "host_execution"
-                          "tools", "approval"
-                          "limits", "max_attempts"
-                          "limits", "max_running_calls"
-                          "limits", "operation_timeout_ms"
-                          "model", "max_concurrent_turns"
-                          "model", "capabilities" ] do
-                        let model =
-                            if section = "model" then
-                                "{\"provider\":\"openai\","
-                            else
-                                "{\"provider\":\"openai\",\"model\":\"fixture\"},\"" + section + "\":{"
+                            match Config.parse raw with
+                            | Error reason -> Expect.stringStarts reason $"$.hooks.%s{event}[0].%s{field}" raw
+                            | Ok _ -> failtestf "Accepted invalid hook %s." raw
 
-                        match Config.parse ("{\"model\":" + model + "\"" + field + "\":1}}") with
-                        | Error reason ->
-                            // The whole `limits` section was removed, so it is unknown before its members are read.
-                            let expected =
-                                if section = "limits" || section = "tools" then
-                                    sprintf "$.%s is not a known field" section
-                                else
-                                    sprintf "$.%s.%s is not a known field" section field
+                        Expect.equal
+                            (Config.parse """{"hooks":{"before":[]}}""" |> Result.map ignore)
+                            (Error "$.hooks.before is not a known field")
+                            "unknown lifecycle name"
 
-                            Expect.stringContains reason expected "removed fields are unknown"
-                        | Ok _ -> failtestf "Removed field %s.%s was accepted." section field
+                    testCase "project configuration cannot declare hooks"
+                    <| fun () ->
+                        Fixtures.withDirectorySync "galatea-project-hooks-" (fun root ->
+                            let project = Directory.CreateDirectory(Path.Combine(root, ".galatea")).FullName
 
-                    for field in [ "inputs"; "compaction"; "sandbox"; "plugins"; "tools" ] do
-                        match
-                            Config.parse (
-                                "{\"model\":{\"provider\":\"openai\",\"model\":\"fixture\"},\""
-                                + field
-                                + "\":{}}"
+                            File.WriteAllText(
+                                Path.Combine(project, "config.json"),
+                                """{"hooks":{"stop":[{"command":"true"}]}}"""
                             )
-                        with
-                        | Error reason ->
-                            Expect.stringContains
-                                reason
-                                (sprintf "$.%s is not a known field" field)
-                                "removed sections are unknown"
-                        | Ok _ -> failtestf "Removed section %s was accepted." field
-                testCase "structural failures name the JSON path"
-                <| fun () ->
-                    let failsWith expected raw =
-                        Expect.equal (Config.parse raw |> Result.map ignore) (Error expected) raw
 
-                    Expect.isNone (Config.parse "{}" |> ok).model "a missing model is valid"
-                    failsWith "$.model.provider is required" """{"model":{}}"""
+                            let data = Path.Combine(root, "data")
 
-                    failsWith
-                        "$.model.max_tokens has the wrong value type"
-                        """{"model":{"provider":"openai","max_tokens":"8"}}"""
+                            match Config.projectModel data root (Config.parse "{}" |> ok) with
+                            | Error reason ->
+                                Expect.stringContains reason "$.hooks is not a known field" "user config owns hooks"
+                            | Ok _ -> failtest "project hooks were accepted")
 
-                    failsWith "$.mcp[1].prefix is required" """{"mcp":[{"prefix":"a","command":"c"},{}]}"""
+                    testCase "configuration rejects removed fields as unknown"
+                    <| fun () ->
+                        for section, field in
+                            [
+                                "tools", "checks"
+                                "tools", "result_window_ms"
+                                "tools", "inline_result_bytes"
+                                "tools", "host_approval"
+                                "tools", "host_review"
+                                "tools", "review"
+                                "tools", "host_execution"
+                                "tools", "approval"
+                                "limits", "max_attempts"
+                                "limits", "max_running_calls"
+                                "limits", "operation_timeout_ms"
+                                "model", "max_concurrent_turns"
+                                "model", "capabilities"
+                            ] do
+                            let model =
+                                if section = "model" then
+                                    "{\"provider\":\"openai\","
+                                else
+                                    "{\"provider\":\"openai\",\"model\":\"fixture\"},\"" + section + "\":{"
 
-                testCase "semantic failures name the JSON path and the requirement"
-                <| fun () ->
-                    let failsWith expected raw =
-                        Expect.equal (Config.parse raw |> Result.map ignore) (Error expected) raw
+                            match Config.parse ("{\"model\":" + model + "\"" + field + "\":1}}") with
+                            | Error reason ->
+                                // The whole `limits` section was removed, so it is unknown before its members are read.
+                                let expected =
+                                    if section = "limits" || section = "tools" then
+                                        sprintf "$.%s is not a known field" section
+                                    else
+                                        sprintf "$.%s.%s is not a known field" section field
 
-                    failsWith
-                        "$.providers.openai-compat.key_env must name an environment variable."
-                        """{"providers":{"openai-compat":{"kind":"openai-compat","key_env":"A-B"}},"model":{"provider":"openai-compat","model":"m"}}"""
+                                Expect.stringContains reason expected "removed fields are unknown"
+                            | Ok _ -> failtestf "Removed field %s.%s was accepted." section field
 
-                    failsWith
-                        "$.mcp[1].prefix must use 1 to 32 ASCII letters, digits, or underscores."
-                        """{"mcp":[{"prefix":"a","command":"c"},{"prefix":"bad-name","command":"c"}]}"""
+                        for field in [ "inputs"; "compaction"; "sandbox"; "plugins"; "tools" ] do
+                            match
+                                Config.parse (
+                                    "{\"model\":{\"provider\":\"openai\",\"model\":\"fixture\"},\""
+                                    + field
+                                    + "\":{}}"
+                                )
+                            with
+                            | Error reason ->
+                                Expect.stringContains
+                                    reason
+                                    (sprintf "$.%s is not a known field" field)
+                                    "removed sections are unknown"
+                            | Ok _ -> failtestf "Removed section %s was accepted." field
+                    testCase "structural failures name the JSON path"
+                    <| fun () ->
+                        let failsWith expected raw =
+                            Expect.equal (Config.parse raw |> Result.map ignore) (Error expected) raw
 
-                    failsWith
-                        "$.model.max_tokens must leave room for input within context_window."
-                        """{"providers":{"openai":{"kind":"openai","key_env":"FIXTURE_KEY"}},"model":{"provider":"openai","model":"fixture","max_tokens":10,"context_window":10}}"""
+                        Expect.isNone (Config.parse "{}" |> ok).model "a missing model is valid"
+                        failsWith "$.model.provider is required" """{"model":{}}"""
 
-                    failsWith "$.presets is not a known field" """{"presets":{"review":{"model":"fixture"}}}""" ] ]
+                        failsWith
+                            "$.model.max_tokens has the wrong value type"
+                            """{"model":{"provider":"openai","max_tokens":"8"}}"""
+
+                        failsWith "$.mcp[1].prefix is required" """{"mcp":[{"prefix":"a","command":"c"},{}]}"""
+
+                    testCase "semantic failures name the JSON path and the requirement"
+                    <| fun () ->
+                        let failsWith expected raw =
+                            Expect.equal (Config.parse raw |> Result.map ignore) (Error expected) raw
+
+                        failsWith
+                            "$.providers.openai-compat.key_env must name an environment variable."
+                            """{"providers":{"openai-compat":{"kind":"openai-compat","key_env":"A-B"}},"model":{"provider":"openai-compat","model":"m"}}"""
+
+                        failsWith
+                            "$.mcp[1].prefix must use 1 to 32 ASCII letters, digits, or underscores."
+                            """{"mcp":[{"prefix":"a","command":"c"},{"prefix":"bad-name","command":"c"}]}"""
+
+                        failsWith
+                            "$.model.max_tokens must leave room for input within context_window."
+                            """{"providers":{"openai":{"kind":"openai","key_env":"FIXTURE_KEY"}},"model":{"provider":"openai","model":"fixture","max_tokens":10,"context_window":10}}"""
+
+                        failsWith "$.presets is not a known field" """{"presets":{"review":{"model":"fixture"}}}"""
+                ]
+        ]

@@ -23,34 +23,44 @@ type SummaryRole =
 
 /// Semantic parts precede formatting; punctuation inside a part remains literal.
 type TranscriptSummary =
-    { parts: (SummaryRole * string) list }
+    {
+        parts: (SummaryRole * string) list
+    }
 
     member this.text =
         this.parts |> List.map snd |> List.filter ((<>) "") |> String.concat " · "
 
     member this.mapText transform =
-        { parts = this.parts |> List.map (fun (role, text) -> role, transform text) }
+        {
+            parts = this.parts |> List.map (fun (role, text) -> role, transform text)
+        }
 
     static member plain text =
-        { parts = if text = "" then [] else [ GenericPart, text ] }
+        {
+            parts = if text = "" then [] else [ GenericPart, text ]
+        }
 
 /// The caller owns ordering and stable IDs. Reuse an ID when confirming a stream.
 type TranscriptEntry =
-    { id: string
-      kind: TranscriptKind
-      summary: TranscriptSummary
-      text: string
-      readFailed: bool
-      state: ItemState
-      complete: bool
-      expanded: bool }
+    {
+        id: string
+        kind: TranscriptKind
+        summary: TranscriptSummary
+        text: string
+        readFailed: bool
+        state: ItemState
+        complete: bool
+        expanded: bool
+    }
 
     member this.label = this.summary.text
 
 type TranscriptStatePolicy =
-    { badge: string option
-      active: bool
-      needsAttention: bool }
+    {
+        badge: string option
+        active: bool
+        needsAttention: bool
+    }
 
 module TranscriptPresentation =
     let statePolicy (state: ItemState) =
@@ -62,48 +72,64 @@ module TranscriptPresentation =
         | ItemState.NotShared
         | ItemState.Returned
         | ItemState.Admitted ->
-            { badge = None
-              active = false
-              needsAttention = false }
+            {
+                badge = None
+                active = false
+                needsAttention = false
+            }
         | ItemState.Included ->
-            { badge = Some state.key
-              active = false
-              needsAttention = false }
+            {
+                badge = Some state.key
+                active = false
+                needsAttention = false
+            }
         | ItemState.Running ->
-            { badge = Some state.key
-              active = true
-              needsAttention = false }
+            {
+                badge = Some state.key
+                active = true
+                needsAttention = false
+            }
         // Growing output and local delivery labels need no extra status badge.
         | ItemState.Streaming
         | ItemState.Sending
         | ItemState.Sharing ->
-            { badge = None
-              active = true
-              needsAttention = false }
+            {
+                badge = None
+                active = true
+                needsAttention = false
+            }
         | ItemState.Unconfirmed ->
-            { badge = None
-              active = false
-              needsAttention = true }
+            {
+                badge = None
+                active = false
+                needsAttention = true
+            }
         | ItemState.Interrupted
         | ItemState.Failed
         | ItemState.Blocked
         | ItemState.Unknown
         | ItemState.Refused ->
-            { badge = Some state.key
-              active = false
-              needsAttention = true }
+            {
+                badge = Some state.key
+                active = false
+                needsAttention = true
+            }
 
     let isSpinning (entry: TranscriptEntry) =
         (entry.kind = Reasoning || entry.kind = Tool)
         && (entry.state = ItemState.Streaming || entry.state = ItemState.Running)
 
     let label (label: string) (state: ItemState) =
-        { parts =
-            [ if label <> "" then
-                  yield GenericPart, label
-              match (statePolicy state).badge with
-              | Some badge -> yield StatusPart, badge
-              | None -> () ] }
+        {
+            parts =
+                [
+                    if label <> "" then
+                        yield GenericPart, label
+                    match (statePolicy state).badge with
+                    | Some badge -> yield StatusPart, badge
+                    | None -> ()
+                ]
+        }
 
     let summaryBadge state =
         let policy = statePolicy state
@@ -137,9 +163,11 @@ module TranscriptPresentation =
     /// A call waiting for the user's permission answer shows that in place of its run state.
     let withApproval (awaiting: bool) (summary: TranscriptSummary) =
         if awaiting then
-            { parts =
-                (StatusPart, awaitingApproval)
-                :: (summary.parts |> List.filter (fun (role, _) -> role <> StatusPart)) }
+            {
+                parts =
+                    (StatusPart, awaitingApproval)
+                    :: (summary.parts |> List.filter (fun (role, _) -> role <> StatusPart))
+            }
         else
             summary
 
@@ -155,17 +183,21 @@ module TranscriptPresentation =
         let subject = summary |> Option.bind (fun value -> present value.subject 72)
         let outcome = summary |> Option.bind (fun value -> present value.outcome 100)
 
-        { parts =
-            [ match summaryBadge state with
-              | Some badge -> yield StatusPart, badge
-              | None -> ()
-              yield ActionPart, action
-              match subject with
-              | Some text -> yield SubjectPart, text
-              | None -> ()
-              match outcome with
-              | Some text -> yield OutcomePart, text
-              | None -> () ] }
+        {
+            parts =
+                [
+                    match summaryBadge state with
+                    | Some badge -> yield StatusPart, badge
+                    | None -> ()
+                    yield ActionPart, action
+                    match subject with
+                    | Some text -> yield SubjectPart, text
+                    | None -> ()
+                    match outcome with
+                    | Some text -> yield OutcomePart, text
+                    | None -> ()
+                ]
+        }
 
 
 
@@ -250,23 +282,29 @@ type TranscriptStyle =
     | UserDivider
 
 type internal TableSubRow =
-    { physicalEnd: int
-      breaks: (int * int) list }
+    {
+        physicalEnd: int
+        breaks: (int * int) list
+    }
 
 type internal TranscriptLine =
-    { quoteDepth: int
-      cells: TranscriptCell array
-      breakAfter: bool
-      horizontal: bool
-      style: TranscriptStyle
-      lineStart: int
-      lineEnd: int
-      tableSubRow: TableSubRow option }
+    {
+        quoteDepth: int
+        cells: TranscriptCell array
+        breakAfter: bool
+        horizontal: bool
+        style: TranscriptStyle
+        lineStart: int
+        lineEnd: int
+        tableSubRow: TableSubRow option
+    }
 
 type internal PreparedTranscriptLines =
-    { prefixEnd: int
-      finalized: TranscriptLine array list
-      tail: TranscriptLine array }
+    {
+        prefixEnd: int
+        finalized: TranscriptLine array list
+        tail: TranscriptLine array
+    }
 
 type internal TranscriptPrepared = Lazy<PreparedTranscriptLines>
 

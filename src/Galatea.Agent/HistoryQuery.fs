@@ -20,83 +20,87 @@ module internal HistoryQuery =
 
     let private tables =
         names
-            [ "sessions"
-              "messages"
-              "tasks"
-              "worktrees"
-              "messages_fts"
-              "json_each"
-              "json_tree"
-              "messages_fts_data"
-              "messages_fts_idx"
-              "messages_fts_content"
-              "messages_fts_docsize"
-              "messages_fts_config" ]
+            [
+                "sessions"
+                "messages"
+                "tasks"
+                "worktrees"
+                "messages_fts"
+                "json_each"
+                "json_tree"
+                "messages_fts_data"
+                "messages_fts_idx"
+                "messages_fts_content"
+                "messages_fts_docsize"
+                "messages_fts_config"
+            ]
 
     let private functions =
         names
-            [ "abs"
-              "avg"
-              "char"
-              "coalesce"
-              "count"
-              "dense_rank"
-              "first_value"
-              "format"
-              "group_concat"
-              "ifnull"
-              "iif"
-              "instr"
-              "json"
-              "json_array"
-              "json_array_length"
-              "json_extract"
-              "json_group_array"
-              "json_group_object"
-              "json_object"
-              "json_type"
-              "json_valid"
-              "glob"
-              "hex"
-              "lag"
-              "last_value"
-              "lead"
-              "length"
-              "like"
-              "lower"
-              "ltrim"
-              "max"
-              "min"
-              "nullif"
-              "octet_length"
-              "printf"
-              "rank"
-              "replace"
-              "round"
-              "row_number"
-              "rtrim"
-              "substr"
-              "substring"
-              "sum"
-              "total"
-              "trim"
-              "typeof"
-              "unicode"
-              "upper"
-              "date"
-              "datetime"
-              "julianday"
-              "time"
-              "strftime"
-              "unixepoch"
-              "match"
-              "bm25"
-              "snippet"
-              "highlight"
-              "contains_ci"
-              "regexp"
-              "->"
-              "->>" ]
+            [
+                "abs"
+                "avg"
+                "char"
+                "coalesce"
+                "count"
+                "dense_rank"
+                "first_value"
+                "format"
+                "group_concat"
+                "ifnull"
+                "iif"
+                "instr"
+                "json"
+                "json_array"
+                "json_array_length"
+                "json_extract"
+                "json_group_array"
+                "json_group_object"
+                "json_object"
+                "json_type"
+                "json_valid"
+                "glob"
+                "hex"
+                "lag"
+                "last_value"
+                "lead"
+                "length"
+                "like"
+                "lower"
+                "ltrim"
+                "max"
+                "min"
+                "nullif"
+                "octet_length"
+                "printf"
+                "rank"
+                "replace"
+                "round"
+                "row_number"
+                "rtrim"
+                "substr"
+                "substring"
+                "sum"
+                "total"
+                "trim"
+                "typeof"
+                "unicode"
+                "upper"
+                "date"
+                "datetime"
+                "julianday"
+                "time"
+                "strftime"
+                "unixepoch"
+                "match"
+                "bm25"
+                "snippet"
+                "highlight"
+                "contains_ci"
+                "regexp"
+                "->"
+                "->>"
+            ]
 
     let private authorize =
         strdelegate_authorizer (fun _ action first second database _ ->
@@ -134,15 +138,17 @@ module internal HistoryQuery =
         |> check handle
 
         for limit, value in
-            [ raw.SQLITE_LIMIT_SQL_LENGTH, sqlBytes
-              raw.SQLITE_LIMIT_LENGTH, 33_554_432
-              raw.SQLITE_LIMIT_COLUMN, 64
-              raw.SQLITE_LIMIT_EXPR_DEPTH, 64
-              raw.SQLITE_LIMIT_COMPOUND_SELECT, 16
-              raw.SQLITE_LIMIT_VARIABLE_NUMBER, 16
-              raw.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 256
-              raw.SQLITE_LIMIT_ATTACHED, 0
-              raw.SQLITE_LIMIT_WORKER_THREADS, 0 ] do
+            [
+                raw.SQLITE_LIMIT_SQL_LENGTH, sqlBytes
+                raw.SQLITE_LIMIT_LENGTH, 33_554_432
+                raw.SQLITE_LIMIT_COLUMN, 64
+                raw.SQLITE_LIMIT_EXPR_DEPTH, 64
+                raw.SQLITE_LIMIT_COMPOUND_SELECT, 16
+                raw.SQLITE_LIMIT_VARIABLE_NUMBER, 16
+                raw.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 256
+                raw.SQLITE_LIMIT_ATTACHED, 0
+                raw.SQLITE_LIMIT_WORKER_THREADS, 0
+            ] do
             raw.sqlite3_limit (handle, limit, value) |> ignore
 
         // The provider's string conversion stops at an embedded NUL. Read the full SQLite UTF-8 values.
@@ -243,7 +249,7 @@ module internal HistoryQuery =
         let count = raw.sqlite3_column_count stmt
 
         let columns =
-            Array.init count (fun i -> raw.sqlite3_column_name(stmt, i).utf8_to_string ())
+            Array.init count (fun i -> raw.sqlite3_column_name(stmt, i).utf8_to_string())
 
         let output =
             StringBuilder("{\"columns\":").Append(encode columns).Append(",\"rows\":[")
@@ -296,7 +302,7 @@ module internal HistoryQuery =
                     | Ok false -> finish start partialEnd
                     | Error reason -> Error reason
                 | raw.SQLITE_INTERRUPT -> Error "History query interrupted."
-                | _ -> Error(raw.sqlite3_errmsg(handle).utf8_to_string ())
+                | _ -> Error(raw.sqlite3_errmsg(handle).utf8_to_string())
 
         if output.Length > maxChars - partialEnd.Length then
             Error "History columns exceed the inline limit."
@@ -326,7 +332,7 @@ module internal HistoryQuery =
             let mutable valid = true
 
             for i in 1 .. raw.sqlite3_bind_parameter_count statement do
-                match raw.sqlite3_bind_parameter_name(statement, i).utf8_to_string () with
+                match raw.sqlite3_bind_parameter_name(statement, i).utf8_to_string() with
                 | "$session_id" -> raw.sqlite3_bind_text (statement, i, id) |> check handle
                 | "$workdir" ->
                     (match current.settings.directory with

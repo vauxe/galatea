@@ -51,10 +51,12 @@ type ClientConnectionFixture
                 with :? ChannelClosedException ->
                     return
                         Error
-                            { id = Some(Request.id request)
-                              session = None
-                              code = ProblemCode.Refused
-                              text = "Connection closed." }
+                            {
+                                id = Some(Request.id request)
+                                session = None
+                                code = ProblemCode.Refused
+                                text = "Connection closed."
+                            }
             }
 
         member _.Reconnect cancellation =

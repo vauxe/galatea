@@ -12,7 +12,9 @@ type PanelId = PanelId of int64
 
 [<Struct>]
 type PanelKeyScope =
-    { id: PanelId }
+    {
+        id: PanelId
+    }
 
     member this.key local =
         let (PanelId id) = this.id
@@ -41,14 +43,18 @@ type TranscriptOverlay =
     | GhostAfter of targetItemId: string
 
 type PanelMeta =
-    { destructive: bool
-      transcriptOverlay: TranscriptOverlay
-      browsing: bool }
+    {
+        destructive: bool
+        transcriptOverlay: TranscriptOverlay
+        browsing: bool
+    }
 
 module PanelMeta =
     let standard =
-        { destructive = false
-          transcriptOverlay = TranscriptOverlay.Preserve
-          browsing = true }
+        {
+            destructive = false
+            transcriptOverlay = TranscriptOverlay.Preserve
+            browsing = true
+        }
 
 type PanelFocusRequest = { scope: PanelKeyScope; local: string }

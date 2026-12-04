@@ -16,9 +16,11 @@ open Galatea.App.Transport
 open Galatea.Protocol
 
 let private call id name arguments : ToolCall =
-    { id = id
-      name = name
-      arguments = HostJson.serialize arguments }
+    {
+        id = id
+        name = name
+        arguments = HostJson.serialize arguments
+    }
 
 let private shell id command = call id "shell" {| command = command |}
 
@@ -32,13 +34,15 @@ let private withTeamAsync respond body =
             git [ "add"; "baseline" ]
 
             git
-                [ "-c"
-                  "user.name=Fixture"
-                  "-c"
-                  "user.email=fixture@example.invalid"
-                  "commit"
-                  "-qm"
-                  "baseline" ]
+                [
+                    "-c"
+                    "user.name=Fixture"
+                    "-c"
+                    "user.email=fixture@example.invalid"
+                    "commit"
+                    "-qm"
+                    "baseline"
+                ]
 
             let data = Directory.CreateDirectory(Path.Combine(temp, "data")).FullName
 
@@ -53,25 +57,29 @@ let private withTeamAsync respond body =
             let! composed = Composition.services data configuration CancellationToken.None
 
             let adapter =
-                { stream =
-                    fun request _ ct ->
-                        task {
-                            let! calls = respond repo request ct
+                {
+                    stream =
+                        fun request _ ct ->
+                            task {
+                                let! calls = respond repo request ct
 
-                            return
-                                Ok
-                                    { model = request.settings.model
-                                      parts = [ Part.Text "reply" ]
-                                      calls = calls
-                                      reasoning = None
-                                      native = None
-                                      usage = Usage.zero
-                                      stop =
-                                        if calls.IsEmpty then
-                                            StopReason.Natural
-                                        else
-                                            StopReason.ToolUse }
-                        } }
+                                return
+                                    Ok
+                                        {
+                                            model = request.settings.model
+                                            parts = [ Part.Text "reply" ]
+                                            calls = calls
+                                            reasoning = None
+                                            native = None
+                                            usage = Usage.zero
+                                            stop =
+                                                if calls.IsEmpty then
+                                                    StopReason.Natural
+                                                else
+                                                    StopReason.ToolUse
+                                        }
+                            }
+                }
 
             let errors = ConcurrentQueue<exn>()
 
@@ -82,19 +90,22 @@ let private withTeamAsync respond body =
                     store,
                     transport,
                     { ok composed with
-                        model = fun _ _ -> adapter }
+                        model = fun _ _ -> adapter
+                    }
                 )
 
             let settings =
-                { providerProfile = Config.snapshotModel config.model
-                  model = "fixture"
-                  effort = None
-                  instructions = None
-                  profile = None
-                  rawPrompt = false
-                  workspace = Workspace.Dir(repo, WorkspaceAccess.ReadWrite)
-                  tools = service.RootToolNames
-                  mode = PermissionMode.Bypass }
+                {
+                    providerProfile = Config.snapshotModel config.model
+                    model = "fixture"
+                    effort = None
+                    instructions = None
+                    profile = None
+                    rawPrompt = false
+                    workspace = Workspace.Dir(repo, WorkspaceAccess.ReadWrite)
+                    tools = service.RootToolNames
+                    mode = PermissionMode.Bypass
+                }
 
             let root = service.Host.CreateSession(settings) |> ok
 
@@ -153,69 +164,100 @@ let private writers =
         let respond repo req =
             match prompt req with
             | Some "write candidates" ->
-                [ for name in [ "alpha"; "beta" ] ->
-                      call
-                          name
-                          "agent_spawn"
-                          {| prompt = name
-                             context = "fresh"
-                             workspace = "worktree" |} ]
+                [
+                    for name in [ "alpha"; "beta" ] ->
+                        call
+                            name
+                            "agent_spawn"
+                            {|
+                                prompt = name
+                                context = "fresh"
+                                workspace = "worktree"
+                            |}
+                ]
             | Some("alpha" | "beta" as name) ->
-                [ shell
-                      "write"
-                      ("test -w . && test ! -w .git && test ! -w '"
-                       + repo
-                       + "/.git' && printf tested > "
-                       + name)
-                  call
-                      "outside"
-                      "write"
-                      {| path = Path.Combine(repo, "outside")
-                         content = "forbidden" |} ]
+                [
+                    shell
+                        "write"
+                        ("test -w . && test ! -w .git && test ! -w '"
+                         + repo
+                         + "/.git' && printf tested > "
+                         + name)
+                    call
+                        "outside"
+                        "write"
+                        {|
+                            path = Path.Combine(repo, "outside")
+                            content = "forbidden"
+                        |}
+                ]
             | Some "send follow-up" ->
-                [ call
-                      "send"
-                      "agent_send"
-                      {| session = writerSession
-                         message = "write follow-up" |} ]
+                [
+                    call
+                        "send"
+                        "agent_send"
+                        {|
+                            session = writerSession
+                            message = "write follow-up"
+                        |}
+                ]
             | Some "write follow-up" -> [ shell "second-write" "printf tested > follow-up" ]
             | Some "close writer" ->
-                [ call
-                      "close"
-                      "agent_manage"
-                      {| session = writerSession
-                         action = "close" |} ]
+                [
+                    call
+                        "close"
+                        "agent_manage"
+                        {|
+                            session = writerSession
+                            action = "close"
+                        |}
+                ]
             | Some "review candidate" ->
-                [ call
-                      "review"
-                      "agent_spawn"
-                      {| prompt = "inspect"
-                         context = "fresh"
-                         workspace = "readonly_worktree"
-                         worktree_id = reviewId
-                         auto_close = false |} ]
+                [
+                    call
+                        "review"
+                        "agent_spawn"
+                        {|
+                            prompt = "inspect"
+                            context = "fresh"
+                            workspace = "readonly_worktree"
+                            worktree_id = reviewId
+                            auto_close = false
+                        |}
+                ]
             | Some "inspect" ->
                 reviewerRequests.Enqueue req
 
-                [ shell
-                      "verify"
-                      ($"test -f alpha && test ! -e '%s{siblingPath}/beta' && test ! -w . && ! touch forbidden")
-                  shell "failure" "exit 1"
-                  call
-                      "timeout"
-                      "shell"
-                      {| command = "sleep 5"
-                         timeout_ms = 150 |} ]
+                [
+                    shell
+                        "verify"
+                        ($"test -f alpha && test ! -e '%s{siblingPath}/beta' && test ! -w . && ! touch forbidden")
+                    shell "failure" "exit 1"
+                    call
+                        "timeout"
+                        "shell"
+                        {|
+                            command = "sleep 5"
+                            timeout_ms = 150
+                        |}
+                ]
             | Some "inspect facts" ->
-                [ call
-                      "query"
-                      "session_query"
-                      {| sql =
-                          "SELECT call_id, facts->>'exitCode' AS exit_code, facts->>'timedOut' AS timed_out FROM tasks WHERE call_id IN ('verify','failure','timeout') ORDER BY call_id" |}
-                  call
-                      "writer-query"
-                      "session_query"
-                      {| sql = ($"SELECT owner_session_id, id, diff_summary FROM worktrees WHERE id = '%s{reviewId}'") |} ]
+                [
+                    call
+                        "query"
+                        "session_query"
+                        {|
+                            sql =
+                                "SELECT call_id, facts->>'exitCode' AS exit_code, facts->>'timedOut' AS timed_out FROM tasks WHERE call_id IN ('verify','failure','timeout') ORDER BY call_id"
+                        |}
+                    call
+                        "writer-query"
+                        "session_query"
+                        {|
+                            sql =
+                                ($"SELECT owner_session_id, id, diff_summary FROM worktrees WHERE id = '%s{reviewId}'")
+                        |}
+                ]
             | _ -> []
 
         let release =
@@ -318,8 +360,10 @@ let private writers =
                             request (
                                 Request.ReadHistory(
                                     "facts",
-                                    { session = BackendProjection.sessionText id
-                                      view = HistoryReadView.Conversation ConversationQuery.empty }
+                                    {
+                                        session = BackendProjection.sessionText id
+                                        view = HistoryReadView.Conversation ConversationQuery.empty
+                                    }
                                 )
                             )
 
@@ -377,7 +421,9 @@ let private writers =
                     Expect.stringContains (nonNull (row[2].GetString())) "alpha" "SQL diff"
                 | other -> failtestf "writer query failed %A" other
 
-                let! refused = service.WorktreeRequest(WorktreeRequest.Reclaim aid, CancellationToken.None)
+                let! refused =
+                    service.WorktreeRequest(WorktreeRequest.Reclaim aid, CancellationToken.None)
+
                 Expect.isError refused "open reviewer protects the checkout"
 
                 let! protectedApply =
@@ -433,11 +479,16 @@ let private presetEffort =
 
                 let clear =
                     { BindingRequest.empty with
-                        reasoning_effort = Some None }
+                        reasoning_effort = Some None
+                    }
 
-                let! _ = request (Request.Control("clear", ControlRequest.Bind(lead.session_id, clear)))
+                let! _ =
+                    request (Request.Control("clear", ControlRequest.Bind(lead.session_id, clear)))
+
                 Expect.isNone (settings lead).effort "the source member explicitly cleared its effort"
-                let! _ = request (Request.GroupPreset("save", GroupPresetRequest.SaveGroup("cleared", group)))
+
+                let! _ =
+                    request (Request.GroupPreset("save", GroupPresetRequest.SaveGroup("cleared", group)))
 
                 use saved =
                     JsonDocument.Parse(File.ReadAllText(Path.Combine(presets.FullName, "cleared.json")))
@@ -467,7 +518,9 @@ let private presetDefaultPrompt =
                 let memberSpec =
                     GroupMemberSpec.ExistingSession(BackendProjection.sessionText root.id, Some "lead", false)
 
-                let! opened = request (Request.Group("attach", GroupRequest.Create("Team", [ memberSpec ])))
+                let! opened =
+                    request (Request.Group("attach", GroupRequest.Create("Team", [ memberSpec ])))
+
                 let group, _ = onlyGroupMember opened
 
                 let instructions id =
@@ -475,8 +528,13 @@ let private presetDefaultPrompt =
 
                 let original = instructions root.id
                 Expect.stringContains original "You are Galatea" "attached Root uses the default persona"
-                let! _ = request (Request.GroupPreset("save", GroupPresetRequest.SaveGroup("ordinary", group)))
-                let! reopened = request (Request.Group("launch", GroupRequest.CreateFromPreset("ordinary", repo)))
+
+                let! _ =
+                    request (Request.GroupPreset("save", GroupPresetRequest.SaveGroup("ordinary", group)))
+
+                let! reopened =
+                    request (Request.Group("launch", GroupRequest.CreateFromPreset("ordinary", repo)))
+
                 let _, member_ = onlyGroupMember reopened
                 let clone = (store.Session(SessionId member_.session_id)).Value
                 Expect.notEqual clone.id root.id "the preset created a fresh Session"
@@ -497,12 +555,16 @@ let private team =
             | MessageBody.Input(Source.Peer(PeerOrigin.Group _), [ Part.Text text ]) when
                 text.EndsWith("delegate", StringComparison.Ordinal)
                 ->
-                [ call
-                      "spawn"
-                      "agent_spawn"
-                      {| prompt = "private assignment"
-                         context = "fork"
-                         workspace = "none" |} ]
+                [
+                    call
+                        "spawn"
+                        "agent_spawn"
+                        {|
+                            prompt = "private assignment"
+                            context = "fork"
+                            workspace = "none"
+                        |}
+                ]
             | MessageBody.Input(Source.Peer(PeerOrigin.Session _), [ Part.Text "private assignment" ]) ->
                 helperTools.Enqueue(req.tools |> List.map _.name |> Set.ofList)
                 [ call "nested" "agent_spawn" {| prompt = "grandchild" |} ]
@@ -511,30 +573,41 @@ let private team =
         withTeam respond (fun data repo _ store service _ request ->
             task {
                 let spec handle role workspace : GroupPresetMember =
-                    { handle = handle
-                      is_coordinator = role
-                      workspace = workspace
-                      role_prompt = Some("Act as " + handle)
-                      profile = None
-                      provider = Some "fake"
-                      model = Some(handle + "-model")
-                      reasoning_effort = Some(Some "none") }
+                    {
+                        handle = handle
+                        is_coordinator = role
+                        workspace = workspace
+                        role_prompt = Some("Act as " + handle)
+                        profile = None
+                        provider = Some "fake"
+                        model = Some(handle + "-model")
+                        reasoning_effort = Some(Some "none")
+                    }
 
                 let preset =
-                    { name = "team"
-                      title = "Team"
+                    {
+                        name = "team"
+                        title = "Team"
 
-                      members =
-                        [ spec "lead" true GroupWorkspace.DirRw
-                          spec "architect" false GroupWorkspace.DirRo
-                          spec "coder" false GroupWorkspace.Worktree ] }
+                        members =
+                            [
+                                spec "lead" true GroupWorkspace.DirRw
+                                spec "architect" false GroupWorkspace.DirRo
+                                spec "coder" false GroupWorkspace.Worktree
+                            ]
+                    }
 
                 let! saved = request (Request.GroupPreset("save", GroupPresetRequest.Save preset))
                 Expect.equal saved (Notification.GroupPreset("save", GroupPresetReply.Saved preset)) "preset saved"
                 Expect.isTrue (File.Exists(Path.Combine(data, "groups", "team.json"))) "plain JSON preset on disk"
-                let! loaded = request (Request.GroupPreset("get", GroupPresetRequest.Get preset.name))
+
+                let! loaded =
+                    request (Request.GroupPreset("get", GroupPresetRequest.Get preset.name))
+
                 Expect.equal loaded (Notification.GroupPreset("get", GroupPresetReply.Found preset)) "preset roundtrip"
-                let! created = request (Request.Group("create", GroupRequest.CreateFromPreset(preset.name, repo)))
+
+                let! created =
+                    request (Request.Group("create", GroupRequest.CreateFromPreset(preset.name, repo)))
 
                 let group =
                     match created with
@@ -574,11 +647,13 @@ let private team =
                             Request.Settings(
                                 "tools-" + spec.handle,
                                 SettingsRequest.Capabilities
-                                    { session_id = Some member_.session_id
-                                      profile = None
-                                      query = ""
-                                      cursor = None
-                                      page_size = 100 }
+                                    {
+                                        session_id = Some member_.session_id
+                                        profile = None
+                                        query = ""
+                                        cursor = None
+                                        page_size = 100
+                                    }
                             )
                         )
 
@@ -636,32 +711,40 @@ let private peerRelay =
             | MessageBody.Input(Source.Peer(PeerOrigin.Group id), _) when id = GroupId groupId ->
                 let step = Interlocked.Increment(&steps)
 
-                [ if step <= 8 then
-                      let next = if step % 2 = 1 then "@beta" else "@alpha"
+                [
+                    if step <= 8 then
+                        let next = if step % 2 = 1 then "@beta" else "@alpha"
 
-                      call
-                          "relay"
-                          "group_post"
-                          {| message = "Continue"
-                             wake = [ next ]
-                             wait = true |} ]
+                        call
+                            "relay"
+                            "group_post"
+                            {|
+                                message = "Continue"
+                                wake = [ next ]
+                                wait = true
+                            |}
+                ]
             | _ -> []
 
         withTeam respond (fun _ _ root store _ _ request ->
             task {
                 let specs =
-                    [ GroupMemberSpec.ExistingSession(BackendProjection.sessionText root.id, Some "alpha", false)
-                      for name in [ yield "beta"; for n in 1..16 -> "peer" + string<int> n ] do
-                          GroupMemberSpec.InlineAgent
-                              { handle = name
-                                role_prompt = Some name
-                                is_coordinator = false
-                                profile = None
-                                workspace = GroupWorkspace.None
-                                workdir = None
-                                provider = None
-                                model = None
-                                reasoning_effort = None } ]
+                    [
+                        GroupMemberSpec.ExistingSession(BackendProjection.sessionText root.id, Some "alpha", false)
+                        for name in [ yield "beta"; for n in 1..16 -> "peer" + string<int> n ] do
+                            GroupMemberSpec.InlineAgent
+                                {
+                                    handle = name
+                                    role_prompt = Some name
+                                    is_coordinator = false
+                                    profile = None
+                                    workspace = GroupWorkspace.None
+                                    workdir = None
+                                    provider = None
+                                    model = None
+                                    reasoning_effort = None
+                                }
+                    ]
 
                 let! created = request (Request.Group("create", GroupRequest.Create("Peers", specs)))
 
@@ -697,9 +780,11 @@ let private peerRelay =
 
                 Expect.equal
                     (posts |> List.map _.handle)
-                    [ for _ in 1..4 do
-                          "alpha"
-                          "beta" ]
+                    [
+                        for _ in 1..4 do
+                            "alpha"
+                            "beta"
+                    ]
                     "ordinary peers alternate"
             })
 
@@ -713,10 +798,12 @@ let private creating =
                 let trees = WorktreeHost.root data |> ok
 
                 let reference id =
-                    { id = id
-                      repoRoot = root
-                      path = Path.Combine(trees, id)
-                      baseCommit = String.replicate 40 "a" }
+                    {
+                        id = id
+                        repoRoot = root
+                        path = Path.Combine(trees, id)
+                        baseCommit = String.replicate 40 "a"
+                    }
 
                 let dirty = reference "dirty"
                 let empty = reference "empty"
@@ -730,7 +817,8 @@ let private creating =
 
                     let nested =
                         { reference "overlap" with
-                            path = Path.Combine(dirty.path, "nested") }
+                            path = Path.Combine(dirty.path, "nested")
+                        }
 
                     Expect.isError (store.ReserveWorktree(nested, DateTimeOffset.UtcNow)) "overlapping writable path"
                     File.WriteAllText(Path.Combine(dirty.path, "keep"), "before restart")
@@ -767,11 +855,15 @@ let private restored =
                 let trees = WorktreeHost.root data |> ok
 
                 let refs =
-                    [ for id in [ "active"; "creating" ] ->
-                          { id = id
-                            path = Path.Combine(trees, id)
-                            repoRoot = root
-                            baseCommit = "base" } ]
+                    [
+                        for id in [ "active"; "creating" ] ->
+                            {
+                                id = id
+                                path = Path.Combine(trees, id)
+                                repoRoot = root
+                                baseCommit = "base"
+                            }
+                    ]
 
                 do
                     use store = Store.Open(Config.storeDirectory data)
@@ -783,15 +875,17 @@ let private restored =
                     store.ActivateWorktree(refs.Head.id, DateTimeOffset.UtcNow) |> ok
 
                     let settings =
-                        { providerProfile = None
-                          model = "test"
-                          effort = None
-                          instructions = None
-                          profile = None
-                          rawPrompt = false
-                          workspace = Workspace.Worktree(refs.Head, WorkspaceAccess.ReadWrite)
-                          tools = Set.empty
-                          mode = PermissionMode.Ask }
+                        {
+                            providerProfile = None
+                            model = "test"
+                            effort = None
+                            instructions = None
+                            profile = None
+                            rawPrompt = false
+                            workspace = Workspace.Worktree(refs.Head, WorkspaceAccess.ReadWrite)
+                            tools = Set.empty
+                            mode = PermissionMode.Ask
+                        }
 
                     store.CreateSession(settings, None, None, DateTimeOffset.UtcNow, id = SessionId "owner")
                     |> ok
@@ -817,7 +911,8 @@ let private restored =
 
                 let config =
                     { HostConfig.defaults restored (fun _ -> failtest "no model") [] with
-                        reclaimWorktree = WorktreeHost.reclaimWorktree other }
+                        reclaimWorktree = WorktreeHost.reclaimWorktree other
+                    }
 
                 use host = new Host(restored, config)
                 let! deleted = host.Delete(SessionId "owner", true)
@@ -860,7 +955,8 @@ let private siblingWorktrees =
                         let session =
                             store.CreateSession(
                                 { parent.settings with
-                                    workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) },
+                                    workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)
+                                },
                                 Some parent.id,
                                 None,
                                 DateTimeOffset.UtcNow,
@@ -919,20 +1015,29 @@ let private peerFiles =
                 ->
                 timelines.Enqueue timeline
 
-                [ call
-                      "mount-foreign"
-                      "agent_spawn"
-                      {| prompt = "inspect"
-                         workspace = "readonly_worktree"
-                         worktree_id = writerId |} ]
+                [
+                    call
+                        "mount-foreign"
+                        "agent_spawn"
+                        {|
+                            prompt = "inspect"
+                            workspace = "readonly_worktree"
+                            worktree_id = writerId
+                        |}
+                ]
             | MessageBody.Input(Source.Peer _, [ Part.Text timeline ]) when
                 timeline.EndsWith("shell peer", StringComparison.Ordinal)
                 ->
-                [ call
-                      "shell-peer"
-                      "shell"
-                      {| command = $"test -r '%s{file}' && test ! -w '%s{file}' && test ! -e '%s{privateTree}/baseline'"
-                         network = true |} ]
+                [
+                    call
+                        "shell-peer"
+                        "shell"
+                        {|
+                            command =
+                                $"test -r '%s{file}' && test ! -w '%s{file}' && test ! -e '%s{privateTree}/baseline'"
+                            network = true
+                        |}
+                ]
             | MessageBody.Input(Source.Peer _, _) -> [ call "read-peer" "read" {| path = file |} ]
             | _ -> []
 
@@ -940,7 +1045,10 @@ let private peerFiles =
             task {
                 let host = service.Host
                 let! first = service.AcquireWorktree (SessionId "writer") repo CancellationToken.None
-                let! second = service.AcquireWorktree (SessionId "review-source") repo CancellationToken.None
+
+                let! second =
+                    service.AcquireWorktree (SessionId "review-source") repo CancellationToken.None
+
                 let writerTree, reviewTree = ok first, ok second
                 file <- Path.Combine(writerTree.path, "candidate")
                 File.WriteAllText(file, "shared")
@@ -951,7 +1059,8 @@ let private peerFiles =
                     host.CreateSession(
                         { root.settings with
                             workspace = workspace
-                            mode = mode }
+                            mode = mode
+                        }
                     )
                     |> ok
 
@@ -977,12 +1086,14 @@ let private peerFiles =
                 Galatea.GitFixture.run other.settings.directory.Value [ "init"; "-q" ]
 
                 let roster =
-                    [ "writer", writer
-                      "peer", peer
-                      "blind", blind
-                      "chat", chat
-                      "other", other
-                      "root", root ]
+                    [
+                        "writer", writer
+                        "peer", peer
+                        "blind", blind
+                        "chat", chat
+                        "other", other
+                        "root", root
+                    ]
 
                 let gid = GroupId "files"
 
@@ -1100,13 +1211,17 @@ let private removedRosterTool =
         let respond _ (req: ModelRequest) =
             match (List.last req.messages).body with
             | MessageBody.Input(Source.Peer _, _) ->
-                [ call
-                      "duplicate"
-                      "group_manage"
-                      {| action = "add"
-                         handle = "lead"
-                         workspace = "worktree"
-                         instructions = "write" |} ]
+                [
+                    call
+                        "duplicate"
+                        "group_manage"
+                        {|
+                            action = "add"
+                            handle = "lead"
+                            workspace = "worktree"
+                            instructions = "write"
+                        |}
+                ]
             | _ -> []
 
         withTeam respond (fun _ _ root store service _ _ ->
@@ -1116,7 +1231,9 @@ let private removedRosterTool =
                 service.Host.CreateGroup(
                     group,
                     "Duplicate",
-                    [ Galatea.Agent.GroupMemberEdit.Add(GroupMemberSession.Existing root.id, "lead", true) ]
+                    [
+                        Galatea.Agent.GroupMemberEdit.Add(GroupMemberSession.Existing root.id, "lead", true)
+                    ]
                 )
                 |> ok
                 |> ignore
@@ -1144,11 +1261,15 @@ let private spawnRollback =
         let respond _ req =
             match prompt req with
             | Some "delegate" ->
-                [ call
-                      "spawn"
-                      "agent_spawn"
-                      {| prompt = "write"
-                         workspace = "worktree" |} ]
+                [
+                    call
+                        "spawn"
+                        "agent_spawn"
+                        {|
+                            prompt = "write"
+                            workspace = "worktree"
+                        |}
+                ]
             | _ -> []
 
         withTeam respond (fun data _ root store _ send _ ->
@@ -1185,20 +1306,24 @@ let private groupRollback =
             task {
                 let spec name path =
                     GroupMemberSpec.InlineAgent
-                        { handle = name
-                          is_coordinator = false
-                          workspace = GroupWorkspace.Worktree
-                          workdir = Some path
-                          role_prompt = Some "review"
-                          profile = None
-                          provider = None
-                          model = None
-                          reasoning_effort = None }
+                        {
+                            handle = name
+                            is_coordinator = false
+                            workspace = GroupWorkspace.Worktree
+                            workdir = Some path
+                            role_prompt = Some "review"
+                            profile = None
+                            provider = None
+                            model = None
+                            reasoning_effort = None
+                        }
 
                 let command =
                     GroupRequest.Create("rollback", [ spec "first" repo; spec "second" data ])
 
-                let! reply = AgentRequests.handle service (Request.Group("create", command)) CancellationToken.None
+                let! reply =
+                    AgentRequests.handle service (Request.Group("create", command)) CancellationToken.None
+
                 Expect.isError reply "a non-Git source refuses the second acquisition"
                 Expect.isEmpty (store.ListWorktrees()) "no unclaimed registration"
                 Expect.isEmpty (store.ListGroups()) "no partially created group"
@@ -1253,14 +1378,16 @@ let private pruneMatrix =
 
                         Galatea.GitFixture.run
                             wt.path
-                            [ "-c"
-                              "user.name=Fixture"
-                              "-c"
-                              "user.email=test@example.invalid"
-                              "commit"
-                              "--allow-empty"
-                              "-qm"
-                              label ]
+                            [
+                                "-c"
+                                "user.name=Fixture"
+                                "-c"
+                                "user.email=test@example.invalid"
+                                "commit"
+                                "--allow-empty"
+                                "-qm"
+                                label
+                            ]
 
                         let! seal = setSealed wt
                         Expect.isFalse seal.clean "a new commit with an identical tree is retained"
@@ -1275,7 +1402,8 @@ let private pruneMatrix =
                 let writer =
                     service.Host.CreateSession(
                         { root.settings with
-                            workspace = Workspace.Worktree(ignored, WorkspaceAccess.ReadWrite) }
+                            workspace = Workspace.Worktree(ignored, WorkspaceAccess.ReadWrite)
+                        }
                     )
                     |> ok
 
@@ -1300,7 +1428,8 @@ let private pruneMatrix =
                 let borrower =
                     store.CreateSession(
                         { root.settings with
-                            workspace = Workspace.Worktree(borrowed, WorkspaceAccess.ReadOnly) },
+                            workspace = Workspace.Worktree(borrowed, WorkspaceAccess.ReadOnly)
+                        },
                         None,
                         None,
                         now ()
@@ -1314,7 +1443,8 @@ let private pruneMatrix =
                 let foreign =
                     { clean with
                         id = "foreign"
-                        path = repo }
+                        path = repo
+                    }
 
                 store.RegisterWorktree(foreign, None, now ()) |> ok
                 store.SealWorktree(foreign.id, None, now ()) |> ok
@@ -1325,15 +1455,17 @@ let private pruneMatrix =
                     Expect.equal rows (rows |> List.sortBy (fun row -> -row.updated_at, row.id)) "stable list order"
 
                     for id, status, ahead, borrowers in
-                        [ clean.id, WorktreeStatus.Clean, Some 0, 0
-                          dirty.id, WorktreeStatus.Dirty, Some 0, 0
-                          unmerged.id, WorktreeStatus.Unmerged, Some 1, 0
-                          merged.id, WorktreeStatus.Merged, Some 1, 0
-                          missing.id, WorktreeStatus.Missing, Some 0, 0
-                          detached.id, WorktreeStatus.Unmerged, Some 1, 0
-                          ignored.id, WorktreeStatus.Dirty, Some 0, 0
-                          borrowed.id, WorktreeStatus.Clean, Some 0, 1
-                          foreign.id, WorktreeStatus.Foreign, None, 1 ] do
+                        [
+                            clean.id, WorktreeStatus.Clean, Some 0, 0
+                            dirty.id, WorktreeStatus.Dirty, Some 0, 0
+                            unmerged.id, WorktreeStatus.Unmerged, Some 1, 0
+                            merged.id, WorktreeStatus.Merged, Some 1, 0
+                            missing.id, WorktreeStatus.Missing, Some 0, 0
+                            detached.id, WorktreeStatus.Unmerged, Some 1, 0
+                            ignored.id, WorktreeStatus.Dirty, Some 0, 0
+                            borrowed.id, WorktreeStatus.Clean, Some 0, 1
+                            foreign.id, WorktreeStatus.Foreign, None, 1
+                        ] do
                         let row = rows |> List.find (fun row -> row.id = id)
                         Expect.equal (row.status, row.ahead_commits, row.borrowers) (status, ahead, borrowers) id
                 | other -> failtestf "unexpected reply %A" other
@@ -1381,25 +1513,35 @@ let private childReasoningEffort =
         let respond _ req =
             match prompt req with
             | Some "spawn" ->
-                [ call
-                      "inherit"
-                      "agent_spawn"
-                      {| prompt = "work"
-                         profile = "reviewer"
-                         auto_close = false |}
-                  call
-                      "clear"
-                      "agent_spawn"
-                      {| prompt = "work"
-                         profile = "reviewer"
-                         reasoning_effort = clear |} ]
+                [
+                    call
+                        "inherit"
+                        "agent_spawn"
+                        {|
+                            prompt = "work"
+                            profile = "reviewer"
+                            auto_close = false
+                        |}
+                    call
+                        "clear"
+                        "agent_spawn"
+                        {|
+                            prompt = "work"
+                            profile = "reviewer"
+                            reasoning_effort = clear
+                        |}
+                ]
             | Some "clear binding" ->
-                [ call
-                      "bind"
-                      "agent_manage"
-                      {| action = "bind_model"
-                         session = childId
-                         reasoning_effort = clear |} ]
+                [
+                    call
+                        "bind"
+                        "agent_manage"
+                        {|
+                            action = "bind_model"
+                            session = childId
+                            reasoning_effort = clear
+                        |}
+                ]
             | _ -> []
 
         withTeam respond (fun data _ root store _ send _ ->
@@ -1439,11 +1581,15 @@ let private unchangedChild =
         let respond _ req =
             match prompt req with
             | Some "start" ->
-                [ call
-                      "start"
-                      "agent_spawn"
-                      {| prompt = "inspect"
-                         workspace = "worktree" |} ]
+                [
+                    call
+                        "start"
+                        "agent_spawn"
+                        {|
+                            prompt = "inspect"
+                            workspace = "worktree"
+                        |}
+                ]
             | Some "finish" -> [ call "finish" "agent_manage" {| session = sid; action = "close" |} ]
             | _ -> []
 
@@ -1474,7 +1620,9 @@ let private unchangedChild =
                 for message in history do
                     Expect.contains saved message "child history retained"
 
-                let! _ = request (Request.Control("fork", ControlRequest.Fork(sid, "retained-fork", None)))
+                let! _ =
+                    request (Request.Control("fork", ControlRequest.Fork(sid, "retained-fork", None)))
+
                 let fork = (store.Session(Selectors.session "retained-fork")).Value
                 Expect.equal fork.settings.workspace Workspace.None "retained conversation has no checkout"
 
@@ -1532,7 +1680,8 @@ let private reclaimBoundaries =
 
                         let borrower =
                             { root.settings with
-                                workspace = Workspace.Dir(wt.path, WorkspaceAccess.ReadOnly) }
+                                workspace = Workspace.Dir(wt.path, WorkspaceAccess.ReadOnly)
+                            }
 
                         Expect.isError
                             (service.Host.CreateSession borrower)
@@ -1552,7 +1701,10 @@ let private reclaimBoundaries =
 
                 Expect.isTrue (File.Exists(Path.Combine(wt.path, "last-minute"))) "checkout intact"
                 store.BeginWorktreeReclaim(wt.id, DateTimeOffset.UtcNow) |> ok |> ignore
-                let! pending = service.Host.ReclaimWorktree(wt.id, ct, verify = WorktreeHost.verifyPrunable data)
+
+                let! pending =
+                    service.Host.ReclaimWorktree(wt.id, ct, verify = WorktreeHost.verifyPrunable data)
+
                 Expect.isError pending "unsafe retry rejected"
 
                 Expect.equal
@@ -1605,7 +1757,8 @@ let private startupAndMissing =
                 let owner (wt: WorktreeRef) =
                     service.Host.CreateSession(
                         { root.settings with
-                            workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite) }
+                            workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)
+                        }
                     )
                     |> ok
 
@@ -1638,7 +1791,8 @@ let private startupAndMissing =
                 let creating =
                     { clean with
                         id = "creating"
-                        path = Path.Combine(Path.GetDirectoryName(clean.path) |> nonNull, "creating") }
+                        path = Path.Combine(Path.GetDirectoryName(clean.path) |> nonNull, "creating")
+                    }
 
                 store.ReserveWorktree(creating, DateTimeOffset.UtcNow) |> ok
                 let! reclaimed = service.Host.ReclaimWorktree(creating.id, ct)
@@ -1681,10 +1835,12 @@ let private worktreePages =
 
                 for id in List.rev ids do
                     let wt =
-                        { id = id
-                          path = Path.Combine(root, id)
-                          repoRoot = repo
-                          baseCommit = "base" }
+                        {
+                            id = id
+                            path = Path.Combine(root, id)
+                            repoRoot = repo
+                            baseCommit = "base"
+                        }
 
                     store.RegisterWorktree(wt, None, now) |> ok
                     store.SealWorktree(id, Some summary, now) |> ok
@@ -1739,13 +1895,15 @@ let private controlledApply =
                 let commit dir =
                     Galatea.GitFixture.run
                         dir
-                        [ "-c"
-                          "user.name=Fixture"
-                          "-c"
-                          "user.email=fixture@example.invalid"
-                          "commit"
-                          "-qam"
-                          "change" ]
+                        [
+                            "-c"
+                            "user.name=Fixture"
+                            "-c"
+                            "user.email=fixture@example.invalid"
+                            "commit"
+                            "-qam"
+                            "change"
+                        ]
 
                 let git args = Galatea.GitFixture.run wt.path args
                 File.WriteAllText(source "committed", "child commit")
@@ -1786,7 +1944,10 @@ let private controlledApply =
                 do! rejectManaged ()
                 store.SealWorktree(empty.id, None, DateTimeOffset.UtcNow) |> ok
                 do! rejectManaged ()
-                let! unchanged = service.WorktreeRequest(WorktreeRequest.Apply(empty.id, repo, false), ct)
+
+                let! unchanged =
+                    service.WorktreeRequest(WorktreeRequest.Apply(empty.id, repo, false), ct)
+
                 Expect.equal unchanged (Error "No non-ignored changes to apply.") "empty sealed checkout"
 
                 let other = Directory.CreateDirectory(Path.Combine(data, "other")).FullName
@@ -1839,7 +2000,9 @@ let private controlledApply =
 
                 File.WriteAllText(target "baseline", "shared")
                 commit repo
-                let! applied = request (Request.Worktree("apply", WorktreeRequest.Apply(wt.id, repo, false)))
+
+                let! applied =
+                    request (Request.Worktree("apply", WorktreeRequest.Apply(wt.id, repo, false)))
 
                 match applied with
                 | Notification.Worktree(_, WorktreeReply.Applied(row, dir, stat)) ->
@@ -1869,10 +2032,12 @@ let private gitlinkApply =
                 Directory.CreateDirectory(Path.Combine(wt.path, "module")) |> ignore
 
                 git
-                    [ "update-index"
-                      "--add"
-                      "--cacheinfo"
-                      "160000," + wt.baseCommit + ",module" ]
+                    [
+                        "update-index"
+                        "--add"
+                        "--cacheinfo"
+                        "160000," + wt.baseCommit + ",module"
+                    ]
 
                 File.WriteAllText(Path.Combine(wt.path, "baseline"), "child edit")
                 store.SealWorktree(wt.id, Some "candidate", DateTimeOffset.UtcNow) |> ok
@@ -1917,13 +2082,15 @@ let private ignoredApply =
                 git [ "add"; "--all" ]
 
                 git
-                    [ "-c"
-                      "user.name=Fixture"
-                      "-c"
-                      "user.email=fixture@example.invalid"
-                      "commit"
-                      "-qm"
-                      "multi-line baseline" ]
+                    [
+                        "-c"
+                        "user.name=Fixture"
+                        "-c"
+                        "user.email=fixture@example.invalid"
+                        "commit"
+                        "-qm"
+                        "multi-line baseline"
+                    ]
 
                 let ct = CancellationToken.None
                 let! acquired = WorktreeHost.acquireWorktree data store None root.id repo ct
@@ -1933,10 +2100,12 @@ let private ignoredApply =
                 Galatea.GitFixture.run wt.path [ "add"; "-f"; "forced.txt" ]
 
                 for key, value in
-                    [ "diff.context", "0"
-                      "diff.noprefix", "true"
-                      "diff.mnemonicPrefix", "true"
-                      "core.autocrlf", "true" ] do
+                    [
+                        "diff.context", "0"
+                        "diff.noprefix", "true"
+                        "diff.mnemonicPrefix", "true"
+                        "core.autocrlf", "true"
+                    ] do
                     git [ "config"; key; value ]
 
                 store.SealWorktree(wt.id, Some "changes", DateTimeOffset.UtcNow) |> ok
@@ -1977,7 +2146,9 @@ fi
         <| fun () ->
             withTeam (fun _ _ -> []) (fun data repo root store service _ _ ->
                 task {
-                    let! acquired = WorktreeHost.acquireWorktree data store None root.id repo CancellationToken.None
+                    let! acquired =
+                        WorktreeHost.acquireWorktree data store None root.id repo CancellationToken.None
+
                     let wt = ok acquired
                     File.WriteAllText(Path.Combine(wt.path, "baseline"), "landed")
                     store.SealWorktree(wt.id, Some "changed", DateTimeOffset.UtcNow) |> ok
@@ -2084,40 +2255,56 @@ let private oneShotApply =
 
             match prompt req with
             | Some "start" ->
-                [ call
-                      "writer"
-                      "agent_spawn"
-                      {| prompt = "write"
-                         workspace = "worktree"
-                         auto_close = true
-                         wait = true |} ]
+                [
+                    call
+                        "writer"
+                        "agent_spawn"
+                        {|
+                            prompt = "write"
+                            workspace = "worktree"
+                            auto_close = true
+                            wait = true
+                        |}
+                ]
             | Some "write" ->
-                [ call
-                      "edit"
-                      "write"
-                      {| path = "candidate"
-                         content = "winner" |} ]
+                [
+                    call
+                        "edit"
+                        "write"
+                        {|
+                            path = "candidate"
+                            content = "winner"
+                        |}
+                ]
             | Some "blind review" ->
                 Expect.hasLength req.messages 1 "fresh review"
                 [ call "inspect" "read" {| path = "candidate" |} ]
             | Some "reply" ->
                 match spawnReceipt "writer", spawnReceipt "reviewer" with
                 | Some writer, None ->
-                    [ call
-                          "reviewer"
-                          "agent_spawn"
-                          {| prompt = "blind review"
-                             workspace = "readonly_worktree"
-                             context = "fresh"
-                             worktree_id = writer.GetProperty("worktree_id").GetString()
-                             wait = true |} ]
+                    [
+                        call
+                            "reviewer"
+                            "agent_spawn"
+                            {|
+                                prompt = "blind review"
+                                workspace = "readonly_worktree"
+                                context = "fresh"
+                                worktree_id = writer.GetProperty("worktree_id").GetString()
+                                wait = true
+                            |}
+                    ]
                 | Some writer, Some _ ->
-                    [ call
-                          "accept"
-                          "agent_manage"
-                          {| action = "apply"
-                             session = writer.GetProperty("session_id").GetString()
-                             reclaim = true |} ]
+                    [
+                        call
+                            "accept"
+                            "agent_manage"
+                            {|
+                                action = "apply"
+                                session = writer.GetProperty("session_id").GetString()
+                                reclaim = true
+                            |}
+                    ]
                 | _ -> []
             | _ -> []
 
@@ -2146,31 +2333,37 @@ let private oneShotApply =
 let tests =
     testList
         "managed teams"
-        [ testList
-              "e2e"
-              [ writers
-                team
-                presetEffort
-                presetDefaultPrompt
-                peerRelay
-                childReasoningEffort
-                unchangedChild
-                oneShotApply ]
-          testList
-              "integration"
-              [ controlledApply
-                gitlinkApply
-                ignoredApply
-                applyCancellation
-                concurrentApply
-                reclaimBoundaries
-                startupAndMissing
-                worktreePages
-                pruneMatrix
-                creating
-                restored
-                siblingWorktrees
-                peerFiles
-                removedRosterTool
-                spawnRollback
-                groupRollback ] ]
+        [
+            testList
+                "e2e"
+                [
+                    writers
+                    team
+                    presetEffort
+                    presetDefaultPrompt
+                    peerRelay
+                    childReasoningEffort
+                    unchangedChild
+                    oneShotApply
+                ]
+            testList
+                "integration"
+                [
+                    controlledApply
+                    gitlinkApply
+                    ignoredApply
+                    applyCancellation
+                    concurrentApply
+                    reclaimBoundaries
+                    startupAndMissing
+                    worktreePages
+                    pruneMatrix
+                    creating
+                    restored
+                    siblingWorktrees
+                    peerFiles
+                    removedRosterTool
+                    spawnRollback
+                    groupRollback
+                ]
+        ]

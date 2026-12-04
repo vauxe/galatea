@@ -42,12 +42,16 @@ module internal Stage =
                 interaction =
                     { state.interaction with
                         avatar = avatar
-                        focusIntent = intent } },
+                        focusIntent = intent
+                    }
+            },
             []
         | ClientAction.PanAvatar(width, height, dx, dy) ->
             state,
-            [ if state.interaction.avatar.IsSome then
-                  ClientEffect.PanAvatar(width, height, dx, dy) ]
+            [
+                if state.interaction.avatar.IsSome then
+                    ClientEffect.PanAvatar(width, height, dx, dy)
+            ]
         | _ -> state, []
 
     let reconcileFocus (before: ClientSnapshot) (next: ClientSnapshot) (result: ClientSnapshot) =
@@ -62,7 +66,9 @@ module internal Stage =
             { snapshot with
                 interaction =
                     { snapshot.interaction with
-                        focusReturns = FocusReturns.setAvatarOverlay focus snapshot.interaction.focusReturns } }
+                        focusReturns = FocusReturns.setAvatarOverlay focus snapshot.interaction.focusReturns
+                    }
+            }
 
         let next, focus =
             match isHidden, wasHidden with
@@ -75,16 +81,20 @@ module internal Stage =
 
                 rememberOverlayFocus (Some focus) result,
                 Some
-                    { key = None
-                      region = FocusRegion.Avatar }
+                    {
+                        key = None
+                        region = FocusRegion.Avatar
+                    }
             | true, true ->
                 if result.focusOrigin.region = FocusRegion.Avatar then
                     result, None
                 else
                     rememberOverlayFocus (Some(result.focusOrigin)) result,
                     Some
-                        { key = None
-                          region = FocusRegion.Avatar }
+                        {
+                            key = None
+                            region = FocusRegion.Avatar
+                        }
             | false, true ->
                 let result = rememberOverlayFocus None result
 
@@ -93,8 +103,10 @@ module internal Stage =
                     Some(
                         FocusReturns.avatarOverlay before.interaction.focusReturns
                         |> Option.defaultValue
-                            { key = None
-                              region = FocusRegion.Composer }
+                            {
+                                key = None
+                                region = FocusRegion.Composer
+                            }
                     )
                 else
                     result, None
@@ -179,8 +191,10 @@ module internal Stage =
                 snapshot.preferencesPending |> Option.map (fun _ -> "Saving…", palette.Muted))
             |> Option.orElseWith (fun () ->
                 match snapshot.feedback.progress with
-                | Some { severity = NoticeSeverity.Confirmation _
-                         text = text } -> Some(safe text, palette.Accent)
+                | Some {
+                           severity = NoticeSeverity.Confirmation _
+                           text = text
+                       } -> Some(safe text, palette.Accent)
                 | _ -> None)
 
         let notice =
@@ -203,21 +217,25 @@ module internal Stage =
             |> Option.map (fun action -> control "next" ClientKeys.companionNextHint action |> pad)
 
         let recoveryControls =
-            [ yield! Option.toList retryChip
-              if not backdropAvailable then
-                  yield! Option.toList nextChip ]
+            [
+                yield! Option.toList retryChip
+                if not backdropAvailable then
+                    yield! Option.toList nextChip
+            ]
 
         let controls =
-            [ control "display" ClientKeys.avatarDisplayHint (stageDisplayAction nextDisplay stage)
-              control
-                  "color"
-                  ClientKeys.stageColorHint
-                  (ClientAction.EditStagePreferences StagePreferenceEdit.ToggleColor)
-              match stage with
-              | StageDisplay.Pmx _ ->
-                  control "view" "Tab view" (avatar AvatarAction.CycleComposition)
-                  control "reset" "r reset" (avatar AvatarAction.ResetCamera)
-              | StageDisplay.Companion _ -> () ]
+            [
+                control "display" ClientKeys.avatarDisplayHint (stageDisplayAction nextDisplay stage)
+                control
+                    "color"
+                    ClientKeys.stageColorHint
+                    (ClientAction.EditStagePreferences StagePreferenceEdit.ToggleColor)
+                match stage with
+                | StageDisplay.Pmx _ ->
+                    control "view" "Tab view" (avatar AvatarAction.CycleComposition)
+                    control "reset" "r reset" (avatar AvatarAction.ResetCamera)
+                | StageDisplay.Companion _ -> ()
+            ]
             |> List.map pad
 
         let available =
@@ -236,18 +254,22 @@ module internal Stage =
             | None, _ -> 0
 
         let controls =
-            [ yield! controls
-              if backdropAvailable then
-                  yield! Option.toList nextChip ]
+            [
+                yield! controls
+                if backdropAvailable then
+                    yield! Option.toList nextChip
+            ]
 
         Ui.horizontal
-            [ yield restore
-              yield! recoveryControls
-              yield! ClientChrome.fitRow (available - noticeWidth) controls
-              for message, color in Option.toList notice do
-                  yield
-                      Ui.spans Ellipsis [ [ Ui.span (" · " + message) (TerminalTheme.foreground color) ] ]
-                      |> Ui.fillWidth ]
+            [
+                yield restore
+                yield! recoveryControls
+                yield! ClientChrome.fitRow (available - noticeWidth) controls
+                for message, color in Option.toList notice do
+                    yield
+                        Ui.spans Ellipsis [ [ Ui.span (" · " + message) (TerminalTheme.foreground color) ] ]
+                        |> Ui.fillWidth
+            ]
         |> Ui.fixedHeight 1
 
     let backdrop columns lines render avatar frost =
@@ -271,22 +293,24 @@ module internal Stage =
             | StageDisplay.Pmx _ -> None
 
         Ui.layers
-            [ match backdrop with
-              | Some(character, _) -> yield character
-              | None ->
-                  yield
-                      Ui.empty
-                      |> Ui.focusable
-                      |> Ui.inRegion FocusRegion.Avatar
-                      |> Ui.key AvatarControl.Stage.key
-                      |> Ui.fill
-                      |> Ui.backdrop
-              yield
-                  avatarHint palette dispatch nextDisplay columns backdrop.IsSome stage nextCharacter snapshot
-                  |> Ui.fixedWidth columns
-                  |> frost
-                  |> Ui.placed 0 (lines - 1)
-                  |> Ui.layer ]
+            [
+                match backdrop with
+                | Some(character, _) -> yield character
+                | None ->
+                    yield
+                        Ui.empty
+                        |> Ui.focusable
+                        |> Ui.inRegion FocusRegion.Avatar
+                        |> Ui.key AvatarControl.Stage.key
+                        |> Ui.fill
+                        |> Ui.backdrop
+                yield
+                    avatarHint palette dispatch nextDisplay columns backdrop.IsSome stage nextCharacter snapshot
+                    |> Ui.fixedWidth columns
+                    |> frost
+                    |> Ui.placed 0 (lines - 1)
+                    |> Ui.layer
+            ]
         |> Ui.bind (fun bindings ->
             let toggle () =
                 dispatch (ClientAction.Avatar AvatarAction.ToggleUiOverlay)

@@ -8,11 +8,13 @@ open Galatea.App.Common
 
 /// A failed request before the core learns whether output started.
 type internal Fault =
-    { kind: ProviderErrorKind
-      message: string
-      retryAfter: TimeSpan option
-      requestId: string option
-      submitted: bool }
+    {
+        kind: ProviderErrorKind
+        message: string
+        retryAfter: TimeSpan option
+        requestId: string option
+        submitted: bool
+    }
 
 module internal Fault =
     let bounded limit (value: string) =
@@ -28,30 +30,36 @@ module internal Fault =
             value.Substring(0, n) + "…"
 
     let create kind message =
-        { kind = kind
-          message = message
-          retryAfter = None
-          requestId = None
-          submitted = false }
+        {
+            kind = kind
+            message = message
+            retryAfter = None
+            requestId = None
+            submitted = false
+        }
 
     let malformed detail =
         create ProviderErrorKind.Other ("Invalid provider response: " + detail)
 
     let toProviderError generated (failure: Fault) : ProviderError =
-        { kind = failure.kind
-          message =
-            [ match failure.requestId with
-              | Some id -> yield "request_id=" + bounded 100 id
-              | None -> ()
-              yield failure.message
-              match failure.retryAfter with
-              | Some delay -> yield $"Suggested retry delay: %g{delay.TotalSeconds} seconds."
-              | None -> () ]
-            |> String.concat " "
-          started =
-            (generated || failure.submitted)
-            && failure.kind <> ProviderErrorKind.ContextLimit
-          retryAfter = failure.retryAfter }
+        {
+            kind = failure.kind
+            message =
+                [
+                    match failure.requestId with
+                    | Some id -> yield "request_id=" + bounded 100 id
+                    | None -> ()
+                    yield failure.message
+                    match failure.retryAfter with
+                    | Some delay -> yield $"Suggested retry delay: %g{delay.TotalSeconds} seconds."
+                    | None -> ()
+                ]
+                |> String.concat " "
+            started =
+                (generated || failure.submitted)
+                && failure.kind <> ProviderErrorKind.ContextLimit
+            retryAfter = failure.retryAfter
+        }
 
 /// Classification of provider and credential-service failures into the core's `ProviderError`. The provider
 /// adapters and the ChatGPT credential modules share it.
@@ -61,45 +69,55 @@ module internal ProviderErrors =
 
     let private grantCodes =
         set
-            [ "invalid_grant"
-              "invalid_refresh_token"
-              "token_expired"
-              "refresh_token_expired"
-              "refresh_token_invalidated"
-              "refresh_token_reused" ]
+            [
+                "invalid_grant"
+                "invalid_refresh_token"
+                "token_expired"
+                "refresh_token_expired"
+                "refresh_token_invalidated"
+                "refresh_token_reused"
+            ]
 
     let private quotaCodes =
         set
-            [ "subscription_sharing_usage_limit_exceeded"
-              "credit_balance_exhausted"
-              "enforced_spend_limit_reached"
-              "organization_spend_limit_exceeded"
-              "project_spend_limit_exceeded"
-              "organization_usage_limit_exceeded"
-              "insufficient_quota" ]
+            [
+                "subscription_sharing_usage_limit_exceeded"
+                "credit_balance_exhausted"
+                "enforced_spend_limit_reached"
+                "organization_spend_limit_exceeded"
+                "project_spend_limit_exceeded"
+                "organization_usage_limit_exceeded"
+                "insufficient_quota"
+            ]
 
     let private permissionCodes =
         set
-            [ "subscription_sharing_user_not_eligible"
-              "subscription_sharing_route_not_supported"
-              "chatpass_v2_scope_not_authorized"
-              "chatpass_v2_invalid_authorization_context" ]
+            [
+                "subscription_sharing_user_not_eligible"
+                "subscription_sharing_route_not_supported"
+                "chatpass_v2_scope_not_authorized"
+                "chatpass_v2_invalid_authorization_context"
+            ]
 
     let private unavailableKinds =
         set
-            [ "overloaded_error"
-              "api_error"
-              "server_error"
-              "timeout_error"
-              "service_unavailable_error" ]
+            [
+                "overloaded_error"
+                "api_error"
+                "server_error"
+                "timeout_error"
+                "service_unavailable_error"
+            ]
 
     let private unavailableCodes =
         set
-            [ "server_error"
-              "server_is_overloaded"
-              "subscription_sharing_usage_unavailable"
-              "subscription_sharing_user_unavailable"
-              "temporarily_unavailable" ]
+            [
+                "server_error"
+                "server_is_overloaded"
+                "subscription_sharing_usage_unavailable"
+                "subscription_sharing_user_unavailable"
+                "temporarily_unavailable"
+            ]
 
     let private anyOf (values: Set<string>) = Option.exists values.Contains
 
@@ -111,10 +129,12 @@ module internal ProviderErrors =
             message.Contains(phrase, StringComparison.OrdinalIgnoreCase)
 
         let context =
-            [ "prompt is too long"
-              "maximum context length"
-              "context length exceeded"
-              "input is too long" ]
+            [
+                "prompt is too long"
+                "maximum context length"
+                "context length exceeded"
+                "input is too long"
+            ]
             |> List.exists contains
             || (contains "context window"
                 && (contains "exceed"
@@ -123,9 +143,11 @@ module internal ProviderErrors =
                     || contains "maximum"))
 
         let totalTokens =
-            [ "exceeds the maximum number of tokens"
-              "token count exceeds"
-              "too many tokens" ]
+            [
+                "exceeds the maximum number of tokens"
+                "token count exceeds"
+                "too many tokens"
+            ]
             |> List.exists contains
 
         (context || totalTokens)
@@ -201,28 +223,31 @@ module internal ProviderErrors =
     let private refusal status code kind parameter requestId retryAfter detail : Fault =
         { Fault.create
               (classify status code kind parameter detail)
-              ([ match status with
-                 | Some value -> yield $"provider HTTP %d{value}:"
-                 | None -> ()
-                 match code with
-                 | Some value -> yield "code=" + Fault.bounded 128 value
-                 | None -> ()
-                 match kind with
-                 | Some value -> yield "type=" + Fault.bounded 128 value
-                 | None -> ()
-                 match parameter with
-                 | Some value -> yield "param=" + Fault.bounded 128 value
-                 | None -> ()
-                 if code = Some usageLimit then
-                     yield "Manage usage: https://chatgpt.com/settings/usage."
-                 yield Fault.bounded 300 detail ]
+              ([
+                  match status with
+                  | Some value -> yield $"provider HTTP %d{value}:"
+                  | None -> ()
+                  match code with
+                  | Some value -> yield "code=" + Fault.bounded 128 value
+                  | None -> ()
+                  match kind with
+                  | Some value -> yield "type=" + Fault.bounded 128 value
+                  | None -> ()
+                  match parameter with
+                  | Some value -> yield "param=" + Fault.bounded 128 value
+                  | None -> ()
+                  if code = Some usageLimit then
+                      yield "Manage usage: https://chatgpt.com/settings/usage."
+                  yield Fault.bounded 300 detail
+               ]
                |> String.concat " ") with
             requestId = requestId
             retryAfter =
                 if code = Some usageLimit || code = Some "enforced_spend_limit_reached" then
                     None
                 else
-                    retryAfter }
+                    retryAfter
+        }
 
     /// A refusal decided locally, before any request was sent.
     let localError message =
@@ -283,7 +308,8 @@ module internal ProviderErrors =
                 | ProviderErrorKind.RateLimit
                 | ProviderErrorKind.Unavailable ->
                     failure.retryAfter |> Option.orElseWith (fun () -> responseDelay headers)
-                | _ -> failure.retryAfter }
+                | _ -> failure.retryAfter
+        }
 
     let private text name root =
         ProviderJson.peekText name root |> nonBlank
@@ -349,7 +375,8 @@ module internal ProviderErrors =
                 && (kind.IsNone || kind = Some "error")
             then
                 { Fault.malformed "Provider error has no type, code, or message." with
-                    requestId = requestId }
+                    requestId = requestId
+                }
             else
                 refusal status code kind (read "param") requestId delay (Option.defaultValue fallback detail)
 

@@ -132,7 +132,8 @@ type CommandProcess =
                                     stop ()
                                 finally
                                     child.Dispose()
-                                    lifetime.Dispose()) }
+                                    lifetime.Dispose())
+                }
 
             owned, child.StandardInput.BaseStream
         with _ ->

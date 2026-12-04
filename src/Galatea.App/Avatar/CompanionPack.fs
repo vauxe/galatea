@@ -22,10 +22,12 @@ type CompanionMode =
     | Off
 
 type CompanionOptions =
-    { Mode: CompanionMode
-      Display: CellDisplay
-      Color: StageColor
-      Emotes: bool }
+    {
+        Mode: CompanionMode
+        Display: CellDisplay
+        Color: StageColor
+        Emotes: bool
+    }
 
 module internal CompanionValidation =
     let matching modelMatch packs value =
@@ -155,10 +157,12 @@ module CompanionOptions =
     open ResultWorkflow
 
     type OptionsJson =
-        { mode: string option
-          display: string option
-          color: string option
-          emotes: bool option }
+        {
+            mode: string option
+            display: string option
+            color: string option
+            emotes: bool option
+        }
 
     let private jsonOptions =
         let value =
@@ -168,10 +172,12 @@ module CompanionOptions =
         value
 
     let defaults =
-        { Mode = CompanionMode.Auto
-          Display = CellDisplay.Chars
-          Color = StageColor.Color
-          Emotes = true }
+        {
+            Mode = CompanionMode.Auto
+            Display = CellDisplay.Chars
+            Color = StageColor.Color
+            Emotes = true
+        }
 
     let private parseMode =
         function
@@ -203,10 +209,12 @@ module CompanionOptions =
             let! color = StageColor.Parse(defaultArg dto.color defaults.Color.Key)
 
             return
-                { Mode = mode
-                  Display = display
-                  Color = color
-                  Emotes = defaultArg dto.emotes true }
+                {
+                    Mode = mode
+                    Display = display
+                    Color = color
+                    Emotes = defaultArg dto.emotes true
+                }
         }
 
     let toJson options =
@@ -217,67 +225,77 @@ module CompanionOptions =
             | CompanionMode.Character id -> id
 
         let dto: OptionsJson =
-            { mode = Some mode
-              display = Some options.Display.Key
-              color =
-                if options.Color = defaults.Color then
-                    None
-                else
-                    Some options.Color.Key
-              emotes = Some options.Emotes }
+            {
+                mode = Some mode
+                display = Some options.Display.Key
+                color =
+                    if options.Color = defaults.Color then
+                        None
+                    else
+                        Some options.Color.Key
+                emotes = Some options.Emotes
+            }
 
         JsonSerializer.SerializeToElement(dto, jsonOptions)
 
 type FaceRect =
-    { X: int
-      Y: int
-      Width: int
-      Height: int
-      RotationDeg: float32 }
+    {
+        X: int
+        Y: int
+        Width: int
+        Height: int
+        RotationDeg: float32
+    }
 
 type CanvasSize = { Width: int; Height: int }
 
 type CompanionPack =
-    { Id: string
-      DisplayName: string
-      Author: string
-      License: string
-      LicensePath: string
-      RootDirectory: string
-      AssetRevision: string
-      ModelMatch: string list
-      Canvas: CanvasSize
-      FaceRect: FaceRect
-      NaturalBounds: SKRect
-      HeadBounds: SKRect
-      Poses: Map<PoseSlot, string>
-      Faces: Map<PoseSlot, Map<string, string>>
-      Overlays: Map<EmoteOverlay, string> }
+    {
+        Id: string
+        DisplayName: string
+        Author: string
+        License: string
+        LicensePath: string
+        RootDirectory: string
+        AssetRevision: string
+        ModelMatch: string list
+        Canvas: CanvasSize
+        FaceRect: FaceRect
+        NaturalBounds: SKRect
+        HeadBounds: SKRect
+        Poses: Map<PoseSlot, string>
+        Faces: Map<PoseSlot, Map<string, string>>
+        Overlays: Map<EmoteOverlay, string>
+    }
 
 module CompanionPack =
     open ResultWorkflow
     type CanvasJson = { width: int; height: int }
 
     type FaceJson =
-        { x: int
-          y: int
-          width: int
-          height: int
-          rotation_deg: float32 }
+        {
+            x: int
+            y: int
+            width: int
+            height: int
+            rotation_deg: float32
+        }
 
     type PackJson =
-        { schema_version: int
-          id: string
-          display_name: string
-          author: string
-          license: string
-          license_file: string
-          model_match: string list
-          canvas: CanvasJson
-          face_rect: FaceJson
-          poses: Map<string, string>
-          faces: Map<string, Map<string, string>> option
-          overlays: Map<string, string> option }
+        {
+            schema_version: int
+            id: string
+            display_name: string
+            author: string
+            license: string
+            license_file: string
+            model_match: string list
+            canvas: CanvasJson
+            face_rect: FaceJson
+            poses: Map<string, string>
+            faces: Map<string, Map<string, string>> option
+            overlays: Map<string, string> option
+        }
 
     let private poseBounds (canvas: CanvasJson) (head: SKRect) (bitmap: SKBitmap) =
         let pixels = bitmap.GetPixelSpan()
@@ -321,7 +339,10 @@ module CompanionPack =
             result {
                 let! root = CompanionValidation.plainPath packDirectory
                 do! check (Directory.Exists root) "Pack directory does not exist."
-                let! manifest = CompanionValidation.regularFile 65536L (Path.Combine(root, "pack.json"))
+
+                let! manifest =
+                    CompanionValidation.regularFile 65536L (Path.Combine(root, "pack.json"))
+
                 use stream = File.OpenRead manifest
                 let bytes = Array.zeroCreate<byte> 65537
                 let mutable count = 0
@@ -468,26 +489,30 @@ module CompanionPack =
                         })
 
                 return
-                    { Id = dto.id
-                      DisplayName = dto.display_name
-                      Author = dto.author
-                      License = dto.license
-                      LicensePath = license
-                      RootDirectory = root
-                      AssetRevision = Convert.ToHexString(revision.GetHashAndReset())
-                      ModelMatch = dto.model_match
-                      Canvas = { Width = c.width; Height = c.height }
-                      FaceRect =
-                        { X = f.x
-                          Y = f.y
-                          Width = f.width
-                          Height = f.height
-                          RotationDeg = f.rotation_deg }
-                      NaturalBounds = natural
-                      HeadBounds = head
-                      Poses = poses
-                      Faces = Map.ofList faces
-                      Overlays = Map.ofList overlays }
+                    {
+                        Id = dto.id
+                        DisplayName = dto.display_name
+                        Author = dto.author
+                        License = dto.license
+                        LicensePath = license
+                        RootDirectory = root
+                        AssetRevision = Convert.ToHexString(revision.GetHashAndReset())
+                        ModelMatch = dto.model_match
+                        Canvas = { Width = c.width; Height = c.height }
+                        FaceRect =
+                            {
+                                X = f.x
+                                Y = f.y
+                                Width = f.width
+                                Height = f.height
+                                RotationDeg = f.rotation_deg
+                            }
+                        NaturalBounds = natural
+                        HeadBounds = head
+                        Poses = poses
+                        Faces = Map.ofList faces
+                        Overlays = Map.ofList overlays
+                    }
             }
         with
         | :? InvalidDataException as error -> Error error.Message
@@ -508,12 +533,12 @@ module CompanionCatalog =
                     let packs, errors =
                         Directory.EnumerateDirectories root
                         |> Seq.filter (fun path ->
-                            not ((Path.GetFileName(path) |> nonNull).StartsWith(".", StringComparison.Ordinal)))
+                            not (Path.GetFileName(path).StartsWith(".", StringComparison.Ordinal)))
                         |> Seq.fold
                             (fun (packs, errors) path ->
                                 match CompanionPack.load path with
                                 | Ok pack -> pack :: packs, errors
-                                | Error error -> packs, ((Path.GetFileName path |> nonNull) + ": " + error) :: errors)
+                                | Error error -> packs, (Path.GetFileName path + ": " + error) :: errors)
                             ([], [])
 
                     List.sortBy _.Id packs, List.sort errors
@@ -542,32 +567,36 @@ module CompanionCatalog =
         resolveWith _.Id _.ModelMatch mode activeModel activeProvider defaultCharacterId packs
 
 type PackReleaseSpec =
-    { Id: string
-      Version: string
-      DisplayName: string
-      Author: string
-      Bytes: int64
-      ModelMatch: string list
-      ArchiveUri: Uri
-      Sha256: string
-      License: string }
+    {
+        Id: string
+        Version: string
+        DisplayName: string
+        Author: string
+        Bytes: int64
+        ModelMatch: string list
+        ArchiveUri: Uri
+        Sha256: string
+        License: string
+    }
 
 module CompanionReleaseCatalog =
     let private pinned id displayName author license bytes sha256 modelMatch =
-        { Id = id
-          Version = "v1"
-          DisplayName = displayName
-          Author = author
-          Bytes = bytes
-          ModelMatch = modelMatch
-          ArchiveUri =
-            Uri(
-                "https://github.com/vauxe/galatea/releases/download/companions-v1/"
-                + id
-                + "-v1.zip"
-            )
-          Sha256 = sha256
-          License = license }
+        {
+            Id = id
+            Version = "v1"
+            DisplayName = displayName
+            Author = author
+            Bytes = bytes
+            ModelMatch = modelMatch
+            ArchiveUri =
+                Uri(
+                    "https://github.com/vauxe/galatea/releases/download/companions-v1/"
+                    + id
+                    + "-v1.zip"
+                )
+            Sha256 = sha256
+            License = license
+        }
 
     let private shared id displayName =
         pinned id displayName "ZipZipPipe" "ZipZipPipe author sharing statement (BV1bARXBYEZz)"
@@ -583,49 +612,51 @@ module CompanionReleaseCatalog =
             [ "deepseek" ]
 
     let all =
-        [ shared
-              "claude"
-              "Claude"
-              3381333L
-              "45e8ae253f6b8c076d06277287cfda72c74e406121308e978886cfc7d85ec0eb"
-              [ "claude"; "anthropic" ]
-          deepSeek
-          shared
-              "gemini"
-              "Gemini Cat-girl"
-              3666824L
-              "328415420ac341d594bf44dbe6c004baad7b6b07a73bfc84472e57c54925d46f"
-              [ "gemini"; "google" ]
-          shared
-              "glm"
-              "GLM Wolf-girl"
-              3143375L
-              "234d9507369ed8f0174342e3e391825870bde50c05bbcdfccf53fa35f73a44b6"
-              [ "glm"; "zhipu"; "chatglm"; "bigmodel" ]
-          shared
-              "gpt"
-              "GPT Dragon-girl"
-              3241445L
-              "05d22ff3e2408746aefc907e3919c5eb07d942d6b014dca17e72c8908925e5cc"
-              [ "gpt"; "openai"; "chatgpt"; "o1-"; "o3-"; "o4-" ]
-          shared
-              "grok"
-              "Grok"
-              3510993L
-              "2041f841a6c58b6c922fa6f13e89a5ba4ae8e95a97eb3db587a46d04aefe7273"
-              [ "grok"; "xai"; "x-ai" ]
-          shared
-              "kimi"
-              "Kimi"
-              3798993L
-              "8c55ed201cb133dad6afc645febe9d29fc5131cdd6f8b3718b48de08b9cd166b"
-              [ "kimi"; "moonshot" ]
-          shared
-              "qwen"
-              "Qwen"
-              3694052L
-              "195ad3df1157d58cf03204c758cde1f8a1d69cad9b6ff24e1a46c0bc14737bc6"
-              [ "qwen"; "tongyi"; "dashscope" ] ]
+        [
+            shared
+                "claude"
+                "Claude"
+                3381333L
+                "45e8ae253f6b8c076d06277287cfda72c74e406121308e978886cfc7d85ec0eb"
+                [ "claude"; "anthropic" ]
+            deepSeek
+            shared
+                "gemini"
+                "Gemini Cat-girl"
+                3666824L
+                "328415420ac341d594bf44dbe6c004baad7b6b07a73bfc84472e57c54925d46f"
+                [ "gemini"; "google" ]
+            shared
+                "glm"
+                "GLM Wolf-girl"
+                3143375L
+                "234d9507369ed8f0174342e3e391825870bde50c05bbcdfccf53fa35f73a44b6"
+                [ "glm"; "zhipu"; "chatglm"; "bigmodel" ]
+            shared
+                "gpt"
+                "GPT Dragon-girl"
+                3241445L
+                "05d22ff3e2408746aefc907e3919c5eb07d942d6b014dca17e72c8908925e5cc"
+                [ "gpt"; "openai"; "chatgpt"; "o1-"; "o3-"; "o4-" ]
+            shared
+                "grok"
+                "Grok"
+                3510993L
+                "2041f841a6c58b6c922fa6f13e89a5ba4ae8e95a97eb3db587a46d04aefe7273"
+                [ "grok"; "xai"; "x-ai" ]
+            shared
+                "kimi"
+                "Kimi"
+                3798993L
+                "8c55ed201cb133dad6afc645febe9d29fc5131cdd6f8b3718b48de08b9cd166b"
+                [ "kimi"; "moonshot" ]
+            shared
+                "qwen"
+                "Qwen"
+                3694052L
+                "195ad3df1157d58cf03204c758cde1f8a1d69cad9b6ff24e1a46c0bc14737bc6"
+                [ "qwen"; "tongyi"; "dashscope" ]
+        ]
 
     let resolveRecommended activeModel activeProvider =
         let matching = CompanionValidation.matching _.ModelMatch all
@@ -635,8 +666,10 @@ module CompanionReleaseCatalog =
         |> Option.defaultValue deepSeek
 
 type CompanionDownloadProgress =
-    { DownloadedBytes: int64
-      TotalBytes: int64 option }
+    {
+        DownloadedBytes: int64
+        TotalBytes: int64 option
+    }
 
 module CompanionPackInstaller =
     open ResultWorkflow
@@ -845,8 +878,10 @@ module CompanionPackInstaller =
 
                             if count > 0 && downloaded <= archiveLimit then
                                 onProgress
-                                    { DownloadedBytes = downloaded
-                                      TotalBytes = total }
+                                    {
+                                        DownloadedBytes = downloaded
+                                        TotalBytes = total
+                                    }
 
                             return count
                         }

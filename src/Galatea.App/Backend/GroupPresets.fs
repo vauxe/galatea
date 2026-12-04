@@ -54,11 +54,14 @@ module internal GroupPresets =
 
     let private fromGroup (host: Galatea.Agent.Host) (store: Galatea.Agent.Store) name id =
         result {
-            let! group = host.GetGroup(Galatea.Agent.GroupId id) |> ofOption "Group is unavailable."
+            let! group =
+                host.GetGroup(Galatea.Agent.GroupId id) |> ofOption "Group is unavailable."
 
             let memberSpec (member_: Galatea.Agent.GroupMemberRecord) =
                 result {
-                    let! session = store.Session member_.sessionId |> ofOption "Member Session is unavailable."
+                    let! session =
+                        store.Session member_.sessionId |> ofOption "Member Session is unavailable."
+
                     let settings = session.settings
 
                     do!
@@ -69,26 +72,30 @@ module internal GroupPresets =
                     let! binding = Config.sessionModel settings
 
                     return
-                        { handle = member_.handle
-                          role_prompt = settings.instructions |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                          profile = settings.profile
-                          provider = binding |> Option.map _.provider
-                          model =
-                            if String.IsNullOrWhiteSpace settings.model then
-                                None
-                            else
-                                Some settings.model
-                          reasoning_effort = Some settings.effort
-                          is_coordinator = member_.isCoordinator
-                          workspace = BackendProjection.groupWorkspace settings.workspace }
+                        {
+                            handle = member_.handle
+                            role_prompt = settings.instructions |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                            profile = settings.profile
+                            provider = binding |> Option.map _.provider
+                            model =
+                                if String.IsNullOrWhiteSpace settings.model then
+                                    None
+                                else
+                                    Some settings.model
+                            reasoning_effort = Some settings.effort
+                            is_coordinator = member_.isCoordinator
+                            workspace = BackendProjection.groupWorkspace settings.workspace
+                        }
                 }
 
             let! specs = traverse memberSpec group.members
 
             return
-                { name = name
-                  title = group.title
-                  members = specs }
+                {
+                    name = name
+                    title = group.title
+                    members = specs
+                }
         }
 
     let request data host store =

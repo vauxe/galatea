@@ -58,21 +58,29 @@ module internal ToolsView =
 
         let button = renderButton frame
 
-        [ if selectedMetadataMissing then
-              let status =
-                  if ClientState.hasPendingMetadata (Some state.selected) state then
-                      "Session details are loading."
-                  else
-                      ClientState.metadataFailure state.selected state
-                      |> Option.defaultValue "Session details are unavailable."
+        [
+            if selectedMetadataMissing then
+                let status =
+                    if ClientState.hasPendingMetadata (Some state.selected) state then
+                        "Session details are loading."
+                    else
+                        ClientState.metadataFailure state.selected state
+                        |> Option.defaultValue "Session details are unavailable."
 
-              yield
-                  (Ui.spans Wrap [ [ Ui.span (safeDisplay status) (TerminalTheme.foreground frame.palette.Attention) ] ])
+                yield
+                    (Ui.spans
+                        Wrap
+                        [
+                            [
+                                Ui.span (safeDisplay status) (TerminalTheme.foreground frame.palette.Attention)
+                            ]
+                        ])
 
-              if not (ClientState.hasPendingMetadata (Some state.selected) state) then
-                  yield
-                      (button "refresh-metadata" "Refresh Session details" (fun () ->
-                          dispatch ClientAction.RefreshSelectedSessionMetadata)) ]
+                if not (ClientState.hasPendingMetadata (Some state.selected) state) then
+                    yield
+                        (button "refresh-metadata" "Refresh Session details" (fun () ->
+                            dispatch ClientAction.RefreshSelectedSessionMetadata))
+        ]
 
     let view (frame: PanelRenderFrame) =
         let state = frame.state
@@ -94,8 +102,10 @@ module internal ToolsView =
             |> Option.defaultValue []
 
         let key =
-            { panel = panel.name
-              slot = "capabilities" }
+            {
+                panel = panel.name
+                slot = "capabilities"
+            }
 
         let selected =
             panel.selectedList key
@@ -143,7 +153,13 @@ module internal ToolsView =
                 capabilities
                 |> Option.exists (fun view -> view.status = CapabilityStatus.Failed)
             then
-                Ui.spans Wrap [ [ Ui.span (safeDisplay text) (TerminalTheme.foreground frame.palette.Attention) ] ]
+                Ui.spans
+                    Wrap
+                    [
+                        [
+                            Ui.span (safeDisplay text) (TerminalTheme.foreground frame.palette.Attention)
+                        ]
+                    ]
             else
                 mutedNote frame text
 
@@ -195,7 +211,8 @@ module internal ToolsView =
 
                 let listFrame =
                     { frame with
-                        height = max 1 (frame.height - detailHeight) }
+                        height = max 1 (frame.height - detailHeight)
+                    }
 
                 yield
                     entries
@@ -220,7 +237,8 @@ module internal ToolsView =
                 for item in Option.toList selected do
                     yield
                         { PanelContent.empty with
-                            footer = [ details detailHeight frame item ] }
+                            footer = [ details detailHeight frame item ]
+                        }
 
             if startEmpty then
                 yield
@@ -256,8 +274,10 @@ module internal ToolsView =
                 (fun () ->
                     renderDispatchMany
                         frame
-                        [ ClientAction.PanelMessage(frame.panel.scope, PanelMsg.Tools ToolsMsg.Search)
-                          ClientAction.FocusPanelList "capabilities" ])
+                        [
+                            ClientAction.PanelMessage(frame.panel.scope, PanelMsg.Tools ToolsMsg.Search)
+                            ClientAction.FocusPanelList "capabilities"
+                        ])
                 "capabilities"
 
         view frame

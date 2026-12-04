@@ -14,8 +14,10 @@ open Galatea.TestSupport
 
 let private hello =
     Notification.Host
-        { instance = Guid.NewGuid().ToString("N")
-          mode = HostMode.Shared }
+        {
+            instance = Guid.NewGuid().ToString("N")
+            mode = HostMode.Shared
+        }
 
 let private withListener packet action =
     withDirectory "socket-client-" (fun directory ->
@@ -40,208 +42,221 @@ let private withListener packet action =
 let tests =
     testList
         "socket client connection/integration"
-        [ testCaseTask "an absent shared host is refused without creating application data" (fun () ->
-              task {
-                  let directory = TestPaths.temporaryPath "absent-host-"
-                  let! outcome = SocketClientConnection.AttachRunning(directory, CancellationToken.None)
-                  Expect.isError outcome "attachment requires a host socket"
-                  Expect.isFalse (Directory.Exists directory) "the client does not create application data"
-              })
-          testCaseTask "a stale socket cannot be attached" (fun () ->
-              withDirectory "stale-client-" (fun directory ->
-                  task {
-                      use _claim = BackendDiscovery.claimSupervisor directory |> ok
-                      let path = leaveStaleSocket directory
-                      let! outcome = SocketClientConnection.Attach(directory, path, CancellationToken.None)
-                      Expect.isError outcome "the socket must accept connections"
-                      Expect.isTrue (File.Exists path) "only the host removes stale sockets"
-                  }))
-          testCaseTask "attach refuses an invalid first notification" (fun () ->
-              task {
-                  for packet in [ "{invalid}"; Protocol.encode (Notification.Quitting "not-a-greeting") ] do
-                      do!
-                          withListener (packet + "\n") (fun _ _ _ attaching _ ->
-                              task {
-                                  let! outcome = attaching
-                                  Expect.isError outcome "attachment requires valid host metadata"
-                              })
-              })
-          testCaseTask "reconnect verifies the socket and returns a live listener's greeting failure" (fun () ->
-              withListener (Protocol.encode hello + "\n") (fun path (listener: Socket) _ attaching cancellation ->
-                  task {
-                      let! outcome = attaching
-                      let connection = outcome |> ok
+        [
+            testCaseTask "an absent shared host is refused without creating application data" (fun () ->
+                task {
+                    let directory = TestPaths.temporaryPath "absent-host-"
 
-                      do!
-                          withAsyncCleanup
-                              (fun () ->
-                                  task {
-                                      let owner = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
-                                      File.SetUnixFileMode(path, owner ||| UnixFileMode.GroupRead)
-                                      let! insecure = connection.Reconnect cancellation
-                                      Expect.isError insecure "wrong socket permissions fail before connecting"
-                                      Expect.isFalse (listener.Poll(0, SelectMode.SelectRead)) "no probe connected"
+                    let! outcome =
+                        SocketClientConnection.AttachRunning(directory, CancellationToken.None)
 
-                                      File.SetUnixFileMode(path, owner)
-                                      let reconnecting = connection.Reconnect cancellation
-                                      use! accepted = listener.AcceptAsync cancellation
-                                      use rejected = new NetworkStream(accepted)
+                    Expect.isError outcome "attachment requires a host socket"
+                    Expect.isFalse (Directory.Exists directory) "the client does not create application data"
+                })
+            testCaseTask "a stale socket cannot be attached" (fun () ->
+                withDirectory "stale-client-" (fun directory ->
+                    task {
+                        use _claim = BackendDiscovery.claimSupervisor directory |> ok
+                        let path = leaveStaleSocket directory
+                        let! outcome = SocketClientConnection.Attach(directory, path, CancellationToken.None)
+                        Expect.isError outcome "the socket must accept connections"
+                        Expect.isTrue (File.Exists path) "only the host removes stale sockets"
+                    }))
+            testCaseTask "attach refuses an invalid first notification" (fun () ->
+                task {
+                    for packet in [ "{invalid}"; Protocol.encode (Notification.Quitting "not-a-greeting") ] do
+                        do!
+                            withListener (packet + "\n") (fun _ _ _ attaching _ ->
+                                task {
+                                    let! outcome = attaching
+                                    Expect.isError outcome "attachment requires valid host metadata"
+                                })
+                })
+            testCaseTask "reconnect verifies the socket and returns a live listener's greeting failure" (fun () ->
+                withListener (Protocol.encode hello + "\n") (fun path (listener: Socket) _ attaching cancellation ->
+                    task {
+                        let! outcome = attaching
+                        let connection = outcome |> ok
 
-                                      do!
-                                          rejected.WriteAsync(
-                                              Encoding.UTF8.GetBytes("{invalid}\n").AsMemory(),
-                                              cancellation
-                                          )
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        let owner = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
+                                        File.SetUnixFileMode(path, owner ||| UnixFileMode.GroupRead)
+                                        let! insecure = connection.Reconnect cancellation
+                                        Expect.isError insecure "wrong socket permissions fail before connecting"
+                                        Expect.isFalse (listener.Poll(0, SelectMode.SelectRead)) "no probe connected"
 
-                                      let! failed = reconnecting
+                                        File.SetUnixFileMode(path, owner)
+                                        let reconnecting = connection.Reconnect cancellation
+                                        use! accepted = listener.AcceptAsync cancellation
+                                        use rejected = new NetworkStream(accepted)
 
-                                      Expect.equal
-                                          failed
-                                          (Error "The shared host did not send a valid host greeting.")
-                                          "the first connection carries the greeting"
+                                        do!
+                                            rejected.WriteAsync(
+                                                Encoding.UTF8.GetBytes("{invalid}\n").AsMemory(),
+                                                cancellation
+                                            )
 
-                                      Expect.isFalse
-                                          (listener.Poll(0, SelectMode.SelectRead))
-                                          "the live listener is not retried"
-                                  })
-                              (fun () -> task { do! connection.Close() })
-                  }))
-          testCaseTask "pre-greeting EOF retries discovery while the supervisor lock is still held" (fun () ->
-              withDirectory "client-handoff-" (fun directory ->
-                  task {
-                      use _claim = BackendDiscovery.claimSupervisor directory |> ok
-                      use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
-                      let path = BackendDiscovery.prepareSocket directory |> ok
+                                        let! failed = reconnecting
 
-                      use oldListener =
-                          new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+                                        Expect.equal
+                                            failed
+                                            (Error "The shared host did not send a valid host greeting.")
+                                            "the first connection carries the greeting"
 
-                      oldListener.Bind(UnixDomainSocketEndPoint path)
-                      File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
-                      oldListener.Listen 2
-                      let connecting = SocketClientConnection.Connect(directory, stop.Token)
-                      use! dropped = oldListener.AcceptAsync stop.Token
+                                        Expect.isFalse
+                                            (listener.Poll(0, SelectMode.SelectRead))
+                                            "the live listener is not retried"
+                                    })
+                                (fun () -> task { do! connection.Close() })
+                    }))
+            testCaseTask "pre-greeting EOF retries discovery while the supervisor lock is still held" (fun () ->
+                withDirectory "client-handoff-" (fun directory ->
+                    task {
+                        use _claim = BackendDiscovery.claimSupervisor directory |> ok
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                        let path = BackendDiscovery.prepareSocket directory |> ok
 
-                      Expect.isFalse (dropped.Poll(0, SelectMode.SelectRead)) "no request precedes the greeting"
-                      oldListener.Dispose()
-                      dropped.Dispose()
+                        use oldListener =
+                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
 
-                      use transport = SocketInput.create directory 2 ignore
+                        oldListener.Bind(UnixDomainSocketEndPoint path)
+                        File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                        oldListener.Listen 2
+                        let connecting = SocketClientConnection.Connect(directory, stop.Token)
+                        use! dropped = oldListener.AcceptAsync stop.Token
 
-                      let handling request _ =
-                          Task.FromResult(Notification.Quitting(Request.id request))
+                        Expect.isFalse (dropped.Poll(0, SelectMode.SelectRead)) "no request precedes the greeting"
+                        oldListener.Dispose()
+                        dropped.Dispose()
 
-                      let server =
-                          transport.Run(
-                              { request = handling
-                                failed = ignore
-                                stop = stop.Cancel
-                                snapshots =
-                                  fun () ->
-                                      [ Notification.Host
-                                            { instance = transport.Instance
-                                              mode = HostMode.Shared } ] },
-                              stop.Token
-                          )
+                        use transport = SocketInput.create directory 2 ignore
 
-                      do!
-                          withAsyncCleanup
-                              (fun () ->
-                                  task {
-                                      let! attached = connecting
-                                      let connection = attached |> ok
+                        let handling request _ =
+                            Task.FromResult(Notification.Quitting(Request.id request))
 
-                                      do!
-                                          withAsyncCleanup
-                                              (fun () ->
-                                                  task {
-                                                      let! greeting = connection.Read stop.Token
+                        let server =
+                            transport.Run(
+                                {
+                                    request = handling
+                                    failed = ignore
+                                    stop = stop.Cancel
+                                    snapshots =
+                                        fun () ->
+                                            [
+                                                Notification.Host
+                                                    {
+                                                        instance = transport.Instance
+                                                        mode = HostMode.Shared
+                                                    }
+                                            ]
+                                },
+                                stop.Token
+                            )
 
-                                                      Expect.equal
-                                                          greeting
-                                                          (Some(
-                                                              Ok(
-                                                                  Notification.Host
-                                                                      { instance = transport.Instance
-                                                                        mode = HostMode.Shared }
-                                                              )
-                                                          ))
-                                                          "attachment uses the replacement listener"
-                                                  })
-                                              (fun () -> task { do! connection.Close() })
-                                  })
-                              (fun () ->
-                                  task {
-                                      stop.Cancel()
-                                      let! outcome = server
-                                      outcome |> ok
-                                  })
-                  }))
-          testCaseTask "the greeting, buffered notifications, and replies share one ordered stream" (fun () ->
-              let snapshot = Notification.StartupNotice("fixture", 0, "buffered after greeting")
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        let! attached = connecting
+                                        let connection = attached |> ok
 
-              withListener
-                  ("\n" + Protocol.encode hello + "\n" + Protocol.encode snapshot + "\n")
-                  (fun _ _ (stream: NetworkStream) attaching cancellation ->
-                      task {
-                          let! outcome = attaching
-                          let connection = outcome |> ok
+                                        do!
+                                            withAsyncCleanup
+                                                (fun () ->
+                                                    task {
+                                                        let! greeting = connection.Read stop.Token
 
-                          do!
-                              withAsyncCleanup
-                                  (fun () ->
-                                      task {
-                                          let! first = connection.Read cancellation
-                                          Expect.equal first (Some(Ok hello)) "greeting arrives first"
-                                          let! next = connection.Read cancellation
-                                          Expect.equal next (Some(Ok snapshot)) "buffered notification is retained"
+                                                        Expect.equal
+                                                            greeting
+                                                            (Some(
+                                                                Ok(
+                                                                    Notification.Host
+                                                                        {
+                                                                            instance = transport.Instance
+                                                                            mode = HostMode.Shared
+                                                                        }
+                                                                )
+                                                            ))
+                                                            "attachment uses the replacement listener"
+                                                    })
+                                                (fun () -> task { do! connection.Close() })
+                                    })
+                                (fun () ->
+                                    task {
+                                        stop.Cancel()
+                                        let! outcome = server
+                                        outcome |> ok
+                                    })
+                    }))
+            testCaseTask "the greeting, buffered notifications, and replies share one ordered stream" (fun () ->
+                let snapshot = Notification.StartupNotice("fixture", 0, "buffered after greeting")
 
-                                          use reader = new StreamReader(stream, leaveOpen = true)
-                                          let request = Request.QuitAgent "shutdown"
-                                          let! sent = connection.Send(request, cancellation)
-                                          Expect.isOk sent "send completes after writing the request"
-                                          let! raw = reader.ReadLineAsync cancellation
+                withListener
+                    ("\n" + Protocol.encode hello + "\n" + Protocol.encode snapshot + "\n")
+                    (fun _ _ (stream: NetworkStream) attaching cancellation ->
+                        task {
+                            let! outcome = attaching
+                            let connection = outcome |> ok
 
-                                          Expect.equal
-                                              raw
-                                              (ClientProtocol.encode request)
-                                              "one request is written as one line"
+                            do!
+                                withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            let! first = connection.Read cancellation
+                                            Expect.equal first (Some(Ok hello)) "greeting arrives first"
+                                            let! next = connection.Read cancellation
+                                            Expect.equal next (Some(Ok snapshot)) "buffered notification is retained"
 
-                                          let reply = Notification.Quitting "shutdown"
+                                            use reader = new StreamReader(stream, leaveOpen = true)
+                                            let request = Request.QuitAgent "shutdown"
+                                            let! sent = connection.Send(request, cancellation)
+                                            Expect.isOk sent "send completes after writing the request"
+                                            let! raw = reader.ReadLineAsync cancellation
 
-                                          do!
-                                              stream.WriteAsync(
-                                                  Encoding.UTF8.GetBytes(Protocol.encode reply + "\n").AsMemory(),
-                                                  cancellation
-                                              )
+                                            Expect.equal
+                                                raw
+                                                (ClientProtocol.encode request)
+                                                "one request is written as one line"
 
-                                          stream.Socket.Shutdown(SocketShutdown.Send)
+                                            let reply = Notification.Quitting "shutdown"
 
-                                          let! response = connection.Read cancellation
-                                          Expect.equal response (Some(Ok reply)) "reply is delivered before EOF"
-                                          let! eof = connection.Read cancellation
-                                          Expect.isNone eof "connection completes after the reply"
-                                      })
-                                  (fun () -> task { do! connection.Close() })
-                      }))
-          testCaseTask "attach checks the socket mode before opening a connection" (fun () ->
-              withDirectory "private-client-" (fun directory ->
-                  task {
-                      use _claim = BackendDiscovery.claimSupervisor directory |> ok
-                      let path = BackendDiscovery.prepareSocket directory |> ok
+                                            do!
+                                                stream.WriteAsync(
+                                                    Encoding.UTF8.GetBytes(Protocol.encode reply + "\n").AsMemory(),
+                                                    cancellation
+                                                )
 
-                      use listener =
-                          new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+                                            stream.Socket.Shutdown(SocketShutdown.Send)
 
-                      listener.Bind(UnixDomainSocketEndPoint path)
+                                            let! response = connection.Read cancellation
+                                            Expect.equal response (Some(Ok reply)) "reply is delivered before EOF"
+                                            let! eof = connection.Read cancellation
+                                            Expect.isNone eof "connection completes after the reply"
+                                        })
+                                    (fun () -> task { do! connection.Close() })
+                        }))
+            testCaseTask "attach checks the socket mode before opening a connection" (fun () ->
+                withDirectory "private-client-" (fun directory ->
+                    task {
+                        use _claim = BackendDiscovery.claimSupervisor directory |> ok
+                        let path = BackendDiscovery.prepareSocket directory |> ok
 
-                      File.SetUnixFileMode(
-                          path,
-                          UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.GroupRead
-                      )
+                        use listener =
+                            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
 
-                      listener.Listen 1
-                      let! outcome = SocketClientConnection.Attach(directory, path, CancellationToken.None)
-                      Expect.isError outcome "shared socket mode is refused before connecting"
-                      Expect.isFalse (listener.Poll(0, SelectMode.SelectRead)) "nothing connected"
-                  })) ]
+                        listener.Bind(UnixDomainSocketEndPoint path)
+
+                        File.SetUnixFileMode(
+                            path,
+                            UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.GroupRead
+                        )
+
+                        listener.Listen 1
+                        let! outcome = SocketClientConnection.Attach(directory, path, CancellationToken.None)
+                        Expect.isError outcome "shared socket mode is refused before connecting"
+                        Expect.isFalse (listener.Poll(0, SelectMode.SelectRead)) "nothing connected"
+                    }))
+        ]

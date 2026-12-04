@@ -29,8 +29,10 @@ module internal SetupRosterView =
         let filled = cells * percentage / 100
 
         let bar =
-            [ Ui.span (String.replicate filled "━") (color palette.Accent)
-              Ui.span (String.replicate (cells - filled) "░") (color palette.Hairline) ]
+            [
+                Ui.span (String.replicate filled "━") (color palette.Accent)
+                Ui.span (String.replicate (cells - filled) "░") (color palette.Hairline)
+            ]
 
         if cells + 1 + TextWidth.measure amount <= width then
             Ui.spans Wrap [ bar @ [ Ui.span (" " + amount) (color palette.Foreground) ] ]
@@ -49,9 +51,11 @@ module internal SetupRosterView =
 
     let private frame tone title =
         Ui.border
-            { Style = color tone
-              FocusedStyle = None
-              Title = title }
+            {
+                Style = color tone
+                FocusedStyle = None
+                Title = title
+            }
 
     let private centered columns rows width content =
         let height = min rows (UiMeasure.height content width)
@@ -103,19 +107,21 @@ module internal SetupRosterView =
 
             let body =
                 Ui.vertical
-                    [ if innerWidth >= TextWidth.measure title + 8 then
-                          Ui.horizontal [ heading; Ui.styled (color palette.Muted) "1 / 4" |> Ui.width Size.Content ]
-                      else
-                          heading
-                      if spacious then
-                          blank
-                      Ui.wrapped description
-                      if spacious then
-                          blank
-                      yield! details
-                      if spacious && not notice.IsEmpty then
-                          blank
-                      yield! notice ]
+                    [
+                        if innerWidth >= TextWidth.measure title + 8 then
+                            Ui.horizontal [ heading; Ui.styled (color palette.Muted) "1 / 4" |> Ui.width Size.Content ]
+                        else
+                            heading
+                        if spacious then
+                            blank
+                        Ui.wrapped description
+                        if spacious then
+                            blank
+                        yield! details
+                        if spacious && not notice.IsEmpty then
+                            blank
+                        yield! notice
+                    ]
 
             let extraGap =
                 if UiMeasure.width download + UiMeasure.width secondary + 3 <= innerWidth then
@@ -125,31 +131,35 @@ module internal SetupRosterView =
 
             let footer =
                 Ui.vertical
-                    [ if spacious then
-                          blank
-                      Ui.styled (color palette.Hairline) (String.replicate innerWidth "─")
-                      if spacious then
-                          blank
-                      Ui.flow [ download |> Ui.pad 0 extraGap 0 0; secondary ]
-                      if rows >= 24 then
-                          blank
-                      match confirm with
-                      | Some message -> message
-                      | None ->
-                          Ui.styled
-                              (color palette.Muted)
-                              (if TextWidth.measure keys <= innerWidth then
-                                   keys
-                               else
-                                   "Enter · Esc") ]
+                    [
+                        if spacious then
+                            blank
+                        Ui.styled (color palette.Hairline) (String.replicate innerWidth "─")
+                        if spacious then
+                            blank
+                        Ui.flow [ download |> Ui.pad 0 extraGap 0 0; secondary ]
+                        if rows >= 24 then
+                            blank
+                        match confirm with
+                        | Some message -> message
+                        | None ->
+                            Ui.styled
+                                (color palette.Muted)
+                                (if TextWidth.measure keys <= innerWidth then
+                                     keys
+                                 else
+                                     "Enter · Esc")
+                    ]
 
             let available = rows - 2 - 2 * padY - UiMeasure.height footer innerWidth
 
             Ui.vertical
-                [ Ui.scroll body
-                  |> Ui.key (key "roster-body")
-                  |> Ui.fixedHeight (min (UiMeasure.height body innerWidth) available)
-                  footer ]
+                [
+                    Ui.scroll body
+                    |> Ui.key (key "roster-body")
+                    |> Ui.fixedHeight (min (UiMeasure.height body innerWidth) available)
+                    footer
+                ]
             |> Ui.pad padX padX padY padY
             |> frame palette.Hairline "◇ Galatea"
             |> centered columns rows cardWidth
@@ -165,18 +175,22 @@ module internal SetupRosterView =
                 "Enter confirm · Tab switch · Esc back"
         | SavingCompanion _ ->
             Ui.vertical
-                [ Ui.wrapped "Saving companion preferences…"
-                  yield! notice
-                  yield! Option.toList confirm ]
+                [
+                    Ui.wrapped "Saving companion preferences…"
+                    yield! notice
+                    yield! Option.toList confirm
+                ]
             |> Ui.pad 1 1 0 0
             |> frame palette.Hairline "◇ Galatea"
             |> centered columns rows (min 36 (columns - 2))
         | _ when state.packScan.IsSome ->
             Ui.vertical
-                [ Ui.wrapped "Checking local companions…"
-                  yield! notice
-                  yield! Option.toList confirm
-                  note palette.Muted "Esc skip · Ctrl+C exit" ]
+                [
+                    Ui.wrapped "Checking local companions…"
+                    yield! notice
+                    yield! Option.toList confirm
+                    note palette.Muted "Esc skip · Ctrl+C exit"
+                ]
             |> Ui.pad 1 1 0 0
             |> frame palette.Hairline "◇ Galatea"
             |> centered columns rows (min 32 (columns - 2))
@@ -193,12 +207,14 @@ module internal SetupRosterView =
             card
                 "Character companions"
                 $"Download 8 animated 2D companions (%.1f{mib totalBytes} MiB), or skip for text only."
-                [ yield! scanWarning
-                  CompanionReleaseCatalog.all
-                  |> List.map tileName
-                  |> String.concat " · "
-                  |> note palette.Foreground
-                  note palette.Muted "Art by ZipZipPipe · CC-BY-NC-SA-4.0 & author sharing statement" ]
+                [
+                    yield! scanWarning
+                    CompanionReleaseCatalog.all
+                    |> List.map tileName
+                    |> String.concat " · "
+                    |> note palette.Foreground
+                    note palette.Muted "Art by ZipZipPipe · CC-BY-NC-SA-4.0 & author sharing statement"
+                ]
                 download
                 (btn "skip" (label "Skip · Text only" "Text only") Msg.SkipCharacter)
                 "Enter confirm · Tab switch · Esc skip"
@@ -226,9 +242,11 @@ module internal SetupRosterView =
 
             let controls =
                 Ui.flow
-                    [ btn "display" (toggle "Display" form.options.Display.Key) (Msg.ChangeDisplay 1)
-                      btn "color" (toggle "Color" form.options.Color.Key) Msg.ChangeColor
-                      btn "off" "Text only" (Msg.SelectCompanion CompanionMode.Off) ]
+                    [
+                        btn "display" (toggle "Display" form.options.Display.Key) (Msg.ChangeDisplay 1)
+                        btn "color" (toggle "Color" form.options.Color.Key) Msg.ChangeColor
+                        btn "off" "Text only" (Msg.SelectCompanion CompanionMode.Off)
+                    ]
 
             let wallKeys =
                 "↑↓←→ / hover preview · Enter select · m display · c color · Esc skip"
@@ -239,28 +257,32 @@ module internal SetupRosterView =
                 match downloading with
                 | Some job ->
                     Ui.vertical
-                        [ yield! Option.toList confirm
-                          if job.cancelling then
-                              note palette.Attention "Cancelling download…"
-                          else
-                              btn "cancel-download" "Cancel download" Msg.Escape
-                              |> Ui.bind (fun bindings ->
-                                  bindings.HoverEnter <- Some(fun () -> dispatch (Msg.FocusTile 4))) ]
+                        [
+                            yield! Option.toList confirm
+                            if job.cancelling then
+                                note palette.Attention "Cancelling download…"
+                            else
+                                btn "cancel-download" "Cancel download" Msg.Escape
+                                |> Ui.bind (fun bindings ->
+                                    bindings.HoverEnter <- Some(fun () -> dispatch (Msg.FocusTile 4)))
+                        ]
                 | None ->
                     Ui.vertical
-                        [ yield! scanWarning
-                          controls
-                          match confirm with
-                          | Some message -> message
-                          | None ->
-                              Ui.styled
-                                  (color palette.Muted)
-                                  (if columns >= TextWidth.measure wallKeys then
-                                       wallKeys
-                                   elif columns >= TextWidth.measure shortWallKeys then
-                                       shortWallKeys
-                                   else
-                                       "Enter · Esc skip") ]
+                        [
+                            yield! scanWarning
+                            controls
+                            match confirm with
+                            | Some message -> message
+                            | None ->
+                                Ui.styled
+                                    (color palette.Muted)
+                                    (if columns >= TextWidth.measure wallKeys then
+                                         wallKeys
+                                     elif columns >= TextWidth.measure shortWallKeys then
+                                         shortWallKeys
+                                     else
+                                         "Enter · Esc skip")
+                        ]
 
             let height = rows - UiMeasure.height footer columns
 
@@ -276,8 +298,12 @@ module internal SetupRosterView =
             let pairingCaption spec =
                 Ui.spans
                     Wrap
-                    [ [ TerminalTheme.fieldLabelSpan palette "Pairs with "
-                        Ui.span (pairing spec) (color palette.Foreground) ] ]
+                    [
+                        [
+                            TerminalTheme.fieldLabelSpan palette "Pairs with "
+                            Ui.span (pairing spec) (color palette.Foreground)
+                        ]
+                    ]
 
             let bytes job (spec: PackReleaseSpec) =
                 if (installed state spec).IsSome then
@@ -312,38 +338,46 @@ module internal SetupRosterView =
                         let completed =
                             releases |> List.filter (installed state >> Option.isSome) |> List.length
 
-                        [ Ui.styled
-                              (bold palette.Accent)
-                              (if job.single then
-                                   "Waking companion"
-                               else
-                                   $"Waking %d{completed} / %d{releases.Length}")
-                          if job.single then
-                              Ui.text (tileName releases.Head)
-                          progressBar
-                              width
-                              palette
-                              (releases |> List.sumBy (bytes job))
-                              (releases |> List.sumBy _.Bytes) ]
+                        [
+                            Ui.styled
+                                (bold palette.Accent)
+                                (if job.single then
+                                     "Waking companion"
+                                 else
+                                     $"Waking %d{completed} / %d{releases.Length}")
+                            if job.single then
+                                Ui.text (tileName releases.Head)
+                            progressBar
+                                width
+                                palette
+                                (releases |> List.sumBy (bytes job))
+                                (releases |> List.sumBy _.Bytes)
+                        ]
                     | None, Some spec ->
-                        [ Ui.styled (bold palette.Accent) ("◆ " + tileName spec)
-                          pairingCaption spec
-                          match form.failures.TryFind spec.Id with
-                          | Some message -> Ui.wrapped message
-                          | None when (installed state spec).IsNone -> Ui.wrapped (size spec)
-                          | None -> () ]
+                        [
+                            Ui.styled (bold palette.Accent) ("◆ " + tileName spec)
+                            pairingCaption spec
+                            match form.failures.TryFind spec.Id with
+                            | Some message -> Ui.wrapped message
+                            | None when (installed state spec).IsNone -> Ui.wrapped (size spec)
+                            | None -> ()
+                        ]
                     | None, None ->
-                        [ Ui.spans Wrap [ [ Ui.span "Other / Custom model" (bold palette.Accent) ] ]
-                          Ui.wrapped "Ollama · OpenRouter · any API" ]
+                        [
+                            Ui.spans Wrap [ [ Ui.span "Other / Custom model" (bold palette.Accent) ] ]
+                            Ui.wrapped "Ollama · OpenRouter · any API"
+                        ]
 
                 Ui.vertical (contents @ notice)
 
             let bindTile index content =
                 let hit =
                     Ui.canvas
-                        { Measure = (fun _ -> 1)
-                          Focusable = active index
-                          Draw = ignore }
+                        {
+                            Measure = (fun _ -> 1)
+                            Focusable = active index
+                            Draw = ignore
+                        }
                     |> Ui.fill
                     |> Ui.key (key $"tile-%d{index}")
                     |> Ui.bind (fun b ->
@@ -376,9 +410,11 @@ module internal SetupRosterView =
                 |> Option.bind (fun pack -> tileFrame width height pack (not (highlighted index)))
                 |> Option.map (fun (image: TerminalFrame.Image) ->
                     Ui.canvas
-                        { Measure = (fun _ -> height)
-                          Focusable = false
-                          Draw = fun painter -> image.Draw painter }
+                        {
+                            Measure = (fun _ -> height)
+                            Focusable = false
+                            Draw = fun painter -> image.Draw painter
+                        }
                     |> Ui.fill)
                 |> Option.defaultValue Ui.empty
 
@@ -394,8 +430,10 @@ module internal SetupRosterView =
                         "◇ Galatea"
                     | Some spec ->
                         Ui.vertical
-                            [ art index (width - 2) (height - 3) spec |> Ui.fill
-                              Ui.styled (color palette.SecondaryAccent) (badge index spec) |> Ui.fixedHeight 1 ],
+                            [
+                                art index (width - 2) (height - 3) spec |> Ui.fill
+                                Ui.styled (color palette.SecondaryAccent) (badge index spec) |> Ui.fixedHeight 1
+                            ],
                         tileName spec
 
                 body
@@ -419,32 +457,42 @@ module internal SetupRosterView =
                     let extent total count i =
                         (i + 1) * total / count - i * total / count
 
-                    [ for y in 0 .. down - 1 ->
-                          let h = extent height down y
+                    [
+                        for y in 0 .. down - 1 ->
+                            let h = extent height down y
 
-                          [ for x in 0 .. across - 1 -> tile (y * across + x) (extent columns across x) h ]
-                          |> Ui.horizontal
-                          |> Ui.fixedHeight h ]
+                            [
+                                for x in 0 .. across - 1 -> tile (y * across + x) (extent columns across x) h
+                            ]
+                            |> Ui.horizontal
+                            |> Ui.fixedHeight h
+                    ]
                     |> Ui.vertical
                 | Compact when downloading.IsSome ->
                     let width = min 58 (columns - 2)
                     let hub = dossier (width - 2)
 
                     let statuses =
-                        [ for index, release in List.indexed tiles do
-                              for spec in Option.toList release do
-                                  yield
-                                      Ui.styled (color palette.SecondaryAccent) (tileName spec + " " + badge index spec)
-                                      |> Ui.pad 0 2 0 0 ]
+                        [
+                            for index, release in List.indexed tiles do
+                                for spec in Option.toList release do
+                                    yield
+                                        Ui.styled
+                                            (color palette.SecondaryAccent)
+                                            (tileName spec + " " + badge index spec)
+                                        |> Ui.pad 0 2 0 0
+                        ]
                         |> Ui.flow
 
                     Ui.vertical
-                        [ hub
-                          if
-                              UiMeasure.height hub (width - 2) + UiMeasure.height statuses (width - 2) + 2
-                              <= height
-                          then
-                              statuses ]
+                        [
+                            hub
+                            if
+                                UiMeasure.height hub (width - 2) + UiMeasure.height statuses (width - 2) + 2
+                                <= height
+                            then
+                                statuses
+                        ]
                     |> frame palette.Accent "◇ Galatea"
                     |> centered columns height width
                 | Compact ->
@@ -452,11 +500,13 @@ module internal SetupRosterView =
                     let inset = if columns >= 76 then 1 else 0
 
                     let messages =
-                        [ if columns < 76 then
-                              for spec in Option.toList tiles[form.focus] do
-                                  for reason in Option.toList (form.failures.TryFind spec.Id) do
-                                      yield note palette.Attention reason
-                          yield! notice ]
+                        [
+                            if columns < 76 then
+                                for spec in Option.toList tiles[form.focus] do
+                                    for reason in Option.toList (form.failures.TryFind spec.Id) do
+                                        yield note palette.Attention reason
+                            yield! notice
+                        ]
 
                     let noticeRows =
                         messages |> List.sumBy (fun row -> UiMeasure.height row (w - 2 - 2 * inset))
@@ -466,21 +516,23 @@ module internal SetupRosterView =
 
                     let list =
                         Ui.vertical
-                            [ for index in first .. first + visible - 1 do
-                                  let name =
-                                      tiles[index] |> Option.map tileName |> Option.defaultValue "Other / Custom"
+                            [
+                                for index in first .. first + visible - 1 do
+                                    let name =
+                                        tiles[index] |> Option.map tileName |> Option.defaultValue "Other / Custom"
 
-                                  let badge = tiles[index] |> Option.map (badge index) |> Option.defaultValue ""
+                                    let badge = tiles[index] |> Option.map (badge index) |> Option.defaultValue ""
 
-                                  let marker = if active index then "◆ " else "  "
+                                    let marker = if active index then "◆ " else "  "
 
-                                  yield
-                                      Ui.styled
-                                          (color (if active index then palette.Accent else palette.Foreground))
-                                          (marker + name + "  " + badge)
-                                      |> bindTile index
-                                      |> Ui.fixedHeight 1
-                              yield! messages ]
+                                    yield
+                                        Ui.styled
+                                            (color (if active index then palette.Accent else palette.Foreground))
+                                            (marker + name + "  " + badge)
+                                        |> bindTile index
+                                        |> Ui.fixedHeight 1
+                                yield! messages
+                            ]
                         |> Ui.pad inset inset inset inset
                         |> frame palette.Hairline "◇ Galatea · Companions"
 
@@ -492,9 +544,11 @@ module internal SetupRosterView =
                                 let width = columns - w - 2
 
                                 Ui.vertical
-                                    [ art form.focus width (height - 1 - UiMeasure.height caption width) spec
-                                      |> Ui.fill
-                                      caption ]
+                                    [
+                                        art form.focus width (height - 1 - UiMeasure.height caption width) spec
+                                        |> Ui.fill
+                                        caption
+                                    ]
                                 |> Ui.pad 1 1 0 1
                             | _ -> dossier (columns - w - 2)
 

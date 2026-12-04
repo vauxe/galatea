@@ -22,18 +22,22 @@ type internal Presentation =
 
 /// What the shell read about one Session after a change.
 type internal Observed =
-    { summary: SessionSummaryRecord
-      estimatedTokens: int64
-      state: SessionState
-      stepping: bool }
+    {
+        summary: SessionSummaryRecord
+        estimatedTokens: int64
+        state: SessionState
+        stepping: bool
+    }
 
     member this.Snapshot(context) =
         BackendProjection.snapshot context this.state this.stepping this.summary this.estimatedTokens
 
 module internal Presentation =
     let empty =
-        { steps = Map.empty
-          presented = Map.empty }
+        {
+            steps = Map.empty
+            presented = Map.empty
+        }
 
     let openSnapshots presentation =
         presentation.presented
@@ -45,7 +49,9 @@ module internal Presentation =
                 { snapshot with
                     context =
                         { snapshot.context with
-                            estimated_tokens = None } })
+                            estimated_tokens = None
+                        }
+                })
         |> List.ofSeq
 
     /// The Session an event concerns.
@@ -53,6 +59,7 @@ module internal Presentation =
         function
         | Event.Delta(id, _, _, _)
         | Event.Retry(id, _, _, _)
+        | Event.SessionFault(id, _)
         | Event.TurnFinished(id, _)
         | Event.SessionChanged id -> id
         | Event.MessageAppended stored -> stored.message.session
@@ -72,6 +79,7 @@ module internal Presentation =
         | Event.GroupDeleted _
         | Event.Delta _
         | Event.Retry _
+        | Event.SessionFault _
         | Event.TurnFinished _ -> false
         | Event.MessageAppended _
         | Event.TaskChanged _
@@ -87,10 +95,13 @@ module internal Presentation =
         match presentation.presented.TryFind id with
         | Some prior when prior = entry -> [], presentation
         | prior ->
-            [ if prior |> Option.forall (fun (previous, _) -> previous <> snapshot) then
-                  Notification.Session snapshot ],
+            [
+                if prior |> Option.forall (fun (previous, _) -> previous <> snapshot) then
+                    Notification.Session snapshot
+            ],
             { presentation with
-                presented = presentation.presented.Add(id, entry) }
+                presented = presentation.presented.Add(id, entry)
+            }
 
     let private snapshotOf context (observed: Observed option) presentation =
         match observed with
@@ -99,13 +110,16 @@ module internal Presentation =
 
     let private close id presentation =
         { presentation with
-            steps = presentation.steps.Remove id }
+            steps = presentation.steps.Remove id
+        }
 
     let removeSessions ids presentation =
         (presentation, ids)
         ||> List.fold (fun current id ->
-            { presented = current.presented.Remove id
-              steps = current.steps.Remove id })
+            {
+                presented = current.presented.Remove id
+                steps = current.steps.Remove id
+            })
 
     /// The notifications for one core event, given the Session facts the shell observed after it.
     let event context fileLength (event: Event) (observed: Observed option) presentation =
@@ -117,14 +131,17 @@ module internal Presentation =
                 | None ->
                     anchor,
                     { presentation with
-                        steps = presentation.steps.Add(id, anchor) }
+                        steps = presentation.steps.Add(id, anchor)
+                    }
 
-            [ Notification.Delta(
-                  BackendProjection.sessionText id,
-                  after |> Option.map BackendProjection.messageText,
-                  reasoning,
-                  text
-              ) ],
+            [
+                Notification.Delta(
+                    BackendProjection.sessionText id,
+                    after |> Option.map BackendProjection.messageText,
+                    reasoning,
+                    text
+                )
+            ],
             presentation
         | Event.MessageAppended stored ->
             let record =
@@ -147,21 +164,38 @@ module internal Presentation =
             let snapshot, presentation = snapshotOf context observed presentation
 
             Notification.Task(BackendProjection.taskRecord context task) :: snapshot, presentation
+        | Event.SessionFault(id, reason) ->
+            [
+                Notification.Problem
+                    {
+                        id = None
+                        session = Some(BackendProjection.sessionText id)
+                        code = ProblemCode.Internal
+                        text = reason
+                    }
+            ],
+            presentation
         | Event.Retry(id, attempt, delay, reason) ->
-            [ Notification.Problem
-                  { id = None
-                    session = Some(BackendProjection.sessionText id)
-                    code = ProblemCode.Unavailable
-                    text =
-                      "Model request attempt "
-                      + string<int> attempt
-                      + " failed; retrying in "
-                      + string<int> (int (Math.Ceiling delay.TotalSeconds))
-                      + " s: "
-                      + reason } ],
+            [
+                Notification.Problem
+                    {
+                        id = None
+                        session = Some(BackendProjection.sessionText id)
+                        code = ProblemCode.Unavailable
+                        text =
+                            "Model request attempt "
+                            + string<int> attempt
+                            + " failed; retrying in "
+                            + string<int>(int (Math.Ceiling delay.TotalSeconds))
+                            + " s: "
+                            + reason
+                    }
+            ],
             presentation
         | Event.TurnFinished(id, input) ->
-            [ Notification.TurnFinished(BackendProjection.sessionText id, BackendProjection.messageText input) ],
+            [
+                Notification.TurnFinished(BackendProjection.sessionText id, BackendProjection.messageText input)
+            ],
             presentation
         | Event.SessionChanged id ->
             let snapshot, presentation = snapshotOf context observed (close id presentation)
@@ -259,7 +293,8 @@ module internal Controls =
                         mode =
                             change.permission_mode
                             |> Option.map PermissionModes.toCore
-                            |> Option.defaultValue settings.mode }
+                            |> Option.defaultValue settings.mode
+                    }
         }
 
 /// How a permission answer settles a prompt.
@@ -304,21 +339,25 @@ module internal Answers =
 
 /// One Session in a listing, with the facts its filters read.
 type internal SessionRow =
-    { snapshot: SessionSnapshot
-      activity: string
-      priority: int64
-      lastActivity: int64
-      closed: bool }
+    {
+        snapshot: SessionSnapshot
+        activity: string
+        priority: int64
+        lastActivity: int64
+        closed: bool
+    }
 
 module internal Listing =
     let row (snapshot: SessionSnapshot) state (summary: SessionSummaryRecord) =
         let activity, priority = BackendProjection.activity state summary.unfinishedTasks
 
-        { snapshot = snapshot
-          activity = activity
-          priority = priority
-          lastActivity = summary.lastActivityAt.ToUnixTimeMilliseconds()
-          closed = summary.session.closed }
+        {
+            snapshot = snapshot
+            activity = activity
+            priority = priority
+            lastActivity = summary.lastActivityAt.ToUnixTimeMilliseconds()
+            closed = summary.session.closed
+        }
 
     let private matches (query: SessionsQuery) (row: SessionRow) =
         let snapshot = row.snapshot
@@ -373,10 +412,12 @@ module internal Listing =
                 found
                 |> List.take count
                 |> List.map (fun row ->
-                    { snapshot = row.snapshot
-                      activity = row.activity
-                      priority = row.priority
-                      last_activity = row.lastActivity })
+                    {
+                        snapshot = row.snapshot
+                        activity = row.activity
+                        priority = row.priority
+                        last_activity = row.lastActivity
+                    })
 
             let withCursor count (page: SessionPage) =
                 if count < foundCount then
@@ -390,13 +431,16 @@ module internal Listing =
                                 + last.last_activity.ToString(culture)
                                 + ":"
                                 + last.snapshot.session
-                            ) }
+                            )
+                    }
                 else
                     page
 
             let prefix count : SessionPage =
-                { entries = List.take count entries
-                  cursor = None }
+                {
+                    entries = List.take count entries
+                    cursor = None
+                }
 
             let fits (page: SessionPage) =
                 (HostJson.serializeToUtf8Bytes page).Length <= ClientLimits.maxReplyUtf8Bytes
@@ -460,25 +504,29 @@ module internal Capabilities =
                 |> List.map (fun (name, (spec, source)) ->
                     let description = UnicodeText.prefixUtf8Bytes 1_024L spec.description
 
-                    { name = name
-                      description = description
-                      description_truncated =
-                        if description.Length < spec.description.Length then
-                            Some true
-                        else
-                            None
-                      source = source
-                      selected = selected.Contains name })
+                    {
+                        name = name
+                        description = description
+                        description_truncated =
+                            if description.Length < spec.description.Length then
+                                Some true
+                            else
+                                None
+                        source = source
+                        selected = selected.Contains name
+                    })
 
             let page =
-                { session_id = query.session_id
-                  entries = entries
-                  cursor =
-                    if offset + entries.Length < matches.Length then
-                        Some(string<int> (offset + entries.Length))
-                    else
-                        None
-                  inherited_tools = None }
+                {
+                    session_id = query.session_id
+                    entries = entries
+                    cursor =
+                        if offset + entries.Length < matches.Length then
+                            Some(string<int>(offset + entries.Length))
+                        else
+                            None
+                    inherited_tools = None
+                }
 
             if
                 query.session_id.IsNone
@@ -488,7 +536,8 @@ module internal Capabilities =
             then
                 let inherited =
                     { page with
-                        inherited_tools = Some(Set.toList selected) }
+                        inherited_tools = Some(Set.toList selected)
+                    }
 
                 if
                     Result.isOk (CapabilityPage.validate inherited)

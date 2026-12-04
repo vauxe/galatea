@@ -173,11 +173,13 @@ module ModelReasoning =
                 ReasoningSupport.Supported(levels, chooseDefault levels preferred)
 
 type AvailableModel =
-    { slug: string
-      display_name: string
-      reasoning_levels: string list option
-      context_window: int64 option
-      default_reasoning_level: string option }
+    {
+        slug: string
+        display_name: string
+        reasoning_levels: string list option
+        context_window: int64 option
+        default_reasoning_level: string option
+    }
 
 module AvailableModel =
     let bounded models =

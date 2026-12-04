@@ -6,23 +6,27 @@ open System.Text.Json.Serialization
 
 /// A task record. `output` names the file its output streams to, relative to the Session directory.
 type TaskRecord =
-    { id: TaskId
-      session: SessionId
-      turn: MessageId
-      callId: string
-      name: string
-      arguments: string
-      state: TaskState
-      facts: TaskFacts option
-      output: FileRef
-      startedAt: DateTimeOffset option
-      finishedAt: DateTimeOffset option }
+    {
+        id: TaskId
+        session: SessionId
+        turn: MessageId
+        callId: string
+        name: string
+        arguments: string
+        state: TaskState
+        facts: TaskFacts option
+        output: FileRef
+        startedAt: DateTimeOffset option
+        finishedAt: DateTimeOffset option
+    }
 
 /// What recovery does for one Session.
 type RecoveryPlan =
-    { settle: (TaskId * Outcome) list
-      results: (string * TaskReply) list
-      notices: (TaskId * Part list) list }
+    {
+        settle: (TaskId * Outcome) list
+        results: (string * TaskReply) list
+        notices: (TaskId * Part list) list
+    }
 
 /// A client's request identity and a digest of its content. Redelivering the same identity with the
 /// same digest returns the original message; a different digest is a conflict the caller reports.
@@ -31,16 +35,20 @@ type ClientRequest = { id: string; digest: string }
 /// A message with its storage sequence. Sequences increase in arrival order across the store;
 /// queued input has a sequence from its arrival but no place in the tree until it is attached.
 type StoredMessage =
-    { sequence: int64
-      queued: bool
-      message: Message }
+    {
+        sequence: int64
+        queued: bool
+        message: Message
+    }
 
 type SessionSummaryRecord =
-    { session: Session
-      firstUserParts: Part list option
-      lastActivityAt: DateTimeOffset
-      unfinishedTasks: TaskRecord list
-      todos: TodoItem list option }
+    {
+        session: Session
+        firstUserParts: Part list option
+        lastActivityAt: DateTimeOffset
+        unfinishedTasks: TaskRecord list
+        todos: TodoItem list option
+    }
 
 module internal StoredTodo =
     let ofBody =
@@ -127,9 +135,11 @@ module internal Json =
 module internal TaskFactsJson =
     let write (TaskFacts.Shell(exitCode, timedOut)) =
         Json.write
-            {| kind = "shell"
-               exitCode = exitCode
-               timedOut = timedOut |}
+            {|
+                kind = "shell"
+                exitCode = exitCode
+                timedOut = timedOut
+            |}
 
     let read (text: string) =
         use doc = JsonDocument.Parse text

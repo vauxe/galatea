@@ -16,8 +16,10 @@ module internal ChatDialect =
         | Block.Text value -> node [ "type", text "text"; "text", text value ]
         | Block.Image(mediaType, data) ->
             node
-                [ "type", text "image_url"
-                  "image_url", node [ "url", text (Blocks.dataUrl mediaType data); "detail", text detail ] ]
+                [
+                    "type", text "image_url"
+                    "image_url", node [ "url", text (Blocks.dataUrl mediaType data); "detail", text detail ]
+                ]
 
     let private userMessage (model: RequestModel) blocks : JsonNode =
         let content =
@@ -37,44 +39,52 @@ module internal ChatDialect =
         let visible = Presentation.assistantText turn.parts
 
         node
-            [ "role", text "assistant"
-              if visible <> "" || turn.calls.IsEmpty || not model.configuration.isDefaultEndpoint then
-                  "content", text visible
-              if not turn.calls.IsEmpty then
-                  "tool_calls",
-                  turn.calls
-                  |> List.map (fun call ->
-                      node
-                          [ "id", text call.id
-                            "type", text "function"
-                            "function", node [ "name", text call.name; "arguments", text call.arguments ]
-                            match replay |> Option.bind (fun chat -> chat.toolExtras.TryFind call.id) with
-                            | Some extra -> "extra_content", valueNode extra
-                            | None -> () ]
-                      :> JsonNode)
-                  |> array
-              match replay with
-              | Some chat ->
-                  if chat.reasoning <> "" then
-                      "reasoning_content", text chat.reasoning
+            [
+                "role", text "assistant"
+                if visible <> "" || turn.calls.IsEmpty || not model.configuration.isDefaultEndpoint then
+                    "content", text visible
+                if not turn.calls.IsEmpty then
+                    "tool_calls",
+                    turn.calls
+                    |> List.map (fun call ->
+                        node
+                            [
+                                "id", text call.id
+                                "type", text "function"
+                                "function", node [ "name", text call.name; "arguments", text call.arguments ]
+                                match replay |> Option.bind (fun chat -> chat.toolExtras.TryFind call.id) with
+                                | Some extra -> "extra_content", valueNode extra
+                                | None -> ()
+                            ]
+                        :> JsonNode)
+                    |> array
+                match replay with
+                | Some chat ->
+                    if chat.reasoning <> "" then
+                        "reasoning_content", text chat.reasoning
 
-                  match chat.messageExtra with
-                  | Some extra -> "extra_content", valueNode extra
-                  | None -> ()
-              | None -> () ]
+                    match chat.messageExtra with
+                    | Some extra -> "extra_content", valueNode extra
+                    | None -> ()
+                | None -> ()
+            ]
 
     /// Rendered messages and the tool-result images waiting for the next non-result message (newest first).
     type private Rendering =
-        { messages: JsonNode list
-          images: Block list }
+        {
+            messages: JsonNode list
+            images: Block list
+        }
 
     /// Chat tool messages carry text only; their images follow in one user message after the results.
     let private flush model (rendering: Rendering) =
         match rendering.images with
         | [] -> rendering
         | images ->
-            { messages = userMessage model (List.rev images) :: rendering.messages
-              images = [] }
+            {
+                messages = userMessage model (List.rev images) :: rendering.messages
+                images = []
+            }
 
     let private add model images (rendering: Rendering) (message: Message) =
         match message.body with
@@ -83,9 +93,11 @@ module internal ChatDialect =
 
             let tool =
                 node
-                    [ "role", text "tool"
-                      "tool_call_id", text callId
-                      "content", text (Blocks.joinedText blocks) ]
+                    [
+                        "role", text "tool"
+                        "tool_call_id", text callId
+                        "content", text (Blocks.joinedText blocks)
+                    ]
 
             let pending =
                 if Blocks.hasImage blocks then
@@ -93,8 +105,10 @@ module internal ChatDialect =
                 else
                     []
 
-            { messages = tool :: rendering.messages
-              images = pending @ rendering.images }
+            {
+                messages = tool :: rendering.messages
+                images = pending @ rendering.images
+            }
         | MessageBody.Input _
         | MessageBody.Summary _
         | MessageBody.Notice _ ->
@@ -103,18 +117,22 @@ module internal ChatDialect =
             match Blocks.ofInput images message.session message.body with
             | Some blocks ->
                 { flushed with
-                    messages = userMessage model blocks :: flushed.messages }
+                    messages = userMessage model blocks :: flushed.messages
+                }
             | None -> flushed
         | MessageBody.Assistant turn ->
             let flushed = flush model rendering
 
             { flushed with
-                messages = assistant model turn :: flushed.messages }
+                messages = assistant model turn :: flushed.messages
+            }
 
     let render (model: RequestModel) (images: Images) (request: ModelRequest) =
         let instructions =
-            [ if not (String.IsNullOrWhiteSpace request.instructions) then
-                  node [ "role", text "system"; "content", text request.instructions ] :> JsonNode ]
+            [
+                if not (String.IsNullOrWhiteSpace request.instructions) then
+                    node [ "role", text "system"; "content", text request.instructions ] :> JsonNode
+            ]
 
         let rendered =
             request.messages
@@ -125,28 +143,34 @@ module internal ChatDialect =
             request.tools
             |> List.map (fun tool ->
                 node
-                    [ "type", text "function"
-                      "function",
-                      node
-                          [ "name", text tool.name
-                            "description", text tool.description
-                            "parameters", JsonNode.Parse tool.schema ] ]
+                    [
+                        "type", text "function"
+                        "function",
+                        node
+                            [
+                                "name", text tool.name
+                                "description", text tool.description
+                                "parameters", JsonNode.Parse tool.schema
+                            ]
+                    ]
                 :> JsonNode)
 
         node
-            [ "model", text model.model
-              "messages", array (instructions @ List.rev rendered.messages)
-              if model.configuration.isDefaultEndpoint then
-                  "max_completion_tokens", number model.configuration.maxOutputTokens
-              else
-                  "max_tokens", number model.configuration.maxOutputTokens
-              "stream", boolean true
-              "stream_options", node [ "include_usage", boolean true ]
-              if not tools.IsEmpty then
-                  "tools", array tools
-              match model.effort with
-              | Some effort -> "reasoning_effort", text effort
-              | None -> () ]
+            [
+                "model", text model.model
+                "messages", array (instructions @ List.rev rendered.messages)
+                if model.configuration.isDefaultEndpoint then
+                    "max_completion_tokens", number model.configuration.maxOutputTokens
+                else
+                    "max_tokens", number model.configuration.maxOutputTokens
+                "stream", boolean true
+                "stream_options", node [ "include_usage", boolean true ]
+                if not tools.IsEmpty then
+                    "tools", array tools
+                match model.effort with
+                | Some effort -> "reasoning_effort", text effort
+                | None -> ()
+            ]
 
     /// `prompt_tokens` counts all input tokens, including cached ones.
     let private mergeUsage (prior: Usage) root =
@@ -155,13 +179,15 @@ module internal ChatDialect =
             let detail name =
                 Json.present "prompt_tokens_details" value |> Option.bind (Json.count name)
 
-            { input = Json.count "prompt_tokens" value |> Option.defaultValue prior.input
-              output = Json.count "completion_tokens" value |> Option.defaultValue prior.output
-              cacheRead =
-                detail "cached_tokens"
-                |> Option.orElseWith (fun () -> Json.count "prompt_cache_hit_tokens" value)
-                |> Option.defaultValue prior.cacheRead
-              cacheWrite = detail "cache_write_tokens" |> Option.defaultValue prior.cacheWrite })
+            {
+                input = Json.count "prompt_tokens" value |> Option.defaultValue prior.input
+                output = Json.count "completion_tokens" value |> Option.defaultValue prior.output
+                cacheRead =
+                    detail "cached_tokens"
+                    |> Option.orElseWith (fun () -> Json.count "prompt_cache_hit_tokens" value)
+                    |> Option.defaultValue prior.cacheRead
+                cacheWrite = detail "cache_write_tokens" |> Option.defaultValue prior.cacheWrite
+            })
         |> Option.defaultValue prior
 
     let private allowsCalls =
@@ -206,9 +232,11 @@ module internal ChatDialect =
             then
                 Some(
                     NativeData.ChatContent
-                        { reasoning = Option.defaultValue "" reasoning
-                          messageExtra = messageExtra
-                          toolExtras = toolExtras }
+                        {
+                            reasoning = Option.defaultValue "" reasoning
+                            messageExtra = messageExtra
+                            toolExtras = toolExtras
+                        }
                 )
             else
                 None
@@ -268,32 +296,38 @@ module internal ChatDialect =
 
     /// One streamed tool call. `arguments` holds fragments newest first.
     type ToolParts =
-        { id: string option
-          name: string option
-          arguments: string list
-          extra: JsonElement option
-          supported: bool }
+        {
+            id: string option
+            name: string option
+            arguments: string list
+            extra: JsonElement option
+            supported: bool
+        }
 
     /// Stream state. Text lists hold fragments newest first.
     type State =
-        { text: string list
-          reasoning: string list
-          refusal: string list
-          calls: Map<int, ToolParts>
-          messageExtra: JsonElement option
-          stop: string option
-          usage: Usage
-          complete: AssistantTurn option }
+        {
+            text: string list
+            reasoning: string list
+            refusal: string list
+            calls: Map<int, ToolParts>
+            messageExtra: JsonElement option
+            stop: string option
+            usage: Usage
+            complete: AssistantTurn option
+        }
 
     let initial =
-        { text = []
-          reasoning = []
-          refusal = []
-          calls = Map.empty
-          messageExtra = None
-          stop = None
-          usage = Usage.zero
-          complete = None }
+        {
+            text = []
+            reasoning = []
+            refusal = []
+            calls = Map.empty
+            messageExtra = None
+            stop = None
+            usage = Usage.zero
+            complete = None
+        }
 
     /// A Chat stream ends with `[DONE]` or the end of the body, except for a complete reply.
     let isTerminal state = state.complete.IsSome
@@ -364,11 +398,13 @@ module internal ChatDialect =
             let parts =
                 calls.TryFind index
                 |> Option.defaultValue
-                    { id = None
-                      name = None
-                      arguments = []
-                      extra = None
-                      supported = true }
+                    {
+                        id = None
+                        name = None
+                        arguments = []
+                        extra = None
+                        supported = true
+                    }
 
             let settledId, idAgrees = settle parts.id id
             do! Json.check idAgrees "Chat tool index conflicts with its call ID."
@@ -378,11 +414,13 @@ module internal ChatDialect =
             return
                 calls.Add(
                     index,
-                    { id = settledId
-                      name = settledName
-                      arguments = Option.toList fragment @ parts.arguments
-                      extra = extra
-                      supported = parts.supported && nameAgrees && (kind |> Option.forall ((=) "function")) }
+                    {
+                        id = settledId
+                        name = settledName
+                        arguments = Option.toList fragment @ parts.arguments
+                        extra = extra
+                        supported = parts.supported && nameAgrees && (kind |> Option.forall ((=) "function"))
+                    }
                 )
         }
 
@@ -393,7 +431,8 @@ module internal ChatDialect =
             if index <> 0 then
                 return state, []
             else
-                let! finish = Json.optText "finish_reason" choice |> Result.map (Option.filter ((<>) ""))
+                let! finish =
+                    Json.optText "finish_reason" choice |> Result.map (Option.filter ((<>) ""))
 
                 do!
                     Json.check
@@ -433,18 +472,20 @@ module internal ChatDialect =
                             (Ok state.calls)
 
                     let deltas =
-                        [ yield!
-                              visible
-                              |> Option.map (fun text -> { reasoning = false; text = text })
-                              |> Option.toList
-                          yield!
-                              refusal
-                              |> Option.map (fun text -> { reasoning = false; text = text })
-                              |> Option.toList
-                          yield!
-                              reasoning
-                              |> Option.map (fun text -> { reasoning = true; text = text })
-                              |> Option.toList ]
+                        [
+                            yield!
+                                visible
+                                |> Option.map (fun text -> { reasoning = false; text = text })
+                                |> Option.toList
+                            yield!
+                                refusal
+                                |> Option.map (fun text -> { reasoning = false; text = text })
+                                |> Option.toList
+                            yield!
+                                reasoning
+                                |> Option.map (fun text -> { reasoning = true; text = text })
+                                |> Option.toList
+                        ]
 
                     return
                         { state with
@@ -453,7 +494,8 @@ module internal ChatDialect =
                             refusal = Option.toList refusal @ state.refusal
                             calls = calls
                             messageExtra = messageExtra
-                            stop = stop },
+                            stop = stop
+                        },
                         deltas
         }
 

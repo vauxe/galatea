@@ -71,7 +71,8 @@ let private listSessions () =
                         Guid.NewGuid().ToString("N"),
                         { SessionsQuery.empty with
                             include_ended = true
-                            cursor = cursor }
+                            cursor = cursor
+                        }
                     )
 
                 match! CliRequest.send connection CancellationToken.None query with

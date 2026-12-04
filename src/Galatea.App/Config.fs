@@ -11,10 +11,12 @@ open Galatea.App.Tools
 
 module internal PermissionModes =
     let private modes =
-        [ Galatea.Agent.PermissionMode.Auto, SessionPermissionMode.Auto
-          Galatea.Agent.PermissionMode.Ask, SessionPermissionMode.Ask
-          Galatea.Agent.PermissionMode.Plan, SessionPermissionMode.Plan
-          Galatea.Agent.PermissionMode.Bypass, SessionPermissionMode.Bypass ]
+        [
+            Galatea.Agent.PermissionMode.Auto, SessionPermissionMode.Auto
+            Galatea.Agent.PermissionMode.Ask, SessionPermissionMode.Ask
+            Galatea.Agent.PermissionMode.Plan, SessionPermissionMode.Plan
+            Galatea.Agent.PermissionMode.Bypass, SessionPermissionMode.Bypass
+        ]
 
     let ofCore mode =
         modes |> List.find (fst >> (=) mode) |> snd
@@ -24,26 +26,32 @@ module internal PermissionModes =
 
 /// Permission mode and rules for the agent core. Only user and host configuration supply them.
 type PermissionPolicy =
-    { mode: Galatea.Agent.PermissionMode
-      allowUnsandboxed: bool
-      rules: Galatea.Agent.Rules }
+    {
+        mode: Galatea.Agent.PermissionMode
+        allowUnsandboxed: bool
+        rules: Galatea.Agent.Rules
+    }
 
 module PermissionPolicy =
     let defaults =
-        { mode = Galatea.Agent.PermissionMode.Auto
-          allowUnsandboxed = true
-          rules = Galatea.Agent.Permissions.empty }
+        {
+            mode = Galatea.Agent.PermissionMode.Auto
+            allowUnsandboxed = true
+            rules = Galatea.Agent.Permissions.empty
+        }
 
 type HostConfiguration =
-    { document: ConfigDto
-      providers: Map<string, ProviderDefinition>
-      classifierModel: ProviderConfiguration option
-      passEnvironment: Set<string>
-      model: ProviderConfiguration option
-      maxClients: int
-      mcp: McpMountOptions list
-      hooks: HooksConfiguration
-      permissions: PermissionPolicy }
+    {
+        document: ConfigDto
+        providers: Map<string, ProviderDefinition>
+        classifierModel: ProviderConfiguration option
+        passEnvironment: Set<string>
+        model: ProviderConfiguration option
+        maxClients: int
+        mcp: McpMountOptions list
+        hooks: HooksConfiguration
+        permissions: PermissionPolicy
+    }
 
 /// Fixed host bounds. They protect memory, storage, and responsiveness and are not user configuration.
 module HostLimits =
@@ -59,17 +67,21 @@ module HostLimits =
     let mcpCallTimeout = TimeSpan.FromMinutes 2.
 
 type ProjectConfigDto =
-    { provider: string option
-      model: string option
-      reasoning_effort: string option }
+    {
+        provider: string option
+        model: string option
+        reasoning_effort: string option
+    }
 
 type ProviderProfile =
-    { name: string
-      definition: ProviderDto
-      max_tokens: int64
-      context_window: int64
-      context_window_auto: bool option
-      reasoning_summary: string option }
+    {
+        name: string
+        definition: ProviderDto
+        max_tokens: int64
+        context_window: int64
+        context_window_auto: bool option
+        reasoning_summary: string option
+    }
 
 module Config =
     open ResultWorkflow
@@ -147,9 +159,11 @@ module Config =
                      || ProviderKinds.isDefaultEndpoint kind baseUrl)
 
             return
-                { kind = kind
-                  baseUrl = baseUrl
-                  auth = auth }
+                {
+                    kind = kind
+                    baseUrl = baseUrl
+                    auth = auth
+                }
         }
 
     let private provider path name (providers: Map<string, ProviderDefinition>) =
@@ -165,14 +179,16 @@ module Config =
             |> ofOption (path + " is not supported by provider kind " + kind.key + ".")
 
     let private modelConfiguration name (definition: ProviderDefinition) model effort summary contextWindow maxTokens =
-        { provider = name
-          definition = definition
-          model = model
-          maxOutputTokens = maxTokens
-          window = contextWindow
-          reasoningEffort = effort
-          reasoningSummary = summary
-          maxResponseBytes = HostLimits.providerResponseBytes }
+        {
+            provider = name
+            definition = definition
+            model = model
+            maxOutputTokens = maxTokens
+            window = contextWindow
+            reasoningEffort = effort
+            reasoningSummary = summary
+            maxResponseBytes = HostLimits.providerResponseBytes
+        }
 
     let offlineWindow _ _ : int64 option = None
 
@@ -208,7 +224,8 @@ module Config =
 
     let refreshWindow lookup model =
         { model with
-            window = resolvedWindow lookup model.definition model.model (explicitWindow model) }
+            window = resolvedWindow lookup model.definition model.model (explicitWindow model)
+        }
         |> validateLimits "$.model"
 
     let private validateModel providers path (model: ModelDto) =
@@ -216,7 +233,10 @@ module Config =
             let! definition = provider (path + ".provider") model.provider providers
             let! _ = validateSetting (path + ".model") (Some model.model)
             let! effort = validateSetting (path + ".reasoning_effort") model.reasoning_effort
-            let! summary = validateSummary (path + ".reasoning_summary") definition.kind model.reasoning_summary
+
+            let! summary =
+                validateSummary (path + ".reasoning_summary") definition.kind model.reasoning_summary
+
             let maxTokens = defaultArg model.max_tokens ModelWindows.defaultOutput
 
             let window =
@@ -230,17 +250,21 @@ module Config =
     let snapshotModel =
         Option.map (fun (model: ProviderConfiguration) ->
             let profile =
-                { name = model.provider
-                  definition =
-                    { kind = model.kind.key
-                      base_url = Some model.baseUrl
-                      key_env = model.keyEnvironment
-                      key_file = model.keyFile
-                      auth_file = model.authFile }
-                  max_tokens = model.maxOutputTokens
-                  context_window_auto = if (explicitWindow model).IsNone then Some true else None
-                  context_window = model.contextWindow
-                  reasoning_summary = model.reasoningSummary |> Option.map _.key }
+                {
+                    name = model.provider
+                    definition =
+                        {
+                            kind = model.kind.key
+                            base_url = Some model.baseUrl
+                            key_env = model.keyEnvironment
+                            key_file = model.keyFile
+                            auth_file = model.authFile
+                        }
+                    max_tokens = model.maxOutputTokens
+                    context_window_auto = if (explicitWindow model).IsNone then Some true else None
+                    context_window = model.contextWindow
+                    reasoning_summary = model.reasoningSummary |> Option.map _.key
+                }
 
             HostJson.serialize profile)
 
@@ -286,14 +310,16 @@ module Config =
                     profile.max_tokens))
 
     let secretEnvironment (config: HostConfiguration) =
-        [ for KeyValue(_, definition) in config.providers do
-              match definition.auth with
-              | ProviderAuth.ApiKeyEnv name -> name
-              | _ -> ()
-          for mount in config.mcp do
-              match mount.auth with
-              | Some(McpAuth.Environment name) -> name
-              | _ -> () ]
+        [
+            for KeyValue(_, definition) in config.providers do
+                match definition.auth with
+                | ProviderAuth.ApiKeyEnv name -> name
+                | _ -> ()
+            for mount in config.mcp do
+                match mount.auth with
+                | Some(McpAuth.Environment name) -> name
+                | _ -> ()
+        ]
         |> List.map (fun name -> name.ToUpperInvariant())
         |> Set.ofList
 
@@ -364,12 +390,14 @@ module Config =
                 | _ -> fail path "needs exactly one of command or url."
 
             return
-                { prefix = mount.prefix
-                  required = mount.required |> Option.defaultValue false
-                  auth = auth
-                  transport = transport
-                  discoveryTimeout = HostLimits.mcpDiscoveryTimeout
-                  callTimeout = HostLimits.mcpCallTimeout }
+                {
+                    prefix = mount.prefix
+                    required = mount.required |> Option.defaultValue false
+                    auth = auth
+                    transport = transport
+                    discoveryTimeout = HostLimits.mcpDiscoveryTimeout
+                    callTimeout = HostLimits.mcpCallTimeout
+                }
         }
 
     let private validatePermissions (dto: PermissionsDto option) =
@@ -395,15 +423,19 @@ module Config =
             let! deny = rules "deny" (dto |> Option.bind _.deny)
 
             return
-                { mode = mode
-                  allowUnsandboxed =
-                    dto
-                    |> Option.bind _.allow_unsandboxed
-                    |> Option.defaultValue PermissionPolicy.defaults.allowUnsandboxed
-                  rules =
-                    { allow = allow
-                      ask = ask
-                      deny = deny } }
+                {
+                    mode = mode
+                    allowUnsandboxed =
+                        dto
+                        |> Option.bind _.allow_unsandboxed
+                        |> Option.defaultValue PermissionPolicy.defaults.allowUnsandboxed
+                    rules =
+                        {
+                            allow = allow
+                            ask = ask
+                            deny = deny
+                        }
+                }
         }
 
     let private validateHooks dto =
@@ -436,9 +468,11 @@ module Config =
                     | None -> ()
 
                     return
-                        { matcher = hook.matcher
-                          command = hook.command
-                          timeoutMs = int timeout }
+                        {
+                            matcher = hook.matcher
+                            command = hook.command
+                            timeoutMs = int timeout
+                        }
                 })
 
         match dto with
@@ -450,9 +484,11 @@ module Config =
                 let! stop = commands "stop" false hooks.stop
 
                 return
-                    { preToolUse = pre
-                      postToolUse = post
-                      stop = stop }
+                    {
+                        preToolUse = pre
+                        postToolUse = post
+                        stop = stop
+                    }
             }
 
     let validate (dto: ConfigDto) : Result<HostConfiguration, string> =
@@ -474,8 +510,12 @@ module Config =
 
             let providers = Map.ofList definitions
             let! model = traverseOption (validateModel providers "$.model") dto.model
-            let! classifier = traverseOption (validateModel providers "$.classifier_model") dto.classifier_model
-            let! passEnv = environmentNames "$.shell.pass_env" (dto.shell |> Option.bind _.pass_env)
+
+            let! classifier =
+                traverseOption (validateModel providers "$.classifier_model") dto.classifier_model
+
+            let! passEnv =
+                environmentNames "$.shell.pass_env" (dto.shell |> Option.bind _.pass_env)
 
             let mountDtos = dto.mcp |> Option.defaultValue []
             do! require "$.mcp" "must activate at most 32 MCP mounts." (mountDtos.Length <= 32)
@@ -491,15 +531,17 @@ module Config =
             let! hooks = validateHooks dto.hooks
 
             return
-                { document = dto
-                  providers = providers
-                  model = model
-                  classifierModel = classifier
-                  passEnvironment = passEnv
-                  maxClients = HostLimits.maxClients
-                  permissions = permissions
-                  hooks = hooks
-                  mcp = mounts }
+                {
+                    document = dto
+                    providers = providers
+                    model = model
+                    classifierModel = classifier
+                    passEnvironment = passEnv
+                    maxClients = HostLimits.maxClients
+                    permissions = permissions
+                    hooks = hooks
+                    mcp = mounts
+                }
         }
 
     let parse (raw: string) : Result<HostConfiguration, string> =
@@ -593,7 +635,8 @@ module Config =
                 { configured with
                     window = resolvedWindow lookup configured.definition slug explicit
                     model = slug
-                    reasoningEffort = defaultArg effort configured.reasoningEffort })
+                    reasoningEffort = defaultArg effort configured.reasoningEffort
+                })
             |> Ok
         | Some name -> providerDefaults lookup config fallback name model effort |> Result.map Some
 
@@ -617,7 +660,8 @@ module Config =
             Ok(
                 Some
                     { current with
-                        reasoningEffort = requested }
+                        reasoningEffort = requested
+                    }
             )
         | _ -> selectModel lookup config frozen provider model effort
 
@@ -655,7 +699,9 @@ module Config =
                 | Some attributes when attributes.HasFlag FileAttributes.Directory ->
                     return! Error "Project configuration must be a regular file."
                 | Some _ ->
-                    let! _, raw = readText (fun () -> BoundedIO.readDirectFile 65_536 "project configuration" path)
+                    let! _, raw =
+                        readText (fun () -> BoundedIO.readDirectFile 65_536 "project configuration" path)
+
                     let! dto = StrictJson.decode<ProjectConfigDto> raw
                     let! model = validateSetting "$.model" dto.model
                     let! effort = validateSetting "$.reasoning_effort" dto.reasoning_effort

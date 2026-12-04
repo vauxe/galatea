@@ -67,7 +67,7 @@ module internal PresetFiles =
         if Directory.Exists directory then
             Directory.EnumerateFiles(directory, "*" + extension)
             |> Seq.choose (fun path ->
-                let name = Path.GetFileNameWithoutExtension path |> nonNull
+                let name = Path.GetFileNameWithoutExtension path
 
                 if
                     Result.isOk (RequestChecks.profileName "$.name" name)
@@ -114,14 +114,16 @@ module internal Profiles =
 
     let private fields =
         set
-            [ "name"
-              "display_name"
-              "provider"
-              "model"
-              "reasoning_effort"
-              "permission_mode"
-              "tools"
-              "raw_prompt" ]
+            [
+                "name"
+                "display_name"
+                "provider"
+                "model"
+                "reasoning_effort"
+                "permission_mode"
+                "tools"
+                "raw_prompt"
+            ]
 
     let private scalar key (node: YamlNode) =
         match node with
@@ -194,7 +196,8 @@ module internal Profiles =
                         >> ofOption "Profile permission_mode must be auto, ask, plan, or bypass."
                     ))
 
-            let! raw = optional "raw_prompt" (fun node -> scalar "raw_prompt" node |> Result.bind parseRaw)
+            let! raw =
+                optional "raw_prompt" (fun node -> scalar "raw_prompt" node |> Result.bind parseRaw)
 
             let! tools =
                 optional "tools" (function
@@ -204,32 +207,36 @@ module internal Profiles =
 
             return!
                 CollaborationChecks.profile
-                    { name = name
-                      display_name = display
-                      provider = provider
-                      model = model
-                      reasoning_effort = effort
-                      permission_mode = mode
-                      tools = tools
-                      raw_prompt = raw
-                      system_prompt = text.Substring(header.Length) }
+                    {
+                        name = name
+                        display_name = display
+                        provider = provider
+                        model = model
+                        reasoning_effort = effort
+                        permission_mode = mode
+                        tools = tools
+                        raw_prompt = raw
+                        system_prompt = text.Substring(header.Length)
+                    }
         }
 
     let private serialize (profile: Profile) =
         let optional field value =
             value |> Option.map (fun value -> field + ": " + HostJson.serialize value)
 
-        [ yield "---"
-          yield "name: " + HostJson.serialize profile.name
-          yield! optional "display_name" profile.display_name |> Option.toList
-          yield! optional "provider" profile.provider |> Option.toList
-          yield! optional "model" profile.model |> Option.toList
-          yield! optional "reasoning_effort" profile.reasoning_effort |> Option.toList
-          yield! optional "permission_mode" profile.permission_mode |> Option.toList
-          yield! optional "tools" profile.tools |> Option.toList
-          yield! optional "raw_prompt" profile.raw_prompt |> Option.toList
-          yield "---"
-          yield profile.system_prompt ]
+        [
+            yield "---"
+            yield "name: " + HostJson.serialize profile.name
+            yield! optional "display_name" profile.display_name |> Option.toList
+            yield! optional "provider" profile.provider |> Option.toList
+            yield! optional "model" profile.model |> Option.toList
+            yield! optional "reasoning_effort" profile.reasoning_effort |> Option.toList
+            yield! optional "permission_mode" profile.permission_mode |> Option.toList
+            yield! optional "tools" profile.tools |> Option.toList
+            yield! optional "raw_prompt" profile.raw_prompt |> Option.toList
+            yield "---"
+            yield profile.system_prompt
+        ]
         |> String.concat "\n"
 
     let private folder = PresetFiles.folder "profiles"

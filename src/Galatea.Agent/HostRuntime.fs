@@ -12,10 +12,12 @@ type internal CallReply =
     | Waiting of TaskRecord * reviewedTarget: Target * adapter: ToolAdapter option
 
 type internal SuspendedTurn =
-    { replies: (string * CallReply) list
-      yieldRequested: int ref
-      interrupted: bool
-      settled: TaskCompletionSource<unit> }
+    {
+        replies: (string * CallReply) list
+        yieldRequested: int ref
+        interrupted: bool
+        settled: TaskCompletionSource<unit>
+    }
 
 [<RequireQualifiedAccess>]
 type DeleteSessionError =
@@ -30,8 +32,10 @@ type internal InterruptScope =
     | Receipt
 
 type internal ClientTurn =
-    { receipt: MessageId
-      interrupt: InterruptScope option }
+    {
+        receipt: MessageId
+        interrupt: InterruptScope option
+    }
 
 [<RequireQualifiedAccess>]
 type internal GroupTurnPost =
@@ -41,12 +45,14 @@ type internal GroupTurnPost =
     | Settled
 
 type internal ActiveGroupTurn =
-    { wake: GroupWake
-      post: GroupTurnPost
-      finalReply: (MessageId * string) option }
+    {
+        wake: GroupWake
+        post: GroupTurnPost
+        finalReply: (MessageId * string) option
+    }
 
 /// Lock order is lifecycle, scheduling, task runner, Store. Callbacks publish after scheduling is released.
-type internal HostRuntime() =
+type internal HostRuntime(onFault: SessionId -> exn -> unit) =
     let gate = obj ()
     let closing = obj ()
     let mutable state = HostState.empty
@@ -79,7 +85,8 @@ type internal HostRuntime() =
             | true, entry ->
                 charges[root] <-
                     { entry with
-                        released = chargeSignal () }
+                        released = chargeSignal ()
+                    }
 
                 entry.released.SetResult()
             | false, _ -> ())
@@ -105,8 +112,10 @@ type internal HostRuntime() =
                                         if running then
                                             { entry with active = entry.active + 1 }
                                         else
-                                            { active = 1
-                                              released = chargeSignal () }
+                                            {
+                                                active = 1
+                                                released = chargeSignal ()
+                                            }
 
                                     let release =
                                         { new IDisposable with
@@ -118,7 +127,8 @@ type internal HostRuntime() =
                                                         charges.Remove root.id |> ignore
                                                         entry.released.SetResult()
                                                     else
-                                                        charges[root.id] <- { entry with active = entry.active - 1 }) }
+                                                        charges[root.id] <- { entry with active = entry.active - 1 })
+                                        }
 
                                     Ok(Choice1Of2 release))
 
@@ -140,10 +150,12 @@ type internal HostRuntime() =
             | Error reason ->
                 return
                     Error
-                        { kind = ProviderErrorKind.Unavailable
-                          started = true
-                          message = reason
-                          retryAfter = None }
+                        {
+                            kind = ProviderErrorKind.Unavailable
+                            started = true
+                            message = reason
+                            retryAfter = None
+                        }
             | Ok lease ->
                 use _lease = lease
                 let! result = invoke ()
@@ -152,34 +164,58 @@ type internal HostRuntime() =
         }
 
 
-    member _.Track(id, running: Task) =
+    member _.Track(id, running: Task, ?taskId: TaskId) =
+        let drained =
+            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let tracked = drained.Task :> Task
+
         lock gate (fun () ->
             match work.TryGetValue id with
-            | true, tasks -> tasks.Add running |> ignore
-            | false, _ -> work.Add(id, HashSet([ running ])))
+            | true, tasks -> tasks.Add tracked |> ignore
+            | false, _ -> work.Add(id, HashSet([ tracked ])))
 
         running.ContinueWith(
-            (fun (_: Task) ->
-                lock gate (fun () ->
-                    let tasks = work[id]
-                    tasks.Remove running |> ignore
+            (fun (completed: Task) ->
+                try
+                    if completed.IsFaulted then
+                        let cause = (nonNull completed.Exception).GetBaseException()
 
-                    if tasks.Count = 0 then
-                        work.Remove id |> ignore)),
+                        let fault =
+                            match taskId with
+                            | Some(TaskId task) ->
+                                System.IO.IOException(
+                                    $"Tool task %s{task} failed during completion: %s{cause.Message}",
+                                    cause
+                                )
+                                :> exn
+                            | None -> cause
+
+                        try
+                            onFault id fault
+                        // boundary: A broken fault subscriber cannot report its own failure through the same channel.
+                        with failure ->
+                            Diagnostics.Trace.TraceError(
+                                $"Session fault publication failed: {failure}. Original fault: {fault}"
+                            )
+                finally
+                    lock gate (fun () ->
+                        let tasks = work[id]
+                        tasks.Remove tracked |> ignore
+
+                        if tasks.Count = 0 then
+                            work.Remove id |> ignore
+
+                        drained.SetResult())),
             TaskScheduler.Default
         )
         |> ignore
 
     member _.HasPendingWork(?session: SessionId) =
         lock gate (fun () ->
-            let pending = Seq.exists (fun (task: Task) -> not task.IsCompleted)
-
             match session with
-            | None -> work.Values |> Seq.exists pending
-            | Some id ->
-                match work.TryGetValue id with
-                | true, tasks -> pending tasks
-                | _ -> false)
+            | None -> work.Count > 0
+            | Some id -> work.ContainsKey id)
 
     member _.PendingWorkSnapshot(?sessions: SessionId list) =
         lock gate (fun () ->
@@ -193,10 +229,7 @@ type internal HostRuntime() =
                         | true, tasks -> Some tasks
                         | _ -> None)
 
-            groups
-            |> Seq.collect id
-            |> Seq.filter (fun task -> not task.IsCompleted)
-            |> Seq.toArray)
+            groups |> Seq.collect id |> Seq.toArray)
 
     static member WaitForIdle(timeout: TimeSpan, pending: unit -> Task array) =
         task {
@@ -208,8 +241,8 @@ type internal HostRuntime() =
                 let mutable waiting = true
 
                 while active.Length > 0 && waiting do
-                    let! finished = Task.WhenAny(Task.WhenAll active, expired)
-                    waiting <- finished <> expired
+                    let! _ = Task.WhenAny(Array.append [| expired |] active)
+                    waiting <- not expired.IsCompleted
                     active <- pending ()
 
                 deadline.Cancel()

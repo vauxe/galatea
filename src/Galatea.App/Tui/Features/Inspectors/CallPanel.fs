@@ -55,36 +55,40 @@ module internal CallPanel =
 
             yield
                 (grid
-                    [ yield "Call", emphasized selectedCall
-                      yield "Target", targetName
-                      yield "State", stateValue
-                      yield
-                          "Session",
-                          (call
-                           |> Option.map _.session
-                           |> Option.orElseWith (fun () -> ClientState.selectedSession state |> Option.map _.session)
-                           |> optionalValue (attention "Unavailable"))
-                      match approvalLabel with
-                      | Some label -> yield "Approval", emphasized label
-                      | None -> () ])
+                    [
+                        yield "Call", emphasized selectedCall
+                        yield "Target", targetName
+                        yield "State", stateValue
+                        yield
+                            "Session",
+                            (call
+                             |> Option.map _.session
+                             |> Option.orElseWith (fun () -> ClientState.selectedSession state |> Option.map _.session)
+                             |> optionalValue (attention "Unavailable"))
+                        match approvalLabel with
+                        | Some label -> yield "Approval", emphasized label
+                        | None -> ()
+                    ])
 
             yield (section "Details")
 
             let facts =
-                [ match
-                      call
-                      |> Option.bind _.arguments
-                      |> Option.orElseWith (fun () -> retained |> List.tryPick _.arguments)
-                  with
-                  | Some arguments -> yield "Arguments: " + arguments
-                  | None -> ()
-                  for facts in call |> Option.bind _.facts |> Option.toList do
-                      for key, value in RecordProjection.factRows facts do
-                          yield key + ": " + value
-                  match call |> Option.bind _.problem with
-                  | Some problem -> yield "Problem: " + problem
-                  | None -> ()
-                  yield "Result: " + (call |> Option.bind _.result |> Option.defaultValue "Unavailable") ]
+                [
+                    match
+                        call
+                        |> Option.bind _.arguments
+                        |> Option.orElseWith (fun () -> retained |> List.tryPick _.arguments)
+                    with
+                    | Some arguments -> yield "Arguments: " + arguments
+                    | None -> ()
+                    for facts in call |> Option.bind _.facts |> Option.toList do
+                        for key, value in RecordProjection.factRows facts do
+                            yield key + ": " + value
+                    match call |> Option.bind _.problem with
+                    | Some problem -> yield "Problem: " + problem
+                    | None -> ()
+                    yield "Result: " + (call |> Option.bind _.result |> Option.defaultValue "Unavailable")
+                ]
 
             let retainedText =
                 retained

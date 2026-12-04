@@ -45,21 +45,25 @@ module internal ResponsesDialect =
                 | Block.Text value -> node [ "type", text "input_text"; "text", text value ] :> JsonNode
                 | Block.Image(mediaType, data) ->
                     node
-                        [ "type", text "input_image"
-                          "image_url", text (Blocks.dataUrl mediaType data)
-                          "detail", text detail ])
+                        [
+                            "type", text "input_image"
+                            "image_url", text (Blocks.dataUrl mediaType data)
+                            "detail", text detail
+                        ])
             |> array
         | Some _ -> text (Blocks.joinedText blocks)
         | None -> text (Blocks.joinedText (Blocks.omitImages blocks))
 
     let private call (model: RequestModel) (value: ToolCall) : JsonNode =
         node
-            [ "type", text "function_call"
-              if isSubscription model then
-                  "namespace", text "functions"
-              "call_id", text value.id
-              "name", text value.name
-              "arguments", text value.arguments ]
+            [
+                "type", text "function_call"
+                if isSubscription model then
+                    "namespace", text "functions"
+                "call_id", text value.id
+                "name", text value.name
+                "arguments", text value.arguments
+            ]
 
     let private contribution (model: RequestModel) (item: JsonElement) =
         let native = if replayable item then Some item else None
@@ -140,17 +144,23 @@ module internal ResponsesDialect =
             |> Option.map (fun blocks -> [ node [ "role", text "user"; "content", content model blocks ] :> JsonNode ])
             |> Option.defaultValue []
         | MessageBody.Result(callId, reply) ->
-            [ node
-                  [ "type", text "function_call_output"
-                    "call_id", text callId
-                    "output", content model (Blocks.ofReply images message.session reply) ] ]
+            [
+                node
+                    [
+                        "type", text "function_call_output"
+                        "call_id", text callId
+                        "output", content model (Blocks.ofReply images message.session reply)
+                    ]
+            ]
         | MessageBody.Assistant turn ->
             let neutral () =
                 let visible = Presentation.assistantText turn.parts
 
-                [ if visible <> "" then
-                      node [ "role", text "assistant"; "content", text visible ] :> JsonNode
-                  yield! turn.calls |> List.map (call model) ]
+                [
+                    if visible <> "" then
+                        node [ "role", text "assistant"; "content", text visible ] :> JsonNode
+                    yield! turn.calls |> List.map (call model)
+                ]
 
             match Native.matching model turn.native with
             | Some(NativeData.ResponsesItems saved) ->
@@ -189,11 +199,13 @@ module internal ResponsesDialect =
                 let schema = JsonNode.Parse tool.schema
 
                 node
-                    [ "type", text "function"
-                      "name", text tool.name
-                      "description", text tool.description
-                      "parameters", schema
-                      "strict", boolean (supportsStrict ProviderDialect.Responses schema) ]
+                    [
+                        "type", text "function"
+                        "name", text tool.name
+                        "description", text tool.description
+                        "parameters", schema
+                        "strict", boolean (supportsStrict ProviderDialect.Responses schema)
+                    ]
                 :> JsonNode)
 
         let prefixId kind (value: string) =
@@ -201,58 +213,72 @@ module internal ResponsesDialect =
 
         let declarations () =
             array
-                [ node
-                      [ "type", text "namespace"
-                        "name", text "functions"
-                        "description", text ""
-                        "tools", array tools ] ]
+                [
+                    node
+                        [
+                            "type", text "namespace"
+                            "name", text "functions"
+                            "description", text ""
+                            "tools", array tools
+                        ]
+                ]
 
         let prefix: JsonNode list =
-            [ if subscription && not tools.IsEmpty then
-                  let declared = declarations ()
+            [
+                if subscription && not tools.IsEmpty then
+                    let declared = declarations ()
 
-                  node
-                      [ "type", text "additional_tools"
-                        "id", prefixId "at" (declared.ToJsonString())
-                        "role", text "developer"
-                        "tools", declared ]
-              if not (String.IsNullOrEmpty request.instructions) then
-                  node
-                      [ "type", text "message"
-                        if subscription then
-                            "id", prefixId "msg" request.instructions
-                        "role", text "developer"
-                        "content", array [ node [ "type", text "input_text"; "text", text request.instructions ] ] ] ]
+                    node
+                        [
+                            "type", text "additional_tools"
+                            "id", prefixId "at" (declared.ToJsonString())
+                            "role", text "developer"
+                            "tools", declared
+                        ]
+                if not (String.IsNullOrEmpty request.instructions) then
+                    node
+                        [
+                            "type", text "message"
+                            if subscription then
+                                "id", prefixId "msg" request.instructions
+                            "role", text "developer"
+                            "content", array [ node [ "type", text "input_text"; "text", text request.instructions ] ]
+                        ]
+            ]
 
         let input =
             prefix @ (request.messages |> List.collect (items model images)) |> array
 
         let reasoning =
-            [ match model.effort with
-              | Some effort -> "effort", text effort
-              | None -> ()
-              if not model.suppressThinking then
-                  match model.configuration.reasoningSummary with
-                  | Some ReasoningSummary.None -> ()
-                  | Some value -> "summary", text value.key
-                  | None when subscription -> "summary", text "auto"
-                  | None -> () ]
+            [
+                match model.effort with
+                | Some effort -> "effort", text effort
+                | None -> ()
+                if not model.suppressThinking then
+                    match model.configuration.reasoningSummary with
+                    | Some ReasoningSummary.None -> ()
+                    | Some value -> "summary", text value.key
+                    | None when subscription -> "summary", text "auto"
+                    | None -> ()
+            ]
 
         node
-            [ "model", text model.model
-              "stream", boolean true
-              "input", input
-              "tool_choice", text "auto"
-              "store", boolean false
-              "parallel_tool_calls", boolean true
-              // The API limits cache keys to 64 characters; a SHA-256 hex digest is exactly 64.
-              "prompt_cache_key", text (Digest.hex key)
-              "include", array [ text "reasoning.encrypted_content" ]
-              if not subscription then
-                  "tools", array tools
-                  "max_output_tokens", number model.configuration.maxOutputTokens
-              if not reasoning.IsEmpty then
-                  "reasoning", node reasoning ]
+            [
+                "model", text model.model
+                "stream", boolean true
+                "input", input
+                "tool_choice", text "auto"
+                "store", boolean false
+                "parallel_tool_calls", boolean true
+                // The API limits cache keys to 64 characters; a SHA-256 hex digest is exactly 64.
+                "prompt_cache_key", text (Digest.hex key)
+                "include", array [ text "reasoning.encrypted_content" ]
+                if not subscription then
+                    "tools", array tools
+                    "max_output_tokens", number model.configuration.maxOutputTokens
+                if not reasoning.IsEmpty then
+                    "reasoning", node reasoning
+            ]
 
     /// `input_tokens` counts all input tokens, including cached ones.
     let usage root =
@@ -263,10 +289,12 @@ module internal ResponsesDialect =
                 |> Option.bind (Json.count name)
                 |> Option.defaultValue 0L
 
-            { input = Json.count "input_tokens" value |> Option.defaultValue 0L
-              output = Json.count "output_tokens" value |> Option.defaultValue 0L
-              cacheRead = detail "cached_tokens"
-              cacheWrite = detail "cache_write_tokens" }
+            {
+                input = Json.count "input_tokens" value |> Option.defaultValue 0L
+                output = Json.count "output_tokens" value |> Option.defaultValue 0L
+                cacheRead = detail "cached_tokens"
+                cacheWrite = detail "cache_write_tokens"
+            }
         | None -> Usage.zero
 
     let private stopReason (calls: ToolCall list) (status: string option) (reason: string option) =
@@ -296,7 +324,8 @@ module internal ResponsesDialect =
 
             let acc =
                 { acc with
-                    native = replayItems items |> List.rev }
+                    native = replayItems items |> List.rev
+                }
 
             let reason =
                 Json.present "incomplete_details" root |> Option.bind (Json.peekText "reason")
@@ -322,16 +351,20 @@ module internal ResponsesDialect =
 
     /// Stream state. `summary` holds reasoning deltas newest first.
     type State =
-        { completed: Map<int, JsonElement>
-          finalArguments: Map<int, string * string>
-          summary: string list
-          terminal: AssistantTurn option }
+        {
+            completed: Map<int, JsonElement>
+            finalArguments: Map<int, string * string>
+            summary: string list
+            terminal: AssistantTurn option
+        }
 
     let initial =
-        { completed = Map.empty
-          finalArguments = Map.empty
-          summary = []
-          terminal = None }
+        {
+            completed = Map.empty
+            finalArguments = Map.empty
+            summary = []
+            terminal = None
+        }
 
     let isTerminal state = state.terminal.IsSome
 
@@ -459,7 +492,8 @@ module internal ResponsesDialect =
 
                     return
                         { state with
-                            summary = delta :: state.summary },
+                            summary = delta :: state.summary
+                        },
                         [ { reasoning = true; text = delta } ]
                 | "response.function_call_arguments.done" ->
                     let! index = Json.int32 "output_index" event
@@ -479,7 +513,8 @@ module internal ResponsesDialect =
 
                     return
                         { state with
-                            finalArguments = state.finalArguments.Add(index, finalArguments) },
+                            finalArguments = state.finalArguments.Add(index, finalArguments)
+                        },
                         []
                 | "response.output_item.done" ->
                     let! index = Json.int32 "output_index" event
@@ -496,7 +531,8 @@ module internal ResponsesDialect =
 
                     return
                         { state with
-                            completed = state.completed.Add(index, item.Clone()) },
+                            completed = state.completed.Add(index, item.Clone())
+                        },
                         []
                 | "response.completed"
                 | "response.incomplete" ->

@@ -43,7 +43,9 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
         { Cell.blank with
             Style =
                 { Style.Default with
-                    Background = style.Background } }
+                    Background = style.Background
+                }
+        }
 
     let parseInt (text: string) fallback =
         match Int32.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture) with
@@ -116,13 +118,15 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
             buffer[index lead row] <-
                 { buffer[index lead row] with
                     Text = merged
-                    Width = newWidth }
+                    Width = newWidth
+                }
 
             if newWidth = 2 && oldWidth = 1 && lead + 1 < width then
                 buffer[index (lead + 1) row] <-
                     { Cell.space buffer[index lead row].Style with
                         Text = ""
-                        Width = 0 }
+                        Width = 0
+                    }
 
                 if not wrapPending then
                     column <- lead + 2
@@ -150,13 +154,15 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
             buffer[index column row] <-
                 { Cell.space shown with
                     Text = text
-                    Width = columns }
+                    Width = columns
+                }
 
             if columns = 2 then
                 buffer[index (column + 1) row] <-
                     { Cell.space shown with
                         Text = ""
-                        Width = 0 }
+                        Width = 0
+                    }
 
             if column + columns >= width then
                 column <- width - 1
@@ -198,7 +204,8 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
                         if enabled then
                             style.Attributes ||| flag
                         else
-                            style.Attributes &&& ~~~flag }
+                            style.Attributes &&& ~~~flag
+                }
 
         while position < groups.Length do
             let group = groups[position]
@@ -218,19 +225,23 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
 
                         style <-
                             { style with
-                                Underline = enum<UnderlineStyle> (min 5 kind) }
+                                Underline = enum<UnderlineStyle>(min 5 kind)
+                            }
                 | "38" ->
                     style <-
                         { style with
-                            Foreground = colorAt parts &inner }
+                            Foreground = colorAt parts &inner
+                        }
                 | "48" ->
                     style <-
                         { style with
-                            Background = colorAt parts &inner }
+                            Background = colorAt parts &inner
+                        }
                 | "58" ->
                     style <-
                         { style with
-                            UnderlineColor = colorAt parts &inner }
+                            UnderlineColor = colorAt parts &inner
+                        }
                 | _ -> ()
             else
                 match parseInt group -1 with
@@ -243,7 +254,8 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
 
                     style <-
                         { style with
-                            Underline = UnderlineStyle.Single }
+                            Underline = UnderlineStyle.Single
+                        }
                 | 7 -> set TextAttributes.Reverse true
                 | 9 -> set TextAttributes.Strikethrough true
                 | 21 ->
@@ -251,7 +263,8 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
 
                     style <-
                         { style with
-                            Underline = UnderlineStyle.Double }
+                            Underline = UnderlineStyle.Double
+                        }
                 | 22 ->
                     set TextAttributes.Bold false
                     set TextAttributes.Dim false
@@ -262,34 +275,41 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
                 | code when code >= 30 && code <= 37 ->
                     style <-
                         { style with
-                            Foreground = Indexed(byte (code - 30)) }
+                            Foreground = Indexed(byte (code - 30))
+                        }
                 | 38 ->
                     style <-
                         { style with
-                            Foreground = colorAt groups &position }
+                            Foreground = colorAt groups &position
+                        }
                 | 39 -> style <- { style with Foreground = Default }
                 | code when code >= 40 && code <= 47 ->
                     style <-
                         { style with
-                            Background = Indexed(byte (code - 40)) }
+                            Background = Indexed(byte (code - 40))
+                        }
                 | 48 ->
                     style <-
                         { style with
-                            Background = colorAt groups &position }
+                            Background = colorAt groups &position
+                        }
                 | 49 -> style <- { style with Background = Default }
                 | 58 ->
                     style <-
                         { style with
-                            UnderlineColor = colorAt groups &position }
+                            UnderlineColor = colorAt groups &position
+                        }
                 | 59 -> style <- { style with UnderlineColor = Default }
                 | code when code >= 90 && code <= 97 ->
                     style <-
                         { style with
-                            Foreground = Indexed(byte (code - 90 + 8)) }
+                            Foreground = Indexed(byte (code - 90 + 8))
+                        }
                 | code when code >= 100 && code <= 107 ->
                     style <-
                         { style with
-                            Background = Indexed(byte (code - 100 + 8)) }
+                            Background = Indexed(byte (code - 100 + 8))
+                        }
                 | _ -> ()
 
             position <- position + 1
@@ -560,7 +580,7 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
 
     /// Apply terminal output bytes, which may split UTF-8 characters.
     member this.Write(bytes: ReadOnlySpan<byte>) =
-        let characters = Array.zeroCreate<char> (decoder.GetCharCount(bytes, false))
+        let characters = Array.zeroCreate<char>(decoder.GetCharCount(bytes, false))
         let count = decoder.GetChars(bytes, characters.AsSpan(), false)
         this.Apply(String(characters, 0, count))
 

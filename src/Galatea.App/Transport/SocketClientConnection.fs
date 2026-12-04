@@ -110,10 +110,12 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                 if Encoding.UTF8.GetByteCount encoded > maximumBytes then
                     return
                         Error
-                            { id = Some(Request.id request)
-                              session = None
-                              code = ProblemCode.TooLarge
-                              text = "Request exceeds its byte limit." }
+                            {
+                                id = Some(Request.id request)
+                                session = None
+                                code = ProblemCode.TooLarge
+                                text = "Request exceeds its byte limit."
+                            }
                 else
                     return!
                         writeGate.Run(

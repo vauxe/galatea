@@ -20,12 +20,14 @@ type internal PrintFormat =
     | StreamJson
 
 type internal PrintOptions =
-    { selection: SessionSelection
-      format: PrintFormat
-      prompt: string option
-      binding: BindingRequest
-      workdir: string
-      budget: int64 option }
+    {
+        selection: SessionSelection
+        format: PrintFormat
+        prompt: string option
+        binding: BindingRequest
+        workdir: string
+        budget: int64 option
+    }
 
 [<RequireQualifiedAccess>]
 type internal CliInvocation =
@@ -45,13 +47,15 @@ module internal CliArgs =
         |> Array.exists (fun argument -> argument = "--help" || argument = "-h")
 
     type private Parsed =
-        { print: bool
-          continuing: bool
-          resume: string option
-          format: PrintFormat option
-          prompt: string option
-          binding: BindingRequest
-          budget: int64 option }
+        {
+            print: bool
+            continuing: bool
+            resume: string option
+            format: PrintFormat option
+            prompt: string option
+            binding: BindingRequest
+            budget: int64 option
+        }
 
     let private value (option: string) action =
         function
@@ -85,7 +89,8 @@ module internal CliArgs =
                 (fun text ->
                     Ok
                         { parsed with
-                            binding = action parsed.binding text })
+                            binding = action parsed.binding text
+                        })
                 rest
 
         match option with
@@ -111,7 +116,8 @@ module internal CliArgs =
         | "--effort" ->
             setting (fun binding text ->
                 { binding with
-                    reasoning_effort = Some(Some text) })
+                    reasoning_effort = Some(Some text)
+                })
         | "--permission-mode" ->
             value
                 option
@@ -122,7 +128,9 @@ module internal CliArgs =
                         { parsed with
                             binding =
                                 { parsed.binding with
-                                    permission_mode = Some mode } }))
+                                    permission_mode = Some mode
+                                }
+                        }))
                 rest
         | "--max-budget" ->
             value
@@ -204,13 +212,15 @@ module internal CliArgs =
             let! parsed =
                 collect
                     Set.empty
-                    { print = false
-                      continuing = false
-                      resume = None
-                      format = None
-                      prompt = None
-                      binding = BindingRequest.empty
-                      budget = None }
+                    {
+                        print = false
+                        continuing = false
+                        resume = None
+                        format = None
+                        prompt = None
+                        binding = BindingRequest.empty
+                        budget = None
+                    }
                     (Array.toList arguments)
 
             do! check (not parsed.continuing || parsed.resume.IsNone) "--continue and --resume cannot be combined."
@@ -254,14 +264,17 @@ module internal CliArgs =
 
                 return
                     CliInvocation.Print
-                        { selection = selection
-                          format = defaultArg parsed.format PrintFormat.Text
-                          prompt = parsed.prompt
-                          binding =
-                            { parsed.binding with
-                                workdir = parsed.binding.workdir |> Option.map (fun _ -> workdir) }
-                          workdir = workdir
-                          budget = parsed.budget }
+                        {
+                            selection = selection
+                            format = defaultArg parsed.format PrintFormat.Text
+                            prompt = parsed.prompt
+                            binding =
+                                { parsed.binding with
+                                    workdir = parsed.binding.workdir |> Option.map (fun _ -> workdir)
+                                }
+                            workdir = workdir
+                            budget = parsed.budget
+                        }
             else
                 do! check (selection <> SessionSelection.New) "Specify --print, --continue, or --resume."
                 return CliInvocation.Attach selection

@@ -24,7 +24,7 @@ module internal ChatGptCredentials =
         HostFilePath.fullPath path
         |> Result.bind (fun path ->
             match Path.GetDirectoryName path, Path.GetFileName path with
-            | NonNull parent, NonNull file when file <> "" ->
+            | NonNull parent, file when file <> "" ->
                 HostFilePath.resolveRealPath parent
                 |> Result.map (fun parent -> Path.Combine(parent, file))
             | _ -> Error "ChatGPT registration must name a file.")
@@ -43,7 +43,9 @@ module internal ChatGptCredentials =
 
         ensure
             (File.GetUnixFileMode parent
-             &&& (UnixFileMode.GroupWrite ||| UnixFileMode.OtherWrite) = enum 0)
+             &&& (UnixFileMode.GroupWrite ||| UnixFileMode.OtherWrite)
+                =
+                enum 0)
             "Store ChatGPT credentials in a directory writable only by its owner."
 
     let private openFile path fileMode share =
@@ -123,18 +125,22 @@ module internal ChatGptCredentials =
                         let! scopes = arrayField "scopes" root |> Result.bind (strings "scopes")
 
                         return
-                            { accessToken = access
-                              refreshToken = refresh
-                              idToken = id
-                              expiresAt = DateTimeOffset.FromUnixTimeSeconds expires
-                              scopes = scopes }
+                            {
+                                accessToken = access
+                                refreshToken = refresh
+                                idToken = id
+                                expiresAt = DateTimeOffset.FromUnixTimeSeconds expires
+                                scopes = scopes
+                            }
                     })
 
             return
-                { clientId = client
-                  subject = subject
-                  email = email
-                  tokens = credentials }
+                {
+                    clientId = client
+                    subject = subject
+                    email = email
+                    tokens = credentials
+                }
         }
 
     let tryRead (path: string) =
@@ -163,17 +169,23 @@ module internal ChatGptCredentials =
         | Ready
 
     type LocalStatus =
-        { state: LocalState
-          email: string option }
+        {
+            state: LocalState
+            email: string option
+        }
 
     let localStatus now path =
         match tryRead path with
         | Error _ ->
-            { state = LocalState.Invalid
-              email = None }
+            {
+                state = LocalState.Invalid
+                email = None
+            }
         | Ok None ->
-            { state = LocalState.Unregistered
-              email = None }
+            {
+                state = LocalState.Unregistered
+                email = None
+            }
         | Ok(Some registration) ->
             let state =
                 if File.Exists(path + ".refreshing") then
@@ -228,18 +240,20 @@ module internal ChatGptCredentials =
         let tokens = registration.tokens
 
         let value =
-            {| issuer = issuer
-               client_id = registration.clientId
-               subject = registration.subject
-               email = Option.toObj registration.email
-               access_token = tokens |> Option.map _.accessToken |> Option.toObj
-               refresh_token = tokens |> Option.bind _.refreshToken |> Option.toObj
-               id_token = tokens |> Option.map _.idToken |> Option.toObj
-               expires_at =
-                tokens
-                |> Option.map (fun t -> t.expiresAt.ToUnixTimeSeconds())
-                |> Option.defaultValue 0L
-               scopes = tokens |> Option.map _.scopes |> Option.defaultValue [] |}
+            {|
+                issuer = issuer
+                client_id = registration.clientId
+                subject = registration.subject
+                email = Option.toObj registration.email
+                access_token = tokens |> Option.map _.accessToken |> Option.toObj
+                refresh_token = tokens |> Option.bind _.refreshToken |> Option.toObj
+                id_token = tokens |> Option.map _.idToken |> Option.toObj
+                expires_at =
+                    tokens
+                    |> Option.map (fun t -> t.expiresAt.ToUnixTimeSeconds())
+                    |> Option.defaultValue 0L
+                scopes = tokens |> Option.map _.scopes |> Option.defaultValue []
+            |}
 
         writeText path (JsonSerializer.Serialize value)
 

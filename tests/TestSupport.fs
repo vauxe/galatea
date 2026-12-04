@@ -13,7 +13,8 @@ let withAsyncCleanup (body: unit -> Task<'T>) (cleanup: unit -> Task<unit>) =
     task {
         use _owned =
             { new IAsyncDisposable with
-                member _.DisposeAsync() = ValueTask(cleanup () :> Task) }
+                member _.DisposeAsync() = ValueTask(cleanup () :> Task)
+            }
 
         return! body ()
     }
@@ -176,12 +177,14 @@ let private arguments argv =
 // Bound process and socket pressure; tests that mutate process-wide state opt out locally.
 let private expectoDefaults =
     // Expecto's filter supplies complete names to XML reporters instead of formatting name lists.
-    [ Parallel
-      Parallel_Workers 4
-      Fail_On_Focused_Tests
-      Filter ""
-      No_Spinner
-      Colours 0 ]
+    [
+        Parallel
+        Parallel_Workers 4
+        Fail_On_Focused_Tests
+        Filter ""
+        No_Spinner
+        Colours 0
+    ]
 
 // The macOS per-user temp root is long and lies under the /var link. Production
 // refuses linked authority roots, and terminal fixtures expect a short workdir,

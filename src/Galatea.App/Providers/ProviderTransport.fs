@@ -96,7 +96,10 @@ module internal ProviderHttpStream =
                     return Ok response
                 else
                     use failed = response
-                    let! details = failureDetails inactivity model.maxEventBytes failed.Content cancellation
+
+                    let! details =
+                        failureDetails inactivity model.maxEventBytes failed.Content cancellation
+
                     return Error(ProviderErrors.statusFailure (RequestModel.kind model) failed details |> fst)
         }
 

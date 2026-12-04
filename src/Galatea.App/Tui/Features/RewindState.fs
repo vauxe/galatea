@@ -8,15 +8,19 @@ type RewindMsg =
     | Older of string
 
 type RewindState =
-    { originScroll: TranscriptScrollState option
-      selectedPrompt: string option
-      targetItemId: string option }
+    {
+        originScroll: TranscriptScrollState option
+        selectedPrompt: string option
+        targetItemId: string option
+    }
 
 module internal RewindState =
     let init =
-        { originScroll = None
-          selectedPrompt = None
-          targetItemId = None }
+        {
+            originScroll = None
+            selectedPrompt = None
+            targetItemId = None
+        }
 
     let surface = PanelSurface.Dock None
     let focusCandidates = [ "prompts"; "scroll" ]
@@ -26,7 +30,8 @@ module internal RewindState =
             transcriptOverlay =
                 state.targetItemId
                 |> Option.map TranscriptOverlay.GhostAfter
-                |> Option.defaultValue TranscriptOverlay.Preserve }
+                |> Option.defaultValue TranscriptOverlay.Preserve
+        }
 
     let resolve (candidates: (string * 'a) list) state =
         candidates
@@ -37,7 +42,8 @@ module internal RewindState =
         match message with
         | RewindMsg.Select input ->
             { state with
-                selectedPrompt = Some input },
+                selectedPrompt = Some input
+            },
             PanelOutcome.Stay
         | RewindMsg.Confirm input -> state, PanelOutcome.Route(HostIntent.Rewind input)
         | RewindMsg.Fork input -> state, PanelOutcome.Route(HostIntent.ForkBefore(input, true))

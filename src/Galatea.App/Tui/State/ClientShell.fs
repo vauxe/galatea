@@ -15,16 +15,18 @@ module internal ClientShell =
 
     let capture id share (result: ShellResult) =
         let text =
-            [ if result.captured && result.output <> "" then
-                  result.output
-              if not result.captured then
-                  "[Command output was not captured]"
-              if result.screenOmitted then
-                  "[Screen-control output omitted]"
-              if result.partial then
-                  "[Command output capture partial]"
-              if result.truncated then
-                  "[Output capture limit reached]" ]
+            [
+                if result.captured && result.output <> "" then
+                    result.output
+                if not result.captured then
+                    "[Command output was not captured]"
+                if result.screenOmitted then
+                    "[Screen-control output omitted]"
+                if result.partial then
+                    "[Command output capture partial]"
+                if result.truncated then
+                    "[Output capture limit reached]"
+            ]
             |> String.concat "\n"
 
         let outcome =
@@ -48,21 +50,25 @@ module internal ClientShell =
             + "\n"
 
         let warnings =
-            [ if not result.captured then
-                  "Output was not captured"
-              if result.screenOmitted then
-                  "Screen-control output omitted"
-              if result.partial then
-                  "Output capture partial"
-              if result.truncated then
-                  "Output capture limit reached" ]
+            [
+                if not result.captured then
+                    "Output was not captured"
+                if result.screenOmitted then
+                    "Screen-control output omitted"
+                if result.partial then
+                    "Output capture partial"
+                if result.truncated then
+                    "Output capture limit reached"
+            ]
 
         let shell =
             ShellMetadata.Completed
-                { command = result.command
-                  outcome = outcome
-                  warnings = warnings
-                  outputRange = prefix.Length, result.output.Length }
+                {
+                    command = result.command
+                    outcome = outcome
+                    warnings = warnings
+                    outputRange = prefix.Length, result.output.Length
+                }
 
         let entry =
             ((ClientConversations.item
@@ -75,7 +81,8 @@ module internal ClientShell =
              |> ClientItem.metadata (
                  Some
                      { ItemMetadata.empty with
-                         shell = Some shell }
+                         shell = Some shell
+                     }
              ))
 
         entry, prefix + text

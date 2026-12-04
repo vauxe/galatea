@@ -225,24 +225,28 @@ module internal GlyphFitter =
 
     [<Struct>]
     type Rectangle =
-        { TopLeft: int
-          TopRight: int
-          BottomLeft: int
-          BottomRight: int
-          Coverage: float32 }
+        {
+            TopLeft: int
+            TopRight: int
+            BottomLeft: int
+            BottomRight: int
+            Coverage: float32
+        }
 
     type Template =
-        { Codepoint: uint32
-          Index: int
-          Rectangles: Rectangle array
-          Sum: int
-          Square: int
-          A: float32
-          C: float32
-          D: float32
-          Det: float32
-          IsBinary: bool
-          IsSimple: bool }
+        {
+            Codepoint: uint32
+            Index: int
+            Rectangles: Rectangle array
+            Sum: int
+            Square: int
+            A: float32
+            C: float32
+            D: float32
+            Det: float32
+            IsBinary: bool
+            IsSimple: bool
+        }
 
     let compile (glyphs: GlyphAtlas.Glyph array) =
         glyphs
@@ -277,7 +281,8 @@ module internal GlyphFitter =
                                 rectangles[i] <-
                                     { rect with
                                         BottomLeft = left + 9
-                                        BottomRight = right + 9 }
+                                        BottomRight = right + 9
+                                    }
 
                                 merged <- true
 
@@ -285,31 +290,35 @@ module internal GlyphFitter =
 
                         if not merged then
                             rectangles.Add
-                                { TopLeft = left
-                                  TopRight = right
-                                  BottomLeft = left + 9
-                                  BottomRight = right + 9
-                                  Coverage = coverage }
+                                {
+                                    TopLeft = left
+                                    TopRight = right
+                                    BottomLeft = left + 9
+                                    BottomRight = right + 9
+                                    Coverage = coverage
+                                }
 
-            { Codepoint = uint32 glyph.Codepoint
-              Index = index
-              Rectangles = rectangles.ToArray()
-              Sum = sum
-              Square = square
-              A = float32 square / 65025.f
-              C = float32 (255 * sum - square) / 65025.f
-              D = float32 (8323200 + square - 510 * sum) / 65025.f
-              Det = float32 (128 * square - sum * sum) / 65025.f
-              IsBinary = square = sum * 255
-              IsSimple =
-                match glyph.Codepoint with
-                | 0x20
-                | 0x2580
-                | 0x2584
-                | 0x2588
-                | 0x258c
-                | 0x2590 -> true
-                | _ -> false })
+            {
+                Codepoint = uint32 glyph.Codepoint
+                Index = index
+                Rectangles = rectangles.ToArray()
+                Sum = sum
+                Square = square
+                A = float32 square / 65025.f
+                C = float32 (255 * sum - square) / 65025.f
+                D = float32 (8323200 + square - 510 * sum) / 65025.f
+                Det = float32 (128 * square - sum * sum) / 65025.f
+                IsBinary = square = sum * 255
+                IsSimple =
+                    match glyph.Codepoint with
+                    | 0x20
+                    | 0x2580
+                    | 0x2584
+                    | 0x2588
+                    | 0x258c
+                    | 0x2590 -> true
+                    | _ -> false
+            })
         |> Array.sortBy (fun glyph -> struct (glyph.Index <> 0 && not glyph.IsSimple, glyph.Index))
 
     let solveChannel
@@ -350,10 +359,12 @@ module internal GlyphFitter =
 
     [<Struct>]
     type Fit =
-        { Codepoint: uint32
-          Foreground: uint32
-          Background: uint32
-          Error: float32 }
+        {
+            Codepoint: uint32
+            Foreground: uint32
+            Background: uint32
+            Error: float32
+        }
 
     let inline private boxCorrection (gradient: Vector3) (point: Vector3) low high =
         Vector3.Min(gradient * (low - point), gradient * (high - point))
@@ -418,10 +429,12 @@ module internal GlyphFitter =
             - 2.f * weightedDot delta (s - centered * (float32 glyph.Sum / 255.f))
             + glyph.A * weightedDot delta delta
 
-        { Codepoint = glyph.Codepoint
-          Foreground = f
-          Background = b
-          Error = max 0.f error }
+        {
+            Codepoint = glyph.Codepoint
+            Foreground = f
+            Background = b
+            Error = max 0.f error
+        }
 
     let prepareCell (integral: Vector4 array) (samples: Vector3 array) col row fullCoverage =
         let mutable offset, simplicity = 0.f, 0.f

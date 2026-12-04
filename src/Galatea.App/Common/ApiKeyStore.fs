@@ -67,7 +67,8 @@ module ApiKeyStore =
 
     let read path =
         result {
-            let! path = normalizePath path |> Result.mapError (fun reason -> "API key file " + reason)
+            let! path =
+                normalizePath path |> Result.mapError (fun reason -> "API key file " + reason)
 
             return!
                 BoundedIO.tryFile (fun () ->

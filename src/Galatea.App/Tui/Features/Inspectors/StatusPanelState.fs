@@ -18,21 +18,26 @@ type StatusMsg =
     | RefreshSessionMetadata
 
 type StatusPanelState =
-    { snapshot: HostStatusSnapshot option
-      request: string option
-      selected: Map<StatusList, string> }
+    {
+        snapshot: HostStatusSnapshot option
+        request: string option
+        selected: Map<StatusList, string>
+    }
 
 module internal StatusPanelState =
     let init =
-        { snapshot = None
-          request = None
-          selected = Map.empty }
+        {
+            snapshot = None
+            request = None
+            selected = Map.empty
+        }
 
     let surface = PanelSurface.Sheet
 
     let meta =
         { PanelMeta.standard with
-            transcriptOverlay = TranscriptOverlay.Cover }
+            transcriptOverlay = TranscriptOverlay.Cover
+        }
 
     let listKey =
         function
@@ -43,21 +48,26 @@ module internal StatusPanelState =
         state.snapshot |> Option.exists (fun status -> not status.sessions.IsEmpty)
 
     let focusCandidates state =
-        [ if hasSessions state then
-              yield listKey StatusList.Sessions
-          yield "scroll" ]
+        [
+            if hasSessions state then
+                yield listKey StatusList.Sessions
+            yield "scroll"
+        ]
 
     let accept (scope: PanelKeyScope) focused status (state: StatusPanelState) =
         let next =
             { state with
                 snapshot = Some status
-                request = None }
+                request = None
+            }
 
         let outcome =
             if hasSessions next && focused = Some(scope.key "scroll") then
                 PanelOutcome.Focus
-                    { scope = scope
-                      local = listKey StatusList.Sessions }
+                    {
+                        scope = scope
+                        local = listKey StatusList.Sessions
+                    }
             else
                 PanelOutcome.Stay
 
@@ -67,7 +77,8 @@ module internal StatusPanelState =
         match message with
         | StatusMsg.Select(list, key) ->
             { state with
-                selected = state.selected.Add(list, key) },
+                selected = state.selected.Add(list, key)
+            },
             PanelOutcome.Stay
         | StatusMsg.VisitSession session -> state, PanelOutcome.Route(HostIntent.VisitStatus session)
         | StatusMsg.VisitTask(session, call) -> state, PanelOutcome.Route(HostIntent.VisitTask(session, call))

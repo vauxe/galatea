@@ -66,12 +66,14 @@ module ClientPresentation =
                 | ItemState.Returned when not expanded -> None
                 | _ -> Some noOutput
 
-        [ if expanded then
-              yield! ToolPresentation.argumentsText item |> Option.toList
-          if awaitingApproval item then
-              TranscriptPresentation.awaitingApproval
-          yield! Option.toList result
-          yield! Option.toList (ToolPresentation.diffText item) ]
+        [
+            if expanded then
+                yield! ToolPresentation.argumentsText item |> Option.toList
+            if awaitingApproval item then
+                TranscriptPresentation.awaitingApproval
+            yield! Option.toList result
+            yield! Option.toList (ToolPresentation.diffText item)
+        ]
         |> List.filter (String.IsNullOrEmpty >> not)
         |> String.concat "\n\n"
 
@@ -101,10 +103,14 @@ module ClientPresentation =
                             line.StartsWith('-') && not (line.StartsWith("---", StringComparison.Ordinal)))
                         |> Array.length
 
-                    { parts =
-                        (label.parts |> List.filter (fun (role, _) -> role <> OutcomePart))
-                        @ [ OutcomePart,
-                            sprintf "+%4d −%4d%s" added removed (if diff.complete then "" else " (partial)") ] }
+                    {
+                        parts =
+                            (label.parts |> List.filter (fun (role, _) -> role <> OutcomePart))
+                            @ [
+                                OutcomePart,
+                                sprintf "+%4d −%4d%s" added removed (if diff.complete then "" else " (partial)")
+                            ]
+                    }
 
             TranscriptPresentation.withApproval (awaitingApproval item) label
         elif kind = TranscriptKind.Compacted then
@@ -131,18 +137,22 @@ module ClientPresentation =
                 | ItemState.NotShared -> Some "not shared"
                 | _ -> None
 
-            { parts =
-                [ match TranscriptPresentation.summaryBadge item.state with
-                  | Some badge -> yield StatusPart, badge
-                  | None -> ()
-                  yield ActionPart, "User shell"
-                  match command with
-                  | Some text -> yield SubjectPart, text
-                  | None -> ()
-                  let outcomes = Option.toList outcome @ Option.toList delivery @ warnings
+            {
+                parts =
+                    [
+                        match TranscriptPresentation.summaryBadge item.state with
+                        | Some badge -> yield StatusPart, badge
+                        | None -> ()
+                        yield ActionPart, "User shell"
+                        match command with
+                        | Some text -> yield SubjectPart, text
+                        | None -> ()
+                        let outcomes = Option.toList outcome @ Option.toList delivery @ warnings
 
-                  if not outcomes.IsEmpty then
-                      yield OutcomePart, String.concat " · " outcomes ] }
+                        if not outcomes.IsEmpty then
+                            yield OutcomePart, String.concat " · " outcomes
+                    ]
+            }
         elif item.kind = ItemKind.Assistant && item.state = ItemState.Interrupted then
             TranscriptSummary.plain item.label
         elif item.kind = ItemKind.User || item.kind = ItemKind.Assistant then
@@ -171,46 +181,49 @@ module ClientPresentation =
 
         let label = projectLabel item kind
 
-        { id = item.id
-          kind = kind
-          summary =
-            (if expanded && kind = TranscriptKind.Tool then
-                 { label with
-                     parts =
-                         label.parts
-                         |> List.filter (fun (role, _) -> role <> SubjectPart && role <> OutcomePart) }
-             else
-                 label)
-                .mapText
-                safe
-          text =
-            if kind = TranscriptKind.Tool then
-                toolText expanded item itemText
-            elif kind = TranscriptKind.Shell then
-                shellOutput item
-            elif not item.parts.IsEmpty then
-                if
-                    kind = TranscriptKind.AssistantMessage
-                    && item.availability <> Some ContentAvailability.Exact
-                    && (item.parts
-                        |> List.forall (function
-                            | HistoryPart.Text _ -> true
-                            | _ -> false))
-                    && itemText.Length > (RecordProjection.textOf item.parts).Length
-                then
-                    itemText
+        {
+            id = item.id
+            kind = kind
+            summary =
+                (if expanded && kind = TranscriptKind.Tool then
+                     { label with
+                         parts =
+                             label.parts
+                             |> List.filter (fun (role, _) -> role <> SubjectPart && role <> OutcomePart)
+                     }
+                 else
+                     label)
+                    .mapText
+                    safe
+            text =
+                if kind = TranscriptKind.Tool then
+                    toolText expanded item itemText
+                elif kind = TranscriptKind.Shell then
+                    shellOutput item
+                elif not item.parts.IsEmpty then
+                    if
+                        kind = TranscriptKind.AssistantMessage
+                        && item.availability <> Some ContentAvailability.Exact
+                        && (item.parts
+                            |> List.forall (function
+                                | HistoryPart.Text _ -> true
+                                | _ -> false))
+                        && itemText.Length > (RecordProjection.textOf item.parts).Length
+                    then
+                        itemText
+                    else
+                        ToolPresentation.readableParts (fun _ value -> value) item
                 else
-                    ToolPresentation.readableParts (fun _ value -> value) item
-            else
-                item.fullText.TryFind(ClientItem.textField item) |> Option.defaultValue itemText
-          readFailed = item.availability = Some ContentAvailability.ReadFailed
-          state = item.state
-          complete =
-            if kind = TranscriptKind.Shell then
-                item.state <> ItemState.Running
-            else
-                not outcome.active
-          expanded = expanded }
+                    item.fullText.TryFind(ClientItem.textField item) |> Option.defaultValue itemText
+            readFailed = item.availability = Some ContentAvailability.ReadFailed
+            state = item.state
+            complete =
+                if kind = TranscriptKind.Shell then
+                    item.state <> ItemState.Running
+                else
+                    not outcome.active
+            expanded = expanded
+        }
 
     let private entryCache =
         ConditionalWeakTable<ClientItem, Lazy<TranscriptEntry> * Lazy<TranscriptEntry>>()
@@ -276,32 +289,40 @@ module ClientPresentation =
                     let subject =
                         first.summary |> Option.bind _.subject |> Option.defaultValue first.label
 
-                    let basename = System.IO.Path.GetFileName subject |> nonNull |> safe
+                    let basename = System.IO.Path.GetFileName subject |> safe
                     let id = "exploration:" + first.id
 
                     let action =
-                        [ if not reads.IsEmpty then
-                              sprintf "read %d %s" files (if files = 1 then "file" else "files")
-                          if skills > 0 then
-                              sprintf "load %d %s" skills (if skills = 1 then "skill" else "skills") ]
+                        [
+                            if not reads.IsEmpty then
+                                sprintf "read %d %s" files (if files = 1 then "file" else "files")
+                            if skills > 0 then
+                                sprintf "load %d %s" skills (if skills = 1 then "skill" else "skills")
+                        ]
                         |> String.concat " · "
 
                     let groupEntry =
-                        { id = id
-                          kind = TranscriptKind.Tool
-                          summary =
-                            { parts =
-                                [ StatusPart, "✓"
-                                  ActionPart, action
-                                  SubjectPart, sprintf "(%s, +%d)" basename group.Length ] }
-                          text =
-                            entries
-                            |> List.map (fun entry -> entry.label + "\n\n" + entry.text)
-                            |> String.concat "\n\n"
-                          readFailed = false
-                          state = ItemState.Complete
-                          complete = true
-                          expanded = conversation.expanded.Contains id }
+                        {
+                            id = id
+                            kind = TranscriptKind.Tool
+                            summary =
+                                {
+                                    parts =
+                                        [
+                                            StatusPart, "✓"
+                                            ActionPart, action
+                                            SubjectPart, sprintf "(%s, +%d)" basename group.Length
+                                        ]
+                                }
+                            text =
+                                entries
+                                |> List.map (fun entry -> entry.label + "\n\n" + entry.text)
+                                |> String.concat "\n\n"
+                            readFailed = false
+                            state = ItemState.Complete
+                            complete = true
+                            expanded = conversation.expanded.Contains id
+                        }
 
                     collect (groupEntry :: collected) remaining
             | item :: rest -> collect (project item :: collected) rest
@@ -315,14 +336,16 @@ module ClientPresentation =
             (fun item ->
                 let kind = projectKind item
 
-                { id = item.id
-                  kind = kind
-                  summary = (projectLabel item kind).mapText safe
-                  text = ""
-                  readFailed = false
-                  state = item.state
-                  complete = not (TranscriptPresentation.statePolicy item.state).active
-                  expanded = conversation.expanded.Contains item.id })
+                {
+                    id = item.id
+                    kind = kind
+                    summary = (projectLabel item kind).mapText safe
+                    text = ""
+                    readFailed = false
+                    state = item.state
+                    complete = not (TranscriptPresentation.statePolicy item.state).active
+                    expanded = conversation.expanded.Contains item.id
+                })
             conversation
 
     let private projectEntries selected conversation =
@@ -596,7 +619,9 @@ module ClientPresentation =
             presentationUpdates = Set.empty
             interaction =
                 { state.interaction with
-                    readers = readers } }
+                    readers = readers
+                }
+        }
 
     /// Actual arranged canvas bounds are a preparation input, never reading state.
     let internal prepareReaderLayouts
@@ -645,4 +670,6 @@ module ClientPresentation =
             { state with
                 interaction =
                     { state.interaction with
-                        readers = readers } }
+                        readers = readers
+                    }
+            }

@@ -37,19 +37,23 @@ module RecordProjection =
         | OutcomeKind.Unknown -> ItemState.Unknown
 
     let private summary name (subject: string option) (outcome: OutcomeRecord option) =
-        { action = name
-          subject = subject
-          outcome =
-            outcome
-            |> Option.map (fun value -> cap 512L (value.text.ReplaceLineEndings " ")) }
+        {
+            action = name
+            subject = subject
+            outcome =
+                outcome
+                |> Option.map (fun value -> cap 512L (value.text.ReplaceLineEndings " "))
+        }
 
     /// One tool call on the chain with the messages and task that settle it.
     type private ChainCall =
-        { assistant: MessageSnapshot
-          call: CallRecord
-          reply: (MessageSnapshot * ToolReply) option
-          task: TaskSnapshot option
-          notification: MessageSnapshot option }
+        {
+            assistant: MessageSnapshot
+            call: CallRecord
+            reply: (MessageSnapshot * ToolReply) option
+            task: TaskSnapshot option
+            notification: MessageSnapshot option
+        }
 
     let private chainCalls (chain: MessageSnapshot array) (tasks: TaskSnapshot list) =
         let byId = Dictionary<string, TaskSnapshot>(StringComparer.Ordinal)
@@ -108,11 +112,13 @@ module RecordProjection =
                             | None when latestTurn -> find latest call.id
                             | None -> None
 
-                        { assistant = message
-                          call = call
-                          reply = reply
-                          task = task
-                          notification = task |> Option.bind (fun task -> find notifications task.id) })
+                        {
+                            assistant = message
+                            call = call
+                            reply = reply
+                            task = task
+                            notification = task |> Option.bind (fun task -> find notifications task.id)
+                        })
 
                 segment <- segment + 1
             | MessageContent.Result(call, reply) -> replies[call] <- segment, message, reply
@@ -128,30 +134,35 @@ module RecordProjection =
             ContentAvailability.Chunked
 
     let private baseItem (message: MessageSnapshot) id kind label text complete : ClientItem =
-        ({ id = id
-           record = Some(RecordId.create message.id)
-           source = ClientItemSource.Record message.sequence
-           label = label
-           textContent = ClientText.ofString (defaultArg text "")
-           state = ItemState.None
-           call = None
-           turn = None
-           parts = []
-           partCount = Some 0L
-           fullText = Map.empty
-           availability = Some(availability complete)
-           body = ClientItemBody.create kind (defaultArg text "") })
+        ({
+            id = id
+            record = Some(RecordId.create message.id)
+            source = ClientItemSource.Record message.sequence
+            label = label
+            textContent = ClientText.ofString (defaultArg text "")
+            state = ItemState.None
+            call = None
+            turn = None
+            parts = []
+            partCount = Some 0L
+            fullText = Map.empty
+            availability = Some(availability complete)
+            body = ClientItemBody.create kind (defaultArg text "")
+        })
 
     let private withParts (content: PartsPreview) (item: ClientItem) =
         { item with
             parts = content.parts
-            partCount = Some(int64 content.part_count) }
+            partCount = Some(int64 content.part_count)
+        }
 
     let factRows =
         function
         | TaskFactsSnapshot.Shell(code, timedOut) ->
-            [ "exit_code", (code |> Option.map string<int> |> Option.defaultValue "none")
-              "timed_out", if timedOut then "true" else "false" ]
+            [
+                "exit_code", (code |> Option.map string<int> |> Option.defaultValue "none")
+                "timed_out", if timedOut then "true" else "false"
+            ]
 
     let private toolItem (entry: ChainCall) =
         let key = callKey entry.assistant.id entry.call.id
@@ -187,7 +198,8 @@ module RecordProjection =
             state = state
             call = Some key
             turn = Some(turnAfter entry.assistant.session entry.assistant.parent)
-            availability = Some(availability (outcome |> Option.forall _.complete)) }
+            availability = Some(availability (outcome |> Option.forall _.complete))
+         }
          |> ClientItem.setFieldAvailability RecordField.Arguments (availability entry.call.arguments_complete)
          |> ClientItem.toolIdentity (Some(ToolIdentity.ofName entry.call.name))
          |> ClientItem.arguments (Option.filter (String.IsNullOrEmpty >> not) (Some entry.call.arguments))
@@ -195,19 +207,23 @@ module RecordProjection =
              match entry.task |> Option.bind _.facts, entry.reply, outcome |> Option.bind _.summary with
              | Some facts, _, _ ->
                  Some
-                     { action = entry.call.name
-                       subject = entry.call.subject
-                       outcome =
-                         Some(
-                             factRows facts
-                             |> List.map (fun (label, value) -> label + "=" + value)
-                             |> String.concat " · "
-                         ) }
+                     {
+                         action = entry.call.name
+                         subject = entry.call.subject
+                         outcome =
+                             Some(
+                                 factRows facts
+                                 |> List.map (fun (label, value) -> label + "=" + value)
+                                 |> String.concat " · "
+                             )
+                     }
              | None, Some(_, ToolReply.Finished _), Some text ->
                  Some
-                     { action = entry.call.name
-                       subject = entry.call.subject
-                       outcome = Some text }
+                     {
+                         action = entry.call.name
+                         subject = entry.call.subject
+                         outcome = Some text
+                     }
              | _ ->
                  entry.task
                  |> Option.map _.summary
@@ -218,7 +234,8 @@ module RecordProjection =
              if state = ItemState.Blocked then
                  Some
                      { ItemMetadata.empty with
-                         awaiting_approval = true }
+                         awaiting_approval = true
+                     }
              else
                  None
          ))
@@ -228,114 +245,124 @@ module RecordProjection =
         let chain = Array.ofList chain
         let callsByAssistant = chainCalls chain tasks
 
-        [ for message in chain do
-              if includeRecord message then
-                  let inputId = "input:" + message.id
+        [
+            for message in chain do
+                if includeRecord message then
+                    let inputId = "input:" + message.id
 
-                  match message.body with
-                  | MessageContent.Input(InputSource.User, content, _) ->
-                      let text = textOf content.parts
+                    match message.body with
+                    | MessageContent.Input(InputSource.User, content, _) ->
+                        let text = textOf content.parts
 
-                      yield
-                          ({ baseItem message inputId ItemKind.User "You" (Some text) content.complete with
-                              state = ItemState.Included }
-                           |> ClientItem.metadata (
-                               Some
-                                   { ItemMetadata.empty with
-                                       starts_turn = Some true }
-                           ))
-                          |> withParts content
-                  | MessageContent.Input(InputSource.Peer(origin, _), content, _) ->
-                      yield
-                          baseItem
-                              message
-                              inputId
-                              ItemKind.Message
-                              (if origin = OriginKind.Group then
-                                   "Group timeline"
-                               else
-                                   "Peer message")
-                              (Some(textOf content.parts))
-                              content.complete
-                          |> withParts content
-                  | MessageContent.Input(InputSource.System name, content, _) ->
-                      let text = textOf content.parts
-
-                      yield
-                          ({ baseItem message inputId ItemKind.Context name (Some text) content.complete with
-                              state =
-                                  if name = "user-shell" then
-                                      ItemState.Shared
-                                  else
-                                      ItemState.None }
-                           |> ClientItem.metadata (
-                               if name = "user-shell" then
-                                   Some
-                                       { ItemMetadata.empty with
-                                           shell = Some(ShellMetadata.Retained None) }
-                               else
-                                   None
-                           ))
-                          |> withParts content
-                  | MessageContent.Input _ -> ()
-                  | MessageContent.Assistant(content, reasoning, _) ->
-                      let text = textOf content.parts
-                      let turn = turnAfter message.session message.parent
-
-                      match reasoning with
-                      | Some reasoning ->
-                          yield
-                              { baseItem
-                                    message
-                                    ("stream:" + turn + ":reasoning")
-                                    ItemKind.Reasoning
-                                    "Reasoning"
-                                    (Some reasoning)
-                                    (int64 (Text.Encoding.UTF8.GetByteCount reasoning) < ClientLimits.recordReasoningPreviewUtf8Bytes
-                                                                                         - 3L) with
-                                  state = ItemState.Complete
-                                  call = Some turn
-                                  turn = Some turn }
-                      | None -> ()
-
-                      if not content.parts.IsEmpty || not content.complete then
-                          yield
-                              { baseItem
-                                    message
-                                    ("stream:" + turn)
-                                    ItemKind.Assistant
-                                    "Assistant"
-                                    (Some text)
-                                    content.complete with
-                                  state = ItemState.Complete
-                                  call = Some turn
-                                  turn = Some turn }
-                              |> withParts content
-
-                  | MessageContent.Result _ -> ()
-                  | MessageContent.Summary content ->
-                      // Match the retained text field so loading it preserves source offsets.
-                      let summary = content.text
-
-                      let text =
-                          $"Conversation summary through position %d{message.sequence}.\n\n%s{summary}"
-
-                      yield
-                          { baseItem
+                        yield
+                            ({ baseItem message inputId ItemKind.User "You" (Some text) content.complete with
+                                state = ItemState.Included
+                             }
+                             |> ClientItem.metadata (
+                                 Some
+                                     { ItemMetadata.empty with
+                                         starts_turn = Some true
+                                     }
+                             ))
+                            |> withParts content
+                    | MessageContent.Input(InputSource.Peer(origin, _), content, _) ->
+                        yield
+                            baseItem
                                 message
-                                ("stream:" + turnAfter message.session message.parent)
-                                ItemKind.Summary
-                                "Summary"
-                                (Some text)
-                                content.complete with
-                              state = ItemState.Complete }
-                  | MessageContent.Notice content ->
-                      yield
-                          { baseItem message inputId ItemKind.Notice "Notice" (Some content.text) content.complete with
-                              state = ItemState.Complete }
+                                inputId
+                                ItemKind.Message
+                                (if origin = OriginKind.Group then
+                                     "Group timeline"
+                                 else
+                                     "Peer message")
+                                (Some(textOf content.parts))
+                                content.complete
+                            |> withParts content
+                    | MessageContent.Input(InputSource.System name, content, _) ->
+                        let text = textOf content.parts
 
-              for entry in callsByAssistant message.id do
-                  yield toolItem entry ]
+                        yield
+                            ({ baseItem message inputId ItemKind.Context name (Some text) content.complete with
+                                state =
+                                    if name = "user-shell" then
+                                        ItemState.Shared
+                                    else
+                                        ItemState.None
+                             }
+                             |> ClientItem.metadata (
+                                 if name = "user-shell" then
+                                     Some
+                                         { ItemMetadata.empty with
+                                             shell = Some(ShellMetadata.Retained None)
+                                         }
+                                 else
+                                     None
+                             ))
+                            |> withParts content
+                    | MessageContent.Input _ -> ()
+                    | MessageContent.Assistant(content, reasoning, _) ->
+                        let text = textOf content.parts
+                        let turn = turnAfter message.session message.parent
+
+                        match reasoning with
+                        | Some reasoning ->
+                            yield
+                                { baseItem
+                                      message
+                                      ("stream:" + turn + ":reasoning")
+                                      ItemKind.Reasoning
+                                      "Reasoning"
+                                      (Some reasoning)
+                                      (int64 (Text.Encoding.UTF8.GetByteCount reasoning) <
+                                          ClientLimits.recordReasoningPreviewUtf8Bytes - 3L) with
+                                    state = ItemState.Complete
+                                    call = Some turn
+                                    turn = Some turn
+                                }
+                        | None -> ()
+
+                        if not content.parts.IsEmpty || not content.complete then
+                            yield
+                                { baseItem
+                                      message
+                                      ("stream:" + turn)
+                                      ItemKind.Assistant
+                                      "Assistant"
+                                      (Some text)
+                                      content.complete with
+                                    state = ItemState.Complete
+                                    call = Some turn
+                                    turn = Some turn
+                                }
+                                |> withParts content
+
+                    | MessageContent.Result _ -> ()
+                    | MessageContent.Summary content ->
+                        // Match the retained text field so loading it preserves source offsets.
+                        let summary = content.text
+
+                        let text =
+                            $"Conversation summary through position %d{message.sequence}.\n\n%s{summary}"
+
+                        yield
+                            { baseItem
+                                  message
+                                  ("stream:" + turnAfter message.session message.parent)
+                                  ItemKind.Summary
+                                  "Summary"
+                                  (Some text)
+                                  content.complete with
+                                state = ItemState.Complete
+                            }
+                    | MessageContent.Notice content ->
+                        yield
+                            { baseItem message inputId ItemKind.Notice "Notice" (Some content.text) content.complete with
+                                state = ItemState.Complete
+                            }
+
+                for entry in callsByAssistant message.id do
+                    yield toolItem entry
+        ]
 
     let items chain tasks =
         itemsMatching (fun _ -> true) chain tasks
@@ -355,31 +382,35 @@ module RecordProjection =
             | TaskRunState.Done outcome -> None, Some outcome.text
             | _ -> None, None
 
-        { session = task.session
-          call =
-            issuing
-            |> Option.map (fun message -> callKey message.id task.call_id)
-            |> Option.defaultValue ("task/" + task.id)
-          target = CallTargetView.Tool(ToolIdentity.ofName task.name)
-          state = callState task.state
-          sequence = issuing |> Option.map _.sequence |> Option.defaultValue 0L
-          arguments = Some task.arguments
-          result = result
-          problem = problem
-          summary = Some task.summary
-          facts = task.facts
-          awaitingApproval = task.state = TaskRunState.Waiting }
+        {
+            session = task.session
+            call =
+                issuing
+                |> Option.map (fun message -> callKey message.id task.call_id)
+                |> Option.defaultValue ("task/" + task.id)
+            target = CallTargetView.Tool(ToolIdentity.ofName task.name)
+            state = callState task.state
+            sequence = issuing |> Option.map _.sequence |> Option.defaultValue 0L
+            arguments = Some task.arguments
+            result = result
+            problem = problem
+            summary = Some task.summary
+            facts = task.facts
+            awaitingApproval = task.state = TaskRunState.Waiting
+        }
 
     /// The model request of a streaming turn.
     let modelCall session turn sequence state : CallSnapshot =
-        { session = session
-          call = turn
-          target = CallTargetView.Model
-          state = state
-          sequence = sequence
-          arguments = None
-          result = None
-          problem = None
-          summary = None
-          facts = None
-          awaitingApproval = false }
+        {
+            session = session
+            call = turn
+            target = CallTargetView.Model
+            state = state
+            sequence = sequence
+            arguments = None
+            result = None
+            problem = None
+            summary = None
+            facts = None
+            awaitingApproval = false
+        }

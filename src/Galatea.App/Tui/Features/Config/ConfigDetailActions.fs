@@ -98,7 +98,9 @@ module internal ConfigDetailActions =
         let read = DetailForms.read panel
 
         match panel.state with
-        | PanelPage.SettingsDetail { detail = SettingsDetail.SessionEffort } ->
+        | PanelPage.SettingsDetail {
+                                       detail = SettingsDetail.SessionEffort
+                                   } ->
             let next, effects =
                 SettingsActions.setManualEffort (read ConfigFieldId.SessionEffort) state
 
@@ -121,10 +123,13 @@ module internal ConfigDetailActions =
             submitSetup
                 (fun setup ->
                     { setup with
-                        instructions = if text = "" then None else Some text })
+                        instructions = if text = "" then None else Some text
+                    })
                 state
-        | PanelPage.SettingsDetail { detail = detail
-                                     settings = Some settings } ->
+        | PanelPage.SettingsDetail {
+                                       detail = detail
+                                       settings = Some settings
+                                   } ->
             match ConfigForms.sections detail settings.config read with
             | Ok sections ->
                 let selection =
@@ -151,7 +156,7 @@ module internal ConfigDetailActions =
                 if mounts.IsEmpty then
                     "add"
                 else
-                    string<int> (min index (mounts.Length - 1))
+                    string<int>(min index (mounts.Length - 1))
 
             saveSettings (Some row) settings [ ConfigurationSection.Mcp(Some mounts) ] state
         | DetailAction.RemoveHook(group, index), SettingsDetail.Hook(expected, Some original) when
@@ -163,7 +168,7 @@ module internal ConfigDetailActions =
                 if hooks.IsEmpty then
                     "add"
                 else
-                    string<int> (min index (hooks.Length - 1))
+                    string<int>(min index (hooks.Length - 1))
 
             saveSettings (Some(group.key + ":" + row)) settings [ ConfigForms.hookSection group config hooks ] state
         | DetailAction.MoveHook(group, index, delta), SettingsDetail.Hook(expected, Some original) when
@@ -191,7 +196,10 @@ module internal ConfigDetailActions =
                 notice ClientRequests.saveInProgress state
             else
                 openDetail detail panel state
-        | DetailAction.Open detail, PanelPage.SettingsDetail { detail = SettingsDetail.Collection collection } ->
+        | DetailAction.Open detail,
+          PanelPage.SettingsDetail {
+                                       detail = SettingsDetail.Collection collection
+                                   } ->
             if ClientRequests.savingDefaults state then
                 notice ClientRequests.saveInProgress state
             elif panel.request.IsSome then
@@ -206,9 +214,10 @@ module internal ConfigDetailActions =
             SettingsActions.setSessionPermission mode state
         | DetailAction.ToggleRawPrompt, PanelPage.Settings _ when (conversation state).session.IsNone ->
             SettingsActions.actStepSetting (FormField.SettingsRow SettingsRowId.SessionRawPrompt) 1 state
-        | DetailAction.SetSessionProfile name, PanelPage.SettingsDetail { detail = SettingsDetail.SessionProfile _ } when
-            panel.request.IsNone
-            ->
+        | DetailAction.SetSessionProfile name,
+          PanelPage.SettingsDetail {
+                                       detail = SettingsDetail.SessionProfile _
+                                   } when panel.request.IsNone ->
             submitSetup
                 (fun setup ->
                     { setup with
@@ -217,12 +226,15 @@ module internal ConfigDetailActions =
                             if setup.profile = name then
                                 setup.profilePermissionMode
                             else
-                                None })
+                                None
+                    })
                 state
         | _ when panel.request.IsSome -> state, []
         | DetailAction.ChatGptSignIn,
-          PanelPage.SettingsDetail { detail = (SettingsDetail.Provider _ | SettingsDetail.AddProvider _) as detail
-                                     settings = Some settings } ->
+          PanelPage.SettingsDetail {
+                                       detail = (SettingsDetail.Provider _ | SettingsDetail.AddProvider _) as detail
+                                       settings = Some settings
+                                   } ->
             let read = DetailForms.read panel
 
             if not state.connected then
@@ -244,10 +256,13 @@ module internal ConfigDetailActions =
                             state
         | DetailAction.Save, _ -> save panel state
         | DetailAction.ClearModel,
-          PanelPage.SettingsDetail { detail = SettingsDetail.Model classifier
-                                     settings = Some settings } ->
-            saveSettings None settings [ ConfigForms.modelSection classifier None ] state
+          PanelPage.SettingsDetail {
+                                       detail = SettingsDetail.Model classifier
+                                       settings = Some settings
+                                   } -> saveSettings None settings [ ConfigForms.modelSection classifier None ] state
         | _,
-          PanelPage.SettingsDetail { detail = detail
-                                     settings = Some settings } -> editEntry action detail settings state
+          PanelPage.SettingsDetail {
+                                       detail = detail
+                                       settings = Some settings
+                                   } -> editEntry action detail settings state
         | _ -> state, []

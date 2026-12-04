@@ -8,10 +8,12 @@ open Galatea.Protocol
 open PanelWidgets
 
 type SessionListRow =
-    { id: string
-      label: string
-      guideLength: int
-      hasChildren: bool }
+    {
+        id: string
+        label: string
+        guideLength: int
+        hasChildren: bool
+    }
 
     override this.ToString() = this.label
 
@@ -63,10 +65,12 @@ module HubRows =
                         (fun latest call -> max latest call.sequence)
                         (max (item.last_activity) (latestItems.TryFind id |> Option.defaultValue 0L))
 
-                { snapshot = snapshot
-                  priority = priority
-                  activity = activity
-                  last_activity = lastActivity }
+                {
+                    snapshot = snapshot
+                    priority = priority
+                    activity = activity
+                    last_activity = lastActivity
+                }
 
         // Keep the accepted page's order stable while live updates revise row labels.
         let entries = loaded
@@ -174,29 +178,32 @@ module HubRows =
                 else
                     ""
 
-            { id = id
-              label =
-                prefix
-                + title
-                + " · "
-                + item.activity
-                + " · "
-                + (match item.snapshot.workspace with
-                   | WorkspaceSnapshot.Worktree(_, _, _, _, state, diff, access) ->
-                       "Worktree · "
-                       + access.key
-                       + " · "
-                       + state.key
-                       + (diff
-                          |> Option.map (fun value -> " · " + ClientChrome.abbreviate 40 (value.Replace('\n', ' ')))
-                          |> Option.defaultValue "")
-                   | other ->
-                       WorkspaceSnapshot.directory other
-                       |> Option.map (ClientChrome.directory 32)
-                       |> Option.defaultValue "no workspace")
-                + excerpt
-              guideLength = if parent = "" then 0 else 1 + guides.Length + branch.Length
-              hasChildren = childCount > 0 })
+            {
+                id = id
+                label =
+                    prefix
+                    + title
+                    + " · "
+                    + item.activity
+                    + " · "
+                    + (match item.snapshot.workspace with
+                       | WorkspaceSnapshot.Worktree(_, _, _, _, state, diff, access) ->
+                           "Worktree · "
+                           + access.key
+                           + " · "
+                           + state.key
+                           + (diff
+                              |> Option.map (fun value ->
+                                  " · " + ClientChrome.abbreviate 40 (value.Replace('\n', ' ')))
+                              |> Option.defaultValue "")
+                       | other ->
+                           WorkspaceSnapshot.directory other
+                           |> Option.map (ClientChrome.directory 32)
+                           |> Option.defaultValue "no workspace")
+                    + excerpt
+                guideLength = if parent = "" then 0 else 1 + guides.Length + branch.Length
+                hasChildren = childCount > 0
+            })
 
 module internal Hub =
     let private attentionDestination (state: ClientSnapshot) (sessionRows: SessionListEntry list) id =
@@ -254,25 +261,29 @@ module internal Hub =
             elif groups.IsEmpty && query = "" then
                 [ newGroup "+ New group…"; Some HubRowId.Presets, "Create from preset…" ]
             else
-                [ for group in matching do
-                      Some(HubRowId.Group group.group_id), groupLabel group
-                  if matching.IsEmpty then
-                      None, "No matching groups."
-                  newGroup "+ New group…"
-                  Some HubRowId.Presets, "Create from preset…" ]
+                [
+                    for group in matching do
+                        Some(HubRowId.Group group.group_id), groupLabel group
+                    if matching.IsEmpty then
+                        None, "No matching groups."
+                    newGroup "+ New group…"
+                    Some HubRowId.Presets, "Create from preset…"
+                ]
 
         let sessionItems =
-            [ for row in values do
-                  yield Some(HubRowId.Session row.id), row.label
-              if values.IsEmpty then
-                  yield
-                      None,
-                      (if panel.request.IsSome then "Loading sessions…"
-                       elif not state.connected then "Reconnect to load sessions."
-                       elif panel.notice.IsSome then "Session search failed."
-                       else "No matching sessions.")
-              for token in Option.toList cursor do
-                  yield Some(HubRowId.MoreSessions token), "More sessions…" ]
+            [
+                for row in values do
+                    yield Some(HubRowId.Session row.id), row.label
+                if values.IsEmpty then
+                    yield
+                        None,
+                        (if panel.request.IsSome then "Loading sessions…"
+                         elif not state.connected then "Reconnect to load sessions."
+                         elif panel.notice.IsSome then "Session search failed."
+                         else "No matching sessions.")
+                for token in Option.toList cursor do
+                    yield Some(HubRowId.MoreSessions token), "More sessions…"
+            ]
 
         let initialGroup = groupRows |> List.tryPick fst
 
@@ -371,8 +382,10 @@ module internal Hub =
                     Some(fun () ->
                         renderDispatchMany
                             frame
-                            [ ClientAction.SelectSession parent
-                              ClientAction.AppendToComposer(parent, "Regarding child Session " + id + ": ") ])
+                            [
+                                ClientAction.SelectSession parent
+                                ClientAction.AppendToComposer(parent, "Regarding child Session " + id + ": ")
+                            ])
                 | _ -> None)
 
         let fallbackFollow =
@@ -394,84 +407,90 @@ module internal Hub =
         let actionBar =
             renderActions
                 frame
-                [ if canAct then
-                      match rowAt selected with
-                      | Some(HubRowId.Session id) ->
-                          yield renderButton frame "detail:delete" "Delete…" (fun () -> delete (HubRowId.Session id))
+                [
+                    if canAct then
+                        match rowAt selected with
+                        | Some(HubRowId.Session id) ->
+                            yield renderButton frame "detail:delete" "Delete…" (fun () -> delete (HubRowId.Session id))
 
-                          if HubActions.canClose id panel state then
-                              yield
-                                  renderButton frame "detail:close" "Close…" (fun () ->
-                                      confirm DetailAction.ConfirmSessionClose id)
+                            if HubActions.canClose id panel state then
+                                yield
+                                    renderButton frame "detail:close" "Close…" (fun () ->
+                                        confirm DetailAction.ConfirmSessionClose id)
 
-                          if (HubActions.applyTarget id panel state).IsSome then
-                              yield
-                                  renderButton frame "detail:apply" "Apply to repo…" (fun () ->
-                                      confirm DetailAction.ConfirmWorktreeApply id)
+                            if (HubActions.applyTarget id panel state).IsSome then
+                                yield
+                                    renderButton frame "detail:apply" "Apply to repo…" (fun () ->
+                                        confirm DetailAction.ConfirmWorktreeApply id)
 
-                          if (HubActions.reclaimable id panel state).IsSome then
-                              yield
-                                  renderButton frame "detail:reclaim" "Reclaim worktree…" (fun () ->
-                                      dispatch (ClientAction.Detail(DetailAction.ConfirmWorktreeReclaim id)))
+                            if (HubActions.reclaimable id panel state).IsSome then
+                                yield
+                                    renderButton frame "detail:reclaim" "Reclaim worktree…" (fun () ->
+                                        dispatch (ClientAction.Detail(DetailAction.ConfirmWorktreeReclaim id)))
 
-                          if (attentionDestination state sessionRows id).IsSome then
-                              yield renderButton frame "visit-attention" "Inspect attention" (fun () -> attention id)
+                            if (attentionDestination state sessionRows id).IsSome then
+                                yield renderButton frame "visit-attention" "Inspect attention" (fun () -> attention id)
 
-                      | _ -> ()
+                        | _ -> ()
 
-                      for action in Option.toList (follow (rowAt selected)) do
-                          yield renderButton frame "follow-up" "Follow up" action ]
+                        for action in Option.toList (follow (rowAt selected)) do
+                            yield renderButton frame "follow-up" "Follow up" action
+                ]
 
         let confirmation =
-            [ for deletion in Option.toList browser.confirmation do
-                  let id, label, warning =
-                      match deletion with
-                      | HubConfirmation.CloseSession id ->
-                          id,
-                          "Close session",
-                          "Close this session and any open descendants, stopping active work and sealing or reclaiming owned worktrees? History is kept."
-                      | HubConfirmation.ApplyWorktree(id, _, dir) ->
-                          id, "Apply to repo", $"Apply sealed worktree changes to %s{dir}? Target repo must be clean."
-                      | HubConfirmation.ReclaimWorktree(id, _) ->
-                          id,
-                          "Reclaim worktree",
-                          "Remove the managed worktree checkout from disk? Session history is kept."
-                      | HubConfirmation.DeleteSession(id, false) ->
-                          id, "Delete session", "Permanently delete this session, its history, and its descendants?"
-                      | HubConfirmation.DeleteSession(id, true) ->
-                          id,
-                          "Force delete",
-                          "Stop this open session and permanently delete it, its history, and its descendants?"
-                      | HubConfirmation.ForceSubtree id ->
-                          id,
-                          "Force delete subtree",
-                          "Stop the active descendants and permanently delete this entire subtree?"
+            [
+                for deletion in Option.toList browser.confirmation do
+                    let id, label, warning =
+                        match deletion with
+                        | HubConfirmation.CloseSession id ->
+                            id,
+                            "Close session",
+                            "Close this session and any open descendants, stopping active work and sealing or reclaiming owned worktrees? History is kept."
+                        | HubConfirmation.ApplyWorktree(id, _, dir) ->
+                            id, "Apply to repo", $"Apply sealed worktree changes to %s{dir}? Target repo must be clean."
+                        | HubConfirmation.ReclaimWorktree(id, _) ->
+                            id,
+                            "Reclaim worktree",
+                            "Remove the managed worktree checkout from disk? Session history is kept."
+                        | HubConfirmation.DeleteSession(id, false) ->
+                            id, "Delete session", "Permanently delete this session, its history, and its descendants?"
+                        | HubConfirmation.DeleteSession(id, true) ->
+                            id,
+                            "Force delete",
+                            "Stop this open session and permanently delete it, its history, and its descendants?"
+                        | HubConfirmation.ForceSubtree id ->
+                            id,
+                            "Force delete subtree",
+                            "Stop the active descendants and permanently delete this entire subtree?"
 
-                  let name =
-                      state.sessions.TryFind id
-                      |> Option.orElseWith (fun () -> panel.sessionRows.TryFind id |> Option.map _.snapshot)
-                      |> Option.map SessionDisplay.snapshot
-                      |> Option.defaultValue id
+                    let name =
+                        state.sessions.TryFind id
+                        |> Option.orElseWith (fun () -> panel.sessionRows.TryFind id |> Option.map _.snapshot)
+                        |> Option.map SessionDisplay.snapshot
+                        |> Option.defaultValue id
 
-                  yield mutedNote frame (name + " · " + warning)
+                    yield mutedNote frame (name + " · " + warning)
 
-                  if panel.request.IsSome then
-                      let progress =
-                          match deletion with
-                          | HubConfirmation.CloseSession _ -> "Closing session…"
-                          | HubConfirmation.ApplyWorktree _ -> "Applying worktree…"
-                          | HubConfirmation.ReclaimWorktree _ -> "Reclaiming worktree…"
-                          | HubConfirmation.DeleteSession _
-                          | HubConfirmation.ForceSubtree _ -> "Deleting session…"
+                    if panel.request.IsSome then
+                        let progress =
+                            match deletion with
+                            | HubConfirmation.CloseSession _ -> "Closing session…"
+                            | HubConfirmation.ApplyWorktree _ -> "Applying worktree…"
+                            | HubConfirmation.ReclaimWorktree _ -> "Reclaiming worktree…"
+                            | HubConfirmation.DeleteSession _
+                            | HubConfirmation.ForceSubtree _ -> "Deleting session…"
 
-                      yield mutedNote frame progress
-                  else
-                      yield
-                          buttons
-                              [ renderButton frame "detail:confirm-delete" label (fun () ->
-                                    dispatch (ClientAction.Detail DetailAction.AcceptHubConfirmation))
-                                renderButton frame "detail:cancel-delete" "Cancel" (fun () ->
-                                    dispatch (ClientAction.Detail DetailAction.CancelHubConfirmation)) ] ]
+                        yield mutedNote frame progress
+                    else
+                        yield
+                            buttons
+                                [
+                                    renderButton frame "detail:confirm-delete" label (fun () ->
+                                        dispatch (ClientAction.Detail DetailAction.AcceptHubConfirmation))
+                                    renderButton frame "detail:cancel-delete" "Cancel" (fun () ->
+                                        dispatch (ClientAction.Detail DetailAction.CancelHubConfirmation))
+                                ]
+            ]
 
         let listHeight =
             max
@@ -482,40 +501,46 @@ module internal Hub =
         PanelContent.build {
             yield
                 Ui.listBox
-                    { Items = rows |> List.map (snd >> safeDisplay)
-                      StyledRanges =
-                        rows
-                        |> List.indexed
-                        |> List.choose (fun (index, (row, label)) ->
-                            match row with
-                            | Some(HubRowId.Session id) when sessions.ContainsKey id ->
+                    {
+                        Items = rows |> List.map (snd >> safeDisplay)
+                        StyledRanges =
+                            rows
+                            |> List.indexed
+                            |> List.choose (fun (index, (row, label)) ->
+                                match row with
+                                | Some(HubRowId.Session id) when sessions.ContainsKey id ->
 
-                                let parts =
-                                    [ for pos in 0 .. sessions[id].guideLength - 1 do
-                                          if label[pos] <> ' ' then
-                                              let color =
-                                                  if label[pos] = '│' then
-                                                      frame.palette.IndentGuides[(pos / 3) % frame.palette.IndentGuides.Length]
-                                                  else
-                                                      frame.palette.TreeGuide
+                                    let parts =
+                                        [
+                                            for pos in 0 .. sessions[id].guideLength - 1 do
+                                                if label[pos] <> ' ' then
+                                                    let color =
+                                                        if label[pos] = '│' then
+                                                            frame.palette.IndentGuides[(pos / 3) %
+                                                                                           frame.palette
+                                                                                               .IndentGuides.Length]
+                                                        else
+                                                            frame.palette.TreeGuide
 
-                                              yield pos, 1, ListRangeStyle.Styled(TerminalTheme.foreground color) ]
+                                                    yield pos, 1, ListRangeStyle.Styled(TerminalTheme.foreground color)
+                                        ]
 
-                                if parts.IsEmpty then None else Some(index, parts)
-                            | _ -> None)
-                        |> Map.ofList
-                      ValueColumns = []
-                      SectionHeaders = headings
-                      Dividers = Set.empty
-                      ActivateOnClick = canAct
-                      ActiveWhenUnfocused = false
-                      ViewKey = Some(panel.listViewKey "")
-                      Selected = selected
-                      OnFocus = fun index -> renderChangePage frame (PanelAction.SetHubRow(rowAt index))
-                      OnActivate =
-                        fun index ->
-                            if canAct then
-                                rowAt index |> Option.iter (activate >> dispatch) }
+                                    if parts.IsEmpty then None else Some(index, parts)
+                                | _ -> None)
+                            |> Map.ofList
+                        ValueColumns = []
+                        SectionHeaders = headings
+                        Dividers = Set.empty
+                        ActivateOnClick = canAct
+                        ActiveWhenUnfocused = false
+                        ViewKey = Some(panel.listViewKey "")
+                        Selected = selected
+                        OnFocus = fun index -> renderChangePage frame (PanelAction.SetHubRow(rowAt index))
+                        OnActivate =
+                            fun index ->
+                                if canAct then
+                                    rowAt index |> Option.iter (activate >> dispatch)
+                    }
                 |> Ui.pointerRows (rows |> List.map (fst >> Option.map (sprintf "%A")))
                 |> Ui.key (panel.listViewKey "")
                 |> Ui.fixedHeight listHeight
@@ -610,7 +635,8 @@ module internal Hub =
             if not confirmation.IsEmpty then
                 yield
                     { PanelContent.empty with
-                        footer = [ Ui.vertical confirmation |> Ui.key (panel.keyScope.key "confirmation") ] }
+                        footer = [ Ui.vertical confirmation |> Ui.key (panel.keyScope.key "confirmation") ]
+                    }
             else
                 yield actionBar
 

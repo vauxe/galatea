@@ -20,7 +20,8 @@ module internal GroupStore =
                 notices.AddRange(cancelSession tx sid now)
 
             if
-                execute tx (sql + " WHERE group_id=@group AND session_id=@session") ([ group id; session sid ] @ args) = 1
+                execute tx (sql + " WHERE group_id=@group AND session_id=@session") ([ group id; session sid ] @ args) =
+                    1
             then
                 Ok()
             else
@@ -159,28 +160,33 @@ module internal GroupStore =
                     [ "@start", box start; "@inclusive", box inclusive; "@limit", box limit ]
                     (fun r -> r.GetString 0, r.GetString 1, r.GetBoolean 2, r.GetInt64 3, text r 4)
                 |> List.map (fun (id, title, archived, updated, coordinator) ->
-                    { id = GroupId id
-                      title = title
-                      archived = archived
-                      updatedAt = ofUnix updated
-                      coordinator = coordinator
-                      handles =
-                        query
-                            tx
-                            "SELECT handle FROM group_members WHERE group_id=@group ORDER BY position"
-                            [ group (GroupId id) ]
-                            (fun r -> r.GetString 0) }))
+                    {
+                        id = GroupId id
+                        title = title
+                        archived = archived
+                        updatedAt = ofUnix updated
+                        coordinator = coordinator
+                        handles =
+                            query
+                                tx
+                                "SELECT handle FROM group_members WHERE group_id=@group ORDER BY position"
+                                [ group (GroupId id) ]
+                                (fun r -> r.GetString 0)
+                    }))
 
         member store.CreateGroup(id, title: string, entries, now) =
             store.WriteTransaction(fun tx ->
-                execute
-                    tx
-                    "INSERT INTO groups(id,title,created_at,updated_at) VALUES(@group,@title,@now,@now)"
-                    [ group id; "@title", box title; "@now", box (toUnix now) ]
-                |> ignore
+                let inserted =
+                    execute
+                        tx
+                        "INSERT INTO groups(id,title,created_at,updated_at) VALUES(@group,@title,@now,@now) ON CONFLICT(id) DO NOTHING"
+                        [ group id; "@title", box title; "@now", box (toUnix now) ]
 
-                apply tx id now (ResizeArray()) entries
-                |> Result.map (fun () -> (get tx id).Value))
+                if inserted = 0 then
+                    Error "A Group with that ID already exists."
+                else
+                    apply tx id now (ResizeArray()) entries
+                    |> Result.map (fun () -> (get tx id).Value))
 
         member store.EditGroup(id, edit: GroupEdit, now) =
             store.WriteTransaction(fun tx ->
@@ -197,10 +203,14 @@ module internal GroupStore =
                     execute
                         tx
                         "UPDATE groups SET title=coalesce(@title,title),archived=coalesce(@archived,archived),updated_at=@now WHERE id=@group"
-                        [ group id
-                          "@title", optional edit.title
-                          "@archived", optional edit.archived
-                          "@now", box (toUnix now) ] = 0
+                        [
+                            group id
+                            "@title", optional edit.title
+                            "@archived", optional edit.archived
+                            "@now", box (toUnix now)
+                        ]
+                        =
+                        0
                 then
                     Error "The Group is unavailable."
                 else
@@ -235,8 +245,10 @@ module internal GroupStore =
                             |> SHA256.HashData
                             |> Convert.ToHexString
 
-                        { id = "client:" + key
-                          digest = digest })
+                        {
+                            id = "client:" + key
+                            digest = digest
+                        })
 
                 let prior =
                     client
@@ -288,7 +300,9 @@ module internal GroupStore =
                                         execute
                                             tx
                                             "UPDATE groups SET agent_hops=agent_hops+1 WHERE id=@group AND (@limit IS NULL OR agent_hops<@limit)"
-                                            [ group id; "@limit", optional maxAutoHops ] = 0
+                                            [ group id; "@limit", optional maxAutoHops ]
+                                            =
+                                            0
 
                                 if paused then
                                     let text =
@@ -363,10 +377,12 @@ module internal GroupStore =
                         ("SELECT "
                          + columns
                          + " FROM group_messages WHERE group_id=@group AND seq>@after AND seq IN (SELECT value FROM json_each(@seqs)) ORDER BY seq LIMIT @limit")
-                        [ group id
-                          "@seqs", box (Json.write seqs)
-                          "@after", box after
-                          "@limit", box limit ]
+                        [
+                            group id
+                            "@seqs", box (Json.write seqs)
+                            "@after", box after
+                            "@limit", box limit
+                        ]
                         message)
 
         member store.GroupPendingWakes(id) =
@@ -424,9 +440,11 @@ module internal GroupStore =
                                 ("SELECT "
                                  + columns
                                  + " FROM group_messages WHERE group_id=@group AND seq>@after AND seq<=@trigger ORDER BY seq DESC LIMIT 64")
-                                [ group row.id
-                                  "@after", box recipient.deliveredSeq
-                                  "@trigger", box wake.triggerSeq ]
+                                [
+                                    group row.id
+                                    "@after", box recipient.deliveredSeq
+                                    "@trigger", box wake.triggerSeq
+                                ]
                                 message)
 
                     let body =
@@ -458,9 +476,12 @@ module internal GroupStore =
 
         member internal store.GroupWakeHandle(receipt) =
             store.ReadTransaction(fun tx ->
-                query tx """SELECT m.handle FROM group_wakes w JOIN group_members m ON m.session_id=w.session_id
-                            WHERE w.input_id=@input AND w.attached_seq IS NOT NULL""" [ input receipt ] (fun r ->
-                    r.GetString 0)
+                query
+                    tx
+                    """SELECT m.handle FROM group_wakes w JOIN group_members m ON m.session_id=w.session_id
+                            WHERE w.input_id=@input AND w.attached_seq IS NOT NULL"""
+                    [ input receipt ]
+                    (fun r -> r.GetString 0)
                 |> List.tryHead)
 
         member internal store.OwnsGroupWake(receipt) =
@@ -497,8 +518,10 @@ module internal GroupStore =
                                     m.handle
                                     content
                                     (Some
-                                        { id = "turn:" + inputId
-                                          digest = inputId })
+                                        {
+                                            id = "turn:" + inputId
+                                            digest = inputId
+                                        })
                                     now
                             )
                         | _ -> None

@@ -23,7 +23,7 @@ module internal AgentInstructions =
             |> Result.defaultWith (fun _ -> Path.GetFullPath working)
             |> Path.TrimEndingDirectorySeparator
 
-        let segment = Path.GetFileName canonical |> nonNull
+        let segment = Path.GetFileName canonical
         let slug = Regex.Replace(segment, "[^a-zA-Z0-9_-]", "-").Trim '-'
 
         let slug =
@@ -209,34 +209,36 @@ module internal AgentInstructions =
             let sections = operating.Value
             let persona = settings.profile |> Option.bind (fun _ -> instructions)
 
-            [ yield defaultArg persona sections["persona"]
-              yield sections["environment"]
-              if not tools.IsEmpty then
-                  yield sections["tools"]
-              for name in tools do
-                  if name = "tool_search" then
-                      yield "## tool_search" + separator + sections[name]
-                  elif name <> "persona" && name <> "environment" && name <> "tools" then
-                      yield! sections.TryFind name |> Option.toList
-              yield "Working directory: " + defaultArg settings.directory "(none)"
-              yield!
-                  readInstruction "User instructions" (Path.Combine(directory, "AGENTS.md"))
-                  |> Option.map (Result.defaultWith id)
-                  |> Option.toList
-              if persona.IsNone then
-                  for text in Option.toList instructions do
-                      yield "Session instructions:\n" + text
-              for working in Option.toList settings.directory do
-                  let memory = memoryPath directory working
+            [
+                yield defaultArg persona sections["persona"]
+                yield sections["environment"]
+                if not tools.IsEmpty then
+                    yield sections["tools"]
+                for name in tools do
+                    if name = "tool_search" then
+                        yield "## tool_search" + separator + sections[name]
+                    elif name <> "persona" && name <> "environment" && name <> "tools" then
+                        yield! sections.TryFind name |> Option.toList
+                yield "Working directory: " + defaultArg settings.directory "(none)"
+                yield!
+                    readInstruction "User instructions" (Path.Combine(directory, "AGENTS.md"))
+                    |> Option.map (Result.defaultWith id)
+                    |> Option.toList
+                if persona.IsNone then
+                    for text in Option.toList instructions do
+                        yield "Session instructions:\n" + text
+                for working in Option.toList settings.directory do
+                    let memory = memoryPath directory working
 
-                  yield!
-                      folders working
-                      |> List.rev
-                      |> List.choose (workspaceEntry working (tools.Contains "read"))
-                      |> renderWorkspace
+                    yield!
+                        folders working
+                        |> List.rev
+                        |> List.choose (workspaceEntry working (tools.Contains "read"))
+                        |> renderWorkspace
 
-                  yield "Project memory file (optional persistent notes across sessions): " + memory
-                  yield! projectMemory directory working memory |> Option.toList ]
+                    yield "Project memory file (optional persistent notes across sessions): " + memory
+                    yield! projectMemory directory working memory |> Option.toList
+            ]
             |> String.concat separator
 
     let forMode mode instructions =

@@ -9,9 +9,11 @@ open Galatea.Terminal
 
 /// Immutable clock anchor; a worker derives time without reading mutable UI state.
 type AnimationTime =
-    { Anchor: int64
-      Seconds: float
-      Paused: bool }
+    {
+        Anchor: int64
+        Seconds: float
+        Paused: bool
+    }
 
     member this.At(timestamp: int64) =
         this.Seconds
@@ -25,9 +27,11 @@ type AnimationClock(?getTimestamp: unit -> int64) =
     let getTimestamp = defaultArg getTimestamp Stopwatch.GetTimestamp
 
     let mutable current =
-        { Anchor = getTimestamp ()
-          Seconds = 0.
-          Paused = false }
+        {
+            Anchor = getTimestamp ()
+            Seconds = 0.
+            Paused = false
+        }
 
     member _.Snapshot = current
     member _.Time = current.At(getTimestamp ())
@@ -39,21 +43,25 @@ type AnimationClock(?getTimestamp: unit -> int64) =
                 let now = getTimestamp ()
 
                 current <-
-                    { Anchor = now
-                      Seconds = current.At now
-                      Paused = value }
+                    {
+                        Anchor = now
+                        Seconds = current.At now
+                        Paused = value
+                    }
 
 [<Struct>]
 type FrameRequest =
-    { State: SceneState
-      Columns: int
-      Rows: int
-      CellPixelWidth: int
-      CellPixelHeight: int
-      Scrims: GraphicsScrim list
-      Animating: bool
-      MotionActive: bool
-      InputChangedAt: int64 }
+    {
+        State: SceneState
+        Columns: int
+        Rows: int
+        CellPixelWidth: int
+        CellPixelHeight: int
+        Scrims: GraphicsScrim list
+        Animating: bool
+        MotionActive: bool
+        InputChangedAt: int64
+    }
 
     member this.HasViewport = this.Columns >= 20 && this.Rows >= 6
     member this.IsSettledSleep = AvatarPresence.isSettledSleep this.State
@@ -62,22 +70,27 @@ module internal FrameRequest =
     let sameRender (current: FrameRequest) (previous: FrameRequest) =
         { current with
             InputChangedAt = previous.InputChangedAt
-            MotionActive = previous.MotionActive } = previous
+            MotionActive = previous.MotionActive
+        }
+            =
+            previous
 
 /// One UI writer; render workers acquire the entire immutable input atomically.
 type RenderInput =
-    { State: SceneState
-      Clock: AnimationTime
-      SleepAt: float
-      ClickGaze: Vector2 option
-      Columns: int
-      Rows: int
-      CellPixelWidth: int
-      CellPixelHeight: int
-      Scrims: GraphicsScrim list
-      AgentActive: bool
-      MotionUntil: float
-      ChangedAt: int64 }
+    {
+        State: SceneState
+        Clock: AnimationTime
+        SleepAt: float
+        ClickGaze: Vector2 option
+        Columns: int
+        Rows: int
+        CellPixelWidth: int
+        CellPixelHeight: int
+        Scrims: GraphicsScrim list
+        AgentActive: bool
+        MotionUntil: float
+        ChangedAt: int64
+    }
 
 type RenderInputs
     (
@@ -92,18 +105,20 @@ type RenderInputs
     let getTimestamp = defaultArg getTimestamp Stopwatch.GetTimestamp
 
     let mutable current =
-        { State = { state with Time = 0. }
-          Clock = clock
-          SleepAt = Double.PositiveInfinity
-          ClickGaze = None
-          Columns = columns
-          Rows = rows
-          CellPixelWidth = defaultArg cellPixelWidth 8
-          CellPixelHeight = defaultArg cellPixelHeight 16
-          Scrims = []
-          AgentActive = false
-          MotionUntil = Double.NegativeInfinity
-          ChangedAt = getTimestamp () }
+        {
+            State = { state with Time = 0. }
+            Clock = clock
+            SleepAt = Double.PositiveInfinity
+            ClickGaze = None
+            Columns = columns
+            Rows = rows
+            CellPixelWidth = defaultArg cellPixelWidth 8
+            CellPixelHeight = defaultArg cellPixelHeight 16
+            Scrims = []
+            AgentActive = false
+            MotionUntil = Double.NegativeInfinity
+            ChangedAt = getTimestamp ()
+        }
 
     member _.Publish
         (
@@ -157,23 +172,25 @@ type RenderInputs
 
             Volatile.Write(
                 &current,
-                { State = state
-                  Clock = clock
-                  SleepAt = sleepAt
-                  ClickGaze = clickGaze
-                  Columns = columns
-                  Rows = rows
-                  CellPixelWidth = cw
-                  CellPixelHeight = ch
-                  Scrims = scrims
-                  AgentActive = agentActive
-                  MotionUntil =
-                    if motionChanged then
-                        let pose = AvatarPresence.atTime (clock.At(getTimestamp ())) sleepAt state
-                        pose.Time + 1.
-                    else
-                        old.MotionUntil
-                  ChangedAt = changedAt }
+                {
+                    State = state
+                    Clock = clock
+                    SleepAt = sleepAt
+                    ClickGaze = clickGaze
+                    Columns = columns
+                    Rows = rows
+                    CellPixelWidth = cw
+                    CellPixelHeight = ch
+                    Scrims = scrims
+                    AgentActive = agentActive
+                    MotionUntil =
+                        if motionChanged then
+                            let pose = AvatarPresence.atTime (clock.At(getTimestamp ())) sleepAt state
+                            pose.Time + 1.
+                        else
+                            old.MotionUntil
+                    ChangedAt = changedAt
+                }
             )
 
             true
@@ -199,7 +216,8 @@ type RenderInputs
                     let weight = 0.35f * SceneState.actionWeight state
 
                     { state with
-                        Gaze = Vector2.Lerp(state.Gaze, gaze, weight) }
+                        Gaze = Vector2.Lerp(state.Gaze, gaze, weight)
+                    }
                 | None -> state
 
         let motionActive =
@@ -213,24 +231,28 @@ type RenderInputs
                 || (state.PresenceFrom > 0.f
                     && time - state.PresenceStart < AvatarPresence.wakeSettlesAfter)
 
-        { State = state
-          Columns = input.Columns
-          Rows = input.Rows
-          CellPixelWidth = input.CellPixelWidth
-          CellPixelHeight = input.CellPixelHeight
-          Scrims = input.Scrims
-          Animating = not input.Clock.Paused
-          MotionActive = motionActive
-          InputChangedAt = input.ChangedAt }
+        {
+            State = state
+            Columns = input.Columns
+            Rows = input.Rows
+            CellPixelWidth = input.CellPixelWidth
+            CellPixelHeight = input.CellPixelHeight
+            Scrims = input.Scrims
+            Animating = not input.Clock.Paused
+            MotionActive = motionActive
+            InputChangedAt = input.ChangedAt
+        }
 
 type CompletedFrame =
-    { Request: FrameRequest
-      Cells: CellFrame
-      RenderMilliseconds: float
-      Sequence: int64
-      CapturedAt: int64
-      CompletedAt: int64
-      CaptureMilliseconds: float }
+    {
+        Request: FrameRequest
+        Cells: CellFrame
+        RenderMilliseconds: float
+        Sequence: int64
+        CapturedAt: int64
+        CompletedAt: int64
+        CaptureMilliseconds: float
+    }
 
     interface IDisposable with
         member this.Dispose() = (this.Cells :> IDisposable).Dispose()
@@ -326,7 +348,10 @@ type FrameCoordinator
     let cancellation = new CancellationTokenSource()
     let token = cancellation.Token
     let mutable worker: Task = Task.CompletedTask
+
+    [<VolatileField>]
     let mutable failure: exn option = None
+
     let mutable started = false
     let mutable disposed = false
 
@@ -379,7 +404,9 @@ type FrameCoordinator
                     elif Double.IsPositiveInfinity pendingWait then
                         do! changed.WaitAsync(token)
                     elif pendingWait > 0. then
-                        let! _ = changed.WaitAsync(TimeSpan.FromMilliseconds(Math.Ceiling pendingWait), token)
+                        let! _ =
+                            changed.WaitAsync(TimeSpan.FromMilliseconds(Math.Ceiling pendingWait), token)
+
                         ()
                     else
                         let startedAt = Stopwatch.GetTimestamp()
@@ -390,13 +417,15 @@ type FrameCoordinator
                         sequence <- sequence + 1L
 
                         let frame =
-                            { Request = request
-                              Cells = cells
-                              RenderMilliseconds = elapsed
-                              Sequence = sequence
-                              CapturedAt = capturedAt
-                              CompletedAt = Stopwatch.GetTimestamp()
-                              CaptureMilliseconds = captureMs }
+                            {
+                                Request = request
+                                Cells = cells
+                                RenderMilliseconds = elapsed
+                                Sequence = sequence
+                                CapturedAt = capturedAt
+                                CompletedAt = Stopwatch.GetTimestamp()
+                                CaptureMilliseconds = captureMs
+                            }
 
                         if token.IsCancellationRequested then
                             (frame :> IDisposable).Dispose()
@@ -408,7 +437,7 @@ type FrameCoordinator
             | :? OperationCanceledException when token.IsCancellationRequested -> ()
             // boundary: Stop frame production and publish the render fault to the client.
             | error ->
-                Volatile.Write(&failure, Some error)
+                failure <- Some error
                 failed ()
         }
 
@@ -418,7 +447,7 @@ type FrameCoordinator
                 changed.Release() |> ignore)
 
     member _.Take() = ready.Take()
-    member _.Failure = Volatile.Read(&failure)
+    member _.Failure = failure
 
     member _.Start() =
         lock wakeGate (fun () ->

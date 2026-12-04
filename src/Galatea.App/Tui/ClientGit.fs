@@ -42,12 +42,14 @@ module ClientGit =
                     start.Environment["GIT_TERMINAL_PROMPT"] <- "0"
 
                     for name in
-                        [ "GIT_DIR"
-                          "GIT_WORK_TREE"
-                          "GIT_COMMON_DIR"
-                          "GIT_INDEX_FILE"
-                          "GIT_NAMESPACE"
-                          "GIT_CEILING_DIRECTORIES" ] do
+                        [
+                            "GIT_DIR"
+                            "GIT_WORK_TREE"
+                            "GIT_COMMON_DIR"
+                            "GIT_INDEX_FILE"
+                            "GIT_NAMESPACE"
+                            "GIT_CEILING_DIRECTORIES"
+                        ] do
                         start.Environment.Remove name |> ignore
 
                     start.ArgumentList.Add "--no-optional-locks"

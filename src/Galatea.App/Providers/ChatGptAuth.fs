@@ -11,9 +11,11 @@ open ChatGptOAuth
 
 module internal ChatGptAuth =
     type Source =
-        { clientId: string
-          subject: string
-          authorize: CancellationToken -> Task<Result<(string * string) list, ProviderError * string option>> }
+        {
+            clientId: string
+            subject: string
+            authorize: CancellationToken -> Task<Result<(string * string) list, ProviderError * string option>>
+        }
 
     type RefreshResult =
         | Refreshed of Tokens
@@ -26,10 +28,12 @@ module internal ChatGptAuth =
         task {
             let! response =
                 grant
-                    [ "grant_type", "refresh_token"
-                      "client_id", registration.clientId
-                      "refresh_token", current.refreshToken.Value
-                      "resource", resource ]
+                    [
+                        "grant_type", "refresh_token"
+                        "client_id", registration.clientId
+                        "refresh_token", current.refreshToken.Value
+                        "resource", resource
+                    ]
                     cancellation
 
             match response with
@@ -127,7 +131,8 @@ module internal ChatGptAuth =
                         Error(
                             { error with
                                 started = false
-                                message = detail + " " + error.message },
+                                message = detail + " " + error.message
+                            },
                             code
                         )
                 | Uncertain(error, code) -> return Error(error, code)
@@ -201,10 +206,12 @@ module internal ChatGptAuth =
         ChatGptCredentials.tryRead path
         |> Result.map (
             Option.map (fun pinned ->
-                { clientId = pinned.clientId
-                  subject = pinned.subject
-                  authorize =
-                    fun cancellation -> lifetime.Wait(authorize refreshFn path pinned cancellation, cancellation) })
+                {
+                    clientId = pinned.clientId
+                    subject = pinned.subject
+                    authorize =
+                        fun cancellation -> lifetime.Wait(authorize refreshFn path pinned cancellation, cancellation)
+                })
         )
 
     let createSourceWith refreshFn path =

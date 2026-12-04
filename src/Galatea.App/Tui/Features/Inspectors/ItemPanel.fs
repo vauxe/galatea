@@ -30,15 +30,17 @@ module internal ItemPanel =
                     if item.arguments.IsSome || item.fullText.ContainsKey RecordField.Arguments then
                         yield
                             (buttons
-                                [ if not (item.fullText.ContainsKey RecordField.Arguments) then
-                                      button
-                                          "load-arguments"
-                                          "Load exact arguments"
-                                          (ItemMsg.LoadText(item.id, RecordField.Arguments))
-                                  button
-                                      "copy-arguments"
-                                      "Copy exact arguments"
-                                      (ItemMsg.CopyRecord(item.id, CopyContent.Record RecordField.Arguments)) ])
+                                [
+                                    if not (item.fullText.ContainsKey RecordField.Arguments) then
+                                        button
+                                            "load-arguments"
+                                            "Load exact arguments"
+                                            (ItemMsg.LoadText(item.id, RecordField.Arguments))
+                                    button
+                                        "copy-arguments"
+                                        "Copy exact arguments"
+                                        (ItemMsg.CopyRecord(item.id, CopyContent.Record RecordField.Arguments))
+                                ])
         }
 
     let private renderRecordMetadata
@@ -53,26 +55,28 @@ module internal ItemPanel =
             if diagnostics && toolDetails.IsNone then
                 for item in retained |> Option.toList do
                     let diagnostic =
-                        [ "Record: "
-                          + (item.record |> Option.map _.value |> Option.defaultValue "unavailable")
-                          "Kind: " + item.kind.key
-                          "State: "
-                          + (if item.state = ItemState.None then
-                                 "unknown"
-                             else
-                                 item.state.key)
-                          "Availability: "
-                          + (item.availability |> Option.map _.key |> Option.defaultValue "unspecified")
-                          match item.metadata with
-                          | Some metadata ->
-                              "Metadata:\n"
-                              + JsonSerializer.Serialize(
-                                  metadata,
-                                  JsonSerializerOptions(WriteIndented = true, NewLine = "\n")
-                              )
-                          | None -> ()
-                          for index, part in List.indexed item.parts do
-                              "Part " + string<int> (index + 1) + ":\n" + HostJson.serialize part ]
+                        [
+                            "Record: "
+                            + (item.record |> Option.map _.value |> Option.defaultValue "unavailable")
+                            "Kind: " + item.kind.key
+                            "State: "
+                            + (if item.state = ItemState.None then
+                                   "unknown"
+                               else
+                                   item.state.key)
+                            "Availability: "
+                            + (item.availability |> Option.map _.key |> Option.defaultValue "unspecified")
+                            match item.metadata with
+                            | Some metadata ->
+                                "Metadata:\n"
+                                + JsonSerializer.Serialize(
+                                    metadata,
+                                    JsonSerializerOptions(WriteIndented = true, NewLine = "\n")
+                                )
+                            | None -> ()
+                            for index, part in List.indexed item.parts do
+                                "Part " + string<int>(index + 1) + ":\n" + HostJson.serialize part
+                        ]
                         |> String.concat "\n\n"
 
                     yield (display ReaderSlot.Diagnostics "Diagnostics" diagnostic)
@@ -101,20 +105,25 @@ module internal ItemPanel =
 
                 yield
                     (buttons
-                        [ match retained with
-                          | Some item when ClientItem.isShell item ->
-                              button "copy-output" "Copy output" (ItemMsg.CopyRecord(item.id, CopyContent.ShellOutput))
-                          | Some item when item.kind = ItemKind.User || item.kind = ItemKind.Assistant ->
-                              button
-                                  "copy-markdown"
-                                  "Copy Markdown"
-                                  (ItemMsg.CopyRecord(item.id, CopyContent.Record(ClientItem.textField item)))
-                          | Some item ->
-                              button
-                                  "copy-source"
-                                  "Copy source"
-                                  (ItemMsg.CopyRecord(item.id, CopyContent.Record(ClientItem.textField item)))
-                          | None -> () ])
+                        [
+                            match retained with
+                            | Some item when ClientItem.isShell item ->
+                                button
+                                    "copy-output"
+                                    "Copy output"
+                                    (ItemMsg.CopyRecord(item.id, CopyContent.ShellOutput))
+                            | Some item when item.kind = ItemKind.User || item.kind = ItemKind.Assistant ->
+                                button
+                                    "copy-markdown"
+                                    "Copy Markdown"
+                                    (ItemMsg.CopyRecord(item.id, CopyContent.Record(ClientItem.textField item)))
+                            | Some item ->
+                                button
+                                    "copy-source"
+                                    "Copy source"
+                                    (ItemMsg.CopyRecord(item.id, CopyContent.Record(ClientItem.textField item)))
+                            | None -> ()
+                        ])
 
                 let readable =
                     match retained with
@@ -154,71 +163,77 @@ module internal ItemPanel =
         let contextSelected = inspection.fromSelection
         let contextCode = inspection.codeBlock
 
-        [ if local.mode = ItemMode.Actions then
-              let copyAction =
-                  if contextSelected then
-                      ItemMsg.Copy contextText
-                  else
-                      match retained with
-                      | Some item when ClientItem.isShell item -> ItemMsg.CopyRecord(item.id, CopyContent.ShellOutput)
-                      | Some item when not toolItem ->
-                          ItemMsg.CopyRecord(item.id, CopyContent.Record(ClientItem.textField item))
-                      | _ -> ItemMsg.Copy contextText
+        [
+            if local.mode = ItemMode.Actions then
+                let copyAction =
+                    if contextSelected then
+                        ItemMsg.Copy contextText
+                    else
+                        match retained with
+                        | Some item when ClientItem.isShell item -> ItemMsg.CopyRecord(item.id, CopyContent.ShellOutput)
+                        | Some item when not toolItem ->
+                            ItemMsg.CopyRecord(item.id, CopyContent.Record(ClientItem.textField item))
+                        | _ -> ItemMsg.Copy contextText
 
-              let actionsList =
-                  [ "copy",
-                    (if contextSelected then "Copy selection"
-                     elif toolItem then "Copy displayed output"
-                     else "Copy message"),
-                    (fun () -> dispatch copyAction)
-                    match retained with
-                    | Some({ body = ClientItemBody.User _
-                             record = Some identity } as item) when
-                        ClientState.rewindCandidates state
-                        |> List.exists (fun candidate -> candidate.id = item.id)
-                        ->
-                        "rewind", "Rewind before this turn", (fun () -> dispatch (ItemMsg.Rewind identity.value))
+                let actionsList =
+                    [
+                        "copy",
+                        (if contextSelected then "Copy selection"
+                         elif toolItem then "Copy displayed output"
+                         else "Copy message"),
+                        (fun () -> dispatch copyAction)
+                        match retained with
+                        | Some({
+                                   body = ClientItemBody.User _
+                                   record = Some identity
+                               } as item) when
+                            ClientState.rewindCandidates state
+                            |> List.exists (fun candidate -> candidate.id = item.id)
+                            ->
+                            "rewind", "Rewind before this turn", (fun () -> dispatch (ItemMsg.Rewind identity.value))
 
-                        "fork", "Fork before this turn", (fun () -> dispatch (ItemMsg.Fork identity.value))
-                    | _ -> ()
-                    if not contextSelected then
-                        match contextCode with
-                        | Some code -> "copy-code", "Copy code", (fun () -> dispatch (ItemMsg.Copy code))
-                        | None -> ()
-                    "add-selection",
-                    "Add to message",
-                    (fun () ->
-                        if chunked && wholeItem then
-                            dispatch (ItemMsg.Notice "Open Details to load the full text before adding it.")
-                        elif selectedText <> "" then
-                            let quoted =
-                                selectedText.Replace("\r\n", "\n").Split('\n')
-                                |> Array.map (fun line -> "> " + line)
-                                |> String.concat "\n"
+                            "fork", "Fork before this turn", (fun () -> dispatch (ItemMsg.Fork identity.value))
+                        | _ -> ()
+                        if not contextSelected then
+                            match contextCode with
+                            | Some code -> "copy-code", "Copy code", (fun () -> dispatch (ItemMsg.Copy code))
+                            | None -> ()
+                        "add-selection",
+                        "Add to message",
+                        (fun () ->
+                            if chunked && wholeItem then
+                                dispatch (ItemMsg.Notice "Open Details to load the full text before adding it.")
+                            elif selectedText <> "" then
+                                let quoted =
+                                    selectedText.Replace("\r\n", "\n").Split('\n')
+                                    |> Array.map (fun line -> "> " + line)
+                                    |> String.concat "\n"
 
-                            dispatch (ItemMsg.AddExcerpt(quoted + "\n"))
-                        else
-                            dispatch (ItemMsg.Notice "Select text before adding it."))
-                    if not contextSelected then
-                        if
-                            retained
-                            |> Option.exists (fun item ->
-                                List.contains item.kind [ ItemKind.Tool; ItemKind.Reasoning; ItemKind.Shell ])
-                        then
-                            "toggle-details",
-                            "Expand or collapse",
-                            (fun () -> dispatch (ItemMsg.ToggleDetails contextId))
+                                dispatch (ItemMsg.AddExcerpt(quoted + "\n"))
+                            else
+                                dispatch (ItemMsg.Notice "Select text before adding it."))
+                        if not contextSelected then
+                            if
+                                retained
+                                |> Option.exists (fun item ->
+                                    List.contains item.kind [ ItemKind.Tool; ItemKind.Reasoning; ItemKind.Shell ])
+                            then
+                                "toggle-details",
+                                "Expand or collapse",
+                                (fun () -> dispatch (ItemMsg.ToggleDetails contextId))
 
-                        "details", "Details", fun () -> dispatch ItemMsg.Details ]
+                            "details", "Details", fun () -> dispatch ItemMsg.Details
+                    ]
 
-              yield
-                  PanelWidgets.list
-                      context.scope
-                      "actions"
-                      actionsList.Length
-                      local.selected
-                      (ItemMsg.Select >> dispatch)
-                      actionsList ]
+                yield
+                    PanelWidgets.list
+                        context.scope
+                        "actions"
+                        actionsList.Length
+                        local.selected
+                        (ItemMsg.Select >> dispatch)
+                        actionsList
+        ]
 
     let private renderItemParts
         (context: PanelRenderContext<ItemMsg>)
@@ -242,14 +257,16 @@ module internal ItemPanel =
 
                         yield
                             (buttons
-                                [ button
-                                      "load-arguments"
-                                      "Load exact arguments"
-                                      (ItemMsg.LoadText(contextId, RecordField.Arguments))
-                                  button
-                                      "copy-arguments"
-                                      "Copy exact arguments"
-                                      (ItemMsg.CopyRecord(contextId, CopyContent.Record RecordField.Arguments)) ])
+                                [
+                                    button
+                                        "load-arguments"
+                                        "Load exact arguments"
+                                        (ItemMsg.LoadText(contextId, RecordField.Arguments))
+                                    button
+                                        "copy-arguments"
+                                        "Copy exact arguments"
+                                        (ItemMsg.CopyRecord(contextId, CopyContent.Record RecordField.Arguments))
+                                ])
 
                 if not item.parts.IsEmpty then
                     yield
@@ -285,14 +302,16 @@ module internal ItemPanel =
 
                         yield
                             (buttons
-                                [ button
-                                      (partKey "load" item.id index)
-                                      "Load exact part text"
-                                      (ItemMsg.LoadText(contextId, field))
-                                  button
-                                      (partKey "copy" item.id index)
-                                      "Copy exact part text"
-                                      (ItemMsg.CopyRecord(contextId, CopyContent.Record field)) ])
+                                [
+                                    button
+                                        (partKey "load" item.id index)
+                                        "Load exact part text"
+                                        (ItemMsg.LoadText(contextId, field))
+                                    button
+                                        (partKey "copy" item.id index)
+                                        "Copy exact part text"
+                                        (ItemMsg.CopyRecord(contextId, CopyContent.Record field))
+                                ])
 
                         let content = item.fullText.TryFind field |> Option.defaultValue preview
                         yield (display (ReaderSlot.Part index) (sprintf "Part %d" (index + 1)) content)
@@ -300,10 +319,14 @@ module internal ItemPanel =
                         yield
                             Ui.spans
                                 Clip
-                                [ [ TerminalTheme.fieldLabelSpan context.palette "Saved file · "
-                                    Ui.span
-                                        (safeDisplay reference)
-                                        (TerminalTheme.foreground context.palette.Foreground) ] ]
+                                [
+                                    [
+                                        TerminalTheme.fieldLabelSpan context.palette "Saved file · "
+                                        Ui.span
+                                            (safeDisplay reference)
+                                            (TerminalTheme.foreground context.palette.Foreground)
+                                    ]
+                                ]
                 | _ -> ()
         }
 
@@ -323,16 +346,18 @@ module internal ItemPanel =
         |> Seq.toList
 
     let private renderItemLinks (context: PanelRenderContext<ItemMsg>) (local: ItemPanelState) (links: string list) =
-        [ if not links.IsEmpty then
-              yield
-                  PanelWidgets.list
-                      context.scope
-                      "links"
-                      3
-                      local.selected
-                      (ItemMsg.Select >> context.dispatch)
-                      (links
-                       |> List.map (fun url -> url, "Open " + url, fun () -> context.dispatch (ItemMsg.OpenLink url))) ]
+        [
+            if not links.IsEmpty then
+                yield
+                    PanelWidgets.list
+                        context.scope
+                        "links"
+                        3
+                        local.selected
+                        (ItemMsg.Select >> context.dispatch)
+                        (links
+                         |> List.map (fun url -> url, "Open " + url, fun () -> context.dispatch (ItemMsg.OpenLink url)))
+        ]
 
     let view
         (context: PanelRenderContext<ItemMsg>)

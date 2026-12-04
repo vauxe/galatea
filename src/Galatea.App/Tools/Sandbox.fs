@@ -20,13 +20,15 @@ type ShellAccess =
     | ChildWorkspace
 
 type SandboxPolicy =
-    { workdir: string
-      tempDirectory: string
-      dataDirectory: string
-      worktreeRoot: string option
-      allowedReadWorktrees: string list
-      readOnlyPaths: string list
-      access: ShellAccess }
+    {
+        workdir: string
+        tempDirectory: string
+        dataDirectory: string
+        worktreeRoot: string option
+        allowedReadWorktrees: string list
+        readOnlyPaths: string list
+        access: ShellAccess
+    }
 
 type Sandbox =
     private
@@ -67,13 +69,15 @@ module Sandbox =
                     "The confined workdir no longer resolves to its bound path."
 
             return
-                { workdir = workdir
-                  tempDirectory = tempDirectory
-                  dataDirectory = dataDirectory
-                  worktreeRoot = worktreeRoot
-                  allowedReadWorktrees = allowedReadWorktrees
-                  readOnlyPaths = List.filter ((<>) dataDirectory) protectedRoots
-                  access = access }
+                {
+                    workdir = workdir
+                    tempDirectory = tempDirectory
+                    dataDirectory = dataDirectory
+                    worktreeRoot = worktreeRoot
+                    allowedReadWorktrees = allowedReadWorktrees
+                    readOnlyPaths = List.filter ((<>) dataDirectory) protectedRoots
+                    access = access
+                }
         }
 
     let private hidesRun policy =
@@ -109,57 +113,63 @@ module Sandbox =
             | ShellAccess.Workspace _ -> true
             | _ -> false
 
-        [ if policy.access = ShellAccess.ReviewWorktree then
-              for path in [ "/usr"; "/bin"; "/sbin"; "/lib"; "/lib64" ] do
-                  yield! [ "--ro-bind-try"; path; path ]
+        [
+            if policy.access = ShellAccess.ReviewWorktree then
+                for path in [ "/usr"; "/bin"; "/sbin"; "/lib"; "/lib64" ] do
+                    yield! [ "--ro-bind-try"; path; path ]
 
-              if not managed then
-                  yield! [ "--ro-bind"; policy.workdir; policy.workdir ]
-          else
-              yield! [ "--ro-bind"; "/"; "/" ]
+                if not managed then
+                    yield! [ "--ro-bind"; policy.workdir; policy.workdir ]
+            else
+                yield! [ "--ro-bind"; "/"; "/" ]
 
-          if writable then
-              if not managed then
-                  yield! [ "--bind"; policy.workdir; policy.workdir ]
+            if writable then
+                if not managed then
+                    yield! [ "--bind"; policy.workdir; policy.workdir ]
 
-              yield! [ "--bind"; policy.tempDirectory; policy.tempDirectory ]
+                yield! [ "--bind"; policy.tempDirectory; policy.tempDirectory ]
 
-              for path in protectedAncestors policy do
-                  yield! [ "--bind"; path; path ]
+                for path in protectedAncestors policy do
+                    yield! [ "--bind"; path; path ]
 
-          match root with
-          | Some root ->
-              yield! [ "--tmpfs"; root ]
+            match root with
+            | Some root ->
+                yield! [ "--tmpfs"; root ]
 
-              for path in policy.allowedReadWorktrees do
-                  if managed && writable && HostFilePath.samePath path policy.workdir then
-                      yield! [ "--bind"; path; path ]
-                  else
-                      yield! [ "--ro-bind-try"; path; path ]
+                for path in policy.allowedReadWorktrees do
+                    if managed && writable && HostFilePath.samePath path policy.workdir then
+                        yield! [ "--bind"; path; path ]
+                    else
+                        yield! [ "--ro-bind-try"; path; path ]
 
-              yield! [ "--remount-ro"; root ]
-          | None -> ()
+                yield! [ "--remount-ro"; root ]
+            | None -> ()
 
-          yield! [ "--dev"; "/dev"; "--proc"; "/proc" ]
+            yield! [ "--dev"; "/dev"; "--proc"; "/proc" ]
 
-          if offline policy.access then
-              yield! [ "--unshare-net"; "--unshare-ipc"; "--seccomp"; "3" ] ]
+            if offline policy.access then
+                yield! [ "--unshare-net"; "--unshare-ipc"; "--seccomp"; "3" ]
+        ]
         @ (policy.readOnlyPaths
            |> List.collect (fun path -> [ "--ro-bind-try"; path; path ]))
         @ [ "--tmpfs"; policy.dataDirectory; "--remount-ro"; policy.dataDirectory ]
-        @ [ if hidesRun policy then
+        @ [
+            if hidesRun policy then
                 yield! [ "--tmpfs"; "/run"; "--remount-ro"; "/run" ]
 
             if policy.access = ShellAccess.ReviewWorktree then
                 yield! [ "--remount-ro"; "/" ]
 
             yield!
-                [ "--chdir"
-                  policy.workdir
-                  "--new-session"
-                  "--die-with-parent"
-                  "--unshare-pid"
-                  "--" ] ]
+                [
+                    "--chdir"
+                    policy.workdir
+                    "--new-session"
+                    "--die-with-parent"
+                    "--unshare-pid"
+                    "--"
+                ]
+        ]
         @ invocation
 
     type private FilterInstruction =
@@ -176,7 +186,7 @@ module Sandbox =
             | Label name -> labels.Add(name, position)
             | _ -> position <- position + 1
 
-        let bytes = Array.zeroCreate<byte> (position * 8)
+        let bytes = Array.zeroCreate<byte>(position * 8)
         let count = position
         position <- 0
 
@@ -226,34 +236,36 @@ module Sandbox =
             let allowed = 0x7FFF0000u
 
             assembleFilter
-                [ Statement(loadWord, 4u)
-                  Branch(jumpEqual, architecture, "syscall", "deny")
-                  Label "syscall"
-                  Statement(loadWord, 0u)
-                  Branch(jumpAtLeast, 0x40000000u, "deny", "uringSetup")
-                  Label "uringSetup"
-                  Branch(jumpEqual, 425u, "deny", "uringEnter")
-                  Label "uringEnter"
-                  Branch(jumpEqual, 426u, "deny", "uringRegister")
-                  Label "uringRegister"
-                  Branch(jumpEqual, 427u, "deny", "socket")
-                  Label "socket"
-                  Branch(jumpEqual, socket, "family", "allow")
-                  // Only allow socket families and protocols confined to the private network namespace.
-                  Label "family"
-                  Statement(loadWord, 16u)
-                  Branch(jumpEqual, 2u, "allow", "inet6")
-                  Label "inet6"
-                  Branch(jumpEqual, 10u, "allow", "netlink")
-                  Label "netlink"
-                  Branch(jumpEqual, 16u, "protocol", "deny")
-                  Label "protocol"
-                  Statement(loadWord, 32u)
-                  Branch(jumpEqual, 0u, "allow", "deny")
-                  Label "allow"
-                  Statement(ret, allowed)
-                  Label "deny"
-                  Statement(ret, denied) ])
+                [
+                    Statement(loadWord, 4u)
+                    Branch(jumpEqual, architecture, "syscall", "deny")
+                    Label "syscall"
+                    Statement(loadWord, 0u)
+                    Branch(jumpAtLeast, 0x40000000u, "deny", "uringSetup")
+                    Label "uringSetup"
+                    Branch(jumpEqual, 425u, "deny", "uringEnter")
+                    Label "uringEnter"
+                    Branch(jumpEqual, 426u, "deny", "uringRegister")
+                    Label "uringRegister"
+                    Branch(jumpEqual, 427u, "deny", "socket")
+                    Label "socket"
+                    Branch(jumpEqual, socket, "family", "allow")
+                    // Only allow socket families and protocols confined to the private network namespace.
+                    Label "family"
+                    Statement(loadWord, 16u)
+                    Branch(jumpEqual, 2u, "allow", "inet6")
+                    Label "inet6"
+                    Branch(jumpEqual, 10u, "allow", "netlink")
+                    Label "netlink"
+                    Branch(jumpEqual, 16u, "protocol", "deny")
+                    Label "protocol"
+                    Statement(loadWord, 32u)
+                    Branch(jumpEqual, 0u, "allow", "deny")
+                    Label "allow"
+                    Statement(ret, allowed)
+                    Label "deny"
+                    Statement(ret, denied)
+                ])
 
     let internal seatbeltProfile (policy: SandboxPolicy) =
         let pathFilter kind (path: string) =
@@ -265,48 +277,50 @@ module Sandbox =
         let temp = subpath policy.tempDirectory
         let data = subpath policy.dataDirectory
 
-        [ "(version 1)"
-          "(allow default)"
-          "(deny file-write*)"
-          if policy.access = ShellAccess.ReviewWorktree then
-              "(deny file-read*)"
+        [
+            "(version 1)"
+            "(allow default)"
+            "(deny file-write*)"
+            if policy.access = ShellAccess.ReviewWorktree then
+                "(deny file-read*)"
 
-              for path in [ "/System"; "/usr"; "/bin"; "/sbin"; "/Library/Apple"; "/dev"; policy.workdir ] do
-                  $"(allow file-read* %s{subpath path})"
+                for path in [ "/System"; "/usr"; "/bin"; "/sbin"; "/Library/Apple"; "/dev"; policy.workdir ] do
+                    $"(allow file-read* %s{subpath path})"
 
-              "(allow file-read-metadata (literal \"/\"))"
-          if offline policy.access then
-              "(deny network*)"
-              """(allow network-bind (local ip "localhost:*"))"""
-              """(allow network-inbound (local ip "localhost:*"))"""
-              """(allow network-outbound (remote ip "localhost:*"))"""
-              "(allow system-socket (socket-domain AF_UNIX))"
-              $"(allow network-bind (local unix-socket %s{temp}))"
-              $"(allow network-outbound (remote unix-socket %s{temp}))"
-          match policy.access with
-          | ShellAccess.ReadOnly
-          | ShellAccess.ReviewWorktree -> ()
-          | ShellAccess.Workspace _
-          | ShellAccess.ChildWorkspace ->
-              $"""(allow file-write* %s{subpath policy.workdir} %s{temp} (literal "/dev/null"))"""
-          match policy.worktreeRoot |> Option.filter Directory.Exists with
-          | Some root ->
-              $"(deny file-read* file-write* %s{subpath root})"
+                "(allow file-read-metadata (literal \"/\"))"
+            if offline policy.access then
+                "(deny network*)"
+                """(allow network-bind (local ip "localhost:*"))"""
+                """(allow network-inbound (local ip "localhost:*"))"""
+                """(allow network-outbound (remote ip "localhost:*"))"""
+                "(allow system-socket (socket-domain AF_UNIX))"
+                $"(allow network-bind (local unix-socket %s{temp}))"
+                $"(allow network-outbound (remote unix-socket %s{temp}))"
+            match policy.access with
+            | ShellAccess.ReadOnly
+            | ShellAccess.ReviewWorktree -> ()
+            | ShellAccess.Workspace _
+            | ShellAccess.ChildWorkspace ->
+                $"""(allow file-write* %s{subpath policy.workdir} %s{temp} (literal "/dev/null"))"""
+            match policy.worktreeRoot |> Option.filter Directory.Exists with
+            | Some root ->
+                $"(deny file-read* file-write* %s{subpath root})"
 
-              for path in policy.allowedReadWorktrees do
-                  match policy.access with
-                  | ShellAccess.ChildWorkspace
-                  | ShellAccess.Workspace _ when HostFilePath.samePath path policy.workdir ->
-                      $"(allow file-read* file-write* %s{subpath path})"
-                  | _ -> $"(allow file-read* %s{subpath path})"
-          | None -> ()
-          for path in policy.readOnlyPaths do
-              $"(deny file-write* %s{subpath path})"
-          $"(deny file-read* file-write* %s{data})"
-          $"(deny network-outbound (remote unix-socket %s{data}))"
+                for path in policy.allowedReadWorktrees do
+                    match policy.access with
+                    | ShellAccess.ChildWorkspace
+                    | ShellAccess.Workspace _ when HostFilePath.samePath path policy.workdir ->
+                        $"(allow file-read* file-write* %s{subpath path})"
+                    | _ -> $"(allow file-read* %s{subpath path})"
+            | None -> ()
+            for path in policy.readOnlyPaths do
+                $"(deny file-write* %s{subpath path})"
+            $"(deny file-read* file-write* %s{data})"
+            $"(deny network-outbound (remote unix-socket %s{data}))"
 
-          for path in protectedAncestors policy do
-              $"(deny file-write-unlink (require-all (vnode-type DIRECTORY) %s{literal path}))" ]
+            for path in protectedAncestors policy do
+                $"(deny file-write-unlink (require-all (vnode-type DIRECTORY) %s{literal path}))"
+        ]
         |> String.concat "\n"
 
     let private executable path =
@@ -318,9 +332,11 @@ module Sandbox =
            <> enum<UnixFileMode> 0
 
     let internal requireLinux (isExecutable: string -> bool) (path: string) dataDirectory =
-        [ for directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries) do
-              Path.GetFullPath(Path.Combine(directory, "bwrap"))
-          "/usr/bin/bwrap" ]
+        [
+            for directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries) do
+                Path.GetFullPath(Path.Combine(directory, "bwrap"))
+            "/usr/bin/bwrap"
+        ]
         |> List.tryFind isExecutable
         |> Option.map (fun program -> Bubblewrap(program, dataDirectory))
         |> ofOption
@@ -372,7 +388,8 @@ module Sandbox =
 
                 let policy =
                     { policy with
-                        readOnlyPaths = List.choose id readOnlyPaths }
+                        readOnlyPaths = List.choose id readOnlyPaths
+                    }
 
                 return program, bubblewrapArguments policy invocation, policy.workdir, filter
             }

@@ -30,45 +30,49 @@ module MaterialProfile =
         | Role.Metal -> 6
 
     type private RoleDefaults =
-        { Role: Role
-          SeeThrough: float32
-          Roughness: float32
-          Metalness: float32
-          Reflectance: float32
-          Wrap: float32
-          AuthoredBlend: float32
-          Anisotropy: float32
-          Coat: float32
-          NormalSmooth: float32
-          SelfShadow: float32
-          OutlineTint: float32
-          IrisDepth: float32
-          Subsurface: float32
-          Sheen: float32
-          HairSpec: float32
-          HairShift: float32
-          Toon: float32 array }
+        {
+            Role: Role
+            SeeThrough: float32
+            Roughness: float32
+            Metalness: float32
+            Reflectance: float32
+            Wrap: float32
+            AuthoredBlend: float32
+            Anisotropy: float32
+            Coat: float32
+            NormalSmooth: float32
+            SelfShadow: float32
+            OutlineTint: float32
+            IrisDepth: float32
+            Subsurface: float32
+            Sheen: float32
+            HairSpec: float32
+            HairShift: float32
+            Toon: float32 array
+        }
 
     let private roleDefaults role =
         let baseline =
-            { Role = role
-              SeeThrough = 0.f
-              Roughness = 0.5f
-              Metalness = 0.f
-              Reflectance = 0.04f
-              Wrap = 0.f
-              AuthoredBlend = 0.25f
-              Anisotropy = 0.f
-              Coat = 0.f
-              NormalSmooth = 0.f
-              SelfShadow = 1.f
-              OutlineTint = 0.f
-              IrisDepth = 0.f
-              Subsurface = 0.f
-              Sheen = 0.f
-              HairSpec = 0.f
-              HairShift = 0.12f
-              Toon = Array.zeroCreate 8 }
+            {
+                Role = role
+                SeeThrough = 0.f
+                Roughness = 0.5f
+                Metalness = 0.f
+                Reflectance = 0.04f
+                Wrap = 0.f
+                AuthoredBlend = 0.25f
+                Anisotropy = 0.f
+                Coat = 0.f
+                NormalSmooth = 0.f
+                SelfShadow = 1.f
+                OutlineTint = 0.f
+                IrisDepth = 0.f
+                Subsurface = 0.f
+                Sheen = 0.f
+                HairSpec = 0.f
+                HairShift = 0.12f
+                Toon = Array.zeroCreate 8
+            }
 
         match role with
         | Role.Face ->
@@ -79,7 +83,8 @@ module MaterialProfile =
                 AuthoredBlend = 0.15f
                 NormalSmooth = 0.88f
                 Subsurface = 0.32f
-                OutlineTint = 0.65f }
+                OutlineTint = 0.65f
+            }
         | Role.Skin ->
             { baseline with
                 Roughness = 0.55f
@@ -87,14 +92,16 @@ module MaterialProfile =
                 Wrap = 0.2f
                 AuthoredBlend = 0.15f
                 Subsurface = 0.28f
-                OutlineTint = 0.60f }
+                OutlineTint = 0.60f
+            }
         | Role.Eye ->
             { baseline with
                 Roughness = 0.2f
                 AuthoredBlend = 0.65f
                 Coat = 0.5f
                 IrisDepth = 0.24f
-                OutlineTint = 0.35f }
+                OutlineTint = 0.35f
+            }
         | Role.Hair ->
             { baseline with
                 Roughness = 0.4f
@@ -102,42 +109,51 @@ module MaterialProfile =
                 Anisotropy = 0.6f
                 Coat = 0.2f
                 HairSpec = 0.78f
-                OutlineTint = 0.55f }
+                OutlineTint = 0.55f
+            }
         | Role.Cloth ->
             { baseline with
                 Roughness = 0.72f
                 Reflectance = 0.035f
                 AuthoredBlend = 0.1f
                 Sheen = 0.22f
-                OutlineTint = 0.50f }
+                OutlineTint = 0.50f
+            }
         | Role.Metal ->
             { baseline with
                 Roughness = 0.3f
                 Metalness = 1.f
-                AuthoredBlend = 0.f }
+                AuthoredBlend = 0.f
+            }
         | Role.Generic -> baseline
 
     type RoughnessMap =
-        { Width: int
-          Height: int
-          Samples: byte array }
+        {
+            Width: int
+            Height: int
+            Samples: byte array
+        }
 
     type MaterialSettings =
-        { Index: int
-          Role: Role
-          SeeThrough: float32
-          Surface: float32 array
-          Layers: float32 array
-          Toon: float32 array
-          Anime: float32 array
-          Roughness: RoughnessMap option
-          Normal: TextureImage option
-          Sdf: RoughnessMap option }
+        {
+            Index: int
+            Role: Role
+            SeeThrough: float32
+            Surface: float32 array
+            Layers: float32 array
+            Toon: float32 array
+            Anime: float32 array
+            Roughness: RoughnessMap option
+            Normal: TextureImage option
+            Sdf: RoughnessMap option
+        }
 
     type Settings =
-        { Lighting: float32 array
-          Post: float32 array
-          Materials: MaterialSettings array }
+        {
+            Lighting: float32 array
+            Post: float32 array
+            Materials: MaterialSettings array
+        }
 
     let private shadowVolume (model: Model) =
         // A fixed world-space baseline volume; portrait framing refines and texel-snaps on the GPU.
@@ -245,17 +261,19 @@ module MaterialProfile =
         let light = required "lighting" settings
 
         fields
-            [ "direction"
-              "key"
-              "fill"
-              "rim"
-              "shadow"
-              "exposure"
-              "reflection"
-              "sourceRadius"
-              "ao"
-              "bloom"
-              "hairShadow" ]
+            [
+                "direction"
+                "key"
+                "fill"
+                "rim"
+                "shadow"
+                "exposure"
+                "reflection"
+                "sourceRadius"
+                "ao"
+                "bloom"
+                "hairShadow"
+            ]
             light
 
         let direction =
@@ -267,16 +285,18 @@ module MaterialProfile =
             value.EnumerateArray() |> Seq.map (scalar "direction") |> Seq.toArray
 
         let lighting =
-            [| yield! direction
-               for name in [ "key"; "fill"; "rim"; "shadow"; "exposure" ] do
-                   yield required name light |> scalar name
-               yield! volume
-               for name in [ "reflection"; "sourceRadius" ] do
-                   match light.TryGetProperty name with
-                   | true, value -> yield scalar name value
-                   | _ -> yield 0.f
-               yield 0.f
-               yield 0.f |]
+            [|
+                yield! direction
+                for name in [ "key"; "fill"; "rim"; "shadow"; "exposure" ] do
+                    yield required name light |> scalar name
+                yield! volume
+                for name in [ "reflection"; "sourceRadius" ] do
+                    match light.TryGetProperty name with
+                    | true, value -> yield scalar name value
+                    | _ -> yield 0.f
+                yield 0.f
+                yield 0.f
+            |]
 
         if lighting |> Array.exists (fun x -> not (Single.IsFinite x) || abs x > 100000.f) then
             invalidArg "materialProfile" "Studio lighting requires finite bounded values."
@@ -313,10 +333,12 @@ module MaterialProfile =
             | _ -> fallback
 
         let post =
-            [| postNumber "ao" 0.f 2.f 0.f
-               postNumber "bloom" 0.f 3.f 0.f
-               postNumber "hairShadow" 0.f 2.f 0.f
-               0.f |]
+            [|
+                postNumber "ao" 0.f 2.f 0.f
+                postNumber "bloom" 0.f 3.f 0.f
+                postNumber "hairShadow" 0.f 2.f 0.f
+                0.f
+            |]
 
         let entries = ResizeArray<MaterialSettings>()
 
@@ -329,36 +351,38 @@ module MaterialProfile =
 
         for entry in materials.EnumerateArray() do
             fields
-                [ "index"
-                  "name"
-                  "role"
-                  "roughness"
-                  "metalness"
-                  "reflectance"
-                  "wrap"
-                  "authoredBlend"
-                  "roughnessMap"
-                  "normalMap"
-                  "normalStrength"
-                  "sdfMap"
-                  "normalSmooth"
-                  "selfShadow"
-                  "subsurface"
-                  "subsurfaceColor"
-                  "sheen"
-                  "sheenColor"
-                  "hairSpecular"
-                  "hairShift"
-                  "irisDepth"
-                  "outlineTint"
-                  "seeThrough"
-                  "anisotropy"
-                  "anisotropyRotation"
-                  "clearCoat"
-                  "clearCoatRoughness"
-                  "paintColor"
-                  "paintWeight"
-                  "toon" ]
+                [
+                    "index"
+                    "name"
+                    "role"
+                    "roughness"
+                    "metalness"
+                    "reflectance"
+                    "wrap"
+                    "authoredBlend"
+                    "roughnessMap"
+                    "normalMap"
+                    "normalStrength"
+                    "sdfMap"
+                    "normalSmooth"
+                    "selfShadow"
+                    "subsurface"
+                    "subsurfaceColor"
+                    "sheen"
+                    "sheenColor"
+                    "hairSpecular"
+                    "hairShift"
+                    "irisDepth"
+                    "outlineTint"
+                    "seeThrough"
+                    "anisotropy"
+                    "anisotropyRotation"
+                    "clearCoat"
+                    "clearCoatRoughness"
+                    "paintColor"
+                    "paintWeight"
+                    "toon"
+                ]
                 entry
 
             let index =
@@ -409,14 +433,16 @@ module MaterialProfile =
                 v
 
             let values =
-                [| optional "roughness" defaults.Roughness
-                   optional "metalness" defaults.Metalness
-                   optional "reflectance" defaults.Reflectance
-                   optional "wrap" defaults.Wrap
-                   0.f
-                   optional "authoredBlend" defaults.AuthoredBlend
-                   1.f
-                   0.f |]
+                [|
+                    optional "roughness" defaults.Roughness
+                    optional "metalness" defaults.Metalness
+                    optional "reflectance" defaults.Reflectance
+                    optional "wrap" defaults.Wrap
+                    0.f
+                    optional "authoredBlend" defaults.AuthoredBlend
+                    1.f
+                    0.f
+                |]
 
             if values |> Array.exists (fun x -> not (Single.IsFinite x) || x < 0.f || x > 1.f) then
                 invalidArg "materialProfile" "Studio material values are outside their supported range."
@@ -435,9 +461,11 @@ module MaterialProfile =
 
                 roughness <-
                     Some
-                        { Width = image.Width
-                          Height = image.Height
-                          Samples = samples }
+                        {
+                            Width = image.Width
+                            Height = image.Height
+                            Samples = samples
+                        }
             | _ -> ()
 
             let normalMap =
@@ -456,9 +484,11 @@ module MaterialProfile =
 
                 sdfMap <-
                     Some
-                        { Width = image.Width
-                          Height = image.Height
-                          Samples = samples }
+                        {
+                            Width = image.Width
+                            Height = image.Height
+                            Samples = samples
+                        }
             | _ -> ()
 
             let paint =
@@ -490,12 +520,14 @@ module MaterialProfile =
                         | _ -> fallback
 
                     let values =
-                        [| yield! color
-                           parameter "weight" 1.f
-                           parameter "shift" 0.f
-                           parameter "softness" 0.2f
-                           0.f
-                           0.f |]
+                        [|
+                            yield! color
+                            parameter "weight" 1.f
+                            parameter "shift" 0.f
+                            parameter "softness" 0.2f
+                            0.f
+                            0.f
+                        |]
 
                     if
                         values
@@ -511,11 +543,13 @@ module MaterialProfile =
                 | _ -> Array.zeroCreate 8
 
             let layers =
-                [| optional "anisotropy" defaults.Anisotropy
-                   optional "anisotropyRotation" 0.f
-                   optional "clearCoat" defaults.Coat
-                   optional "clearCoatRoughness" 0.2f
-                   yield! paint |]
+                [|
+                    optional "anisotropy" defaults.Anisotropy
+                    optional "anisotropyRotation" 0.f
+                    optional "clearCoat" defaults.Coat
+                    optional "clearCoatRoughness" 0.2f
+                    yield! paint
+                |]
 
             if layers |> Array.exists (fun x -> not (Single.IsFinite x)) then
                 invalidArg "materialProfile" "Optical-layer values must be finite."
@@ -566,38 +600,44 @@ module MaterialProfile =
                 | _ -> 0.f
 
             let anime =
-                [| boundedOptional "normalSmooth" 0.f 1.f defaults.NormalSmooth
-                   boundedOptional "selfShadow" 0.f 1.f 1.f
-                   boundedOptional "outlineTint" 0.f 1.f defaults.OutlineTint
-                   boundedOptional "irisDepth" 0.f 0.5f defaults.IrisDepth
-                   boundedOptional "subsurface" 0.f 1.f defaults.Subsurface
-                   sssColor[0]
-                   sssColor[1]
-                   sssColor[2]
-                   boundedOptional "sheen" 0.f 1.f defaults.Sheen
-                   sheenColor[0]
-                   sheenColor[1]
-                   sheenColor[2]
-                   boundedOptional "hairSpecular" 0.f 2.f defaults.HairSpec
-                   boundedOptional "hairShift" -1.f 1.f 0.12f
-                   normalStrength
-                   float32 (roleCode role) |]
+                [|
+                    boundedOptional "normalSmooth" 0.f 1.f defaults.NormalSmooth
+                    boundedOptional "selfShadow" 0.f 1.f 1.f
+                    boundedOptional "outlineTint" 0.f 1.f defaults.OutlineTint
+                    boundedOptional "irisDepth" 0.f 0.5f defaults.IrisDepth
+                    boundedOptional "subsurface" 0.f 1.f defaults.Subsurface
+                    sssColor[0]
+                    sssColor[1]
+                    sssColor[2]
+                    boundedOptional "sheen" 0.f 1.f defaults.Sheen
+                    sheenColor[0]
+                    sheenColor[1]
+                    sheenColor[2]
+                    boundedOptional "hairSpecular" 0.f 2.f defaults.HairSpec
+                    boundedOptional "hairShift" -1.f 1.f 0.12f
+                    normalStrength
+                    float32 (roleCode role)
+                |]
 
             entries.Add
-                { Index = i
-                  Role = role
-                  SeeThrough = seeThrough
-                  Surface = values
-                  Layers = layers
-                  Toon = toon
-                  Anime = anime
-                  Roughness = roughness
-                  Normal = normalMap
-                  Sdf = sdfMap }
+                {
+                    Index = i
+                    Role = role
+                    SeeThrough = seeThrough
+                    Surface = values
+                    Layers = layers
+                    Toon = toon
+                    Anime = anime
+                    Roughness = roughness
+                    Normal = normalMap
+                    Sdf = sdfMap
+                }
 
-        { Lighting = lighting
-          Post = post
-          Materials = entries.ToArray() }
+        {
+            Lighting = lighting
+            Post = post
+            Materials = entries.ToArray()
+        }
 
     /// Deterministic rig, morph, rigid-body, 3D head-space geometry, and sampled chromaticity optical inference
     /// for unprofiled humanoid PMX assets in Studio mode (no material-name string heuristics).
@@ -643,29 +683,31 @@ module MaterialProfile =
 
         let coreSkeletonNames =
             set
-                [ "全ての親"
-                  "センター"
-                  "グルーブ"
-                  "腰"
-                  "下半身"
-                  "上半身"
-                  "上半身2"
-                  "首"
-                  "頭"
-                  "左肩"
-                  "右肩"
-                  "左腕"
-                  "右腕"
-                  "左ひじ"
-                  "右ひじ"
-                  "左手首"
-                  "右手首"
-                  "左足"
-                  "右足"
-                  "左ひざ"
-                  "右ひざ"
-                  "左足首"
-                  "右足首" ]
+                [
+                    "全ての親"
+                    "センター"
+                    "グルーブ"
+                    "腰"
+                    "下半身"
+                    "上半身"
+                    "上半身2"
+                    "首"
+                    "頭"
+                    "左肩"
+                    "右肩"
+                    "左腕"
+                    "右腕"
+                    "左ひじ"
+                    "右ひじ"
+                    "左手首"
+                    "右手首"
+                    "左足"
+                    "右足"
+                    "左ひざ"
+                    "右ひざ"
+                    "左足首"
+                    "右足首"
+                ]
 
         let hasDirectDynamicBody = Array.zeroCreate<bool> boneCount
 
@@ -749,45 +791,51 @@ module MaterialProfile =
                 if f < 0.f then f + 1.f else f
 
         let makeEntry index (defaults: RoleDefaults) =
-            { Index = index
-              Role = defaults.Role
-              SeeThrough = defaults.SeeThrough
-              Surface =
-                [| defaults.Roughness
-                   defaults.Metalness
-                   defaults.Reflectance
-                   defaults.Wrap
-                   0.f
-                   defaults.AuthoredBlend
-                   1.f
-                   0.f |]
-              Layers = [| defaults.Anisotropy; 0.f; defaults.Coat; 0.2f; 0.f; 0.f; 0.f; 0.f |]
-              // An authored PMX Toon texture owns the diffuse ramp; inferred bands only cover untextured materials.
-              Toon =
-                if model.Materials[index].ToonTexture >= 0 then
-                    Array.zeroCreate 8
-                else
-                    defaults.Toon
-              Anime =
-                [| defaults.NormalSmooth
-                   defaults.SelfShadow
-                   defaults.OutlineTint
-                   defaults.IrisDepth
-                   defaults.Subsurface
-                   0.94f
-                   0.30f
-                   0.24f
-                   defaults.Sheen
-                   0.92f
-                   0.94f
-                   1.0f
-                   defaults.HairSpec
-                   defaults.HairShift
-                   0.f
-                   float32 (roleCode defaults.Role) |]
-              Roughness = None
-              Normal = None
-              Sdf = None }
+            {
+                Index = index
+                Role = defaults.Role
+                SeeThrough = defaults.SeeThrough
+                Surface =
+                    [|
+                        defaults.Roughness
+                        defaults.Metalness
+                        defaults.Reflectance
+                        defaults.Wrap
+                        0.f
+                        defaults.AuthoredBlend
+                        1.f
+                        0.f
+                    |]
+                Layers = [| defaults.Anisotropy; 0.f; defaults.Coat; 0.2f; 0.f; 0.f; 0.f; 0.f |]
+                // An authored PMX Toon texture owns the diffuse ramp; inferred bands only cover untextured materials.
+                Toon =
+                    if model.Materials[index].ToonTexture >= 0 then
+                        Array.zeroCreate 8
+                    else
+                        defaults.Toon
+                Anime =
+                    [|
+                        defaults.NormalSmooth
+                        defaults.SelfShadow
+                        defaults.OutlineTint
+                        defaults.IrisDepth
+                        defaults.Subsurface
+                        0.94f
+                        0.30f
+                        0.24f
+                        defaults.Sheen
+                        0.92f
+                        0.94f
+                        1.0f
+                        defaults.HairSpec
+                        defaults.HairShift
+                        0.f
+                        float32 (roleCode defaults.Role)
+                    |]
+                Roughness = None
+                Normal = None
+                Sdf = None
+            }
 
         let materials =
             Array.init model.Materials.Length (fun i ->
@@ -797,7 +845,8 @@ module MaterialProfile =
                     makeEntry
                         i
                         { roleDefaults Role.Generic with
-                            OutlineTint = 0.5f }
+                            OutlineTint = 0.5f
+                        }
                 else
                     let stride = max 1 (mat.Count / 768)
                     let mutable minP = Vector3(Single.PositiveInfinity)
@@ -995,7 +1044,8 @@ module MaterialProfile =
                                 AuthoredBlend = blend
                                 Coat = 0.55f
                                 SelfShadow = 0.05f
-                                IrisDepth = iris }
+                                IrisDepth = iris
+                            }
                     elif isHairMesh then
                         let hairToon = [| 0.72f; 0.70f; 0.82f; 0.52f; 0.04f; 0.22f; 0.f; 0.f |]
 
@@ -1010,7 +1060,8 @@ module MaterialProfile =
                                 OutlineTint = 0.62f
                                 HairSpec = 0.88f
                                 HairShift = 0.13f
-                                Toon = hairToon }
+                                Toon = hairToon
+                            }
                     elif isBrowOrLash then
                         makeEntry
                             i
@@ -1020,7 +1071,8 @@ module MaterialProfile =
                                 Reflectance = 0.03f
                                 AuthoredBlend = 0.45f
                                 SelfShadow = 0.10f
-                                OutlineTint = 0.55f }
+                                OutlineTint = 0.55f
+                            }
                     elif isFaceRegion then
                         if isTranslucentDecal then
                             makeEntry
@@ -1031,7 +1083,8 @@ module MaterialProfile =
                                     Wrap = 0.15f
                                     AuthoredBlend = 0.78f
                                     SelfShadow = 0.f
-                                    OutlineTint = 0.50f }
+                                    OutlineTint = 0.50f
+                                }
                         elif not isWarmSkinTone && span.Y < headSize * 0.28f && center.Y < eyeCenter.Y then
                             makeEntry
                                 i
@@ -1041,7 +1094,8 @@ module MaterialProfile =
                                     Wrap = 0.15f
                                     AuthoredBlend = 0.55f
                                     SelfShadow = 0.f
-                                    OutlineTint = 0.50f }
+                                    OutlineTint = 0.50f
+                                }
                         else
                             let faceToon = [| 0.88f; 0.70f; 0.72f; 0.88f; 0.02f; 0.15f; 0.f; 0.f |]
 
@@ -1055,7 +1109,8 @@ module MaterialProfile =
                                     SelfShadow = 0.08f
                                     OutlineTint = 0.74f
                                     Subsurface = 0.36f
-                                    Toon = faceToon }
+                                    Toon = faceToon
+                                }
                     elif isMetalMesh then
                         makeEntry
                             i
@@ -1066,7 +1121,8 @@ module MaterialProfile =
                                 AuthoredBlend = 0.18f
                                 Coat = 0.35f
                                 SelfShadow = 0.80f
-                                OutlineTint = 0.45f }
+                                OutlineTint = 0.45f
+                            }
                     elif isBodySkin then
                         let skinToon = [| 0.87f; 0.69f; 0.71f; 0.76f; 0.02f; 0.18f; 0.f; 0.f |]
 
@@ -1079,7 +1135,8 @@ module MaterialProfile =
                                 SelfShadow = 0.65f
                                 OutlineTint = 0.70f
                                 Subsurface = 0.32f
-                                Toon = skinToon }
+                                Toon = skinToon
+                            }
                     else
                         let clothRough =
                             if mat.SphereMode > 0 || mat.Shininess >= 20.f then
@@ -1107,15 +1164,20 @@ module MaterialProfile =
                                 SelfShadow = clothShadow
                                 OutlineTint = 0.62f
                                 Sheen = 0.34f
-                                Toon = clothToon })
+                                Toon = clothToon
+                            })
 
-        { Lighting =
-            Array.concat
-                [ [| -0.34f; 0.44f; -0.83f; 1.16f; 0.36f; 0.20f; 0.62f; 1.02f |]
-                  shadowVolume model
-                  [| 0.72f; 0.12f; 0.f; 0.f |] ]
-          Post = [| 0.42f; 0.20f; 0.52f; 0.f |]
-          Materials = materials }
+        {
+            Lighting =
+                Array.concat
+                    [
+                        [| -0.34f; 0.44f; -0.83f; 1.16f; 0.36f; 0.20f; 0.62f; 1.02f |]
+                        shadowVolume model
+                        [| 0.72f; 0.12f; 0.f; 0.f |]
+                    ]
+            Post = [| 0.42f; 0.20f; 0.52f; 0.f |]
+            Materials = materials
+        }
 
     let private readProfile (model: Model) (materialProfile: string option) : Settings =
         let budget = Model.textureBudget model
@@ -1136,13 +1198,17 @@ module MaterialProfile =
                 inferTopologicalStudio model headIdx
             else
                 // Synthetic and non-humanoid fixtures use baseline studio lighting without per-part role overrides.
-                { Lighting =
-                    Array.concat
-                        [ [| -0.35f; 0.45f; -0.82f; 1.2f; 0.34f; 0.14f; 0.6f; 1.f |]
-                          shadowVolume model
-                          [| 0.32f; 0.055f; 0.f; 0.f |] ]
-                  Post = [| 0.32f; 0.14f; 0.35f; 0.f |]
-                  Materials = [||] }
+                {
+                    Lighting =
+                        Array.concat
+                            [
+                                [| -0.35f; 0.45f; -0.82f; 1.2f; 0.34f; 0.14f; 0.6f; 1.f |]
+                                shadowVolume model
+                                [| 0.32f; 0.055f; 0.f; 0.f |]
+                            ]
+                    Post = [| 0.32f; 0.14f; 0.35f; 0.f |]
+                    Materials = [||]
+                }
 
 
     let tryLoad model materialProfile =

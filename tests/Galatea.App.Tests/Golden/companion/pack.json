@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "golden",
+  "display_name": "Golden",
+  "author": "Galatea",
+  "license": "CC0",
+  "license_file": "LICENSE.txt",
+  "model_match": [],
+  "canvas": {"width": 96, "height": 96},
+  "face_rect": {"x": 32, "y": 20, "width": 32, "height": 40, "rotation_deg": 0},
+  "poses": {"natural": "pose.png"},
+  "faces": {"natural": {"calm_open": "green.png", "weary_open": "blue.png"}},
+  "overlays": {}
+}

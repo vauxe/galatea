@@ -14,15 +14,17 @@ let main argv =
             argv
             (testList
                 "Galatea.Terminal"
-                [ CellTests.tests
-                  FrameOutputTests.tests
-                  InputDecoderTests.tests
-                  VirtualTerminalTests.tests
-                  TextEditorTests.tests
-                  UiLayoutTests.tests
-                  TerminalFlowTests.tests
-                  TerminalDeviceTests.tests
-                  UiAppTests.tests
-                  UiMailboxTests.tests
-                  CommandProcessTests.tests
-                  TerminalOutputCaptureTests.tests ])
+                [
+                    CellTests.tests
+                    FrameOutputTests.tests
+                    InputDecoderTests.tests
+                    VirtualTerminalTests.tests
+                    TextEditorTests.tests
+                    UiLayoutTests.tests
+                    TerminalFlowTests.tests
+                    TerminalDeviceTests.tests
+                    UiAppTests.tests
+                    UiMailboxTests.tests
+                    CommandProcessTests.tests
+                    TerminalOutputCaptureTests.tests
+                ])

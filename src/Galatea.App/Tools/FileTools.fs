@@ -147,8 +147,10 @@ module FileText =
 
         try
             Some
-                { bom = bom
-                  text = Utf8.decodeSpan (ReadOnlySpan(bytes, start, bytes.Length - start)) }
+                {
+                    bom = bom
+                    text = Utf8.decodeSpan (ReadOnlySpan(bytes, start, bytes.Length - start))
+                }
         with :? DecoderFallbackException ->
             None
 
@@ -174,8 +176,8 @@ module FileTools =
         |> Result.map (fun text -> text, bytes)
 
 
-    let private readText path input =
-        BoundedIO.readOpenFile FileTracker.maximumTextBytes "text file" input
+    let private readText path prefix input =
+        BoundedIO.readOpenFileWithPrefix FileTracker.maximumTextBytes "text file" prefix input
         |> decodeText path
 
     let private outcome result =
@@ -204,39 +206,48 @@ module FileTools =
                 | :? IOException
                 | :? UnauthorizedAccessException -> None
 
-            [ Part.Diff(preview, saved)
-              if saved.IsNone then
-                  Part.Text failureNote ]
+            [
+                Part.Diff(preview, saved)
+                if saved.IsNone then
+                    Part.Text failureNote
+            ]
 
     let private adapter name description schema kind target run : ToolAdapter =
-        { spec =
-            { name = name
-              description = description
-              schema = schema }
-          source = ToolSource.Local "Galatea"
-          kind = kind
-          inlineWait = fun _ -> inlineWait
-          target = target
-          run =
-            fun context arguments cancellation ->
-                task {
-                    cancellation.ThrowIfCancellationRequested()
+        {
+            spec =
+                {
+                    name = name
+                    description = description
+                    schema = schema
+                }
+            source = ToolSource.Local "Galatea"
+            kind = kind
+            inlineWait = fun _ -> inlineWait
+            target = target
+            run =
+                fun context arguments cancellation ->
+                    task {
+                        cancellation.ThrowIfCancellationRequested()
 
-                    match context.settings.workspace, kind with
-                    | Workspace.None, _ -> return ToolResult.ofOutcome (Outcome.Denied "This Session has no workspace.")
-                    | (Workspace.Dir(_, WorkspaceAccess.ReadOnly) | Workspace.Worktree(_, WorkspaceAccess.ReadOnly)),
-                      ToolKind.Edit -> return ToolResult.ofOutcome (Outcome.Denied "The workspace is read-only.")
-                    | _ ->
-                        let! result = run context arguments cancellation
-                        return ToolResult.ofOutcome (outcome result)
-                } }
+                        match context.settings.workspace, kind with
+                        | Workspace.None, _ ->
+                            return ToolResult.ofOutcome (Outcome.Denied "This Session has no workspace.")
+                        | (Workspace.Dir(_, WorkspaceAccess.ReadOnly) | Workspace.Worktree(_, WorkspaceAccess.ReadOnly)),
+                          ToolKind.Edit -> return ToolResult.ofOutcome (Outcome.Denied "The workspace is read-only.")
+                        | _ ->
+                            let! result = run context arguments cancellation
+                            return ToolResult.ofOutcome (outcome result)
+                    }
+        }
 
     // ---- read ----
 
     type internal ReadRequest =
-        { path: string
-          offset: int
-          limit: int }
+        {
+            path: string
+            offset: int
+            limit: int
+        }
 
     let internal parseRead arguments =
         result {
@@ -246,9 +257,11 @@ module FileTools =
             let! limit = ToolJson.optionalInt root "limit" 1 Int32.MaxValue
 
             return
-                { path = path
-                  offset = Option.defaultValue 1 offset
-                  limit = Option.defaultValue FileText.defaultLineLimit limit }
+                {
+                    path = path
+                    offset = Option.defaultValue 1 offset
+                    limit = Option.defaultValue FileText.defaultLineLimit limit
+                }
         }
 
     let private sample (stream: FileStream) =
@@ -304,10 +317,8 @@ module FileTools =
                                     readImage context path bytes
                                 | FileKind.Binary -> Error $"%s{path} is a binary file and cannot be shown as text."
                                 | FileKind.Text ->
-                                    stream.Position <- 0L
-
                                     result {
-                                        let! current, bytes = readText path stream
+                                        let! current, bytes = readText path prefix stream
                                         let! shown = showLines request current
                                         tracker.Record(context.session, path, bytes, context.commitObservation)
                                         return shown
@@ -339,14 +350,18 @@ module FileTools =
     // ---- edit ----
 
     type internal EditRequest =
-        { path: string
-          oldText: string
-          newText: string
-          occurrences: Occurrences }
+        {
+            path: string
+            oldText: string
+            newText: string
+            occurrences: Occurrences
+        }
 
     let internal parseEdit arguments =
         result {
-            let! root = ToolJson.parseObject [ "path"; "old_string"; "new_string"; "replace_all" ] arguments
+            let! root =
+                ToolJson.parseObject [ "path"; "old_string"; "new_string"; "replace_all" ] arguments
+
             let! path = ToolJson.requiredString root "path"
             let! oldText = ToolJson.requiredString root "old_string"
             let! newText = ToolJson.requiredString root "new_string"
@@ -355,14 +370,16 @@ module FileTools =
             do! check (oldText <> newText) "'old_string' and 'new_string' are identical."
 
             return
-                { path = path
-                  oldText = oldText
-                  newText = newText
-                  occurrences =
-                    if all = Some true then
-                        Occurrences.All
-                    else
-                        Occurrences.Unique }
+                {
+                    path = path
+                    oldText = oldText
+                    newText = newText
+                    occurrences =
+                        if all = Some true then
+                            Occurrences.All
+                        else
+                            Occurrences.Unique
+                }
         }
 
     let private requireUnlinked path =
@@ -432,7 +449,7 @@ module FileTools =
                         let! current, _ =
                             match verified with
                             | Some bytes -> decodeText path bytes
-                            | None -> readInput path (readText path)
+                            | None -> readInput path (readText path Array.empty)
 
                         let! edited, count =
                             FileText.replace

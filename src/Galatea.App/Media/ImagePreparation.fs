@@ -4,12 +4,14 @@ open System
 open SkiaSharp
 
 type internal PreparedImage =
-    { bytes: byte[]
-      mediaType: string
-      sourceWidth: int
-      sourceHeight: int
-      width: int
-      height: int }
+    {
+        bytes: byte[]
+        mediaType: string
+        sourceWidth: int
+        sourceHeight: int
+        width: int
+        height: int
+    }
 
 /// Shared preparation for image tools, attachments, and retained model inputs.
 module internal ImagePreparation =
@@ -118,12 +120,14 @@ module internal ImagePreparation =
             let unchanged = width = bitmap.Width && height = bitmap.Height
 
             if unchanged && media <> "image/gif" && origin = SKEncodedOrigin.TopLeft then
-                { bytes = bytes
-                  mediaType = media
-                  sourceWidth = bitmap.Width
-                  sourceHeight = bitmap.Height
-                  width = width
-                  height = height }
+                {
+                    bytes = bytes
+                    mediaType = media
+                    sourceWidth = bitmap.Width
+                    sourceHeight = bitmap.Height
+                    width = width
+                    height = height
+                }
             else
                 use output = render origin width height bitmap
                 use pixels = output.PeekPixels()
@@ -147,9 +151,11 @@ module internal ImagePreparation =
 
                 let swapped = int origin >= int SKEncodedOrigin.LeftTop
 
-                { bytes = (nonNull encoded).ToArray()
-                  mediaType = if media = "image/gif" then "image/png" else media
-                  sourceWidth = if swapped then bitmap.Height else bitmap.Width
-                  sourceHeight = if swapped then bitmap.Width else bitmap.Height
-                  width = output.Width
-                  height = output.Height })
+                {
+                    bytes = (nonNull encoded).ToArray()
+                    mediaType = if media = "image/gif" then "image/png" else media
+                    sourceWidth = if swapped then bitmap.Height else bitmap.Width
+                    sourceHeight = if swapped then bitmap.Width else bitmap.Height
+                    width = output.Width
+                    height = output.Height
+                })

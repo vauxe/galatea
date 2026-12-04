@@ -85,11 +85,13 @@ let build repo =
     File.WriteAllText(
         Path.Combine(dependencies, "wgpu-artifact.json"),
         JsonSerializer.Serialize(
-            {| version = version
-               platform = platform
-               architecture = architecture
-               url = url
-               sha256 = expected |},
+            {|
+                version = version
+                platform = platform
+                architecture = architecture
+                url = url
+                sha256 = expected
+            |},
             JsonSerializerOptions(WriteIndented = true)
         )
         + Environment.NewLine
@@ -107,24 +109,28 @@ let build repo =
 
     run
         "cmake"
-        [ "-S"
-          Path.Combine(repo, "src/Galatea.App/Avatar/Native")
-          "-B"
-          build
-          "-DCMAKE_BUILD_TYPE=Release"
-          $"-DWGPU_ROOT={native}" ]
+        [
+            "-S"
+            Path.Combine(repo, "src/Galatea.App/Avatar/Native")
+            "-B"
+            build
+            "-DCMAKE_BUILD_TYPE=Release"
+            $"-DWGPU_ROOT={native}"
+        ]
 
     run "cmake" [ "--build"; build; "--config"; "Release"; "--parallel"; "4" ]
     let output = Path.Combine(dependencies, "gpu")
     Directory.CreateDirectory output |> ignore
 
     let bridges =
-        [ for name in [ "galatea-avatar-gpu" + extension; "libgalatea-avatar-gpu" + extension ] do
-              for directory in [ build; Path.Combine(build, "Release") ] do
-                  let path = Path.Combine(directory, name)
+        [
+            for name in [ "galatea-avatar-gpu" + extension; "libgalatea-avatar-gpu" + extension ] do
+                for directory in [ build; Path.Combine(build, "Release") ] do
+                    let path = Path.Combine(directory, name)
 
-                  if File.Exists path then
-                      yield path ]
+                    if File.Exists path then
+                        yield path
+        ]
 
     if List.isEmpty bridges then
         invalidOp "The native build produced no avatar bridge library."
@@ -133,7 +139,7 @@ let build repo =
         Seq.append
             bridges
             (Directory.EnumerateFiles(Path.Combine(native, "lib"), "*" + extension, SearchOption.AllDirectories)) do
-        File.Copy(path, Path.Combine(output, Path.GetFileName path |> nonNull), true)
+        File.Copy(path, Path.Combine(output, Path.GetFileName path), true)
 
     File.Copy(Path.Combine(build, "studio.bin"), Path.Combine(output, "studio.bin"), true)
 

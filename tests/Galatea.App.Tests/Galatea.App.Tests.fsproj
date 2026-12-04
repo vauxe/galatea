@@ -109,6 +109,8 @@
     <Compile Include="ClientAvatarRenderingTests.fs" />
     <Compile Include="ClientAvatarControlsTests.fs" />
     <Compile Include="ClientAvatarJourneyTests.fs" />
+    <Compile Include="RequestDigestGoldenTests.fs" />
+    <Compile Include="MediaGoldenTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

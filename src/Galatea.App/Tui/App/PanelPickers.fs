@@ -7,9 +7,11 @@ module internal PathPickerLaunch =
 
         let target label kind clearable =
             Some
-                { label = label
-                  kind = kind
-                  clearable = clearable }
+                {
+                    label = label
+                    kind = kind
+                    clearable = clearable
+                }
 
         match field with
         | FormField.ProfileDirectory _ -> target "Session directory" folder false
@@ -52,7 +54,8 @@ module internal PanelPickers =
                 PanelPage.GroupEditor(
                     GroupDetail.Edit
                         { local with
-                            pendingDirectory = pending }
+                            pendingDirectory = pending
+                        }
                 )
             | page -> page
 
@@ -81,7 +84,8 @@ module internal PanelPickers =
     let private update picker =
         PanelRouter.update (fun panel ->
             { panel with
-                state = PanelPage.PathPicker picker })
+                state = PanelPage.PathPicker picker
+            })
 
     let private request intent read picker state =
         let id, next = ClientRequests.requestId state
@@ -105,33 +109,46 @@ module internal PanelPickers =
             let next =
                 if state.panel.IsNone then
                     { next with
-                        footerPathPicker = Some scope }
+                        footerPathPicker = Some scope
+                    }
                 else
                     next
 
             let next =
                 match field, next.coveredPanels with
-                | FormField.Group _, ({ state = PanelPage.GroupEditor(GroupDetail.Edit _) } as editor, _) :: rest ->
+                | FormField.Group _,
+                  ({
+                       state = PanelPage.GroupEditor(GroupDetail.Edit _)
+                   } as editor,
+                   _) :: rest ->
                     let focus =
-                        { key = Some(editor.keyScope.key (PanelKeys.entry PanelKind.GroupEditor field))
-                          region = FocusRegion.Panel }
+                        {
+                            key = Some(editor.keyScope.key (PanelKeys.entry PanelKind.GroupEditor field))
+                            region = FocusRegion.Panel
+                        }
 
                     { next with
-                        coveredPanels = (editor, focus) :: rest }
+                        coveredPanels = (editor, focus) :: rest
+                    }
                 | _ -> next
 
             resume picker next
 
         match state.panel, PathPickerLaunch.tryCreate field, field with
-        | Some { state = PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _) } },
+        | Some {
+                   state = PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _) }
+               },
           Some target,
           FormField.ProfileDirectory profile when profile = name -> openPicker target workdir state
-        | Some { state = PanelPage.Profiles { names = names } }, Some target, FormField.ProfileDirectory name when
-            List.contains name names
-            ->
-            openPicker target workdir state
-        | Some({ state = PanelPage.SettingsDetail _ | PanelPage.GroupEditor(GroupDetail.Edit _)
-                 request = None } as origin),
+        | Some {
+                   state = PanelPage.Profiles { names = names }
+               },
+          Some target,
+          FormField.ProfileDirectory name when List.contains name names -> openPicker target workdir state
+        | Some({
+                   state = PanelPage.SettingsDetail _ | PanelPage.GroupEditor(GroupDetail.Edit _)
+                   request = None
+               } as origin),
           Some target,
           (FormField.Detail _ | FormField.Group _) when supportsDetail origin field ->
             openPicker target (ClientEditors.pageText origin field "") state
@@ -151,8 +168,10 @@ module internal PanelPickers =
             match setting with
             | Some current ->
                 let originKey =
-                    { panel = origin.name
-                      slot = "settings-fields" }
+                    {
+                        panel = origin.name
+                        slot = "settings-fields"
+                    }
 
                 state
                 |> ClientPanelUpdate.update (PanelAction.SelectList(originKey, field.key))
@@ -168,7 +187,8 @@ module internal PanelPickers =
                     match panel.state with
                     | PanelPage.PathPicker picker ->
                         { panel with
-                            state = PanelPage.PathPicker { picker with notice = Some message } }
+                            state = PanelPage.PathPicker { picker with notice = Some message }
+                        }
                     | _ -> panel)
                 state,
             []
@@ -224,21 +244,22 @@ module internal PanelPickers =
                         rejected "The field is no longer available."
 
                 match parent.state with
-                | PanelPage.ProfileDetail { mode = ProfileDetail.Edit(name, _)
-                                            pendingPick = Some(scope, profile) } when
-                    scope = active.scope && name = profile
-                    ->
+                | PanelPage.ProfileDetail {
+                                              mode = ProfileDetail.Edit(name, _)
+                                              pendingPick = Some(scope, profile)
+                                          } when scope = active.scope && name = profile ->
                     finish (ClientState.startProfile profile value)
-                | PanelPage.Profiles { names = names
-                                       pendingPick = Some(scope, profile) } when
-                    scope = active.scope && List.contains profile names
-                    ->
+                | PanelPage.Profiles {
+                                         names = names
+                                         pendingPick = Some(scope, profile)
+                                     } when scope = active.scope && List.contains profile names ->
                     finish (ClientState.startProfile profile value)
-                | PanelPage.SettingsDetail { pendingPathField = Some(scope, field) } when scope = active.scope ->
-                    setDetail (FormField.Detail field)
-                | PanelPage.GroupEditor(GroupDetail.Edit { pendingDirectory = Some(scope, field) }) when
-                    scope = active.scope
-                    ->
+                | PanelPage.SettingsDetail {
+                                               pendingPathField = Some(scope, field)
+                                           } when scope = active.scope -> setDetail (FormField.Detail field)
+                | PanelPage.GroupEditor(GroupDetail.Edit {
+                                                             pendingDirectory = Some(scope, field)
+                                                         }) when scope = active.scope ->
                     setDetail (FormField.Group field)
                 | PanelPage.Settings { pendingPick = Some(scope, field) } when scope = active.scope ->
                     applySetting field
@@ -251,10 +272,14 @@ module internal PanelPickers =
                 { state.interaction with
                     focusIntent =
                         FocusIntent.Return(
-                            { key = state.panel |> Option.map (fun panel -> panel.keyScope.key key)
-                              region = FocusRegion.Panel },
+                            {
+                                key = state.panel |> Option.map (fun panel -> panel.keyScope.key key)
+                                region = FocusRegion.Panel
+                            },
                             false
-                        ) } }
+                        )
+                }
+        }
 
     let execute command (state: ClientSnapshot) =
         match command, state.panel with
@@ -282,8 +307,8 @@ module internal PanelPickers =
                     picker.reading.IsSome
                     && next.reading.IsNone
                     && next.notice.IsNone
-                    && state.focusOrigin.key = (state.panel
-                                                |> Option.map (fun panel -> panel.keyScope.key PathPicker.filterKey))
+                    && state.focusOrigin.key =
+                        (state.panel |> Option.map (fun panel -> panel.keyScope.key PathPicker.filterKey))
                     && next.filter.Text = ""
                     && not (PathPicker.tree "" next).IsEmpty
                     && (((PathPicker.tree "" picker).IsEmpty && picker.filter.Text = "")
