@@ -80,7 +80,7 @@ The child creates, uses, and disposes each GPU renderer on one dedicated thread.
 An external managed host that loads Galatea dynamically can set `AppContext.SetData("Galatea.App.Path", absoluteAppDllPath)` before starting a worker. The App uses its own executable when published as a single file.
 
 - **Timeouts**: 30 seconds for worker startup, 10 seconds per frame. Client cancellation interrupts pipe waits immediately.
-- **Shutdown**: Cancels pending frames, closes the pipe, allows 2 seconds for graceful exit plus 2 seconds after forced process-tree termination, within a 5-second total cleanup wait.
+- **Shutdown**: Closing the view stops frame scheduling immediately. The in-flight frame and graceful worker exit share one two-second deadline. When the frame finishes, the worker receives a stop message and disposes the GPU on its render thread. At the deadline, the client cancels outstanding pipe I/O, kills a surviving worker, and allows two more seconds to reap it.
 - **Orphan protection**: A dedicated child pipe reader stays active across native init, rendering, and disposal; losing the client connection terminates the worker without waiting on GPU cleanup.
 - **WSL2 note**: Cleanup keeps an already-loaded D3D12 core library resident until process exit so Mesa thread-exit destructors remain safe. Managed timeouts cannot recover from a hung kernel graphics driver.
 
@@ -182,6 +182,8 @@ dotnet run --project tools/Build -- --target avatar-glyphs
 git diff --exit-code -- src/Galatea.App/Avatar/Assets/shaders/glyphs.bin
 dotnet run --project tools/Build -- --target avatar-native
 ```
+
+For the full Linux x64 executable, `publish-aot` links the static bridge and wgpu archives. The terminal starts the same executable with `--avatar-worker` and exchanges frames over its private pipe. `aot-smoke` exercises both the packaged Chars glyph atlas and a studio-lit PMX frame on llvmpipe with no adjacent asset directory. See [publishing](configuration.md#standalone-executable) and [platform qualification](status.md#standalone-executable).
 
 To update the curated repertoire, edit `tools/Avatar/curated-font-samples.json`, run `avatar-glyphs`, and rebuild App.
 

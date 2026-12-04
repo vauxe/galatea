@@ -3,6 +3,7 @@
     <AvatarNativeRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</AvatarNativeRid>
     <AvatarNativeRid Condition="'$(AvatarNativeRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</AvatarNativeRid>
     <AvatarNativeDir>$(MSBuildThisFileDirectory)../artifacts/avatar-native/gpu/$(AvatarNativeRid)</AvatarNativeDir>
+    <SqliteNativeDir Condition="'$(PublishAot)' == 'true'">$(MSBuildThisFileDirectory)../artifacts/sqlite-native/$(AvatarNativeRid)</SqliteNativeDir>
   </PropertyGroup>
 
   <Target Name="RequireAvatarStudio" BeforeTargets="PrepareForBuild;PrepareForPublish" Condition="'$(PublishAot)' == 'true' and !Exists('$(AvatarNativeDir)/studio.bin')">

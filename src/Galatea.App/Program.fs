@@ -138,12 +138,13 @@ let private listSessions () =
                     for entry in page.entries do
                         let session = entry.snapshot
 
-                        printfn
-                            "%s\t%s\t%s\t%s"
-                            session.selector
-                            session.state.key
-                            (SessionDisplay.listed entry)
-                            (WorkspaceSnapshot.directory session.workspace |> Option.defaultValue "(none)")
+                        Console.WriteLine(
+                            "{0}\t{1}\t{2}\t{3}",
+                            session.selector,
+                            session.state.key,
+                            SessionDisplay.listed entry,
+                            WorkspaceSnapshot.directory session.workspace |> Option.defaultValue "(none)"
+                        )
 
                     cursor <- page.cursor
 
@@ -164,7 +165,7 @@ let private stop selector =
                 with
                 | Error detail -> return Error detail
                 | Ok _ ->
-                    printfn "The background host is stopping; its running work is cancelled."
+                    Console.WriteLine("The background host is stopping; its running work is cancelled.")
                     return Ok()
             | Some selector ->
                 let stopSession session connection =
@@ -175,7 +176,7 @@ let private stop selector =
                         match! CliRequest.send connection CancellationToken.None control with
                         | Error detail -> return Error detail
                         | Ok _ ->
-                            printfn "Stopped the work of %s." selector
+                            Console.WriteLine($"Stopped the work of {selector}.")
                             return Ok()
                     }
 
@@ -213,7 +214,7 @@ let private finish (execution: Task<Result<unit, string>>) =
     match execution.GetAwaiter().GetResult() with
     | Ok() -> 0
     | Error detail ->
-        eprintfn "galatea: %s" detail
+        Console.Error.WriteLine($"galatea: {detail}")
         2
 
 let private attachSelected selection =
@@ -292,17 +293,9 @@ let private print options =
 let private printHostStatus (status: HostStatusSnapshot) =
     let uptime = TimeSpan.FromMilliseconds(float status.uptime_ms).ToString("c")
 
-    printfn
-        "Host PID %d | uptime %s | clients %d | leaf slots %d/%d (%d pending) | storage db %d B, wal %d B, sessions %d B"
-        status.pid
-        uptime
-        status.connected_clients
-        status.leaf_tasks_running
-        status.leaf_tasks_limit
-        status.leaf_tasks_pending
-        status.db_bytes
-        status.wal_bytes
-        status.sessions_dir_bytes
+    Console.WriteLine(
+        $"Host PID {status.pid} | uptime {uptime} | clients {status.connected_clients} | leaf slots {status.leaf_tasks_running}/{status.leaf_tasks_limit} ({status.leaf_tasks_pending} pending) | storage db {status.db_bytes} B, wal {status.wal_bytes} B, sessions {status.sessions_dir_bytes} B"
+    )
 
     let ids = status.sessions |> List.map _.session |> Set.ofList
 
@@ -329,17 +322,9 @@ let private printHostStatus (status: HostStatusSnapshot) =
             |> Option.map (fun value -> $"/%d{value}")
             |> Option.defaultValue ""
 
-        printfn
-            "%s%s | %s | %s | steps %d%s | tokens %d%s | %s"
-            indent
-            identity
-            session.state.key
-            session.model
-            session.turn_steps
-            failures
-            session.tokens_charged
-            budget
-            session.workdir
+        Console.WriteLine(
+            $"{indent}{identity} | {session.state.key} | {session.model} | steps {session.turn_steps}{failures} | tokens {session.tokens_charged}{budget} | {session.workdir}"
+        )
 
         let childIndent = indent + "  "
 
@@ -349,7 +334,7 @@ let private printHostStatus (status: HostStatusSnapshot) =
                 |> Option.map (fun value -> $" | %d{value} ms")
                 |> Option.defaultValue ""
 
-            printfn "%s%s | %s | %s%s" childIndent task.task_id task.name task.state.key elapsed
+            Console.WriteLine($"{childIndent}{task.task_id} | {task.name} | {task.state.key}{elapsed}")
 
         for child in Map.tryFind (Some session.session) byParent |> Option.defaultValue [] do
             print childIndent child
@@ -372,7 +357,7 @@ let private status watch json =
                             match! CliRequest.send connection cancellation query with
                             | Ok(ServerFrame.Reply(HostReply.HostStatus(_, snapshot))) ->
                                 if json then
-                                    printfn "%s" (Protocol.encodeStatus snapshot)
+                                    Console.WriteLine(Protocol.encodeStatus snapshot)
                                 else
                                     if watch && not Console.IsOutputRedirected then
                                         Console.Write("\u001b[2J\u001b[H")
@@ -419,19 +404,20 @@ let private listWorktrees send cursor pageSize json =
                 else
                     if first then
                         if rows.IsEmpty then
-                            printfn "No managed worktrees."
+                            Console.WriteLine("No managed worktrees.")
                         else
-                            printfn "id\tstate\tstatus\towner\tborrowers\tpath"
+                            Console.WriteLine("id\tstate\tstatus\towner\tborrowers\tpath")
 
                     for row in rows do
-                        printfn
-                            "%s\t%s\t%s\t%s\t%d\t%s"
-                            row.id
-                            row.state.key
-                            row.status.key
-                            (defaultArg row.owner_session "-")
-                            row.borrowers
+                        Console.WriteLine(
+                            "{0}\t{1}\t{2}\t{3}\t{4}\t{5}",
+                            row.id,
+                            row.state.key,
+                            row.status.key,
+                            defaultArg row.owner_session "-",
+                            row.borrowers,
                             row.path
+                        )
 
                     sealedRows <-
                         sealedRows
@@ -442,9 +428,11 @@ let private listWorktrees send cursor pageSize json =
 
                 if next.IsNone then
                     if json then
-                        printfn "%s" (Protocol.encodeWorktreeReply (WorktreeReply.Listed(List.ofSeq jsonRows, None)))
+                        Console.WriteLine(
+                            Protocol.encodeWorktreeReply (WorktreeReply.Listed(List.ofSeq jsonRows, None))
+                        )
                     elif sealedRows then
-                        printfn "Use galatea worktrees prune to reclaim eligible sealed checkouts."
+                        Console.WriteLine("Use galatea worktrees prune to reclaim eligible sealed checkouts.")
 
                     outcome <- Some(Ok())
             | Ok reply -> outcome <- Some(Error(unexpectedReply "a worktree page" reply))
@@ -464,34 +452,35 @@ let private worktrees request json =
             task {
                 match! send request with
                 | Ok(ServerFrame.Reply(HostReply.Worktree(_, reply))) when json ->
-                    printfn "%s" (Protocol.encodeWorktreeReply reply)
+                    Console.WriteLine(Protocol.encodeWorktreeReply reply)
                     return Ok()
                 | Ok(ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Applied(wt, target, stat)))) ->
-                    printfn "Applied worktree %s to %s." wt.id target
-                    printfn "%s" stat
+                    Console.WriteLine($"Applied worktree {wt.id} to {target}.")
+                    Console.WriteLine(stat)
 
                     if wt.state = SnapshotWorktreeState.Reclaimed then
-                        printfn "(worktree reclaimed; Session history kept)"
+                        Console.WriteLine("(worktree reclaimed; Session history kept)")
                     else
-                        printfn
-                            "Inspect changes with git status/diff; reclaim later with 'galatea worktrees prune --id %s'."
-                            wt.id
+                        Console.WriteLine(
+                            $"Inspect changes with git status/diff; reclaim later with 'galatea worktrees prune --id {wt.id}'."
+                        )
 
                     return Ok()
                 | Ok(ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Reclaimed wt))) ->
-                    printfn "Reclaimed worktree %s (Session history kept)." wt.id
+                    Console.WriteLine($"Reclaimed worktree {wt.id} (Session history kept).")
                     return Ok()
                 | Ok(ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Pruned(reclaimed, skipped, failed)))) ->
-                    printfn "Reclaimed %d worktree(s). %s" reclaimed.Length (String.concat " " reclaimed)
+                    Console.WriteLine("Reclaimed {0} worktree(s). {1}", reclaimed.Length, String.concat " " reclaimed)
 
                     if not skipped.IsEmpty then
-                        printfn "Skipped: %s" (String.concat " " skipped)
+                        Console.WriteLine("Skipped: {0}", String.concat " " skipped)
 
-                        printfn
+                        Console.WriteLine(
                             "Inspect with galatea worktrees list. Close open borrowers first. Use prune --id <id> for one checkout or --all-sealed to include dirty and unmerged changes."
+                        )
 
                     for failure in failed do
-                        eprintfn "Failed %s: %s" failure.worktree_id failure.reason
+                        Console.Error.WriteLine($"Failed {failure.worktree_id}: {failure.reason}")
 
                     return
                         if failed.IsEmpty then
@@ -510,7 +499,7 @@ let private deleteSession selector force =
 
             match! CliRequest.send connection CancellationToken.None command with
             | Ok(ServerFrame.Reply(HostReply.Deleted(_, _, count))) ->
-                printfn "Deleted %s (%d Session(s) removed)." selector count
+                Console.WriteLine($"Deleted {selector} ({count} Session(s) removed).")
                 return Ok()
             | Ok reply -> return Error(unexpectedReply "the deletion receipt" reply)
             | Error detail -> return Error detail
@@ -529,8 +518,11 @@ let private host background =
 
         let ready () =
             if not background then
-                eprintfn "Host ready. Application data: %s" directory
-                eprintfn "Run galatea in another terminal to attach. Ctrl+C stops the host and its running work."
+                Console.Error.WriteLine($"Host ready. Application data: {directory}")
+
+                Console.Error.WriteLine(
+                    "Run galatea in another terminal to attach. Ctrl+C stops the host and its running work."
+                )
 
         let idleExit =
             if background then
@@ -614,7 +606,7 @@ let private run arguments =
         function
         | Ok() -> 0
         | Error detail ->
-            eprintfn "galatea: %s" detail
+            Console.Error.WriteLine($"galatea: {detail}")
             2
 
     let interactive launch =
@@ -646,11 +638,12 @@ let private run arguments =
         match Maintenance.backup (AgentDirectory.defaultPath ()) destination with
         | Error detail -> complete (Error detail)
         | Ok() ->
-            printfn "Backup saved to %s." (Path.GetFullPath destination)
-            printfn "It includes every Session's history and Session files."
+            Console.WriteLine($"Backup saved to {Path.GetFullPath destination}.")
+            Console.WriteLine("It includes every Session's history and Session files.")
 
-            printfn
+            Console.WriteLine(
                 "Workspace files, configuration, credentials, packages, and user AGENTS.md require separate backups."
+            )
 
             0
     | [| "restore"; source |] when not (source.StartsWith("-", StringComparison.Ordinal)) ->
@@ -659,12 +652,19 @@ let private run arguments =
         match Maintenance.restore directory source with
         | Error detail -> complete (Error detail)
         | Ok() ->
-            printfn "Backup restored to %s." directory
+            Console.WriteLine($"Backup restored to {directory}.")
 
-            printfn "Host startup settles interrupted work without replaying external operations."
+            Console.WriteLine("Host startup settles interrupted work without replaying external operations.")
 
-            printfn "Configure providers and tools in %s before resuming work." (Path.Combine(directory, "config.json"))
-            printfn "Restore workspace files, credentials, packages, and user AGENTS.md separately as needed."
+            Console.WriteLine(
+                "Configure providers and tools in {0} before resuming work.",
+                Path.Combine(directory, "config.json")
+            )
+
+            Console.WriteLine(
+                "Restore workspace files, credentials, packages, and user AGENTS.md separately as needed."
+            )
+
             0
     | [||] -> attach true None
     | [| "attach" |] -> attach false None
@@ -724,5 +724,5 @@ let main arguments =
         | None -> run arguments
     // boundary: Process entry point reports fatal or unhandled exceptions and exits with code 2.
     with error ->
-        eprintfn "galatea: %s" (ProviderErrors.describeException error)
+        Console.Error.WriteLine($"galatea: {ProviderErrors.describeException error}")
         2

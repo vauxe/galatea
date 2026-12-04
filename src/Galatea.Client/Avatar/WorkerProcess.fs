@@ -421,7 +421,7 @@ module internal WorkerProcess =
 
 /// One render worker owns Render; the UI owns camera updates and presentation.
 type internal IAvatarRenderer =
-    inherit IDisposable
+    abstract Close: CancellationToken -> unit
     abstract Description: string
     abstract IsSoftware: bool
     abstract ModelHeight: float32
@@ -453,7 +453,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
     let requireOpen () =
         ObjectDisposedException.ThrowIf(disposed || cleanup.IsSome, "WorkerRenderer")
 
-    let closeLocked force =
+    let closeLocked force (grace: CancellationToken) =
         match cleanup with
         | Some work -> work
         | None ->
@@ -476,13 +476,12 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                                 use connection = connection
                                 use workerProcess = workerProcess
 
-                                if graceful then
+                                if graceful && not grace.IsCancellationRequested then
                                     let mutable stopped = false
 
                                     try
-                                        use timeout = new CancellationTokenSource(deadlines.Shutdown)
-                                        do! WorkerProtocol.write connection WorkerProtocol.stop [||] timeout.Token
-                                        do! workerProcess.WaitForExitAsync(timeout.Token)
+                                        do! WorkerProtocol.write connection WorkerProtocol.stop [||] grace
+                                        do! workerProcess.WaitForExitAsync(grace)
                                         stopped <- true
                                     // boundary: Best-effort graceful stop; the caller escalates when the worker did not stop.
                                     with _ ->
@@ -494,8 +493,6 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                                                 $"Avatar worker cleanup failed (exit {workerProcess.ExitCode})."
                                             )
                                         )
-
-                                connection.Dispose()
 
                                 try
                                     if not workerProcess.HasExited then
@@ -678,11 +675,24 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                     with :? OperationCanceledException when not token.IsCancellationRequested ->
                         return raise (TimeoutException "Avatar worker rendering timed out.")
                 with error ->
-                    lock lifecycle (fun () -> closeLocked true |> ignore)
+                    lock lifecycle (fun () -> closeLocked true CancellationToken.None |> ignore)
                     return raise error
             finally
                 lock lifecycle (fun () -> rendering <- false)
         }
+
+    member private _.Close(grace) =
+        let work =
+            lock lifecycle (fun () ->
+                if disposed then
+                    None
+                else
+                    disposed <- true
+                    Some(closeLocked false grace))
+
+        work
+        |> Option.iter (fun task ->
+            task.WaitAsync(deadlines.Shutdown + deadlines.Shutdown + TimeSpan.FromSeconds 1.).GetAwaiter().GetResult())
 
     interface IAvatarRenderer with
         member this.Description = this.Description
@@ -690,20 +700,9 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
         member this.ModelHeight = this.ModelHeight
         member this.Render(request, token) = this.Render(request, token)
         member this.Pan(width, height, dx, dy, state) = this.Pan(width, height, dx, dy, state)
+        member this.Close(grace) = this.Close(grace)
 
     interface IDisposable with
-        member _.Dispose() =
-            let work =
-                lock lifecycle (fun () ->
-                    if disposed then
-                        None
-                    else
-                        disposed <- true
-                        Some(closeLocked false))
-
-            work
-            |> Option.iter (fun task ->
-                task
-                    .WaitAsync(deadlines.Shutdown + deadlines.Shutdown + TimeSpan.FromSeconds 1.)
-                    .GetAwaiter()
-                    .GetResult())
+        member this.Dispose() =
+            use grace = new CancellationTokenSource(deadlines.Shutdown)
+            this.Close(grace.Token)

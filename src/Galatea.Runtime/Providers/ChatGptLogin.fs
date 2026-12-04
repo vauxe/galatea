@@ -274,8 +274,8 @@ module internal ChatGptLogin =
 
     let login path consent cancellation =
         let openBrowser url =
-            eprintfn "Continue with ChatGPT: %s" url
-            eprintfn "This login expires in five minutes. Keep this terminal open."
+            Console.Error.WriteLine($"Continue with ChatGPT: {url}")
+            Console.Error.WriteLine("This login expires in five minutes. Keep this terminal open.")
 
             let manualLogin () =
                 let port = Uri(url).Port
@@ -290,7 +290,7 @@ module internal ChatGptLogin =
                     "If Galatea runs on your own computer, open the URL directly in its browser."
                     "If login expires, rerun the login command and use its new port and URL."
                 ]
-                |> List.iter (eprintfn "%s")
+                |> List.iter Console.Error.WriteLine
 
             let hasEnv name =
                 not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable name))
@@ -306,7 +306,7 @@ module internal ChatGptLogin =
                     ()
                 // boundary: Opening a browser is best effort; the user can sign in manually.
                 with _ ->
-                    eprintfn "The browser could not be opened automatically."
+                    Console.Error.WriteLine("The browser could not be opened automatically.")
                     manualLogin ()
 
         loginWith

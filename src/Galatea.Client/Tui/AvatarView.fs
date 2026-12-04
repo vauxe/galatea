@@ -497,21 +497,23 @@ type internal AvatarView
 
     interface IDisposable with
         member _.Dispose() =
+            use grace = new CancellationTokenSource(WorkerProcess.deadlines.Shutdown)
+
             try
                 try
-                    (coordinator :> IDisposable).Dispose()
+                    coordinator.Stop grace.Token
                 // boundary: Coordinator rethrows its recorded render fault on Dispose; AvatarView already observed it.
                 with _ when coordinator.Failure.IsSome ->
                     ()
             finally
                 try
-                    renderer.Dispose()
+                    renderer.Close grace.Token
                 finally
                     measurements |> Option.iter (fun value -> (value :> IDisposable).Dispose())
 
 module internal AvatarView =
     let create options invalidate =
-        let adapter = new WorkerRenderer(options) :> IAvatarRenderer
+        let adapter = new WorkerRenderer(options)
 
         try
             let measurements =
@@ -522,5 +524,5 @@ module internal AvatarView =
 
             new AvatarView(options, adapter, invalidate, ?measurements = measurements)
         with _ ->
-            adapter.Dispose()
+            (adapter :> IDisposable).Dispose()
             reraise ()

@@ -481,6 +481,9 @@ type private FakeRenderer(?fail: bool, ?disposeFailure: string) =
                 Pan = state.Pan + Vector3(float32 dx, float32 dy, 0.f)
             }
 
+        member this.Close _ = (this :> IDisposable).Dispose()
+
+    interface IDisposable with
         member _.Dispose() =
             Volatile.Write(&disposed, true)
             disposeFailure |> Option.iter invalidOp

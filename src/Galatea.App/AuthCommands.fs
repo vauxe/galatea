@@ -48,15 +48,15 @@ module internal AuthCommands =
                     |> Option.defaultWith ChatGptCredentials.defaultAuthPath)
 
     let private nextCommand command (path: string) =
-        printfn "Run %s '%s'" command (path.Replace("'", "'\\''"))
+        Console.WriteLine("Run {0} '{1}'", command, path.Replace("'", "'\\''"))
 
     let private status path =
         let local = ChatGptCredentials.localStatus DateTimeOffset.UtcNow path
         let text, command, _ = ChatGptCredentials.describe local.state
-        local.email |> Option.iter (printfn "Account: %s")
-        printfn "%s" text
+        local.email |> Option.iter (fun email -> Console.WriteLine("Account: " + email))
+        Console.WriteLine(text)
         command |> Option.iter (fun command -> nextCommand command path)
-        printfn "Manage usage: %s" usageUrl
+        Console.WriteLine($"Manage usage: {usageUrl}")
 
     let internal modelSections path slug (config: HostConfiguration) =
         let existing = defaultArg config.document.providers Map.empty
@@ -262,18 +262,24 @@ module internal AuthCommands =
                 | _, Error detail -> Task.FromResult(Error detail)
 
             let! detail =
-                chooseModel interactive (Console.ReadLine >> Option.ofObj) (printfn "%s") query configure cancellation
+                chooseModel
+                    interactive
+                    (Console.ReadLine >> Option.ofObj)
+                    Console.WriteLine
+                    query
+                    configure
+                    cancellation
 
-            printfn "%s" detail
+            Console.WriteLine(detail)
             nextCommand "galatea auth models" path
-            printfn "Open /config to choose or change the default model."
+            Console.WriteLine("Open /config to choose or change the default model.")
         }
 
     let private execute action (explicitPath: string option) path =
-        eprintfn "ChatGPT registration: %s" path
+        Console.Error.WriteLine($"ChatGPT registration: {path}")
 
         if explicitPath.IsSome then
-            eprintfn "Use the same absolute registration-file argument for follow-up auth commands."
+            Console.Error.WriteLine("Use the same absolute registration-file argument for follow-up auth commands.")
 
         use userCancellation = new CancellationTokenSource()
 
@@ -304,8 +310,9 @@ module internal AuthCommands =
                                 (previous.clientId, previous.subject)
                                 <> (registration.clientId, registration.subject))
                         then
-                            printfn
+                            Console.WriteLine(
                                 "If the running host had already used this registration, run /stop-host and reconnect to switch accounts."
+                            )
 
                         if
                             registration.tokens
@@ -313,23 +320,26 @@ module internal AuthCommands =
                         then
                             do! afterLogin path userCancellation.Token
                         else
-                            printfn "Login saved. Run galatea auth consent to enable ChatGPT plan usage."
+                            Console.WriteLine("Login saved. Run galatea auth consent to enable ChatGPT plan usage.")
                     | Status -> status path
                     | Logout ->
                         let! confirmed = ChatGptLogin.logout path cancellation.Token
-                        printfn "Signed out locally."
+                        Console.WriteLine("Signed out locally.")
 
                         if not confirmed then
-                            printfn "Remote revocation was not confirmed. Disconnect the app in ChatGPT Settings."
+                            Console.WriteLine(
+                                "Remote revocation was not confirmed. Disconnect the app in ChatGPT Settings."
+                            )
                     | Models ->
                         let! models = ChatGptLogin.models path cancellation.Token
 
                         if List.isEmpty models then
-                            eprintfn
+                            Console.Error.WriteLine(
                                 "No visible models were returned for this account. Check account eligibility and plan permission with galatea auth status."
+                            )
                         else
                             for model in models do
-                                printfn "%s\t%s" model.slug model.display_name
+                                Console.WriteLine($"{model.slug}\t{model.display_name}")
                 }
 
             try
@@ -344,7 +354,9 @@ module internal AuthCommands =
                          | Login _ -> true
                          | _ -> false)
                     then
-                        eprintfn "Use the new login URL and forwarding port; the previous login attempt has ended."
+                        Console.Error.WriteLine(
+                            "Use the new login URL and forwarding port; the previous login attempt has ended."
+                        )
 
                     Error "Authentication command timed out. Retry the command with the same registration file."
         finally

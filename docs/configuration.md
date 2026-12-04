@@ -6,6 +6,19 @@ This reference covers supported platforms, files, CLI commands, and configuratio
 
 Galatea supports Linux, WSL2, and macOS. Install bubblewrap on Linux and WSL2 (for example, `sudo apt install bubblewrap`); macOS uses `/usr/bin/sandbox-exec`. The host requires the [workspace write sandbox](execution.md#workspace-write-sandbox) at startup.
 
+### Standalone executable
+
+Build the Release executable for the host RID with the SDK pinned by `global.json`. On Ubuntu, install CMake, a C/C++ compiler, Clang, LLD, binutils, zlib development headers and Python 3. The native build downloads and verifies wgpu and SQLite. The artifact test also needs GNU time, bubblewrap, and Mesa's Vulkan software driver (`mesa-vulkan-drivers`).
+
+```sh
+dotnet run --project tools/Build -- --target publish-aot aot-smoke
+artifacts/publish-aot/linux-x64/galatea setup
+```
+
+`publish-aot` builds `avatar-native` and `sqlite-native`, uses locked NuGet restore and checks the delivery directory. Copy the single `galatea` file. Debug symbols are stored separately under `artifacts/publish-aot/<rid>-symbols/`. On Linux, the target checks every library resolved by `ldd` and reports the highest required GLIBC symbol version. The executable supplies .NET, SQLite, the avatar bridge, wgpu and the renderer assets. The OS supplies system libraries, ICU, the sandbox and graphics drivers. Install optional companion art or supply a PMX model as described in [Terminal avatar](avatar.md).
+
+Run `dotnet run --project tools/Build -- --target aot-smoke` independently to qualify an existing artifact. It copies the executable to a fresh directory with isolated application data and a PATH containing only system helpers. See [measured results and platform limits](status.md#standalone-executable).
+
 ## Application data
 
 Galatea stores user configuration and state in `~/.galatea`. Set `GALATEA_HOME` to an absolute path to use another directory (an empty value falls back to `~/.galatea`).

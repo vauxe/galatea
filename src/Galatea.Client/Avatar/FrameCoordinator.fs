@@ -353,6 +353,7 @@ type FrameCoordinator
     let wakeGate = obj ()
     let cancellation = new CancellationTokenSource()
     let token = cancellation.Token
+    let frameCancellation = new CancellationTokenSource()
     let mutable worker: Task = Task.CompletedTask
 
     [<VolatileField>]
@@ -418,7 +419,7 @@ type FrameCoordinator
                         let startedAt = Stopwatch.GetTimestamp()
                         lastStartedAt <- startedAt
                         lastActive <- active
-                        let! cells = render request token
+                        let! cells = render request frameCancellation.Token
                         let elapsed = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds
                         sequence <- sequence + 1L
 
@@ -465,22 +466,28 @@ type FrameCoordinator
             worker <- Task.Run(Func<Task>(fun () -> run () :> Task))
             started <- true)
 
+    member internal _.Stop(grace: CancellationToken) =
+        let release =
+            lock wakeGate (fun () ->
+                if disposed then
+                    false
+                else
+                    disposed <- true
+                    true)
+
+        if release then
+            cancellation.Cancel()
+
+            try
+                use _expiry = grace.Register(fun () -> frameCancellation.Cancel())
+                worker.GetAwaiter().GetResult()
+            finally
+                (ready :> IDisposable).Dispose()
+                changed.Dispose()
+                frameCancellation.Dispose()
+                cancellation.Dispose()
+
     interface IDisposable with
-        member _.Dispose() =
-            let release =
-                lock wakeGate (fun () ->
-                    if disposed then
-                        false
-                    else
-                        disposed <- true
-                        true)
-
-            if release then
-                cancellation.Cancel()
-
-                try
-                    worker.GetAwaiter().GetResult()
-                finally
-                    (ready :> IDisposable).Dispose()
-                    changed.Dispose()
-                    cancellation.Dispose()
+        member this.Dispose() =
+            use grace = new CancellationTokenSource(TimeSpan.FromSeconds 1.)
+            this.Stop grace.Token

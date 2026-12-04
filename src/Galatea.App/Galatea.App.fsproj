@@ -5,6 +5,35 @@
     <OutputType>Exe</OutputType>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(PublishAot)' == 'true'">
+    <StripSymbols>true</StripSymbols>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(PublishAot)' == 'true'">
+    <!-- Wide F# record codecs partially apply their constructor for each field. -->
+    <IlcArg Include="--maxgenericcycle:32;--maxgenericcyclebreadth:48" />
+    <DirectPInvoke Include="galatea-avatar-gpu;e_sqlite3" />
+    <StaticAotInput Include="$(AvatarNativeDir)/libgalatea-avatar-gpu.a;$(AvatarNativeDir)/libwgpu_native.a" BuildTarget="avatar-native" />
+    <StaticAotInput Include="$(SqliteNativeDir)/libe_sqlite3.a" BuildTarget="sqlite-native" />
+    <NativeLibrary Include="@(StaticAotInput)" />
+    <!-- The pinned Unix SDK supplies as-needed, section GC and the Linux system libraries. -->
+    <NativeSystemLibrary Include="objc" Condition="$(RuntimeIdentifier.StartsWith('osx-'))" />
+    <NativeFramework Include="Metal;QuartzCore;Foundation;CoreGraphics;AppKit;IOKit;CoreFoundation;CoreVideo;IOSurface" Condition="$(RuntimeIdentifier.StartsWith('osx-'))" />
+  </ItemGroup>
+
+  <Target Name="RequireStaticLibraries" BeforeTargets="PrepareForBuild;PrepareForPublish" Condition="'$(PublishAot)' == 'true'">
+    <Error Condition="!Exists('%(StaticAotInput.Identity)')" Text="Missing %(StaticAotInput.Identity). Run dotnet run --project tools/Build -- --target %(StaticAotInput.BuildTarget) before the AOT build." />
+  </Target>
+
+  <Target Name="PublishStaticExecutable" AfterTargets="NativeCompile" Condition="'$(PublishAot)' == 'true'">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.Extension)' == '.pdb' or '%(ResolvedFileToPublish.Filename)' == 'libe_sqlite3' or '%(ResolvedFileToPublish.Filename)' == 'e_sqlite3' or '%(ResolvedFileToPublish.Filename)' == 'libgalatea-avatar-gpu' or '%(ResolvedFileToPublish.Filename)' == 'libwgpu_native'" />
+      <ResolvedFileToPublish Condition="'%(ResolvedFileToPublish.RelativePath)' == '$(TargetName)$(NativeBinaryExt)'" RelativePath="galatea$(NativeBinaryExt)" />
+    </ItemGroup>
+  </Target>
+
   <ItemGroup>
     <Compile Include="Supervisor.fs" />
     <Compile Include="Transport/SocketClientConnection.fs" />

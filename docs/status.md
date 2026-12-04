@@ -47,7 +47,6 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 
 ## Deployment limits
 
-- Full-application NativeAOT publishing remains open. A Linux x64 Release probe statically links the avatar bridge and wgpu and reads back a studio-lit frame. `sqlite-native` builds the static archive under `artifacts/sqlite-native/<rid>/` from the SHA-256 and SHA3-256 pinned official SQLite 3.53.4 amalgamation on Linux, macOS, and Windows. The macOS and Windows builds and Linux musl execution await host verification. JIT uses the existing SQLite bundle.
 - Project `.galatea/config.json` sets Session model defaults only; parent-directory discovery, trust registries, and project hooks are intentionally absent.
 - Managed Git worktrees require a Git repository and run under a sibling directory outside `GALATEA_HOME` so the OS sandbox masks `GALATEA_HOME` and `<worktreeRoot>` selectively; non-Git directories reject `worktree` requests cleanly. Dirty or foreign-root worktrees are sealed and preserved on startup recovery rather than deleted automatically. Host Git filter sanitization clears static repository-local `filter.*` entries before checkout, diff inspection, and controlled apply (which applies non-ignored changes up to 16 MiB as unstaged edits into clean same-repository roots while refusing managed worktree targets and submodule gitlink changes); concurrent untrusted modification of `.git/config` during worktree creation falls outside the single-user host threat model.
 - Directory identity and no-follow backup traversal have Linux regression coverage. Native verification on both case-sensitive and case-insensitive macOS volumes remains pending.
@@ -55,6 +54,28 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 - macOS Seatbelt permits the host loopback interface, which sandboxed commands share with loopback services.
 - On Linux, the shell sandbox overlays existing `.git/hooks` read-only while other Git metadata inside the workspace stays writable. See the [deployment checklist](../SECURITY.md#deployment-checklist).
 - Unsandboxed `shell` commands require `setsid` process-group termination on Linux/WSL2 and use process-tree termination on macOS; user `!` commands use `setsid` on Linux/WSL2 when available and process-tree fallback on macOS (macOS host runs remain unverified).
+
+### Standalone executable
+
+The Linux x64 NativeAOT artifact runs without an installed .NET runtime. Its static SQLite 3.53.4 archive comes from the official amalgamation pinned by SHA-256 and SHA3-256. JIT builds retain the SQLite bundle and dynamic renderer. [Configuration and operation](configuration.md#standalone-executable) describes publishing and artifact inspection.
+
+The Linux artifact gate opens the frozen v1 store, runs FTS5 queries, exercises backup and restore, and checks a real PTY setup and attach. Three local SSE endpoints each receive MCP output and six prepared images, including ICC and EXIF fixtures. The PTY renders the golden Chars companion and reads a studio-lit RGB frame from a self-spawned worker on Vulkan llvmpipe. The attach client starts the supervisor-managed host from the copied executable. The gate checks the decoded triangle and backdrop pixels at the PTY dimensions, hook descendants after each turn, and MCP descendants at host shutdown.
+
+Local Linux x64 / WSL2 measurements from one Release run:
+
+| measurement | result |
+|---|---|
+| Delivery directory | One executable, 57,187,344 bytes (54.538 MiB) |
+| ELF dependency list | `linux-vdso.so.1`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2` |
+| Highest required GLIBC symbol | `GLIBC_2.35` |
+| `--help` | 18.34 ms wall time, 38,584 KiB peak RSS |
+| `status --json` | 23.62 ms wall time, 54,560 KiB peak RSS |
+| Native compiler | Zero IL2xxx and IL3xxx warnings in application code and dependencies |
+| Software GPU | Two completed frames, 960 × 640 RGB PNG readback, worker exit code 0 |
+
+Startup samples measure a fresh process, include process launch, and use the existing OS page cache. The status client contacted an already running host. The Linux artifact CI job saves its own measurements with the executable.
+
+macOS ARM64 framework declarations await a native link and run. Windows x64 still needs a native avatar build and Windows host support. Linux musl, hardware GPU execution of the packaged executable and live provider accounts remain unqualified.
 
 ## Verification
 

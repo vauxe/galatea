@@ -146,8 +146,10 @@ module ReaderInteraction =
 
                     let count = if step > 0 then rows.Length - line - 1 else line
 
-                    Seq.init count (fun index -> line + step * (index + 1))
-                    |> Seq.tryPick (fun line ->
+                    seq { 1..count }
+                    |> Seq.tryPick (fun distance ->
+                        let line = line + step * distance
+
                         match next.HitTest(pointer.column, line) with
                         | Some(TranscriptPosition.Text _ as position) when not rows[line].IsEmpty ->
                             Some(line, position)

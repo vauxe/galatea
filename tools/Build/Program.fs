@@ -135,6 +135,18 @@ let private targets =
             Action = fun () -> AvatarNative.build repo
         }
         {
+            Name = "publish-aot"
+            Description = "Publish and inspect the host RID single executable"
+            Dependencies = [ "avatar-native"; "sqlite-native" ]
+            Action = fun () -> Aot.publish repo
+        }
+        {
+            Name = "aot-smoke"
+            Description = "Exercise the existing Linux NativeAOT executable in a clean directory"
+            Dependencies = []
+            Action = fun () -> Aot.smoke repo
+        }
+        {
             Name = "unit"
             Description = "Build and run unit test suites"
             Dependencies = [ "build" ]

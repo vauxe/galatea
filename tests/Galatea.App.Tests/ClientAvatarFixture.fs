@@ -291,6 +291,9 @@ type Renderer(?settledFrames: SemaphoreSlim, ?firstFrameRelease: Task) =
                 return frame
             }
 
+        member this.Close _ = (this :> IDisposable).Dispose()
+
+    interface IDisposable with
         member _.Dispose() =
             Interlocked.Increment(&disposals) |> ignore
 

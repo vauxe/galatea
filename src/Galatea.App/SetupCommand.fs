@@ -323,5 +323,8 @@ module internal SetupCommand =
                                 (Result.defaultValue ClientPreferences.defaults preferences)
                                 cancellation
 
-                        return result |> Result.map (Option.iter (printfn "%s")) |> Result.mapError _.Message
+                        return
+                            result
+                            |> Result.map (Option.iter Console.WriteLine)
+                            |> Result.mapError _.Message
                 }

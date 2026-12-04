@@ -324,12 +324,13 @@ module SetupWizard =
         |> Option.defaultValue Map.empty
 
     let private unusedName existing (preset: ProviderPreset) =
-        Seq.initInfinite (fun index ->
-            if index = 0 then
-                preset.name
+        let rec available name suffix =
+            if Map.containsKey name existing then
+                available $"{preset.name}-{suffix}" (suffix + 1)
             else
-                $"%s{preset.name}-%d{index + 1}")
-        |> Seq.find (fun name -> not (Map.containsKey name existing))
+                name
+
+        available preset.name 2
 
     let private providerForm baseline choice =
         let existing = providers baseline

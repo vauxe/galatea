@@ -101,7 +101,7 @@ let private stubRenderer () =
             System.Threading.Tasks.Task.FromResult(new CellFrame(request.Columns, request.Rows))
 
         member _.Pan(_, _, _, _, state) = state
-        member _.Dispose() = ()
+        member _.Close _ = ()
     }
 
 let private stubFocusControl () =

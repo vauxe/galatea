@@ -17,7 +17,7 @@
 
 ## Quick start
 
-Runs from source for now. Requires Linux, WSL2, or macOS, the .NET 11 SDK (11.0.100+, [global.json](global.json)), and `bubblewrap` on Linux/WSL2. Optional on Linux: `wl-clipboard` or `xclip` for local clipboard and image paste. For the 3D avatar renderer: `cmake` and a C/C++ compiler ([details](docs/avatar.md)).
+For a source build, install Linux, WSL2, or macOS, the .NET 11 SDK (11.0.100+, [global.json](global.json)), and `bubblewrap` on Linux/WSL2. Optional on Linux: `wl-clipboard` or `xclip` for local clipboard and image paste. For the 3D avatar renderer: `cmake` and a C/C++ compiler ([details](docs/avatar.md)).
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
@@ -26,6 +26,12 @@ dotnet run --project src/Galatea.App --no-build
 ```
 
 On first launch with no model configured, the setup wizard opens automatically (press `Esc` to skip). Run `galatea setup` or `/setup` to configure a model, credentials, and an optional 2D companion. `Ctrl+P` opens commands. `galatea -p` runs from scripts. …complete.
+
+On Linux x64, build and test the standalone executable with the following command. Copy `artifacts/publish-aot/linux-x64/galatea` to run it without installing .NET. See [build prerequisites](docs/configuration.md#standalone-executable) and [qualification results](docs/status.md#standalone-executable).
+
+```sh
+dotnet run --project tools/Build -- --target publish-aot aot-smoke
+```
 
 ## Docs
 

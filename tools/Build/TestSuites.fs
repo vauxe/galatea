@@ -57,19 +57,30 @@ let runProcess (start: ProcessStartInfo) (timeout: TimeSpan) (log: string) =
 
 let private targetPath repo project log =
     let query = ProcessStartInfo("dotnet", WorkingDirectory = repo)
+    let result = Path.GetTempFileName()
 
-    for arg in [ "msbuild"; project; "-nologo"; "-getProperty:TargetPath" ] do
-        query.ArgumentList.Add arg
+    try
+        for arg in
+            [
+                "msbuild"
+                project
+                "-nologo"
+                "-getProperty:TargetPath"
+                "-getResultOutputFile:" + result
+            ] do
+            query.ArgumentList.Add arg
 
-    if runProcess query (TimeSpan.FromSeconds 30.) log <> 0 then
-        failwithf "Could not resolve TargetPath for %s: %s" project (File.ReadAllText log)
+        if runProcess query (TimeSpan.FromSeconds 30.) log <> 0 then
+            failwithf "Could not resolve TargetPath for %s: %s" project (File.ReadAllText log)
 
-    let path = (File.ReadAllText log).Trim()
+        let path = (File.ReadAllText result).Trim()
 
-    if not (Path.IsPathFullyQualified path && File.Exists path) then
-        failwithf "Missing TargetPath for %s: %s" project path
+        if not (Path.IsPathFullyQualified path && File.Exists path) then
+            failwithf "Missing TargetPath for %s: %s" project path
 
-    path
+        path
+    finally
+        File.Delete result
 
 let private invoke environment repo assembly arguments timeout log =
     let start = ProcessStartInfo("dotnet", WorkingDirectory = repo)

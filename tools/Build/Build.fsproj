@@ -14,6 +14,7 @@
     <Compile Include="AvatarGlyphs.fs" />
     <Compile Include="AvatarNative.fs" />
     <Compile Include="SqliteNative.fs" />
+    <Compile Include="Aot.fs" />
     <Compile Include="DocChecks.fs" />
     <Compile Include="TestSuites.fs" />
     <Compile Include="Program.fs" />
