@@ -3,7 +3,7 @@ namespace Galatea.Avatar
 open System
 open System.Collections.Generic
 open System.IO
-open SkiaSharp
+open System.Numerics
 
 [<Struct; NoComparison>]
 type private CompanionRequestKey =
@@ -97,8 +97,8 @@ type private CompanionFrameKey =
         CanvasWidth: int
         CanvasHeight: int
         FaceBounds: struct (int * int * int * int * float32)
-        NaturalBounds: SKRect
-        HeadBounds: SKRect
+        NaturalBounds: RectF
+        HeadBounds: RectF
         Face: string
         PreviousFace: string option
         Dissolve: float32
@@ -143,7 +143,150 @@ module CompanionRenderer =
 
         let top = max (-head.Top * scale) (min (h - head.Bottom * scale) targetTop)
 
-        SKRect.Create(left, top, float32 pack.Canvas.Width * scale, float32 pack.Canvas.Height * scale)
+        RectF.Create(left, top, float32 pack.Canvas.Width * scale, float32 pack.Canvas.Height * scale)
+
+/// Pixel coordinates refer to centers. Filter footprints widen to cover source pixels when reducing.
+module internal Raster =
+    let private read (image: RgbaBitmap) x y =
+        let i = y * image.RowBytes + x * 4
+        let p = image.Pixels
+        Vector4(float32 p[i], float32 p[i + 1], float32 p[i + 2], float32 p[i + 3])
+
+    let private footprint center scale limit =
+        if scale <= 1.f then
+            let p = center - 0.5f
+            let left = floor p
+            struct (max 0 (int left), min (limit - 1) (int left + 1), p - left)
+        else
+            let left = max 0.f (center - scale * 0.5f)
+            let right = min (float32 limit) (center + scale * 0.5f)
+            struct (int left, min (limit - 1) (int (ceil right) - 1), left)
+
+    let private weight first last fraction center scale index =
+        if first = last then
+            1.f
+        elif scale <= 1.f then
+            if index = first then 1.f - fraction else fraction
+        else
+            let right = center + scale * 0.5f
+            (min right (float32 index + 1.f) - max fraction (float32 index)) / scale
+
+    let private sample (image: RgbaBitmap) (rect: RectF) x y =
+        let sx, sy = float32 image.Width / rect.Width, float32 image.Height / rect.Height
+        let cx, cy = (x - rect.Left) * sx, (y - rect.Top) * sy
+        let struct (x0, x1, fx) = footprint cx sx image.Width
+        let struct (y0, y1, fy) = footprint cy sy image.Height
+        let mutable red, green, blue, alpha, total = 0., 0., 0., 0., 0.
+        let pixels = image.Pixels
+
+        for row = y0 to y1 do
+            let wy = float (weight y0 y1 fy cy sy row)
+
+            for col = x0 to x1 do
+                let w = wy * float (weight x0 x1 fx cx sx col)
+                let i = row * image.RowBytes + col * 4
+                red <- red + float pixels[i] * w
+                green <- green + float pixels[i + 1] * w
+                blue <- blue + float pixels[i + 2] * w
+                alpha <- alpha + float pixels[i + 3] * w
+                total <- total + w
+
+        Vector4(float32 (red / total), float32 (green / total), float32 (blue / total), float32 (alpha / total))
+
+    let private floorChannels (v: Vector4) =
+        Vector4(floor v.X, floor v.Y, floor v.Z, floor v.W)
+
+    // Premultiplied RGBA8888 rounds at each layer store. The integer blend
+    // multiply preserves both endpoints for every byte channel.
+    let private scaleByte (color: Vector4) alpha =
+        floorChannels ((color * alpha + Vector4(255.f)) / 256.f)
+
+    let private rounded (color: Vector4) = floorChannels (color + Vector4(0.5f))
+
+    let private over (target: RgbaBitmap) x y (source: Vector4) =
+        let src = rounded source
+        let pixel = src + scaleByte (read target x y) (255.f - src.W)
+        let i = y * target.RowBytes + x * 4
+
+        let channel v =
+            byte (Math.Clamp(int (v + 0.5f), 0, 255))
+
+        target.Pixels[i] <- channel pixel.X
+        target.Pixels[i + 1] <- channel pixel.Y
+        target.Pixels[i + 2] <- channel pixel.Z
+        target.Pixels[i + 3] <- channel pixel.W
+
+    let private visit (target: RgbaBitmap) (bounds: RectF) draw =
+        for y = max 0 (int (floor bounds.Top)) to min target.Height (int (ceil bounds.Bottom)) - 1 do
+            for x = max 0 (int (floor bounds.Left)) to min target.Width (int (ceil bounds.Right)) - 1 do
+                draw x y (float32 x + 0.5f) (float32 y + 0.5f)
+
+    let sprite target (rect: RectF) source =
+        visit target rect (fun x y px py ->
+            if px >= rect.Left && px < rect.Right && py >= rect.Top && py < rect.Bottom then
+                over target x y (sample source rect px py))
+
+    let face target (rect: RectF) degrees previous current progress =
+        let radians = MathF.PI * (degrees % 360.f / 180.f)
+        let c, s = cos radians, sin radians
+        let feather = min 3.f (min rect.Width rect.Height * 0.05f)
+        let opacity a = float32 (int (a * 255.f))
+
+        let layer img alpha x y =
+            match img with
+            | Some source -> scaleByte (rounded (sample source rect x y)) (opacity alpha)
+            | None -> Vector4.Zero
+
+        visit target (rect.RotatedBounds degrees) (fun x y px py ->
+            let dx, dy = px - rect.MidX, py - rect.MidY
+            let u, v = rect.MidX + c * dx + s * dy, rect.MidY - s * dx + c * dy
+
+            if u >= rect.Left && u < rect.Right && v >= rect.Top && v < rect.Bottom then
+                let color = layer previous (1.f - progress) u v + layer current progress u v
+                let horizontal = min 1.f (min (u - rect.Left) (rect.Right - u) / feather)
+                let vertical = min 1.f (min (v - rect.Top) (rect.Bottom - v) / feather)
+
+                let mask (layer: Vector4) (coverage: float32) =
+                    rounded (layer * (floor (coverage * 255.f + 0.5f) / 255.f))
+
+                over target x y (mask (mask color horizontal) vertical))
+
+    let emote target kind x y =
+        let z dx dy =
+            dx >= 0.f
+            && dx <= 5.f
+            && (abs dy <= 0.75f
+                || abs (dy - 5.f) <= 0.75f
+                || (dy >= 0.f && dy <= 5.f && abs (dx + dy - 5.f) <= 1.06f))
+
+        let inside dx dy =
+            match kind with
+            | EmoteOverlay.Sweatdrop -> dy >= 0.f && dy <= 9.f && abs dx <= 2.f / 3.f * dy * sqrt (1.f - dy / 9.f)
+            | EmoteOverlay.Sparkle ->
+                (abs dx <= 5.f && abs (dy - 5.f) <= 0.75f)
+                || (abs dx <= 0.75f && dy >= 0.f && dy <= 10.f)
+            | EmoteOverlay.SleepZzz -> z dx dy || z (dx + 5.f) (dy + 7.f)
+            | EmoteOverlay.NoEmote -> false
+
+        let straight =
+            if kind = EmoteOverlay.Sparkle then
+                Vector4(245.f, 217.f, 143.f, 230.f)
+            else
+                Vector4(150.f, 202.f, 224.f, 225.f)
+
+        let color =
+            Vector4(straight.X, straight.Y, straight.Z, 255.f) * (straight.W / 255.f)
+
+        visit target (RectF(x - 6.f, y - 8.f, x + 6.f, y + 11.f)) (fun ix iy px py ->
+            let mutable count = 0
+
+            for sy = 0 to 3 do
+                for sx = 0 to 3 do
+                    if inside (px - x + (float32 sx - 1.5f) * 0.25f) (py - y + (float32 sy - 1.5f) * 0.25f) then
+                        count <- count + 1
+
+            if count > 0 then
+                over target ix iy (color * (float32 count / 16.f)))
 
 /// A single render owner holds decoded bitmaps and immutable encoded frames.
 type CompanionRenderer
@@ -159,17 +302,16 @@ type CompanionRenderer
         LinkedList<struct (CompanionRenderRequest * TerminalFrame.Image * int64)>()
 
     let frames = Dictionary<CompanionFrameKey, LinkedListNode<_>>()
-    let mutable scratch: SKBitmap option = None
+    let mutable scratch: RgbaBitmap option = None
     let mutable frameBytes = 0L
 
     let bitmaps =
-        Dictionary<struct (string * string), struct (SKBitmap * LinkedListNode<struct (string * string)>)>()
+        Dictionary<struct (string * string), struct (RgbaBitmap * LinkedListNode<struct (string * string)>)>()
 
     let bitmapOrder = LinkedList<struct (string * string)>()
     let mutable bitmapBytes = 0L
     let mutable disposed = false
     let mutable hits, misses = 0L, 0L
-    let sampling = SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear)
 
     let bitmap revision path =
         let key = struct (revision, path)
@@ -188,16 +330,15 @@ type CompanionRenderer
                 CompanionValidation.decodePng (File.ReadAllBytes path)
                 |> Result.defaultWith (fun reason -> raise (InvalidDataException reason))
 
-            let size = int64 value.ByteCount
+            let size = int64 value.Pixels.Length
 
             while bitmaps.Count > 0
                   && (bitmaps.Count >= 16 || bitmapBytes + size > 64L * 1024L * 1024L) do
                 let oldPath = (bitmapOrder.Last |> nonNull).Value
                 bitmapOrder.RemoveLast()
                 let struct (old, _) = bitmaps[oldPath]
-                bitmapBytes <- bitmapBytes - int64 old.ByteCount
+                bitmapBytes <- bitmapBytes - int64 old.Pixels.Length
                 bitmaps.Remove oldPath |> ignore
-                old.Dispose()
 
             bitmaps.Add(key, struct (value, bitmapOrder.AddFirst key))
             bitmapBytes <- bitmapBytes + size
@@ -212,44 +353,36 @@ type CompanionRenderer
             |> Option.orElseWith (fun () -> variants.TryFind(emotion + "_open"))
             |> Option.orElseWith (fun () -> variants.TryFind emotion))
 
-    let drawBitmap revision (canvas: SKCanvas) path (rect: SKRect) (paint: SKPaint) =
-        use image = SKImage.FromBitmap(bitmap revision path)
-        canvas.DrawImage(image, rect, sampling, paint)
-
     let faceRectangle (face: FaceRect) =
-        SKRect(float32 face.X, float32 face.Y, float32 (face.X + face.Width), float32 (face.Y + face.Height))
+        RectF(float32 face.X, float32 face.Y, float32 (face.X + face.Width), float32 (face.Y + face.Height))
 
-    let overlayRectangle width (face: SKRect) =
-        SKRect(
+    let overlayRectangle width (face: RectF) =
+        RectF(
             face.Right,
             max 0.f (face.Top - face.Height * 0.25f),
             min (float32 width) (face.Right + face.Width * 0.3f),
             face.Top + face.Height * 0.25f
         )
 
-    let emoteAnchor width (face: SKRect) =
+    let emoteAnchor width (face: RectF) =
         struct (min (float32 width - 8.f) (face.Right + 5.f), max 8.f face.Top)
 
-    let traceSweatdrop (path: SKPath) x y =
-        path.MoveTo(x, y)
-        path.CubicTo(x - 8.f, y + 12.f, x + 8.f, y + 12.f, x, y)
-
-    let sparkleBounds x y = SKRect(x - 5.f, y, x + 5.f, y + 10.f)
+    let sparkleBounds x y = RectF(x - 5.f, y, x + 5.f, y + 10.f)
 
     let zBounds x y i =
         let left, top = x - float32 i * 5.f, y - float32 i * 7.f
-        SKRect(left, top, left + 5.f, top + 5.f)
+        RectF(left, top, left + 5.f, top + 5.f)
 
     let canvasChanges (old: CompanionRenderRequest) (req: CompanionRenderRequest) =
         let pack = req.Pack
         let face = faceRectangle pack.FaceRect
-        let mutable dirty = SKRectI.Empty
+        let mutable dirty = RectI.Empty
 
-        let add (bounds: SKRect) =
+        let add (bounds: RectF) =
             if bounds.Width > 0.f && bounds.Height > 0.f then
                 // Two canvas pixels cover the antialias fringe and the 1.5 px emote stroke.
                 let rect =
-                    SKRectI(
+                    RectI(
                         max 0 (int (floor bounds.Left) - 2),
                         max 0 (int (floor bounds.Top) - 2),
                         min pack.Canvas.Width (int (ceil bounds.Right) + 2),
@@ -257,17 +390,14 @@ type CompanionRenderer
                     )
 
                 if rect.Width > 0 && rect.Height > 0 then
-                    dirty <- if dirty.IsEmpty then rect else SKRectI.Union(dirty, rect)
+                    dirty <- if dirty.IsEmpty then rect else RectI.Union(dirty, rect)
 
         if
             old.FaceKey <> req.FaceKey
             || old.PreviousFaceKey <> req.PreviousFaceKey
             || old.DissolveProgress <> req.DissolveProgress
         then
-            let rotation =
-                SKMatrix.CreateRotationDegrees(pack.FaceRect.RotationDeg, face.MidX, face.MidY)
-
-            add (rotation.MapRect face)
+            add (face.RotatedBounds pack.FaceRect.RotationDeg)
 
         let addEmote emote =
             if emote <> EmoteOverlay.NoEmote then
@@ -277,10 +407,7 @@ type CompanionRenderer
                     let struct (x, y) = emoteAnchor pack.Canvas.Width face
 
                     match emote with
-                    | EmoteOverlay.Sweatdrop ->
-                        use path = new SKPath()
-                        traceSweatdrop path x y
-                        add path.TightBounds
+                    | EmoteOverlay.Sweatdrop -> add (RectF(x - 3.f, y, x + 3.f, y + 9.f))
                     | EmoteOverlay.Sparkle -> add (sparkleBounds x y)
                     | EmoteOverlay.SleepZzz ->
                         add (zBounds x y 0)
@@ -293,94 +420,37 @@ type CompanionRenderer
 
         dirty
 
-    let compose (req: CompanionRenderRequest) (working: SKBitmap) =
+    let compose (req: CompanionRenderRequest) (working: RgbaBitmap) =
         let pack = req.Pack
-        let drawBitmap = drawBitmap pack.AssetRevision
-        use canvas = new SKCanvas(working)
-        canvas.Clear SKColors.Transparent
-        use paint = new SKPaint(IsAntialias = true)
-        drawBitmap canvas pack.Poses[req.Pose] (SKRect(0.f, 0.f, float32 working.Width, float32 working.Height)) paint
-        let face = pack.FaceRect
+        let asset = bitmap pack.AssetRevision
+        let pose = asset pack.Poses[req.Pose]
 
-        let rect = faceRectangle face
-        // Mask the whole face layer once so dissolve endpoints retain the same edge opacity.
-        canvas.SaveLayer() |> ignore
-        canvas.Save() |> ignore
-        canvas.RotateDegrees(face.RotationDeg, rect.MidX, rect.MidY)
-
-        let drawFace key alpha =
-            facePath req key
-            |> Option.iter (fun path ->
-                paint.Color <- SKColors.White.WithAlpha(byte (Math.Clamp(alpha, 0.f, 1.f) * 255.f))
-                drawBitmap canvas path rect paint)
-
-        let blending = req.PreviousFaceKey.IsSome && req.DissolveProgress < 0.99f
-
-        if blending then
-            req.PreviousFaceKey
-            |> Option.iter (fun key -> drawFace key (1.f - req.DissolveProgress))
-
-            paint.BlendMode <- SKBlendMode.Plus
-            drawFace req.FaceKey req.DissolveProgress
-            paint.BlendMode <- SKBlendMode.SrcOver
+        if pose.Width = working.Width && pose.Height = working.Height then
+            Array.Copy(pose.Pixels, working.Pixels, working.Pixels.Length)
         else
-            drawFace req.FaceKey 1.f
+            Array.Clear working.Pixels
+            Raster.sprite working (RectF.Create(float32 working.Width, float32 working.Height)) pose
 
-        use maskPaint = new SKPaint(BlendMode = SKBlendMode.DstIn, IsAntialias = true)
-        let feather = min 3.f (float32 (min face.Width face.Height) * 0.05f)
+        let rect = faceRectangle pack.FaceRect
+        let face key = facePath req key |> Option.map asset
+        let previous = req.PreviousFaceKey |> Option.bind face
+        let current = face req.FaceKey
 
-        use horizontal =
-            SKShader.CreateLinearGradient(
-                SKPoint(rect.Left, rect.Top),
-                SKPoint(rect.Right, rect.Top),
-                [| SKColors.Transparent; SKColors.White; SKColors.White; SKColors.Transparent |],
-                [| 0.f; feather / rect.Width; 1.f - feather / rect.Width; 1.f |],
-                SKShaderTileMode.Clamp
-            )
+        if current.IsSome || previous.IsSome then
+            let progress =
+                if req.PreviousFaceKey.IsSome then
+                    req.DissolveProgress
+                else
+                    1.f
 
-        maskPaint.Shader <- horizontal
-        canvas.DrawRect(rect, maskPaint)
-
-        use vertical =
-            SKShader.CreateLinearGradient(
-                SKPoint(rect.Left, rect.Top),
-                SKPoint(rect.Left, rect.Bottom),
-                [| SKColors.Transparent; SKColors.White; SKColors.White; SKColors.Transparent |],
-                [| 0.f; feather / rect.Height; 1.f - feather / rect.Height; 1.f |],
-                SKShaderTileMode.Clamp
-            )
-
-        maskPaint.Shader <- vertical
-        canvas.DrawRect(rect, maskPaint)
-        canvas.Restore()
-        canvas.Restore()
-        paint.Color <- SKColors.White
+            Raster.face working rect pack.FaceRect.RotationDeg previous current progress
 
         if req.EmotesEnabled && req.Emote <> EmoteOverlay.NoEmote then
             match pack.Overlays.TryFind req.Emote with
-            | Some path -> drawBitmap canvas path (overlayRectangle working.Width rect) paint
+            | Some path -> Raster.sprite working (overlayRectangle working.Width rect) (asset path)
             | None ->
                 let struct (x, y) = emoteAnchor working.Width rect
-                paint.Color <- SKColor(150uy, 202uy, 224uy, 225uy)
-                paint.StrokeWidth <- 1.5f
-
-                match req.Emote with
-                | EmoteOverlay.Sweatdrop ->
-                    use path = new SKPath()
-                    traceSweatdrop path x y
-                    canvas.DrawPath(path, paint)
-                | EmoteOverlay.Sparkle ->
-                    let bounds = sparkleBounds x y
-                    paint.Color <- SKColor(245uy, 217uy, 143uy, 230uy)
-                    canvas.DrawLine(bounds.Left, y + 5.f, bounds.Right, y + 5.f, paint)
-                    canvas.DrawLine(x, bounds.Top, x, bounds.Bottom, paint)
-                | EmoteOverlay.SleepZzz ->
-                    for i in 0..1 do
-                        let bounds = zBounds x y i
-                        canvas.DrawLine(bounds.Left, bounds.Top, bounds.Right, bounds.Top, paint)
-                        canvas.DrawLine(bounds.Right, bounds.Top, bounds.Left, bounds.Bottom, paint)
-                        canvas.DrawLine(bounds.Left, bounds.Bottom, bounds.Right, bounds.Bottom, paint)
-                | EmoteOverlay.NoEmote -> ()
+                Raster.emote working req.Emote x y
 
     let frameGeometry (req: CompanionRenderRequest) =
         struct (req.Pack.AssetRevision,
@@ -433,11 +503,9 @@ type CompanionRenderer
     let workingBitmap (req: CompanionRenderRequest) =
         match scratch with
         | Some bitmap when bitmap.Width = req.Pack.Canvas.Width && bitmap.Height = req.Pack.Canvas.Height -> bitmap
-        | previous ->
-            previous |> Option.iter _.Dispose()
+        | _ ->
 
-            let bitmap =
-                new SKBitmap(req.Pack.Canvas.Width, req.Pack.Canvas.Height, SKColorType.Rgba8888, SKAlphaType.Premul)
+            let bitmap = RgbaBitmap(req.Pack.Canvas.Width, req.Pack.Canvas.Height)
 
             scratch <- Some bitmap
             bitmap
@@ -454,7 +522,7 @@ type CompanionRenderer
             if req.FitCanvas then
                 let scale = min (w / float32 working.Width) (h / float32 working.Height)
                 let width, height = float32 working.Width * scale, float32 working.Height * scale
-                SKRect.Create((w - width) * 0.5f, (h - height) * 0.5f, width, height)
+                RectF.Create((w - width) * 0.5f, (h - height) * 0.5f, width, height)
             else
                 CompanionRenderer.placement req.Pack w h
 
@@ -471,7 +539,7 @@ type CompanionRenderer
 
                 let region =
                     if dirty.IsEmpty then
-                        SKRectI.Empty
+                        RectI.Empty
                     else
                         CompanionEncoder.affectedCells
                             working
@@ -503,7 +571,7 @@ type CompanionRenderer
                 | ValueSome(struct (image, region)) ->
                     image.CopyWordsTo(cells.Buffer.AsSpan())
                     region
-                | ValueNone -> SKRectI(0, 0, req.Columns, req.Rows)
+                | ValueNone -> RectI(0, 0, req.Columns, req.Rows)
 
             CompanionEncoder.encodeRegion
                 templates
@@ -596,10 +664,6 @@ type CompanionRenderer
             if not disposed then
                 disposed <- true
 
-                for struct (value, _) in bitmaps.Values do
-                    value.Dispose()
-
-                scratch |> Option.iter _.Dispose()
                 scratch <- None
                 bitmaps.Clear()
                 bitmapOrder.Clear()

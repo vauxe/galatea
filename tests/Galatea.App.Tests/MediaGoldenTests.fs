@@ -18,7 +18,8 @@ let private prepare input =
     ImagePreparation.tryPrepareHigh input |> Result.defaultWith failtest
 
 module private Inspect =
-    open SkiaSharp
+    open OneImage
+    open System.Runtime.InteropServices
 
     type Image =
         {
@@ -30,34 +31,25 @@ module private Inspect =
         }
 
     let image (bytes: byte[]) =
-        use data = SKData.CreateCopy bytes
-        use codec = SKCodec.Create data
+        let info = OneImage.Image.Identify(ReadOnlyMemory bytes)
 
-        let info =
-            SKImageInfo(codec.Info.Width, codec.Info.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul)
+        let image =
+            OneImage.Image.Load(ReadOnlyMemory bytes, LoadOptions(AutoOrient = false))
 
-        use bitmap = SKBitmap.Decode(data, info)
-
-        let mime =
-            match codec.EncodedFormat with
-            | SKEncodedImageFormat.Png -> "image/png"
-            | SKEncodedImageFormat.Jpeg -> "image/jpeg"
-            | SKEncodedImageFormat.Webp -> "image/webp"
-            | other -> failtestf "Unexpected encoded image format %O" other
+        let pixels = image.ToArray<Rgba32>()
 
         {
-            width = bitmap.Width
-            height = bitmap.Height
-            format = mime
-            origin = int codec.EncodedOrigin
-            rgbaBytes = bitmap.GetPixelSpan().ToArray()
+            width = image.Width
+            height = image.Height
+            format = info.Format.MimeType
+            origin = info.Metadata.Orientation
+            rgbaBytes = MemoryMarshal.AsBytes(pixels.AsSpan()).ToArray()
         }
 
     let companionRgbaBytes bytes =
-        use bitmap = CompanionValidation.decodePng bytes |> Result.defaultWith failtest
-        Expect.isTrue bitmap.ColorSpace.IsSrgb "output profile"
-        Expect.equal (bitmap.ColorType, bitmap.AlphaType) (SKColorType.Rgba8888, SKAlphaType.Premul) "output layout"
-        bitmap.GetPixelSpan().ToArray()
+        let bitmap = CompanionValidation.decodePng bytes |> Result.defaultWith failtest
+        Expect.equal bitmap.RowBytes (bitmap.Width * 4) "tightly packed premultiplied RGBA"
+        bitmap.Pixels
 
 let private samples (image: Inspect.Image) =
     let w, h = image.width, image.height
@@ -99,16 +91,28 @@ let tests =
                     Expect.equal (Convert.ToHexStringLower(SHA256.HashData output.bytes)) digest "frozen file SHA-256"
                     Expect.sequenceEqual output.bytes original "original file bytes"
 
+            for ext in [ "png"; "jpg"; "gif"; "webp" ] do
+                testCase ("reject truncated " + ext)
+                <| fun () ->
+                    let input = bytes (if ext = "gif" then "wide.gif" else "four." + ext)
+
+                    Expect.isError
+                        (ImagePreparation.tryPrepareHigh input[.. input.Length - 2])
+                        "missing last container byte"
+
+                    Expect.isError (ImagePreparation.tryPrepareHigh input[.. input.Length / 2]) "partial pixel stream"
+
+            // Lossless EXIF permutation preserves hard edges at 1:1 scale.
             for orientation, expected in
                 [
                     1, "FE0000FF 00FF01FF 0000FEFF FFFF00FF FE0000FF FFFF00FF"
-                    2, "00FF04FF FE0000FF FFFF00FF 0000FEFF 14F400FF 1A0EEAFF"
-                    3, "FFFD01FF 0000FEFF 00FF01FF FE0000FF E6F208FF EA090DFF"
-                    4, "0000FEFF FFFD01FF FE0000FF 00FF01FF 1A0EEAFF 14F400FF"
-                    5, "FE0000FF 0000FEFF 00FF02FF FFFF00FF EA090DFF E6F208FF"
-                    6, "0000FDFF FE0000FF FFFC00FF 00FF01FF 180CE8FF 16F602FF"
-                    7, "FFFC00FF 00FF01FF 0000FDFF FE0000FF E6F208FF EA090DFF"
-                    8, "00FF02FF FFFF00FF FE0000FF 0000FEFF 16F602FF 180CE8FF"
+                    2, "00FF01FF FE0000FF FFFF00FF 0000FEFF 00FF01FF 0000FEFF"
+                    3, "FFFF00FF 0000FEFF 00FF01FF FE0000FF FFFF00FF FE0000FF"
+                    4, "0000FEFF FFFF00FF FE0000FF 00FF01FF 0000FEFF 00FF01FF"
+                    5, "FE0000FF 0000FEFF 00FF01FF FFFF00FF FE0000FF FFFF00FF"
+                    6, "0000FEFF FE0000FF FFFF00FF 00FF01FF 0000FEFF 00FF01FF"
+                    7, "FFFF00FF 00FF01FF 0000FEFF FE0000FF FFFF00FF FE0000FF"
+                    8, "00FF01FF FFFF00FF FE0000FF 0000FEFF 00FF01FF 0000FEFF"
                 ] do
                 testCase $"EXIF {orientation}"
                 <| fun () ->
@@ -127,12 +131,13 @@ let tests =
                     Expect.equal image.origin 1 "normalized orientation"
                     Expect.equal (samples image) expected "quadrants and both sides of the center seam"
 
+            // Mitchell widens its reconstruction kernel when reducing the image.
             for ext, mime, expected in
                 [
-                    "png", "image/png", "FF0000FF 00FF00FF 0000FFFF FFFF00FF F20706FF F2F807FF"
-                    "jpg", "image/jpeg", "FE0000FF 00FF01FF 0000FEFF FFFF00FF F20801FF F8FF01FF"
-                    "gif", "image/png", "FF0000FF 00FF00FF 0000FFFF FFFF00FF F20706FF F2F807FF"
-                    "webp", "image/webp", "FF0000FF 00FF00FF 0000FFFF FFFF00FF F20706FF F2F807FF"
+                    "png", "image/png", "FF0000FF 00FF00FF 0000FFFF FFFF00FF DD1211FF DDED11FF"
+                    "jpg", "image/jpeg", "FE0000FF 00FF01FF 0000FEFF FFFF00FF ED0C10FF E6EF00FF"
+                    "gif", "image/png", "FF0000FF 00FF00FF 0000FFFF FFFF00FF DD1211FF DDED11FF"
+                    "webp", "image/webp", "FF0000FF 00FF00FF 0000FFFF FFFF00FF DD1211FF DDED11FF"
                 ] do
                 testCase ("resize " + ext)
                 <| fun () ->

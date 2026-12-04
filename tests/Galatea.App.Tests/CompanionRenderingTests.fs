@@ -11,7 +11,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
-open SkiaSharp
+open Galatea.App.ImageFixture
 open Galatea.Avatar
 open Galatea.Terminal
 
@@ -25,23 +25,16 @@ let private wingedPortrait (fixture: PackFixture) =
     )
 
     for file in [ "pose.png"; "proud.png" ] do
-        use bitmap = new SKBitmap(32, 48)
-        use canvas = new SKCanvas(bitmap)
-        canvas.Clear SKColors.Transparent
-        use paint = new SKPaint(Color = SKColors.Coral)
-        canvas.DrawRect(SKRect(5.f, 6.f, 27.f, 46.f), paint)
+        let bitmap = RgbaBitmap(32, 48)
+        fillRect bitmap (RectF(5.f, 6.f, 27.f, 46.f)) Colors.coral
 
         if file = "proud.png" then
-            paint.Color <- SKColors.Red
-            canvas.DrawRect(SKRect(0.f, 0.f, 6.f, 4.f), paint)
-            canvas.DrawRect(SKRect(26.f, 0.f, 32.f, 4.f), paint)
-            canvas.DrawRect(SKRect(12.f, 8.f, 20.f, 12.f), paint)
-            paint.Color <- SKColors.White.WithAlpha 25uy
-            canvas.DrawRect(SKRect(14.f, 2.f, 18.f, 4.f), paint)
+            fillRect bitmap (RectF(0.f, 0.f, 6.f, 4.f)) Colors.red
+            fillRect bitmap (RectF(26.f, 0.f, 32.f, 4.f)) Colors.red
+            fillRect bitmap (RectF(12.f, 8.f, 20.f, 12.f)) Colors.red
+            fillRect bitmap (RectF(14.f, 2.f, 18.f, 4.f)) (Colors.withAlpha 25uy Colors.white)
 
-        use image = SKImage.FromBitmap bitmap
-        use png = image.Encode(SKEncodedImageFormat.Png, 100)
-        File.WriteAllBytes(Path.Combine(fixture.Root, file), png.ToArray())
+        File.WriteAllBytes(Path.Combine(fixture.Root, file), png bitmap)
 
     fixture.Load()
 
@@ -114,27 +107,34 @@ let private encoderAlgorithmTests =
     let ink = struct (95uy, 240uy, 205uy)
 
     let pixel backdrop bitmap =
-        encodeBitmap bitmap (SKRect.Create(0.f, 0.f, 12.f, 24.f)) 4 8 CellDisplay.Pixel backdrop ink 3 3
+        encodeBitmap bitmap (RectF.Create(0.f, 0.f, 12.f, 24.f)) 4 8 CellDisplay.Pixel backdrop ink 3 3
 
     let lab = GlyphFitter.unpackLab
 
     testList
         "encoder algorithms"
         [
+            testCase "a 2048 square solid sprite reduces to its exact RGBA pixel"
+            <| fun () ->
+                let source = RgbaBitmap(2048, 2048)
+                fill source (OneImage.Rgba32(200uy, 170uy, 97uy, 255uy))
+                let target = RgbaBitmap(1, 1)
+                Raster.sprite target (RectF.Create(1.f, 1.f)) source
+
+                Expect.sequenceEqual
+                    target.Pixels
+                    [| 200uy; 170uy; 97uy; 255uy |]
+                    "all four channels survive box filtering"
+
             testCase "Chars reconstructs a binary atlas mask and preserves faint coverage"
             <| fun () ->
-                use bitmap = new SKBitmap(24, 16, SKColorType.Rgba8888, SKAlphaType.Premul)
-                use canvas = new SKCanvas(bitmap)
-                canvas.Clear SKColors.Transparent
-                use paint = new SKPaint(Color = SKColors.Red)
-                canvas.DrawRect(SKRect(0.f, 0.f, 8.f, 8.f), paint)
-                paint.Color <- SKColors.Blue
-                canvas.DrawRect(SKRect(0.f, 8.f, 8.f, 16.f), paint)
-                paint.Color <- SKColors.White.WithAlpha 1uy
-                canvas.DrawRect(SKRect(8.f, 0.f, 16.f, 16.f), paint)
+                let bitmap = RgbaBitmap(24, 16)
+                fillRect bitmap (RectF(0.f, 0.f, 8.f, 8.f)) Colors.red
+                fillRect bitmap (RectF(0.f, 8.f, 8.f, 16.f)) Colors.blue
+                fillRect bitmap (RectF(8.f, 0.f, 16.f, 16.f)) (Colors.withAlpha 1uy Colors.white)
 
                 let words =
-                    encodeBitmap bitmap (SKRect.Create(24.f, 16.f)) 8 16 CellDisplay.Chars dark ink 3 1
+                    encodeBitmap bitmap (RectF.Create(24.f, 16.f)) 8 16 CellDisplay.Chars dark ink 3 1
 
                 Expect.sequenceEqual
                     words[..3]
@@ -146,18 +146,15 @@ let private encoderAlgorithmTests =
                 Expect.sequenceEqual words[10..13] [| 0x20u; 0x12161fu; 0x12161fu; 0u |] "fully empty cell"
             testCase "Chars filters in linear premultiplied light when shrinking or enlarging"
             <| fun () ->
-                use bitmap = new SKBitmap(16, 16, SKColorType.Rgba8888, SKAlphaType.Premul)
-                use canvas = new SKCanvas(bitmap)
-                canvas.Clear SKColors.Transparent
-                use paint = new SKPaint(Color = SKColors.Red)
+                let bitmap = RgbaBitmap(16, 16)
 
                 for x in 0..2..14 do
-                    canvas.DrawRect(SKRect(float32 x, 0.f, float32 (x + 1), 16.f), paint)
+                    fillRect bitmap (RectF(float32 x, 0.f, float32 (x + 1), 16.f)) Colors.red
 
                 let words =
                     encodeBitmap
                         bitmap
-                        (SKRect.Create(8.f, 16.f))
+                        (RectF.Create(8.f, 16.f))
                         8
                         16
                         CellDisplay.Chars
@@ -171,14 +168,14 @@ let private encoderAlgorithmTests =
                     [| 0x20u; 0xbc00bcu; 0xbc00bcu; 1u |]
                     "half-covered red blends with blue in linear light"
 
-                use small = new SKBitmap(2, 2, SKColorType.Rgba8888, SKAlphaType.Premul)
-                use screen = new SKCanvas(small)
-                screen.Clear(SKColor(128uy, 64uy, 32uy, 128uy))
+                let small = RgbaBitmap(2, 2)
+
+                fill small (OneImage.Rgba32(128uy, 64uy, 32uy, 128uy))
 
                 let words =
                     encodeBitmap
                         small
-                        (SKRect.Create(-8.f, -16.f, 32.f, 64.f))
+                        (RectF.Create(-8.f, -16.f, 32.f, 64.f))
                         8
                         16
                         CellDisplay.Chars
@@ -193,16 +190,12 @@ let private encoderAlgorithmTests =
                     "premultiplied bytes are unassociated before linearization"
             testCase "Pixel region clamps writes and matches full-frame guards across strips"
             <| fun () ->
-                use bitmap = new SKBitmap(270, 40, SKColorType.Rgba8888, SKAlphaType.Premul)
-                use canvas = new SKCanvas(bitmap)
-                use paint = new SKPaint(Color = SKColors.OrangeRed)
-                canvas.Clear SKColors.Transparent
-                canvas.DrawRect(SKRect(248.f, 2.f, 270.f, 36.f), paint)
-                paint.Color <- SKColors.Blue
-                canvas.DrawRect(SKRect(254.f, 9.f, 260.f, 24.f), paint)
-                canvas.Flush()
+                let bitmap = RgbaBitmap(270, 40)
+                fillRect bitmap (RectF(248.f, 2.f, 270.f, 36.f)) Colors.orangeRed
+                fillRect bitmap (RectF(254.f, 9.f, 260.f, 24.f)) Colors.blue
 
-                let placement = SKRect.Create(-1.625f, -3.375f, 265.5f, 36.75f)
+
+                let placement = RectF.Create(-1.625f, -3.375f, 265.5f, 36.75f)
                 let full = encodeBitmap bitmap placement 4 8 CellDisplay.Pixel dark ink 65 4
                 use cells = new CellFrame(65, 4)
                 cells.Buffer.AsSpan().Fill UInt32.MaxValue
@@ -219,7 +212,7 @@ let private encoderAlgorithmTests =
                     dark
                     ink
                     cells
-                    (SKRectI(63, -1, 68, 2))
+                    (RectI(63, -1, 68, 2))
 
                 let actual = cells.Words.ToArray()
 
@@ -232,11 +225,10 @@ let private encoderAlgorithmTests =
                             Expect.equal actual[i] expected "only the clamped rectangle's five words change"
             testCase "Pixel packs RGB555 upper and lower halves and uses an inclusive half-alpha cutoff"
             <| fun () ->
-                use bitmap = new SKBitmap(12, 24, SKColorType.Rgba8888, SKAlphaType.Premul)
-                use canvas = new SKCanvas(bitmap)
-                use paint = new SKPaint(Color = SKColors.Blue)
-                canvas.Clear SKColors.Red
-                canvas.DrawRect(SKRect(0.f, 12.f, 12.f, 24.f), paint)
+                let bitmap = RgbaBitmap(12, 24)
+
+                fill bitmap Colors.red
+                fillRect bitmap (RectF(0.f, 12.f, 12.f, 24.f)) Colors.blue
                 let words = pixel dark bitmap
 
                 Expect.sequenceEqual
@@ -244,45 +236,39 @@ let private encoderAlgorithmTests =
                     [| 0x2580u; 0xff0000u; 0x0000ffu; 1u |]
                     "upper red and lower blue use the RGB word order"
 
-                canvas.Clear SKColors.Transparent
-                paint.Color <- SKColors.White
-                canvas.DrawRect(SKRect(4.f, 8.f, 6.f, 12.f), paint)
-                paint.Color <- SKColors.White.WithAlpha 127uy
-                canvas.DrawRect(SKRect(4.f, 12.f, 8.f, 16.f), paint)
+                fill bitmap Colors.transparent
+                fillRect bitmap (RectF(4.f, 8.f, 6.f, 12.f)) Colors.white
+                fillRect bitmap (RectF(4.f, 12.f, 8.f, 16.f)) (Colors.withAlpha 127uy Colors.white)
                 let words = pixel dark bitmap
                 Expect.equal words[20] 0x2580u "exactly half the upper footprint survives"
                 Expect.notEqual words[21] 0x12161fu "covered upper pixel gets art color"
                 Expect.equal words[22] 0x12161fu "subthreshold lower pixel clears to exact backdrop"
                 Expect.equal words[23] 1u "one surviving half permits picking"
-                canvas.Clear(SKColors.White.WithAlpha 127uy)
+                fill bitmap (Colors.withAlpha 127uy Colors.white)
                 let words = pixel dark bitmap
                 Expect.sequenceEqual words[20..23] [| 0x20u; 0x12161fu; 0x12161fu; 0u |] "both halves cut out"
             for color in StageColor.Ordered do
                 testCase $"Pixel {color} includes exact half coverage after box reduction"
                 <| fun () ->
-                    use bitmap = new SKBitmap(48, 8, SKColorType.Rgba8888, SKAlphaType.Premul)
-                    use canvas = new SKCanvas(bitmap)
-                    use paint = new SKPaint(Color = SKColors.Red)
-                    canvas.Clear SKColors.Transparent
-                    canvas.DrawRect(SKRect(0.f, 0.f, 24.f, 4.f), paint)
+                    let bitmap = RgbaBitmap(48, 8)
+                    fillRect bitmap (RectF(0.f, 0.f, 24.f, 4.f)) Colors.red
 
                     let encode () =
-                        encodeWithColor bitmap (SKRect.Create(4.f, 8.f)) 4 8 CellDisplay.Pixel color dark ink 1 1
+                        encodeWithColor bitmap (RectF.Create(4.f, 8.f)) 4 8 CellDisplay.Pixel color dark ink 1 1
 
                     let half = encode ()
                     Expect.equal half[0] 0x2580u "12-source-pixel taps retain the exact cutoff"
                     Expect.notEqual half[1] 0x12161fu "upper half has visible red ink"
                     Expect.equal half[2] 0x12161fu "lower half stays backdrop"
 
-                    paint.BlendMode <- SKBlendMode.Clear
-                    canvas.DrawRect(SKRect(0.f, 0.f, 1.f, 1.f), paint)
+                    fillRect bitmap (RectF(0.f, 0.f, 1.f, 1.f)) Colors.transparent
                     let less = encode ()
                     Expect.equal less[3] 0u "a one-texel reduction falls strictly below half coverage"
 
                 testCase $"Pixel {color} retains the half-alpha box average of byte texels"
                 <| fun () ->
-                    use bitmap = new SKBitmap(16, 8, SKColorType.Rgba8888, SKAlphaType.Premul)
-                    let pixels = bitmap.GetPixelSpan()
+                    let bitmap = RgbaBitmap(16, 8)
+                    let pixels = bitmap.Pixels.AsSpan()
                     pixels.Clear()
                     let alphas = [| 0uy; 10uy; 250uy; 250uy |]
 
@@ -293,7 +279,7 @@ let private encoderAlgorithmTests =
                             pixels[i] <- alpha
                             pixels[i + 3] <- alpha
 
-                    let placement = SKRect.Create(4.f, 8.f)
+                    let placement = RectF.Create(4.f, 8.f)
 
                     let half = encodeWithColor bitmap placement 4 8 CellDisplay.Pixel color dark ink 1 1
 
@@ -303,65 +289,54 @@ let private encoderAlgorithmTests =
 
             testCase "Pixel sel-out darkens the silhouette, preserves ink, and samples beyond the viewport"
             <| fun () ->
-                use bitmap = new SKBitmap(20, 32, SKColorType.Rgba8888, SKAlphaType.Premul)
-                use canvas = new SKCanvas(bitmap)
-                use paint = new SKPaint(Color = SKColors.Coral)
-                canvas.Clear SKColors.Transparent
-                canvas.DrawRect(SKRect(4.f, 4.f, 16.f, 28.f), paint)
+                let bitmap = RgbaBitmap(20, 32)
+                fillRect bitmap (RectF(4.f, 4.f, 16.f, 28.f)) Colors.coral
 
                 let encode placement columns rows =
                     encodeBitmap bitmap placement 4 8 CellDisplay.Pixel dark ink columns rows
 
-                let whole = encode (SKRect.Create(20.f, 32.f)) 5 4
-                let clipped = encode (SKRect.Create(-8.f, -8.f, 20.f, 32.f)) 1 2
+                let whole = encode (RectF.Create(20.f, 32.f)) 5 4
+                let clipped = encode (RectF.Create(-8.f, -8.f, 20.f, 32.f)) 1 2
                 let outline = whole[(5 + 1) * 5 + 1]
                 let interior = whole[(5 + 2) * 5 + 1]
                 Expect.isGreaterThan ((lab interior).X - (lab outline).X) 0.055f "selective outline visibly darkens"
                 Expect.equal clipped[1] interior "offscreen neighbors prevent a false outline at the viewport edge"
 
-                paint.Color <- SKColors.Black
-                canvas.DrawRect(SKRect(4.f, 8.f, 8.f, 12.f), paint)
-                let withInk = encode (SKRect.Create(20.f, 32.f)) 5 4
+                fillRect bitmap (RectF(4.f, 8.f, 8.f, 12.f)) Colors.black
+                let withInk = encode (RectF.Create(20.f, 32.f)) 5 4
                 Expect.equal withInk[(5 + 1) * 5 + 1] 0u "an edge already darker than the outline keeps its ink"
             testCase "Pixel retains connected dark ink and an isolated catchlight on a surviving footprint"
             <| fun () ->
-                use bitmap = new SKBitmap(12, 24, SKColorType.Rgba8888, SKAlphaType.Premul)
-                use canvas = new SKCanvas(bitmap)
-                use paint = new SKPaint(Color = SKColors.Black)
+                let bitmap = RgbaBitmap(12, 24)
+
                 let render () = (pixel dark bitmap)[21] |> lab |> _.X
 
-                canvas.Clear(SKColor(170uy, 170uy, 170uy))
-                paint.Color <- SKColors.Black
-                canvas.DrawRect(SKRect(4.f, 8.f, 5.f, 9.f), paint)
-                canvas.DrawRect(SKRect(5.f, 9.f, 6.f, 10.f), paint)
+                fill bitmap (OneImage.Rgba32(170uy, 170uy, 170uy, 255uy))
+                fillRect bitmap (RectF(4.f, 8.f, 5.f, 9.f)) Colors.black
+                fillRect bitmap (RectF(5.f, 9.f, 6.f, 10.f)) Colors.black
                 let diagonal = render ()
-                canvas.Clear(SKColor(170uy, 170uy, 170uy))
-                canvas.DrawRect(SKRect(4.f, 8.f, 6.f, 9.f), paint)
+                fill bitmap (OneImage.Rgba32(170uy, 170uy, 170uy, 255uy))
+                fillRect bitmap (RectF(4.f, 8.f, 6.f, 9.f)) Colors.black
                 Expect.isGreaterThan (diagonal - render ()) 0.1f "only four-connected ink is reinforced"
 
-                canvas.Clear(SKColor(65uy, 65uy, 65uy))
+                fill bitmap (OneImage.Rgba32(65uy, 65uy, 65uy, 255uy))
                 let plain = render ()
-                paint.Color <- SKColors.White
-                canvas.DrawRect(SKRect(4.f, 8.f, 5.f, 9.f), paint)
+                fillRect bitmap (RectF(4.f, 8.f, 5.f, 9.f)) Colors.white
                 Expect.isGreaterThan (render () - plain) 0.35f "an isolated bright catchlight survives reduction"
             testCase "Pixel keeps a retained catchlight on a silhouette edge"
             <| fun () ->
-                use bitmap = new SKBitmap(20, 32, SKColorType.Rgba8888, SKAlphaType.Premul)
-                use canvas = new SKCanvas(bitmap)
-                canvas.Clear SKColors.Transparent
-                use paint = new SKPaint(Color = SKColor(65uy, 65uy, 65uy))
-                canvas.DrawRect(SKRect(4.f, 4.f, 16.f, 28.f), paint)
+                let bitmap = RgbaBitmap(20, 32)
+                fillRect bitmap (RectF(4.f, 4.f, 16.f, 28.f)) (OneImage.Rgba32(65uy, 65uy, 65uy, 255uy))
 
                 let edge, center = (5 + 1) * 5 + 1, (5 + 2) * 5 + 1
 
                 let render () =
-                    encodeBitmap bitmap (SKRect.Create(20.f, 32.f)) 4 8 CellDisplay.Pixel dark ink 5 4
+                    encodeBitmap bitmap (RectF.Create(20.f, 32.f)) 4 8 CellDisplay.Pixel dark ink 5 4
 
                 let plain = render ()
                 Expect.isLessThan (lab plain[edge]).X (lab plain[center]).X "the untreated silhouette is outlined"
-                paint.Color <- SKColors.White
-                canvas.DrawRect(SKRect(4.f, 8.f, 5.f, 9.f), paint)
-                canvas.DrawRect(SKRect(8.f, 8.f, 9.f, 9.f), paint)
+                fillRect bitmap (RectF(4.f, 8.f, 5.f, 9.f)) Colors.white
+                fillRect bitmap (RectF(8.f, 8.f, 9.f, 9.f)) Colors.white
                 let highlighted = render ()
 
                 Expect.equal
@@ -376,13 +351,9 @@ let private encoderAlgorithmTests =
             for backdrop, neutral in [ dark, 0.88f; light, 0.12f ] do
                 testCase $"Mono cell modes use the neutral, naturally ordered fallback on {backdrop}"
                 <| fun () ->
-                    use bitmap = new SKBitmap(24, 16, SKColorType.Rgba8888, SKAlphaType.Premul)
-                    use canvas = new SKCanvas(bitmap)
-                    use paint = new SKPaint(Color = SKColors.Black)
-                    canvas.Clear SKColors.Transparent
-                    canvas.DrawRect(SKRect(0.f, 0.f, 8.f, 16.f), paint)
-                    paint.Color <- SKColors.White
-                    canvas.DrawRect(SKRect(8.f, 0.f, 16.f, 16.f), paint)
+                    let bitmap = RgbaBitmap(24, 16)
+                    fillRect bitmap (RectF(0.f, 0.f, 8.f, 16.f)) Colors.black
+                    fillRect bitmap (RectF(8.f, 0.f, 16.f, 16.f)) Colors.white
 
                     let paper = GlyphFitter.rgbWord backdrop
                     let paperL = (lab paper).X
@@ -397,7 +368,7 @@ let private encoderAlgorithmTests =
                         let words =
                             encodeWithColor
                                 bitmap
-                                (SKRect.Create(24.f, 16.f))
+                                (RectF.Create(24.f, 16.f))
                                 8
                                 16
                                 mode
@@ -422,12 +393,12 @@ let private encoderAlgorithmTests =
                             [| 0x20u; paper; paper; 0u |]
                             "transparent matte and picking stay exact"
 
-                    canvas.Clear(SKColors.White.WithAlpha 128uy)
+                    fill bitmap (Colors.withAlpha 128uy Colors.white)
 
                     let half =
                         encodeWithColor
                             bitmap
-                            (SKRect.Create(24.f, 16.f))
+                            (RectF.Create(24.f, 16.f))
                             8
                             16
                             CellDisplay.Chars
@@ -448,16 +419,14 @@ let private encoderAlgorithmTests =
                         [| 0x20u; expected; expected; 1u |]
                         "Chars maps straight sprite lightness before compositing alpha"
 
-                    canvas.Clear SKColors.Transparent
-                    paint.Color <- SKColors.White
-                    canvas.DrawRect(SKRect(0.f, 0.f, 8.f, 8.f), paint)
-                    paint.Color <- SKColors.Black
-                    canvas.DrawRect(SKRect(0.f, 8.f, 8.f, 16.f), paint)
+                    fill bitmap Colors.transparent
+                    fillRect bitmap (RectF(0.f, 0.f, 8.f, 8.f)) Colors.white
+                    fillRect bitmap (RectF(0.f, 8.f, 8.f, 16.f)) Colors.black
 
                     let fit =
                         encodeWithColor
                             bitmap
-                            (SKRect.Create(24.f, 16.f))
+                            (RectF.Create(24.f, 16.f))
                             8
                             16
                             CellDisplay.Chars
@@ -475,18 +444,15 @@ let private encoderAlgorithmTests =
             for backdrop, themeInk in [ dark, ink; light, struct (40uy, 83uy, 76uy) ] do
                 testCase $"Pixel Mono retains ink and edge catchlights with an exact matte on {backdrop}"
                 <| fun () ->
-                    use bitmap = new SKBitmap(20, 32, SKColorType.Rgba8888, SKAlphaType.Premul)
-                    use canvas = new SKCanvas(bitmap)
-                    use paint = new SKPaint(Color = SKColor(65uy, 65uy, 65uy))
-                    canvas.Clear SKColors.Transparent
-                    canvas.DrawRect(SKRect(4.f, 4.f, 16.f, 28.f), paint)
+                    let bitmap = RgbaBitmap(20, 32)
+                    fillRect bitmap (RectF(4.f, 4.f, 16.f, 28.f)) (OneImage.Rgba32(65uy, 65uy, 65uy, 255uy))
 
                     let edge, center = (5 + 1) * 5 + 1, (5 + 2) * 5 + 1
 
                     let encode () =
                         encodeWithColor
                             bitmap
-                            (SKRect.Create(20.f, 32.f))
+                            (RectF.Create(20.f, 32.f))
                             4
                             8
                             CellDisplay.Pixel
@@ -500,23 +466,18 @@ let private encoderAlgorithmTests =
                     Expect.isLessThan (lab plain[edge]).X (lab plain[center]).X "sel-out floors the edge"
                     Expect.equal plain[6] (GlyphFitter.rgbWord backdrop) "uncovered half keeps exact paper"
 
-                    paint.Color <- SKColors.White
-                    canvas.DrawRect(SKRect(4.f, 8.f, 5.f, 9.f), paint)
-                    canvas.DrawRect(SKRect(8.f, 8.f, 9.f, 9.f), paint)
+                    fillRect bitmap (RectF(4.f, 8.f, 5.f, 9.f)) Colors.white
+                    fillRect bitmap (RectF(8.f, 8.f, 9.f, 9.f)) Colors.white
                     let bright = encode ()
                     Expect.equal bright[edge] bright[center] "catchlights use the same ceiling on an edge or interior"
                     Expect.isGreaterThan ((lab bright[edge]).X - (lab plain[edge]).X) 0.13f "catchlights stay bright"
 
-                    paint.Color <- SKColor(170uy, 170uy, 170uy)
-                    canvas.DrawRect(SKRect(4.f, 4.f, 16.f, 28.f), paint)
-                    paint.Color <- SKColors.Black
-                    canvas.DrawRect(SKRect(8.f, 8.f, 9.f, 9.f), paint)
-                    canvas.DrawRect(SKRect(9.f, 9.f, 10.f, 10.f), paint)
+                    fillRect bitmap (RectF(4.f, 4.f, 16.f, 28.f)) (OneImage.Rgba32(170uy, 170uy, 170uy, 255uy))
+                    fillRect bitmap (RectF(8.f, 8.f, 9.f, 9.f)) Colors.black
+                    fillRect bitmap (RectF(9.f, 9.f, 10.f, 10.f)) Colors.black
                     let diagonal = encode ()
-                    paint.Color <- SKColor(170uy, 170uy, 170uy)
-                    canvas.DrawRect(SKRect(9.f, 9.f, 10.f, 10.f), paint)
-                    paint.Color <- SKColors.Black
-                    canvas.DrawRect(SKRect(9.f, 8.f, 10.f, 9.f), paint)
+                    fillRect bitmap (RectF(9.f, 9.f, 10.f, 10.f)) (OneImage.Rgba32(170uy, 170uy, 170uy, 255uy))
+                    fillRect bitmap (RectF(9.f, 8.f, 10.f, 9.f)) Colors.black
                     let connected = encode ()
 
                     Expect.isLessThan
@@ -528,9 +489,9 @@ let private encoderAlgorithmTests =
                 testCase $"Pixel {color} ordered dither stays fixed across blink and viewport crop"
                 <| fun () ->
                     use fixture = new PackFixture()
-                    let gray = SKColor(102uy, 102uy, 102uy)
+                    let gray = OneImage.Rgba32(102uy, 102uy, 102uy, 255uy)
                     writePng (Path.Combine(fixture.Root, "pose.png")) 32 48 gray false
-                    writePng (Path.Combine(fixture.Root, "blink.png")) 16 12 SKColors.Black false
+                    writePng (Path.Combine(fixture.Root, "blink.png")) 16 12 Colors.black false
 
                     fixture.Manifest(
                         manifest.Replace("\"weary_open\":", "\"calm_blink\":\"blink.png\",\"weary_open\":")
@@ -567,15 +528,15 @@ let private encoderAlgorithmTests =
                     else
                         Expect.hasLength (Set.ofList colors) 2 "smooth interior uses both enclosing ramp entries"
 
-                    use bitmap = new SKBitmap(280, 240, SKColorType.Rgba8888, SKAlphaType.Premul)
-                    use canvas = new SKCanvas(bitmap)
-                    canvas.Clear gray
+                    let bitmap = RgbaBitmap(280, 240)
+
+                    fill bitmap gray
 
                     let encode placement columns rows =
                         encodeWithColor bitmap placement 4 8 CellDisplay.Pixel color dark ink columns rows
 
-                    let full = encode (SKRect.Create(280.f, 240.f)) 70 30
-                    let cropped = encode (SKRect.Create(-252.f, -40.f, 280.f, 240.f)) 5 5
+                    let full = encode (RectF.Create(280.f, 240.f)) 70 30
+                    let cropped = encode (RectF.Create(-252.f, -40.f, 280.f, 240.f)) 5 5
 
                     for y in 0..4 do
                         for x in 0..4 do
@@ -588,14 +549,14 @@ let private encoderAlgorithmTests =
             for color in StageColor.Ordered do
                 testCase $"Braille {color} carves dark ink on dark backdrops and retains it on light ones"
                 <| fun () ->
-                    use bitmap = new SKBitmap(16, 32, SKColorType.Rgba8888, SKAlphaType.Premul)
-                    use canvas = new SKCanvas(bitmap)
-                    canvas.Clear(SKColor(221uy, 221uy, 221uy))
+                    let bitmap = RgbaBitmap(16, 32)
+
+                    fill bitmap (OneImage.Rgba32(221uy, 221uy, 221uy, 255uy))
 
                     let encode backdrop =
                         encodeWithColor
                             bitmap
-                            (SKRect.Create(16.f, 32.f))
+                            (RectF.Create(16.f, 32.f))
                             8
                             16
                             CellDisplay.Braille
@@ -606,10 +567,9 @@ let private encoderAlgorithmTests =
                             2
 
                     let plainDark, plainLight = encode dark, encode light
-                    use paint = new SKPaint(Color = SKColors.Black)
 
                     for y in 0..4..28 do
-                        canvas.DrawRect(SKRect(4.f, float32 y, 5.f, float32 (y + 4)), paint)
+                        fillRect bitmap (RectF(4.f, float32 y, 5.f, float32 (y + 4))) Colors.black
 
                     let linedDark, linedLight = encode dark, encode light
 
@@ -624,13 +584,13 @@ let private encoderAlgorithmTests =
 
                 testCase $"Braille {color} ignores one-alpha stray dots and dark taps"
                 <| fun () ->
-                    use bitmap = new SKBitmap(8, 16, SKColorType.Rgba8888, SKAlphaType.Premul)
-                    use canvas = new SKCanvas(bitmap)
+                    let bitmap = RgbaBitmap(8, 16)
+
 
                     let encode () =
-                        encodeWithColor bitmap (SKRect.Create(8.f, 16.f)) 8 16 CellDisplay.Braille color dark ink 1 1
+                        encodeWithColor bitmap (RectF.Create(8.f, 16.f)) 8 16 CellDisplay.Braille color dark ink 1 1
 
-                    canvas.Clear(SKColors.White.WithAlpha 1uy)
+                    fill bitmap (Colors.withAlpha 1uy Colors.white)
                     let faint = encode ()
 
                     Expect.sequenceEqual
@@ -639,36 +599,26 @@ let private encoderAlgorithmTests =
                         "faint pixels are neither drawn nor pickable"
 
                     let replaceTap color =
-                        canvas.Clear SKColors.White
+                        fill bitmap Colors.white
 
                         for y in 0..4..12 do
                             for x in 0..4..4 do
-                                bitmap.SetPixel(x, y, color)
+                                setPixel bitmap x y color
 
                         (encode ())[0]
 
-                    let before = replaceTap SKColors.Transparent
-                    let after = replaceTap (SKColors.Black.WithAlpha 1uy)
+                    let before = replaceTap Colors.transparent
+                    let after = replaceTap (Colors.withAlpha 1uy Colors.black)
                     Expect.equal after before "isolated one-alpha black taps do not carve dots out of opaque white"
             testCase "Mono uses the theme ink's chroma and contrast while Braille keeps sprite hue"
             <| fun () ->
-                use bitmap = new SKBitmap(8, 16, SKColorType.Rgba8888, SKAlphaType.Premul)
-                use canvas = new SKCanvas(bitmap)
-                canvas.Clear SKColors.Coral
+                let bitmap = RgbaBitmap(8, 16)
+
+                fill bitmap Colors.coral
 
                 for backdrop, ink in [ dark, ink; light, struct (40uy, 83uy, 76uy) ] do
                     let encode color =
-                        encodeWithColor
-                            bitmap
-                            (SKRect.Create(8.f, 16.f))
-                            8
-                            16
-                            CellDisplay.Braille
-                            color
-                            backdrop
-                            ink
-                            1
-                            1
+                        encodeWithColor bitmap (RectF.Create(8.f, 16.f)) 8 16 CellDisplay.Braille color backdrop ink 1 1
 
                     let mono, braille = encode StageColor.Mono, encode StageColor.Color
                     Expect.equal mono[0] braille[0] "dot masks share the same halftoning"
@@ -917,7 +867,7 @@ let private rendererTests =
                     cells[6, 3].Style.Foreground
 
                 Expect.equal (pixel first) (Rgb(220uy, 160uy, 100uy)) "original artwork"
-                writePng original.Poses[PoseSlot.Natural] 32 48 SKColors.Magenta true
+                writePng original.Poses[PoseSlot.Natural] 32 48 Colors.magenta true
                 let updated = fixture.Load()
                 Expect.notEqual updated.AssetRevision original.AssetRevision "content changes revision"
                 let next = renderer.Render { req with Pack = updated }
@@ -934,8 +884,8 @@ let private rendererTests =
                 [
                     for name, color, backdrop in
                         [
-                            "light on dark", SKColors.White, struct (0uy, 0uy, 0uy)
-                            "dark on light", SKColors.Black, struct (255uy, 255uy, 255uy)
+                            "light on dark", Colors.white, struct (0uy, 0uy, 0uy)
+                            "dark on light", Colors.black, struct (255uy, 255uy, 255uy)
                         ] do
                         testCase name
                         <| fun () ->
@@ -966,7 +916,7 @@ let private rendererTests =
 
                             Expect.equal
                                 cells[6, 3].Style.Foreground
-                                (Rgb(color.Red, color.Green, color.Blue))
+                                (Rgb(color.R, color.G, color.B))
                                 "lit samples set foreground"
 
                             Expect.equal
@@ -979,25 +929,20 @@ let private rendererTests =
             <| fun () ->
                 use fixture = new PackFixture()
                 let path = Path.Combine(fixture.Root, "pose.png")
-                writePng path 32 48 (SKColor(255uy, 255uy, 255uy, 25uy)) true
+                writePng path 32 48 (OneImage.Rgba32(255uy, 255uy, 255uy, 25uy)) true
                 let empty = fixture.Load()
-                Expect.equal empty.NaturalBounds (SKRect.Create(32.f, 48.f)) "subthreshold pixels use the full canvas"
+                Expect.equal empty.NaturalBounds (RectF.Create(32.f, 48.f)) "subthreshold pixels use the full canvas"
                 Expect.equal empty.HeadBounds.Top 4.f "transparent columns retain the face top"
-                writePng path 32 48 (SKColor(255uy, 255uy, 255uy, 26uy)) true
-                Expect.equal (fixture.Load()).NaturalBounds (SKRect(4.f, 2.f, 28.f, 48.f)) "threshold is inclusive"
+                writePng path 32 48 (OneImage.Rgba32(255uy, 255uy, 255uy, 26uy)) true
+                Expect.equal (fixture.Load()).NaturalBounds (RectF(4.f, 2.f, 28.f, 48.f)) "threshold is inclusive"
 
             testCase "an exterior pixel touching the exact head boundary cannot raise the head top"
             <| fun () ->
                 use fixture = new PackFixture()
                 fixture.Manifest(manifest.Replace("\"x\":8,\"y\":4,\"width\":16", "\"x\":13,\"y\":4,\"width\":10"))
-                use bitmap = new SKBitmap(56, 48, SKColorType.Rgba8888, SKAlphaType.Premul)
-                use canvas = new SKCanvas(bitmap)
-                canvas.Clear SKColors.Transparent
-                use paint = new SKPaint(Color = SKColors.White)
-                canvas.DrawRect(SKRect(20.f, 1.f, 21.f, 2.f), paint)
-                use image = SKImage.FromBitmap bitmap
-                use png = image.Encode(SKEncodedImageFormat.Png, 100)
-                File.WriteAllBytes(Path.Combine(fixture.Root, "pose.png"), png.ToArray())
+                let bitmap = RgbaBitmap(56, 48)
+                fillRect bitmap (RectF(20.f, 1.f, 21.f, 2.f)) Colors.white
+                File.WriteAllBytes(Path.Combine(fixture.Root, "pose.png"), png bitmap)
                 let pack = fixture.Load()
                 Expect.isFalse pack.NaturalBounds.IsEmpty "the pose contributes opaque art"
                 Expect.equal pack.HeadBounds.Left 12.f "protected left boundary"
@@ -1021,20 +966,14 @@ let private rendererTests =
                 )
                 // The pose PNG is twice the manifest resolution. Red hair rises and widens on the proud pose.
                 for pose in [ "pose"; "proud" ] do
-                    use bitmap = new SKBitmap(64, 96)
-                    use canvas = new SKCanvas(bitmap)
-                    canvas.Clear SKColors.Transparent
-                    use paint = new SKPaint(Color = SKColors.Coral)
-                    canvas.DrawRect(SKRect(10.f, 20.f, 54.f, 88.f), paint)
-                    paint.Color <- SKColors.Red
+                    let bitmap = RgbaBitmap(64, 96)
+                    fillRect bitmap (RectF(10.f, 20.f, 54.f, 88.f)) Colors.coral
                     let inset = if pose = "proud" then 0.f else 4.f
-                    canvas.DrawRect(SKRect(18.f + inset, 6.f + inset, 46.f - inset, 20.f), paint)
-                    use image = SKImage.FromBitmap bitmap
-                    use png = image.Encode(SKEncodedImageFormat.Png, 100)
-                    File.WriteAllBytes(Path.Combine(root, pose + ".png"), png.ToArray())
+                    fillRect bitmap (RectF(18.f + inset, 6.f + inset, 46.f - inset, 20.f)) Colors.red
+                    File.WriteAllBytes(Path.Combine(root, pose + ".png"), png bitmap)
 
                 let pack = fixture.Load()
-                Expect.equal pack.NaturalBounds (SKRect(5.f, 5.f, 27.f, 44.f)) "natural bounds in manifest coordinates"
+                Expect.equal pack.NaturalBounds (RectF(5.f, 5.f, 27.f, 44.f)) "natural bounds in manifest coordinates"
                 Expect.isLessThanOrEqual pack.HeadBounds.Top 3.f "includes higher pose"
                 Expect.isGreaterThan pack.HeadBounds.Right 29.f "rotated face with margin"
                 use renderer = new CompanionRenderer()
@@ -1056,7 +995,7 @@ let private rendererTests =
                     let scale = placement.Width / float32 pack.Canvas.Width
 
                     let projected =
-                        SKRect(
+                        RectF(
                             placement.Left + pack.HeadBounds.Left * scale,
                             placement.Top + pack.HeadBounds.Top * scale,
                             placement.Left + pack.HeadBounds.Right * scale,
@@ -1064,7 +1003,7 @@ let private rendererTests =
                         )
 
                     Expect.isTrue
-                        (SKRect(-0.001f, -0.001f, w + 0.001f, h + 0.001f).Contains projected)
+                        (RectF(-0.001f, -0.001f, w + 0.001f, h + 0.001f).Contains projected)
                         "entire rotated face and all pose hair fit"
 
                     let natural = renderer.Render req
@@ -1138,11 +1077,11 @@ let private rendererTests =
             <| fun () ->
                 use fixture = new PackFixture()
                 let pack = wingedPortrait fixture
-                Expect.equal pack.NaturalBounds (SKRect(5.f, 6.f, 27.f, 46.f)) "only Natural defines the body bounds"
+                Expect.equal pack.NaturalBounds (RectF(5.f, 6.f, 27.f, 46.f)) "only Natural defines the body bounds"
 
                 Expect.equal
                     pack.HeadBounds
-                    (SKRect(6.4f, 6.f, 25.6f, 20.f))
+                    (RectF(6.4f, 6.f, 25.6f, 20.f))
                     "only opaque pixels in face columns lift Top"
 
                 use renderer = new CompanionRenderer()
@@ -1188,7 +1127,7 @@ let private rendererTests =
                 let head = pack.HeadBounds
 
                 let projected =
-                    SKRect(
+                    RectF(
                         placement.Left + head.Left * scale,
                         placement.Top + head.Top * scale,
                         placement.Left + head.Right * scale,
@@ -1198,7 +1137,7 @@ let private rendererTests =
                 Expect.isLessThan scale (h / pack.NaturalBounds.Height) "face width limits height fit"
 
                 Expect.isTrue
-                    (SKRect(-0.001f, 0.f, w + 0.001f, h).Contains projected)
+                    (RectF(-0.001f, 0.f, w + 0.001f, h).Contains projected)
                     "protected head is inside the slit"
 
                 Expect.isLessThanOrEqual
@@ -1220,9 +1159,9 @@ let private rendererTests =
                 // Bilinear sampling extends the support of the proud-only wings and faint tuft by half a texel.
                 let addedArt =
                     [
-                        SKRect(-0.5f, -0.5f, 6.5f, 4.5f)
-                        SKRect(25.5f, -0.5f, 32.5f, 4.5f)
-                        SKRect(13.5f, 1.5f, 18.5f, 4.5f)
+                        RectF(-0.5f, -0.5f, 6.5f, 4.5f)
+                        RectF(25.5f, -0.5f, 32.5f, 4.5f)
+                        RectF(13.5f, 1.5f, 18.5f, 4.5f)
                     ]
 
                 let mutable newHits = 0
@@ -1448,8 +1387,20 @@ let private incrementalTests =
                             """{"schema_version":1,"id":"deepseek","display_name":"Whale","author":"Test Artist","license":"CC BY-NC-SA 4.0","license_file":"LICENSE.txt","model_match":["deepseek"],"canvas":{"width":288,"height":432},"face_rect":{"x":119,"y":67,"width":64,"height":48,"rotation_deg":31},"poses":{"natural":"pose.png"},"faces":{"natural":{"calm_open":"green.png","calm_blink":"blue.png","calm_lip_small":"lip.png","weary_open":"blue.png"}},"overlays":{"sparkle":"green.png"}}"""
                         )
 
-                        writePng (Path.Combine(fixture.Root, "pose.png")) 288 432 (SKColor(220uy, 160uy, 100uy)) false
-                        writePng (Path.Combine(fixture.Root, "lip.png")) 16 12 (SKColor(245uy, 70uy, 50uy, 191uy)) false
+                        writePng
+                            (Path.Combine(fixture.Root, "pose.png"))
+                            288
+                            432
+                            (OneImage.Rgba32(220uy, 160uy, 100uy, 255uy))
+                            false
+
+                        writePng
+                            (Path.Combine(fixture.Root, "lip.png"))
+                            16
+                            12
+                            (OneImage.Rgba32(245uy, 70uy, 50uy, 191uy))
+                            false
+
                         let pack = fixture.Load()
 
                         let words (image: TerminalFrame.Image) =
@@ -1574,8 +1525,21 @@ let tests =
                     testCase "transparent face dissolve preserves coverage"
                     <| fun () ->
                         use fixture = new PackFixture()
-                        writePng (Path.Combine(fixture.Root, "green.png")) 16 12 (SKColor(0uy, 255uy, 0uy, 128uy)) false
-                        writePng (Path.Combine(fixture.Root, "blue.png")) 16 12 (SKColor(0uy, 0uy, 255uy, 128uy)) false
+
+                        writePng
+                            (Path.Combine(fixture.Root, "green.png"))
+                            16
+                            12
+                            (OneImage.Rgba32(0uy, 255uy, 0uy, 128uy))
+                            false
+
+                        writePng
+                            (Path.Combine(fixture.Root, "blue.png"))
+                            16
+                            12
+                            (OneImage.Rgba32(0uy, 0uy, 255uy, 128uy))
+                            false
+
                         use renderer = new CompanionRenderer()
 
                         let req =

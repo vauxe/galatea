@@ -10,6 +10,7 @@
     <Compile Include="../TerminalSupport/TestTerminalDevice.fs" Link="TestTerminalDevice.fs" />
     <Compile Include="../TestSupport.fs" Link="TestSupport.fs" />
     <Compile Include="../GitFixture.fs" Link="GitFixture.fs" />
+    <Compile Include="ImageFixture.fs" />
     <Compile Include="TestPaths.fs" />
     <Compile Include="TestJson.fs" />
     <Compile Include="Fixtures.fs" />
@@ -118,6 +119,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="RecursiveAI.OneImage" />
     <PackageReference Include="Expecto" />
     <PackageReference Include="FsCheck" />
   </ItemGroup>

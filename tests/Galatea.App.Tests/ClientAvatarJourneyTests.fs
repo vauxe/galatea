@@ -8,7 +8,7 @@ open System.IO
 open System.Threading
 open System.Threading.Tasks
 open Expecto
-open SkiaSharp
+open Galatea.App.ImageFixture
 open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
@@ -317,7 +317,7 @@ let private journeys =
             <| fun () ->
                 task {
                     use packs = new Packs()
-                    packs.Add("claude", SKColors.MediumSeaGreen)
+                    packs.Add("claude", Colors.mediumSeaGreen)
                     ClientPreferences.save packs.Preferences ClientPreferences.defaults |> ok
                     let terminal = TestPresentation(width = 84, height = 24)
                     use peer = new ClientConnectionFixture()

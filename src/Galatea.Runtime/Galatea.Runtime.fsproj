@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <Compile Include="../Shared/ImageInput.fs" Link="ImageInput.fs" />
+    <Compile Include="Media/GifValidation.fs" />
     <Compile Include="Media/ImagePreparation.fs" />
     <Compile Include="Providers/ProviderTypes.fs" />
     <Compile Include="Providers/ModelCapabilities.fs" />
@@ -62,8 +64,7 @@
   <ItemGroup>
     <PackageReference Include="YamlDotNet" />
     <PackageReference Include="AngleSharp" />
-    <PackageReference Include="SkiaSharp" />
-    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" />
+    <PackageReference Include="RecursiveAI.OneImage" />
     <PackageReference Include="ModelContextProtocol.Core" />
     <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" />
   </ItemGroup>

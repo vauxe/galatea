@@ -5465,8 +5465,7 @@ let private configTests =
                         bytes = bytes
                     }
 
-                let gif =
-                    Convert.FromBase64String("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+                let gif = ImageFixture.singlePixelGif ()
 
                 match BackendContent.plan [ image gif ] with
                 | Ok [ AttachmentPlan.Image prepared ] ->

@@ -11,7 +11,6 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
-open SkiaSharp
 open Galatea.Avatar
 open Galatea.Terminal
 

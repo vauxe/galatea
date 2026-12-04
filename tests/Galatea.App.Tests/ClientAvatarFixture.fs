@@ -8,7 +8,7 @@ open System.IO
 open System.Threading
 open System.Threading.Tasks
 open Expecto
-open SkiaSharp
+open Galatea.App.ImageFixture
 open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
@@ -140,15 +140,11 @@ type Packs(?installed: bool) =
     let add id color =
         let directory = Path.Combine(companions, id)
         Directory.CreateDirectory directory |> ignore
-        use bitmap = new SKBitmap(32, 48, SKColorType.Rgba8888, SKAlphaType.Premul)
-        use canvas = new SKCanvas(bitmap)
-        canvas.Clear SKColors.Transparent
-        use paint = new SKPaint(Color = color)
-        canvas.DrawRect(SKRect(8.f, 2.f, 28.f, 48.f), paint)
-        use png = SKImage.FromBitmap bitmap
-        use bytes = png.Encode(SKEncodedImageFormat.Png, 100)
-        File.WriteAllBytes(Path.Combine(directory, "pose.png"), bytes.ToArray())
-        File.WriteAllBytes(Path.Combine(directory, "proud.png"), bytes.ToArray())
+        let bitmap = RgbaBitmap(32, 48)
+        fillRect bitmap (RectF(8.f, 2.f, 28.f, 48.f)) color
+        let bytes = png bitmap
+        File.WriteAllBytes(Path.Combine(directory, "pose.png"), bytes)
+        File.WriteAllBytes(Path.Combine(directory, "proud.png"), bytes)
         File.WriteAllText(Path.Combine(directory, "LICENSE.txt"), "Synthetic test art. MIT.")
 
         let json =
@@ -160,14 +156,13 @@ type Packs(?installed: bool) =
         Directory.CreateDirectory companions |> ignore
 
         if defaultArg installed true then
-            add "deepseek" SKColors.Coral
-            add "claude" SKColors.Coral
+            add "deepseek" Colors.coral
+            add "claude" Colors.coral
 
     member _.Root = root
     member _.Directory = companions
 
-    member _.Add(id, ?color) =
-        add id (defaultArg color SKColors.Coral)
+    member _.Add(id, ?color) = add id (defaultArg color Colors.coral)
 
     member _.Preferences = Path.Combine(root, "tui.json")
 

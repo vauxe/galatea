@@ -42,16 +42,6 @@
           "Microsoft.IdentityModel.Logging": "8.23.0"
         }
       },
-      "SkiaSharp.NativeAssets.macOS": {
-        "type": "Transitive",
-        "resolved": "3.119.4",
-        "contentHash": "fgBOWEqbY012x7gMfJU4ezgz6dfhJb30Z6YdW35h85Zoe39+a8YNbAAwL29ihPfWoppg5AjvyKNzD1oCvlqWwA=="
-      },
-      "SkiaSharp.NativeAssets.Win32": {
-        "type": "Transitive",
-        "resolved": "3.119.4",
-        "contentHash": "XOpbx/4CReO2wYsq2s6rbvdauc6dntG4Zv499sHGTJ87bwZaFXszFkwql3+FIZMc8kUPeaj3Mx2ezIJmo8a1Kg=="
-      },
       "SQLite": {
         "type": "Transitive",
         "resolved": "3.53.4",
@@ -91,8 +81,7 @@
         "dependencies": {
           "Galatea.Protocol": "[1.0.0, )",
           "Markdig": "[1.5.0, )",
-          "SkiaSharp": "[3.119.4, )",
-          "SkiaSharp.NativeAssets.Linux.NoDependencies": "[3.119.4, )",
+          "RecursiveAI.OneImage": "[1.11.3, )",
           "StbImageSharp": "[2.30.16, )",
           "Wcwidth": "[4.0.1, )"
         }
@@ -111,8 +100,7 @@
           "Galatea.Protocol": "[1.0.0, )",
           "Microsoft.IdentityModel.JsonWebTokens": "[8.23.0, )",
           "ModelContextProtocol.Core": "[2.4.0, )",
-          "SkiaSharp": "[3.119.4, )",
-          "SkiaSharp.NativeAssets.Linux.NoDependencies": "[3.119.4, )",
+          "RecursiveAI.OneImage": "[1.11.3, )",
           "YamlDotNet": "[18.1.0, )"
         }
       },
@@ -163,21 +151,11 @@
           "Microsoft.Extensions.AI.Abstractions": "10.11.0"
         }
       },
-      "SkiaSharp": {
+      "RecursiveAI.OneImage": {
         "type": "CentralTransitive",
-        "requested": "[3.119.4, )",
-        "resolved": "3.119.4",
-        "contentHash": "53NOSUZ1Us+91Sm0uCkIivh/k7jOowRErZT2sIWwPFN9mLUvdxnE6rS4sWo4255+Rd2MWUSF+j0NMZHD6Cke+Q==",
-        "dependencies": {
-          "SkiaSharp.NativeAssets.Win32": "3.119.4",
-          "SkiaSharp.NativeAssets.macOS": "3.119.4"
-        }
-      },
-      "SkiaSharp.NativeAssets.Linux.NoDependencies": {
-        "type": "CentralTransitive",
-        "requested": "[3.119.4, )",
-        "resolved": "3.119.4",
-        "contentHash": "iFnpOfZoim2SwhSPy0EJNZtQAaWM7D0A6Q1YvquwOXUdQAFrSy81Tfb1I4c0IHrrQnoVjcZPcwOc1+VM2ja77w=="
+        "requested": "[1.11.3, )",
+        "resolved": "1.11.3",
+        "contentHash": "k7uxakbjWt4Fy/tsexq+sh5JiFugPLyDz4pMGyiGMHckvvOBsGU6pKz++3PtK3wxksisiveK+hcP438kRL5tNw=="
       },
       "SQLitePCLRaw.bundle_e_sqlite3": {
         "type": "CentralTransitive",

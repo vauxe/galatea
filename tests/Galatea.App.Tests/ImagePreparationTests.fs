@@ -1,26 +1,40 @@
 module Galatea.App.ImagePreparationTests
 
 open System
+open System.Buffers.Binary
+open System.IO
+open System.IO.Compression
+open System.Text
+open Galatea.Avatar
 open Galatea.App.Common
 open Galatea.App.Media
 open Expecto
-open SkiaSharp
+open OneImage
+open Galatea.App.ImageFixture
 
 let private ok =
     function
     | Ok value -> value
     | Error error -> failtestf "%O" error
 
-let private encoded format (width: int) (height: int) =
-    use bitmap = new SKBitmap(width, height)
-    bitmap.Erase(SKColors.Coral)
-    use bytes = bitmap.Encode(format, 100)
-    bytes.ToArray()
+let private fixture width height pixel =
+    let pixels = Array.init (width * height) pixel
+    Image.FromPixels<Rgba32>(ReadOnlySpan pixels, width, height)
+
+let private jpegOptions =
+    SaveOptions(EncoderOptions = JpegEncoderOptions(Quality = 100, Subsampling = JpegSubsampling.Yuv444))
+
+let private encoded format width height =
+    fixture width height (fun _ -> Colors.coral) |> encode format (SaveOptions())
+
+let private info bytes =
+    Image.Identify(ReadOnlyMemory<byte> bytes)
+
+let private load bytes = Image.Load(ReadOnlyMemory<byte> bytes)
 
 let private imageSize bytes =
-    use data = SKData.CreateCopy(bytes: byte[])
-    use codec = SKCodec.Create data
-    codec.Info.Width, codec.Info.Height
+    let image = info bytes
+    image.Width, image.Height
 
 let internal jpegSegment marker (bytes: byte[]) =
     let mutable offset = 2
@@ -64,17 +78,172 @@ let internal webpChunks (bytes: byte[]) =
 
     chunks
 
-let private gif =
-    Convert.FromBase64String "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+let private uint32be (value: int) =
+    let bytes = Array.zeroCreate 4
+    BinaryPrimitives.WriteInt32BigEndian(bytes.AsSpan(), value)
+    bytes
+
+let private chunk (kind: string) (payload: byte[]) =
+    let body = Array.append (Encoding.ASCII.GetBytes kind) payload
+    let mutable crc = UInt32.MaxValue
+
+    for b in body do
+        crc <- crc ^^^ uint32 b
+
+        for _ = 1 to 8 do
+            crc <- (crc >>> 1) ^^^ (if crc &&& 1u = 0u then 0u else 0xedb88320u)
+
+    Array.concat [ uint32be payload.Length; body; uint32be (int (~~~crc)) ]
+
+let private deflate (data: byte[]) =
+    use output = new MemoryStream()
+
+    do
+        use compressor = new ZLibStream(output, CompressionLevel.Optimal, true)
+        compressor.Write data
+
+    output.ToArray()
+
+// A 2x1 RGBA row with the same straight samples as Golden/linear.png.
+let private row = [| 0uy; 64uy; 0uy; 0uy; 255uy; 64uy; 0uy; 255uy; 128uy |]
+
+let private pngWith metadata idats =
+    Array.concat
+        [
+            yield Convert.FromHexString "89504E470D0A1A0A"
+            yield chunk "IHDR" (Convert.FromHexString "00000002000000010806000000")
+            yield! metadata
+            for payload in idats -> chunk "IDAT" payload
+            yield chunk "IEND" [||]
+        ]
+
+let private exif direction =
+    let entry =
+        Convert.FromHexString "49492A0008000000010012010300010000000000000000000000"
+
+    BinaryPrimitives.WriteUInt16LittleEndian(entry.AsSpan(18), uint16 direction)
+    entry
 
 let tests =
     testList
         "image preparation/unit"
         [
+            testCase "PNG gAMA and cHRM match the linear ICC on both pixel paths"
+            <| fun () ->
+                let gamma = chunk "gAMA" (uint32be 100000)
+
+                let chrm coordinates =
+                    chunk "cHRM" (Array.collect uint32be coordinates)
+
+                let srgb = [| 31270; 32900; 64000; 33000; 30000; 60000; 15000; 6000 |]
+                let make tags = pngWith tags [ deflate row ]
+
+                let companion input =
+                    (CompanionValidation.decodePng input |> ok).Pixels
+
+                let reference =
+                    File.ReadAllBytes(Path.Combine(__SOURCE_DIRECTORY__, "Golden", "linear.png"))
+                    |> companion
+
+                for tags in [ [ gamma ]; [ gamma; chrm srgb ] ] do
+                    Expect.sequenceEqual
+                        (make tags |> companion)
+                        reference
+                        "premultiplied sRGB matches the embedded ICC"
+
+                    let input = make (tags @ [ chunk "eXIf" (exif 2) ])
+                    let prepared = ImagePreparation.tryPrepareHigh input |> ok
+
+                    Expect.sequenceEqual
+                        ((load prepared.bytes).ToArray<Rgba32>())
+                        [| Rgba32(137uy, 0uy, 255uy, 128uy); Rgba32(137uy, 0uy, 0uy, 255uy) |]
+                        "flipped, re-encoded straight sRGB"
+
+                let swapped = [| 31270; 32900; 15000; 6000; 30000; 60000; 64000; 33000 |]
+
+                Expect.sequenceEqual
+                    (make [ gamma; chrm swapped ] |> companion |> Array.take 4)
+                    [| 0uy; 0uy; 137uy; 255uy |]
+                    "cHRM locates the red primary at sRGB blue"
+
+                Expect.sequenceEqual
+                    (make [ gamma; chunk "sRGB" [| 0uy |] ] |> companion |> Array.take 4)
+                    [| 64uy; 0uy; 0uy; 255uy |]
+                    "sRGB takes precedence over gamma"
+
+            testCase "PNG validates the concatenated IDAT stream through its zlib checksum"
+            <| fun () ->
+                let stream = deflate row
+                let complete = pngWith [] [ stream[..2]; [||]; stream[3..] ]
+                Expect.equal (ImagePreparation.tryPrepareHigh complete |> ok).bytes complete "split IDAT passthrough"
+                let wrongChecksum = Array.copy stream
+                wrongChecksum[wrongChecksum.Length - 1] <- wrongChecksum[wrongChecksum.Length - 1] ^^^ 1uy
+
+                for reason, input in
+                    [
+                        "truncated outer chunk", complete[.. complete.Length - 2]
+                        "missing Adler-32 byte", pngWith [] [ stream[..2]; stream[3 .. stream.Length - 2] ]
+                        "missing deflate end and trailer", pngWith [] [ stream[.. stream.Length - 6] ]
+                        "short row with valid Adler-32", pngWith [] [ deflate row[.. row.Length - 2] ]
+                        "wrong Adler-32", pngWith [] [ wrongChecksum ]
+                        "inflates beyond the pixel budget", pngWith [] [ deflate (Array.zeroCreate 65536) ]
+                    ] do
+                    Expect.isError (ImagePreparation.tryPrepareHigh input) reason
+                    Expect.isError (CompanionValidation.decodePng input) reason
+
+            testCase "declared ICC profiles must parse and match the input color model"
+            <| fun () ->
+                let iccp compressed =
+                    chunk "iCCP" (Array.append "profile\000\000"B compressed)
+
+                for reason, compressed in
+                    [
+                        "unreadable compressed payload", [| 0uy |]
+                        "empty ICC", deflate [||]
+                        "invalid ICC", deflate "broken"B
+                        "gray profile on RGBA", deflate (ColorProfile.Gray.IccBytes.ToArray())
+                    ] do
+                    let input = pngWith [ iccp compressed ] [ deflate row ]
+                    Expect.isError (ImagePreparation.tryPrepareHigh input) reason
+                    Expect.isError (CompanionValidation.decodePng input) reason
+
+                let jpeg = encoded JpegFormat.Instance 2 1
+
+                let app2 =
+                    Array.concat [ [| 255uy; 226uy; 0uy; 19uy |]; "ICC_PROFILE\000\001\001bad"B ]
+
+                Expect.isError
+                    (ImagePreparation.tryPrepareHigh (Array.concat [ jpeg[..1]; app2; jpeg[2..] ]))
+                    "JPEG with a nonempty invalid ICC"
+
+            testCase "EXIF accepts a missing orientation and refuses out-of-range SHORT values"
+            <| fun () ->
+                let prepareExif tiff =
+                    pngWith [ chunk "eXIf" tiff ] [ deflate row ] |> ImagePreparation.tryPrepareHigh
+
+                let emptyIfd = Convert.FromHexString "49492A0008000000000000000000"
+                let unchanged = pngWith [ chunk "eXIf" emptyIfd ] [ deflate row ]
+                Expect.equal (ImagePreparation.tryPrepareHigh unchanged |> ok).bytes unchanged "no orientation entry"
+                let jpeg = encoded JpegFormat.Instance 2 1
+
+                let bigEndian =
+                    Convert.FromHexString "4D4D002A00000008000101120003000000010009000000000000"
+
+                Expect.isError (prepareExif bigEndian) "big-endian orientation 9"
+
+                for direction in [ 0; 9; 65535 ] do
+                    let tiff = exif direction
+                    Expect.isError (prepareExif tiff) $"illegal PNG orientation {direction}"
+                    let app1 = Array.append (Convert.FromHexString "FFE10022457869660000") tiff
+
+                    Expect.isError
+                        (ImagePreparation.tryPrepareHigh (Array.concat [ jpeg[..1]; app1; jpeg[2..] ]))
+                        $"illegal JPEG orientation {direction}"
+
             testCase "prompt dimensions match the high-detail patch budget"
             <| fun () ->
                 for (w, h), expected in [ (800, 600), (800, 600); (2304, 864), (2048, 768); (2048, 2048), (1600, 1600) ] do
-                    let bytes = encoded SKEncodedImageFormat.Png w h
+                    let bytes = encoded (PngFormat.Instance :> IImageFormat) w h
                     let prepared = ImagePreparation.tryPrepareHigh bytes |> ok
                     Expect.equal (prepared.sourceWidth, prepared.sourceHeight) (w, h) "source dimensions"
                     Expect.equal (prepared.width, prepared.height) expected "high-detail dimensions"
@@ -82,37 +251,81 @@ let tests =
 
             testCase "a small EXIF-rotated JPEG is normalized to TopLeft pixels"
             <| fun () ->
-                use bitmap = new SKBitmap(64, 32)
-                bitmap.Pixels <- Array.init (64 * 32) (fun i -> if i % 64 < 32 then SKColors.Red else SKColors.Blue)
-                use jpeg = bitmap.Encode(SKEncodedImageFormat.Jpeg, 100)
-                let source = jpeg.ToArray()
+                let source =
+                    fixture 64 32 (fun i -> if i % 64 < 32 then Colors.red else Colors.blue)
+                    |> encode JpegFormat.Instance jpegOptions
 
                 let exif =
                     Convert.FromHexString "FFE1002245786966000049492A0008000000010012010300010000000600000000000000"
 
                 let bytes = Array.concat [ source[..1]; exif; source[2..] ]
-                use data = SKData.CreateCopy bytes
-                use codec = SKCodec.Create data
-                Expect.equal codec.EncodedOrigin SKEncodedOrigin.RightTop "fixture has EXIF orientation 6"
+                Expect.equal (info bytes).Metadata.Orientation 6 "fixture has EXIF orientation 6"
 
                 let prepared = ImagePreparation.tryPrepareHigh bytes |> ok
                 Expect.equal (prepared.sourceWidth, prepared.sourceHeight) (32, 64) "oriented source dimensions"
                 Expect.equal (prepared.width, prepared.height) (32, 64) "no resize is needed"
-                use output = SKData.CreateCopy prepared.bytes
-                use outputCodec = SKCodec.Create output
-                Expect.equal outputCodec.EncodedOrigin SKEncodedOrigin.TopLeft "orientation has been applied"
-                use decoded = SKBitmap.Decode output
+                Expect.equal (info prepared.bytes).Metadata.Orientation 1 "orientation has been applied"
+                let decoded = load prepared.bytes
                 Expect.equal (decoded.Width, decoded.Height) (32, 64) "encoded dimensions"
-                let top, bottom = decoded.GetPixel(16, 8), decoded.GetPixel(16, 56)
-                Expect.isTrue (top.Red > 200uy && bottom.Blue > 200uy) "left and right rotate to top and bottom"
+                let pixels = decoded.ToArray<Rgba32>()
+                let top, bottom = pixels[8 * 32 + 16], pixels[56 * 32 + 16]
+                Expect.isTrue (top.R > 200uy && bottom.B > 200uy) "left and right rotate to top and bottom"
+
+            testCase "a same-size PNG with a raw EXIF flip is normalized"
+            <| fun () ->
+                // Two pixels (red then blue), eXIf orientation 2, no size change.
+                let bytes =
+                    Convert.FromBase64String
+                        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAGmVYSWZJSSoACAAAAAEAEgEDAAEAAAACAAAAAAAAADMCH9MAAAANSURBVHicY/jPAAT/AQcAAf/iI55ZAAAAAElFTkSuQmCC"
+
+                let prepared = ImagePreparation.tryPrepareHigh bytes |> ok
+                let decoded = load prepared.bytes
+                Expect.equal (prepared.width, prepared.height) (2, 1) "size is unchanged"
+                Expect.isTrue decoded.Metadata.Exif.IsEmpty "raw EXIF was normalized"
+                Expect.sequenceEqual (decoded.ToArray<Rgba32>()) [| Colors.blue; Colors.red |] "flipped pixels"
+
+            // Independently encoded full-canvas red and blue frames.
+            for format, width, base64 in
+                [
+                    "PNG",
+                    8,
+                    "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAFCAIAAAD38zoCAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAAIAAAABQAAAAAAAAAAAAEACgAADkDIbgAAABJJREFUeJxj/M+AHTDhEKemBAB+cgEJb8vAWgAAABpmY1RMAAAAAQAAAAgAAAAFAAAAAAAAAAAAAQAKAACVMyK6AAAAGGZkQVQAAAACeJxjZGD4z4ANMGEVpa4EAHx0AQnQTrO7AAAAAElFTkSuQmCC"
+                    "PNG",
+                    2049,
+                    "iVBORw0KGgoAAAANSUhEUgAACAEAAAABCAIAAAAqtLKbAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAgBAAAAAQAAAAAAAAAAAAEACgAAx6TmYgAAAB5JREFUeJztwQENAAAMAqDbP/Tt4YD8AQAAAAAAgwocbQEBpnjQ2QAAABpmY1RMAAAAAQAACAEAAAABAAAAAAAAAAAAAQAKAABc1wy2AAAAImZkQVQAAAACeJztwQENAAAIwKDbP7T2cMDUBgAAAAAAvHMabwEBQNL2cAAAAABJRU5ErkJggg=="
+                    "WEBP",
+                    8,
+                    "UklGRoQAAABXRUJQVlA4WAoAAAACAAAABwAABAAAQU5JTQYAAAAAAAAAAABBTk1GKAAAAAAAAAAAAAcAAAQAAGQAAAJWUDhMDwAAAC8HAAEABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAcAAAQAAGQAAABWUDhMDwAAAC8HAAEABxDR//4HIqL/AQA="
+                    "WEBP",
+                    2049,
+                    "UklGRoQAAABXRUJQVlA4WAoAAAACAAAAAAgAAAAAQU5JTQYAAAAAAAAAAABBTk1GKAAAAAAAAAAAAAAIAAAAAGQAAAJWUDhMDwAAAC8ACAAABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAAIAAAAAGQAAABWUDhMDwAAAC8ACAAABxDR//4HIqL/AQA="
+                ] do
+                testCase $"two-frame {format} at width {width}"
+                <| fun () ->
+                    let input = Convert.FromBase64String base64
+                    Expect.equal (info input).Frames.Count 2 "animated source"
+                    let prepared = ImagePreparation.tryPrepareHigh input |> ok
+
+                    if width = 8 then
+                        Expect.equal (prepared.width, prepared.height) (8, 5) "original canvas"
+                        Expect.sequenceEqual prepared.bytes input "both frames pass through byte exact"
+                    else
+                        let decoded = load prepared.bytes
+
+                        Expect.equal
+                            (decoded.Width, decoded.Height, decoded.FrameCount)
+                            (2048, 1, 1)
+                            "one resized frame"
+
+                        Expect.allEqual (decoded.ToArray<Rgba32>()) Colors.red "first frame pixels"
 
             testCase "valid PNG JPEG and WebP remain byte exact when no resizing is needed"
             <| fun () ->
                 for format, media in
                     [
-                        SKEncodedImageFormat.Png, "image/png"
-                        SKEncodedImageFormat.Jpeg, "image/jpeg"
-                        SKEncodedImageFormat.Webp, "image/webp"
+                        (PngFormat.Instance :> IImageFormat), "image/png"
+                        (JpegFormat.Instance :> IImageFormat), "image/jpeg"
+                        (WebPFormat.Instance :> IImageFormat), "image/webp"
                     ] do
                     let bytes = encoded format 32 24
                     let prepared = ImagePreparation.tryPrepareHigh bytes |> ok
@@ -121,26 +334,52 @@ let tests =
 
             testCase "GIF input is decoded and normalized to one PNG image"
             <| fun () ->
-                let prepared = ImagePreparation.tryPrepareHigh gif |> ok
+                let prepared = ImagePreparation.tryPrepareHigh (singlePixelGif ()) |> ok
                 Expect.equal prepared.mediaType "image/png" "GIF is not sent as an animation"
                 Expect.equal (imageSize prepared.bytes) (1, 1) "first frame survives normalization"
+
+            testCase "GIF refuses a full pixel count without LZW EOI"
+            <| fun () ->
+                let missingEoi =
+                    Convert.FromBase64String "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+
+                Expect.isError (ImagePreparation.tryPrepareHigh missingEoi) "one complete pixel but no EOI"
+
+            testCase "too many small animation frames report the frame limit"
+            <| fun () ->
+                let gif = singlePixelGif ()
+                let descriptor = Array.IndexOf(gif, 0x2cuy)
+                let frame = gif[descriptor .. gif.Length - 2]
+
+                let input =
+                    Array.concat [ gif[.. descriptor - 1]; Array.concat (Array.create 1001 frame); [| 0x3buy |] ]
+
+                match ImagePreparation.tryPrepareHigh input with
+                | Error detail -> Expect.stringContains detail "1000" "reports the frame-count budget"
+                | Ok _ -> failtest "oversized frame count was accepted"
+
+            testCase "GIF refuses a short pixel stream even with an intact trailer"
+            <| fun () ->
+                let short = singlePixelGif ()
+                short[6] <- 2uy
+                short[32] <- 2uy
+                Expect.isError (ImagePreparation.tryPrepareHigh short) "two pixels declared but only one encoded"
 
             testCase "resizing preserves PNG JPEG and WebP formats"
             <| fun () ->
                 for format, media in
                     [
-                        SKEncodedImageFormat.Png, "image/png"
-                        SKEncodedImageFormat.Jpeg, "image/jpeg"
-                        SKEncodedImageFormat.Webp, "image/webp"
+                        (PngFormat.Instance :> IImageFormat), "image/png"
+                        (JpegFormat.Instance :> IImageFormat), "image/jpeg"
+                        (WebPFormat.Instance :> IImageFormat), "image/webp"
                     ] do
                     let prepared = ImagePreparation.tryPrepareHigh (encoded format 2304 864) |> ok
                     Expect.equal prepared.mediaType media "MIME matches the source format"
-                    use data = SKData.CreateCopy prepared.bytes
-                    use codec = SKCodec.Create data
-                    Expect.equal codec.EncodedFormat format "encoded bytes match MIME"
-                    Expect.equal (codec.Info.Width, codec.Info.Height) (2048, 768) "format does not change the budget"
+                    let header = info prepared.bytes
+                    Expect.equal header.Format format "encoded bytes match MIME"
+                    Expect.equal (header.Width, header.Height) (2048, 768) "format does not change the budget"
 
-                    if format = SKEncodedImageFormat.Jpeg then
+                    if format = (JpegFormat.Instance :> IImageFormat) then
                         // JPEG quality 85 uses a luminance DC quantizer of 5, rather than quality 100's 1.
                         let quantization = jpegSegment 0xdbuy prepared.bytes
                         Expect.equal quantization[0] 0uy "first quantization table is 8-bit luminance"
@@ -149,21 +388,12 @@ let tests =
             testCase "JPEG resizing keeps full chroma resolution"
             <| fun () ->
                 let width = 2304
-                use bitmap = new SKBitmap(width, 64)
-                bitmap.Pixels <- Array.init (width * 64) (fun i -> if i % 2 = 0 then SKColors.Red else SKColors.Cyan)
-                use pixels = bitmap.PeekPixels()
 
-                use source =
-                    pixels.Encode(
-                        SKJpegEncoderOptions(
-                            100,
-                            SKJpegEncoderDownsample.Downsample444,
-                            SKJpegEncoderAlphaOption.Ignore
-                        )
-                    )
-                    |> nonNull
+                let source =
+                    fixture width 64 (fun i -> if i % 2 = 0 then Colors.red else Colors.cyan)
+                    |> encode JpegFormat.Instance jpegOptions
 
-                let prepared = ImagePreparation.tryPrepareHigh (source.ToArray()) |> ok
+                let prepared = ImagePreparation.tryPrepareHigh source |> ok
                 Expect.equal prepared.width 2048 "fixture forces resizing"
                 let frame = jpegSegment 0xc0uy prepared.bytes
                 Expect.equal frame[5] 3uy "JPEG contains Y, Cb, and Cr"
@@ -176,43 +406,40 @@ let tests =
 
             testCase "resized WebP is lossless and retains transparency"
             <| fun () ->
-                use bitmap = new SKBitmap(2304, 864)
-                bitmap.Erase(SKColors.Transparent)
-                use canvas = new SKCanvas(bitmap)
-                // Primary red stays exact through premultiplied-alpha conversions.
-                use paint = new SKPaint(Color = SKColor(255uy, 0uy, 0uy, 128uy))
-                canvas.DrawRect(SKRect(100.f, 100.f, 1900.f, 700.f), paint)
-                use pixels = bitmap.PeekPixels()
+                let foreground = Rgba32(255uy, 0uy, 0uy, 128uy)
 
-                use input =
-                    pixels.Encode(SKWebpEncoderOptions(SKWebpEncoderCompression.Lossless, 100.f))
-                    |> nonNull
+                let input =
+                    fixture 2304 864 (fun i ->
+                        let x, y = i % 2304, i / 2304
 
-                let prepared = ImagePreparation.tryPrepareHigh (input.ToArray()) |> ok
+                        if x >= 100 && x < 1900 && y >= 100 && y < 700 then
+                            foreground
+                        else
+                            Colors.transparent)
+                    |> encode
+                        WebPFormat.Instance
+                        (SaveOptions(EncoderOptions = WebPEncoderOptions(Lossless = true, Quality = 100)))
+
+                let prepared = ImagePreparation.tryPrepareHigh input |> ok
                 // VP8L identifies lossless WebP; VP8 identifies lossy WebP.
                 let chunks = webpChunks prepared.bytes
                 Expect.contains chunks "VP8L" "output uses the lossless bitstream"
                 Expect.isFalse (chunks.Contains "VP8 ") "output does not use lossy encoding"
-                use decoded = SKBitmap.Decode prepared.bytes
-                Expect.equal (decoded.GetPixel(10, 10).Alpha) 0uy "transparent background survives"
-                let foreground = decoded.GetPixel(500, 500)
-                Expect.equal foreground.Alpha 128uy "partial alpha survives"
-                Expect.equal foreground (SKColor(255uy, 0uy, 0uy, 128uy)) "foreground color survives"
+                let decoded = load prepared.bytes
+                let pixels = decoded.ToArray<Rgba32>()
+                Expect.equal pixels[10 * decoded.Width + 10].A 0uy "transparent background survives"
+                let actual = pixels[500 * decoded.Width + 500]
+                Expect.equal actual.A 128uy "partial alpha survives"
+                Expect.equal actual foreground "foreground color survives"
 
             testCase "reencoding preserves all EXIF display orientations at the pixel level"
             <| fun () ->
                 // Source quadrants in reading order: red, green, blue, yellow.
-                let colors = [| SKColors.Red; SKColors.Lime; SKColors.Blue; SKColors.Yellow |]
-                use bitmap = new SKBitmap(2304, 864)
-                use canvas = new SKCanvas(bitmap)
+                let colors = [| Colors.red; Colors.lime; Colors.blue; Colors.yellow |]
 
-                for index in 0..3 do
-                    use paint = new SKPaint(Color = colors[index])
-                    let x, y = float32 (index % 2 * 1152), float32 (index / 2 * 432)
-                    canvas.DrawRect(SKRect(x, y, x + 1152.f, y + 432.f), paint)
-
-                use jpegData = bitmap.Encode(SKEncodedImageFormat.Jpeg, 100)
-                let jpeg = jpegData.ToArray()
+                let jpeg =
+                    fixture 2304 864 (fun i -> colors[(i % 2304) / 1152 + 2 * (i / 2304 / 432)])
+                    |> encode JpegFormat.Instance jpegOptions
 
                 for orientation, order in
                     [
@@ -270,23 +497,17 @@ let tests =
                     let prepared = ImagePreparation.tryPrepareHigh bytes |> ok
                     let expectedSize = if orientation >= 5 then (768, 2048) else (2048, 768)
                     Expect.equal (imageSize prepared.bytes) expectedSize "pixels carry the display orientation"
-                    use outputData = SKData.CreateCopy prepared.bytes
-                    use output = SKCodec.Create outputData
-                    Expect.equal output.EncodedOrigin SKEncodedOrigin.TopLeft "orientation is applied once"
-                    use decoded = SKBitmap.Decode prepared.bytes
+                    Expect.equal (info prepared.bytes).Metadata.Orientation 1 "orientation is applied once"
+                    let decoded = load prepared.bytes
+                    let pixels = decoded.ToArray<Rgba32>()
 
                     for index, colorIndex in List.indexed order do
                         let x = if index % 2 = 0 then 32 else decoded.Width - 33
                         let y = if index / 2 = 0 then 32 else decoded.Height - 33
-                        let actual = decoded.GetPixel(x, y)
+                        let actual = pixels[y * decoded.Width + x]
                         let expected = colors[colorIndex]
 
-                        for channel, target in
-                            [
-                                actual.Red, expected.Red
-                                actual.Green, expected.Green
-                                actual.Blue, expected.Blue
-                            ] do
+                        for channel, target in [ actual.R, expected.R; actual.G, expected.G; actual.B, expected.B ] do
                             Expect.isLessThanOrEqual
                                 (abs (int channel - int target))
                                 5
@@ -297,7 +518,7 @@ let tests =
 
             testCase "oversized image dimensions are rejected before allocating pixels"
             <| fun () ->
-                let bytes = encoded SKEncodedImageFormat.Jpeg 16 16
+                let bytes = encoded (JpegFormat.Instance :> IImageFormat) 16 16
                 let sof = bytes.AsSpan().IndexOf([| 255uy; 192uy |].AsSpan())
                 Expect.isGreaterThan sof 0 "JPEG has a baseline start-of-frame segment"
                 bytes[sof + 5] <- 0x20uy
@@ -305,6 +526,7 @@ let tests =
                 bytes[sof + 8] <- 1uy
 
                 match ImagePreparation.tryPrepareHigh bytes with
-                | Error detail -> Expect.stringContains detail "64 Mi-pixel" "the decoded-size limit is enforced"
+                | Error detail ->
+                    Expect.stringContains detail "67108864 pixels per frame" "the decoded-size limit is enforced"
                 | Ok _ -> failtest "oversized JPEG was accepted"
         ]

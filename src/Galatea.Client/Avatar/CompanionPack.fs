@@ -11,7 +11,6 @@ open System.Text.Json
 open System.Text
 open System.Threading
 open System.Threading.Tasks
-open SkiaSharp
 open Galatea.App.Common
 
 [<RequireQualifiedAccess>]
@@ -120,37 +119,32 @@ module internal CompanionValidation =
             plainPath ((Path.GetDirectoryName path |> nonNull))
             |> Result.map (fun _ -> path)
 
+    let private pngOptions =
+        Galatea.Imaging.ImageInput.options
+            [ OneImage.PngFormat.Instance ]
+            (OneImage.ImageLimits(MaxDimension = 4096, MaxPixelsPerFrame = 16_777_216L, MaxFrames = 1))
+
     let decodePng (bytes: byte array) =
-        use stream = new MemoryStream(bytes, false)
-        use codec = SKCodec.Create stream
+        try
+            let info = OneImage.Image.Identify(ReadOnlyMemory bytes, pngOptions)
 
-        if isNull codec || codec.EncodedFormat <> SKEncodedImageFormat.Png then
-            Error "Cannot decode companion PNG."
-        elif
-            codec.Info.Width < 1
-            || codec.Info.Height < 1
-            || codec.Info.Width > 4096
-            || codec.Info.Height > 4096
-            || int64 codec.Info.Width * int64 codec.Info.Height > 16_777_216L
-        then
-            Error "Companion PNG dimensions must be between 1 and 4096 pixels, at most 16,777,216 pixels."
-        else
-            use srgb = SKColorSpace.CreateSrgb()
+            let image =
+                Galatea.Imaging.ImageInput.load bytes info pngOptions
+                |> Galatea.Imaging.ImageInput.srgb info
 
-            let bitmap =
-                new SKBitmap(
-                    SKImageInfo(codec.Info.Width, codec.Info.Height, SKColorType.Rgba8888, SKAlphaType.Premul, srgb)
-                )
+            let bitmap = RgbaBitmap(image.Width, image.Height)
+            let pixels = MemoryMarshal.Cast<byte, OneImage.Rgba32>(bitmap.Pixels.AsSpan())
+            image.CopyPixelsTo(pixels, OneImage.ImageRect(0, 0, image.Width, image.Height))
 
-            try
-                if codec.GetPixels(bitmap.Info, bitmap.GetPixels()) = SKCodecResult.Success then
-                    Ok bitmap
-                else
-                    bitmap.Dispose()
-                    Error "Cannot decode complete companion PNG."
-            with _ ->
-                bitmap.Dispose()
-                reraise ()
+            for i = 0 to pixels.Length - 1 do
+                let p = pixels[i]
+                let premul c = byte ((int c * int p.A + 127) / 255)
+                pixels[i] <- OneImage.Rgba32(premul p.R, premul p.G, premul p.B, p.A)
+
+            Ok bitmap
+        // boundary: refuse invalid or incomplete external pack assets.
+        with ex ->
+            Error("Cannot decode companion PNG: " + ex.Message)
 
 module CompanionOptions =
     open ResultWorkflow
@@ -267,8 +261,8 @@ type CompanionPack =
         ModelMatch: string list
         Canvas: CanvasSize
         FaceRect: FaceRect
-        NaturalBounds: SKRect
-        HeadBounds: SKRect
+        NaturalBounds: RectF
+        HeadBounds: RectF
         Poses: Map<PoseSlot, string>
         Faces: Map<PoseSlot, Map<string, string>>
         Overlays: Map<EmoteOverlay, string>
@@ -370,11 +364,11 @@ module CompanionPack =
         |> JsonCodec.opt "overlays" (JsonCodec.map JsonCodec.string) _.overlays
         |> JsonCodec.objectCodec
 
-    let private poseBounds (canvas: CanvasJson) (head: SKRect) (bitmap: SKBitmap) =
-        let pixels = bitmap.GetPixelSpan()
+    let private poseBounds (canvas: CanvasJson) (head: RectF) (bitmap: RgbaBitmap) =
+        let pixels = bitmap.Pixels.AsSpan()
         let sx = float32 canvas.width / float32 bitmap.Width
         let sy = float32 canvas.height / float32 bitmap.Height
-        let mutable body = SKRect.Empty
+        let mutable body = RectF.Empty
         let headLeft = float head.Left * float bitmap.Width
         let headRight = float head.Right * float bitmap.Width
         let headBottom = float head.Bottom * float bitmap.Height
@@ -401,9 +395,9 @@ module CompanionPack =
 
             if right >= left then
                 let band =
-                    SKRect(float32 left * sx, top, float32 (right + 1) * sx, float32 (y + 1) * sy)
+                    RectF(float32 left * sx, top, float32 (right + 1) * sx, float32 (y + 1) * sy)
 
-                body <- if body.IsEmpty then band else SKRect.Union(body, band)
+                body <- if body.IsEmpty then band else RectF.Union(body, band)
 
         body, float32 headTop
 
@@ -476,7 +470,6 @@ module CompanionPack =
                         let! path = file (8L * 1024L * 1024L) relative
                         let imageBytes = File.ReadAllBytes path
                         let! decoded = CompanionValidation.decodePng imageBytes
-                        use decoded = decoded
                         inspect decoded
                         revision.AppendData(SHA256.HashData(Encoding.UTF8.GetBytes relative))
                         revision.AppendData(SHA256.HashData imageBytes)
@@ -489,26 +482,24 @@ module CompanionPack =
                 let poseKey value =
                     PoseSlot.tryParse value |> ofOption ("Unknown pose: " + value)
 
-                let canvas = SKRect.Create(float32 c.width, float32 c.height)
+                let canvas = RectF.Create(float32 c.width, float32 c.height)
 
-                let face =
-                    SKRect.Create(float32 f.x, float32 f.y, float32 f.width, float32 f.height)
+                let face = RectF.Create(float32 f.x, float32 f.y, float32 f.width, float32 f.height)
 
-                let rotation = SKMatrix.CreateRotationDegrees(f.rotation_deg, face.MidX, face.MidY)
-                let rotated = rotation.MapRect face
+                let rotated = face.RotatedBounds f.rotation_deg
                 let margin = rotated.Width * 0.1f
 
                 let mutable head =
-                    SKRect.Intersect(
+                    RectF.Intersect(
                         canvas,
-                        SKRect(rotated.Left - margin, rotated.Top, rotated.Right + margin, rotated.Bottom)
+                        RectF(rotated.Left - margin, rotated.Top, rotated.Right + margin, rotated.Bottom)
                     )
 
                 let mutable natural = canvas
 
                 let inspectPose slot bitmap =
                     let body, headTop = poseBounds c head bitmap
-                    head.Top <- headTop
+                    head <- RectF(head.Left, headTop, head.Right, head.Bottom)
 
                     if slot = PoseSlot.Natural && not body.IsEmpty then
                         natural <- body

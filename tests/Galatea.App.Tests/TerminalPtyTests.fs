@@ -2388,11 +2388,7 @@ let private runProviderWorkflow () =
 
                             let imagePath = Path.Combine(root, "fixture image.png")
 
-                            do
-                                use bitmap = new SkiaSharp.SKBitmap(2, 2)
-                                bitmap.Erase(SkiaSharp.SKColors.Coral)
-                                use png = bitmap.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100)
-                                File.WriteAllBytes(imagePath, png.ToArray())
+                            do File.WriteAllBytes(imagePath, ImageFixture.solidPng 2 2 ImageFixture.Colors.coral)
 
                             let clipboard = Path.Combine(root, "wl-paste")
                             let selection = Path.Combine(root, "clipboard-uri")

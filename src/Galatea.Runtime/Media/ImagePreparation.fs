@@ -1,7 +1,10 @@
 namespace Galatea.App.Media
 
 open System
-open SkiaSharp
+open System.Buffers.Binary
+open System.IO
+open OneImage
+open Galatea.Imaging
 
 type internal PreparedImage =
     {
@@ -45,117 +48,146 @@ module internal ImagePreparation =
                 let scale = areaScale * min (floor columns / columns) (floor rows / rows)
                 max 1 (int (floor (float w * scale))), max 1 (int (floor (float h * scale)))
 
-    let private encodedMedia (format: SKEncodedImageFormat) =
-        match format with
-        | SKEncodedImageFormat.Png -> Ok "image/png"
-        | SKEncodedImageFormat.Jpeg -> Ok "image/jpeg"
-        | SKEncodedImageFormat.Gif -> Ok "image/gif"
-        | SKEncodedImageFormat.Webp -> Ok "image/webp"
-        | _ -> Error "Unsupported image format; use PNG, JPEG, GIF, or WebP."
+    let private limits =
+        ImageLimits(MaxPixelsPerFrame = 67_108_864L, MaxTotalPixels = 67_108_864L)
 
-    let private checkedInfo (info: SKImageInfo) =
-        if info.Width < 1 || info.Height < 1 then
-            Error "Image dimensions must be positive."
-        elif int64 info.Width * int64 info.Height > 67_108_864L then
-            Error "Image exceeds the 64 Mi-pixel decode limit."
+    let private options =
+        ImageInput.options [ PngFormat.Instance; JpegFormat.Instance; WebPFormat.Instance ] limits
+
+    // Animated GIFs normalize to frame zero. Keep the decoder lazy so later
+    // frames are counted against the header budget but never materialized.
+    let private gifOptions =
+        LoadOptions(
+            Configuration = ImageConfiguration().Add(GifFormat.Instance),
+            Limits = limits,
+            Validate = false,
+            AutoOrient = false
+        )
+
+    let private encode media (image: Image) =
+        use output = new MemoryStream()
+        let image = image.StripMetadata()
+
+        match media with
+        | "image/jpeg" ->
+            image.Save(
+                output,
+                JpegFormat.Instance,
+                SaveOptions(EncoderOptions = JpegEncoderOptions(Quality = 85, Subsampling = JpegSubsampling.Yuv444))
+            )
+        | "image/webp" ->
+            image.Save(
+                output,
+                WebPFormat.Instance,
+                SaveOptions(EncoderOptions = WebPEncoderOptions(Lossless = true, Quality = 100))
+            )
+        | _ -> image.Save(output, PngFormat.Instance)
+
+        output.ToArray()
+
+    let private orientation (metadata: ImageMetadata) =
+        if metadata.Exif.IsEmpty then
+            metadata.Orientation
         else
-            Ok info
+            let exif = metadata.Exif
+            let parsed = (ExifData.Parse exif.Span).Orientation
 
-    let private tryDecode (bytes: byte[]) action =
-        use data = SKData.CreateCopy bytes
-        use codec = SKCodec.Create data
+            if parsed.HasValue then
+                parsed.Value
+            else
+                // The parser validated the TIFF directory, but reports null for both a
+                // missing tag and an invalid value. Only a missing tag may default to 1.
+                let tiff =
+                    if exif.Span.StartsWith("Exif\000\000"B) then
+                        exif.Slice 6
+                    else
+                        exif
 
-        if isNull codec then
-            Error "Unable to process image: invalid or unsupported image data."
-        else
-            match encodedMedia codec.EncodedFormat, checkedInfo codec.Info with
-            | Error failure, _
-            | _, Error failure -> Error failure
-            | Ok media, Ok info ->
-                use colorSpace = SKColorSpace.CreateSrgb()
+                let little = tiff.Span.StartsWith("II"B)
 
-                let decodedInfo =
-                    SKImageInfo(info.Width, info.Height, SKColorType.Rgba8888, SKAlphaType.Premul, colorSpace)
+                let short offset =
+                    let bytes = tiff.Span.Slice(offset, 2)
 
-                use bitmap = new SKBitmap(decodedInfo)
+                    if little then
+                        BinaryPrimitives.ReadUInt16LittleEndian bytes
+                    else
+                        BinaryPrimitives.ReadUInt16BigEndian bytes
 
-                if codec.GetPixels(decodedInfo, bitmap.GetPixels()) <> SKCodecResult.Success then
-                    Error "Unable to process image: invalid or incomplete image data."
-                else
-                    Ok(action codec.EncodedOrigin media bitmap)
+                let offset = tiff.Span.Slice(4, 4)
 
-    // Let Skia perform resampling and EXIF orientation in one draw.
-    let private render origin width height (source: SKBitmap) =
-        let w, h = float32 width, float32 height
-        let swapped = int origin >= int SKEncodedOrigin.LeftTop
-        let outputWidth, outputHeight = if swapped then height, width else width, height
-        let output = new SKBitmap(source.Info.WithSize(outputWidth, outputHeight))
+                let ifd =
+                    int (
+                        if little then
+                            BinaryPrimitives.ReadUInt32LittleEndian offset
+                        else
+                            BinaryPrimitives.ReadUInt32BigEndian offset
+                    )
 
+                for i = 0 to int (short ifd) - 1 do
+                    if short (ifd + 2 + 12 * i) = 0x112us then
+                        raise (InvalidDataException "Invalid EXIF orientation.")
+
+                metadata.Orientation
+
+    let tryPrepareHigh (bytes: byte[]) =
         try
-            use image = SKImage.FromBitmap source
-            use canvas = new SKCanvas(output)
+            let options =
+                if bytes.AsSpan().StartsWith("GIF8"B) then
+                    gifOptions
+                else
+                    options
 
-            let matrix =
-                match origin with
-                | SKEncodedOrigin.TopRight -> SKMatrix(-1.f, 0.f, w, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f)
-                | SKEncodedOrigin.BottomRight -> SKMatrix(-1.f, 0.f, w, 0.f, -1.f, h, 0.f, 0.f, 1.f)
-                | SKEncodedOrigin.BottomLeft -> SKMatrix(1.f, 0.f, 0.f, 0.f, -1.f, h, 0.f, 0.f, 1.f)
-                | SKEncodedOrigin.LeftTop -> SKMatrix(0.f, 1.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f)
-                | SKEncodedOrigin.RightTop -> SKMatrix(0.f, -1.f, h, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f)
-                | SKEncodedOrigin.RightBottom -> SKMatrix(0.f, -1.f, h, -1.f, 0.f, w, 0.f, 0.f, 1.f)
-                | SKEncodedOrigin.LeftBottom -> SKMatrix(0.f, 1.f, 0.f, -1.f, 0.f, w, 0.f, 0.f, 1.f)
-                | _ -> SKMatrix.Identity
+            let info = Image.Identify(ReadOnlyMemory bytes, options)
 
-            canvas.SetMatrix(&matrix)
-            canvas.DrawImage(image, SKRect(0.f, 0.f, w, h), SKSamplingOptions(SKCubicResampler.Mitchell))
-            output
-        with _ ->
-            output.Dispose()
-            reraise ()
+            if info.Format = GifFormat.Instance then
+                GifValidation.check bytes
 
-    /// High-detail preparation, or the reason the bytes are unusable.
-    let tryPrepareHigh bytes =
-        tryDecode bytes (fun origin media bitmap ->
-            let width, height = dimensions bitmap.Width bitmap.Height
-            let unchanged = width = bitmap.Width && height = bitmap.Height
+            let loaded = ImageInput.load bytes info options
 
-            if unchanged && media <> "image/gif" && origin = SKEncodedOrigin.TopLeft then
+            let direction = orientation loaded.Metadata
+
+            let image =
+                if loaded.FrameCount > 1 || info.Format = GifFormat.Instance then
+                    loaded.Frames[0].ToImage().AssignProfile(loaded.ColorProfile)
+                else
+                    loaded
+
+            let oriented = image.Orient direction
+
+            let width, height = dimensions oriented.Width oriented.Height
+            let unchanged = width = oriented.Width && height = oriented.Height
+            let media = info.Format.MimeType
+
+            let output =
+                if unchanged && media <> "image/gif" && direction = 1 then
+                    bytes
+                else
+                    let source = ImageInput.srgb info oriented
+
+                    let resized =
+                        if unchanged then
+                            source
+                        else
+                            source.Resize(
+                                Nullable width,
+                                Nullable height,
+                                fit = Fit.Stretch,
+                                linear = false,
+                                filter = ResamplingFilter.Mitchell
+                            )
+
+                    encode media resized
+
+            Ok
                 {
-                    bytes = bytes
-                    mediaType = media
-                    sourceWidth = bitmap.Width
-                    sourceHeight = bitmap.Height
+                    bytes = output
+                    mediaType = if media = "image/gif" then "image/png" else media
+                    sourceWidth = oriented.Width
+                    sourceHeight = oriented.Height
                     width = width
                     height = height
                 }
-            else
-                use output = render origin width height bitmap
-                use pixels = output.PeekPixels()
-
-                use encoded =
-                    match media with
-                    | "image/jpeg" ->
-                        // Codex's image 0.25.9 encoder uses h=v=1 for all three components (4:4:4).
-                        pixels.Encode(
-                            SKJpegEncoderOptions(
-                                85,
-                                SKJpegEncoderDownsample.Downsample444,
-                                SKJpegEncoderAlphaOption.Ignore
-                            )
-                        )
-                    | "image/webp" -> pixels.Encode(SKWebpEncoderOptions(SKWebpEncoderCompression.Lossless, 100.f))
-                    | _ -> pixels.Encode(SKPngEncoderOptions.Default)
-
-                if isNull encoded then
-                    invalidOp "Unable to encode image."
-
-                let swapped = int origin >= int SKEncodedOrigin.LeftTop
-
-                {
-                    bytes = (nonNull encoded).ToArray()
-                    mediaType = if media = "image/gif" then "image/png" else media
-                    sourceWidth = if swapped then bitmap.Height else bitmap.Width
-                    sourceHeight = if swapped then bitmap.Width else bitmap.Height
-                    width = output.Width
-                    height = output.Height
-                })
+        // boundary: translate decoder, metadata and encoder failures on untrusted attachments.
+        with
+        | :? ImageLimitException as ex -> Error("Image exceeds decode limits: " + ex.Message)
+        | ex -> Error("Unable to process image: " + ex.Message)

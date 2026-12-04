@@ -11,7 +11,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
-open SkiaSharp
+open Galatea.App.ImageFixture
 open Galatea.Avatar
 open Galatea.Terminal
 
@@ -27,19 +27,15 @@ let manifest =
     """{"schema_version":1,"id":"deepseek","display_name":"Whale","author":"Test Artist","license":"CC BY-NC-SA 4.0","license_file":"LICENSE.txt","model_match":["deepseek","whale"],"canvas":{"width":32,"height":48},"face_rect":{"x":8,"y":4,"width":16,"height":12,"rotation_deg":0},"poses":{"natural":"pose.png"},"faces":{"natural":{"calm_open":"green.png","weary_open":"blue.png","cheerful":"green.png"}},"overlays":{}}"""
 
 let writePng path width height color silhouette =
-    use bitmap = new SKBitmap(width, height, SKColorType.Rgba8888, SKAlphaType.Premul)
-    use canvas = new SKCanvas(bitmap)
-    canvas.Clear SKColors.Transparent
-    use paint = new SKPaint(Color = color)
+    let bitmap = RgbaBitmap(width, height)
 
     if silhouette then
-        canvas.DrawRect(SKRect(4.f, 2.f, 28.f, 48.f), paint)
+        fillRect bitmap (RectF(4.f, 2.f, 28.f, 48.f)) color
     else
-        canvas.Clear color
+        fill bitmap color
 
-    use image = SKImage.FromBitmap bitmap
-    use data = image.Encode(SKEncodedImageFormat.Png, 100)
-    File.WriteAllBytes(path, data.ToArray())
+    let data = png bitmap
+    File.WriteAllBytes(path, data)
 
 type PackFixture() =
     let root = TestPaths.temporaryPath "m5-pack-"
@@ -48,9 +44,9 @@ type PackFixture() =
         Directory.CreateDirectory root |> ignore
         File.WriteAllText(Path.Combine(root, "pack.json"), manifest)
         File.WriteAllText(Path.Combine(root, "LICENSE.txt"), "Test Artist. CC BY-NC-SA 4.0.")
-        writePng (Path.Combine(root, "pose.png")) 32 48 (SKColor(220uy, 160uy, 100uy)) true
-        writePng (Path.Combine(root, "green.png")) 16 12 SKColors.Lime false
-        writePng (Path.Combine(root, "blue.png")) 16 12 SKColors.Blue false
+        writePng (Path.Combine(root, "pose.png")) 32 48 (OneImage.Rgba32(220uy, 160uy, 100uy, 255uy)) true
+        writePng (Path.Combine(root, "green.png")) 16 12 Colors.lime false
+        writePng (Path.Combine(root, "blue.png")) 16 12 Colors.blue false
 
     member _.Root = root
     member _.Load() = CompanionPack.load root |> ok

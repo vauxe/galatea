@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <Compile Include="../Shared/ImageInput.fs" Link="ImageInput.fs" />
     <Compile Include="Terminal/TextWidth.fs" />
     <Compile Include="Terminal/Style.fs" />
     <Compile Include="Terminal/CellBuffer.fs" />
@@ -46,6 +47,7 @@
     <Compile Include="Avatar/FrameMeasurements.fs" />
     <Compile Include="Avatar/AvatarOptions.fs" />
     <Compile Include="Avatar/AvatarDirector.fs" />
+    <Compile Include="Avatar/CompanionBitmap.fs" />
     <Compile Include="Avatar/CompanionPack.fs" />
     <Compile Include="Avatar/WorkerProtocol.fs" />
     <Compile Include="Avatar/GlyphFitter.fs" />
@@ -183,8 +185,7 @@
 
   <ItemGroup>
     <PackageReference Include="Markdig" />
-    <PackageReference Include="SkiaSharp" />
-    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" />
+    <PackageReference Include="RecursiveAI.OneImage" />
     <PackageReference Include="StbImageSharp" />
     <PackageReference Include="Wcwidth" />
   </ItemGroup>

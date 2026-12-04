@@ -117,8 +117,8 @@ let private stagePack: CompanionPack =
                 Height = 12
                 RotationDeg = 0.f
             }
-        NaturalBounds = SkiaSharp.SKRect.Empty
-        HeadBounds = SkiaSharp.SKRect.Empty
+        NaturalBounds = RectF.Empty
+        HeadBounds = RectF.Empty
         Poses = Map.empty
         Faces = Map.empty
         Overlays = Map.empty

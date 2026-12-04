@@ -13,7 +13,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
-open SkiaSharp
+open Galatea.App.ImageFixture
 open Galatea.Avatar
 open Galatea.Terminal
 
@@ -25,22 +25,23 @@ let private packTests =
         [
             testCase "PNG decode converts a linear ICC profile to premultiplied sRGB bytes"
             <| fun () ->
-                use linear = SKColorSpace.CreateSrgbLinear()
+                let image =
+                    OneImage.Image.FromPixels<OneImage.Rgba32>(
+                        ReadOnlySpan [| OneImage.Rgba32(64uy, 0uy, 0uy, 255uy) |],
+                        1,
+                        1
+                    )
 
-                use source =
-                    new SKBitmap(SKImageInfo(1, 1, SKColorType.Rgba8888, SKAlphaType.Premul, linear))
+                let encoded =
+                    image.AssignProfile(OneImage.ColorProfile.LinearSrgb)
+                    |> encode OneImage.PngFormat.Instance (OneImage.SaveOptions())
 
-                let pixels = source.GetPixelSpan()
-                pixels[0] <- 64uy
-                pixels[3] <- 255uy
-                use image = SKImage.FromBitmap source
-                use encoded = image.Encode(SKEncodedImageFormat.Png, 100)
-                use codec = SKCodec.Create encoded
-                Expect.isFalse codec.Info.ColorSpace.IsSrgb "the fixture PNG carries its linear profile"
-                use decoded = CompanionValidation.decodePng (encoded.ToArray()) |> ok
-                Expect.isTrue decoded.ColorSpace.IsSrgb "decoded data is tagged sRGB"
-                Expect.equal decoded.AlphaType SKAlphaType.Premul "decoded data is premultiplied"
-                Expect.equal (decoded.GetPixelSpan()[0]) 137uy "linear red 64 encodes as sRGB red 137"
+                Expect.isTrue
+                    (OneImage.Image.Load(ReadOnlyMemory encoded).ColorProfile.IsLinear)
+                    "the fixture PNG carries its linear profile"
+
+                let decoded = CompanionValidation.decodePng encoded |> ok
+                Expect.sequenceEqual decoded.Pixels [| 137uy; 0uy; 0uy; 255uy |] "linear red 64 encodes as sRGB red 137"
             testCase "options strict JSON round trip"
             <| fun () ->
                 for mode in
@@ -320,7 +321,7 @@ let private packTests =
                         testCase asset
                         <| fun () ->
                             use fixture = new PackFixture()
-                            writePng (Path.Combine(fixture.Root, "overlay.png")) 8 8 SKColors.White false
+                            writePng (Path.Combine(fixture.Root, "overlay.png")) 8 8 Colors.white false
 
                             fixture.Manifest(
                                 manifest.Replace(
@@ -358,10 +359,10 @@ let private packTests =
                 CompanionPack.load fixture.Root |> refused
 
                 for width, height in [ 4097, 1; 1, 4097 ] do
-                    writePng pose width height SKColors.White false
+                    writePng pose width height Colors.white false
                     CompanionPack.load fixture.Root |> refused
 
-                writePng pose 4096 1 SKColors.White false
+                writePng pose 4096 1 Colors.white false
                 fixture.Load() |> ignore
 
             testList
@@ -377,7 +378,7 @@ let private packTests =
                             let installed =
                                 CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
 
-                            writePng (Path.Combine(fixture.Root, "pose.png")) 32 48 SKColors.Magenta true
+                            writePng (Path.Combine(fixture.Root, "pose.png")) 32 48 Colors.magenta true
 
                             for throws in [ false; true ] do
                                 let staging = Path.Combine(root, ".stage-test")
@@ -443,7 +444,7 @@ let private packTests =
                         (fun () -> File.Delete file)
                         "fixture prevents backup deletion"
 
-                    writePng (Path.Combine(fixture.Root, "pose.png")) 32 48 SKColors.Magenta true
+                    writePng (Path.Combine(fixture.Root, "pose.png")) 32 48 Colors.magenta true
                     let updated = packZip fixture ""
 
                     let active =

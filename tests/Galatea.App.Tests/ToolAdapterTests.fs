@@ -15,7 +15,7 @@ open System.Threading.Tasks
 open Expecto
 open FsCheck
 open FsCheck.FSharp
-open SkiaSharp
+open Galatea.App.ImageFixture
 open Galatea.App.Backend
 open Galatea.App.Fixtures
 open Galatea.App.Providers
@@ -242,11 +242,7 @@ let private failedText outcome =
 let private fileCase name (action: Harness -> Task<unit>) =
     testCaseTask name (fun () -> withDirectory "galatea-tools-" (fun root -> action (harness root)))
 
-let private png () =
-    use bitmap = new SKBitmap(8, 4)
-    bitmap.Erase SKColors.Coral
-    use data = bitmap.Encode(SKEncodedImageFormat.Png, 100)
-    data.ToArray()
+let private png () = solidPng 8 4 Colors.coral
 
 let private quote (text: string) =
     "'" + text.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'"

@@ -5,7 +5,6 @@ open System.IO
 open System.Numerics
 open System.Runtime.Intrinsics
 open System.Threading.Tasks
-open SkiaSharp
 
 exception internal CompanionAtlasUnavailable of string
 
@@ -213,7 +212,7 @@ module internal CompanionEncoder =
         buffer
         columns
         rows
-        (region: SKRectI)
+        (region: RectI)
         backdrop
         ramp
         templates
@@ -504,7 +503,7 @@ module internal CompanionEncoder =
         (buffer: uint32 array)
         columns
         rows
-        (region: SKRectI)
+        (region: RectI)
         backdrop
         ramp
         =
@@ -563,7 +562,7 @@ module internal CompanionEncoder =
         buffer
         columns
         rows
-        (region: SKRectI)
+        (region: RectI)
         backdrop
         foreground
         mono
@@ -667,7 +666,7 @@ module internal CompanionEncoder =
 
                     write buffer columns rows col row (0x2800u + uint32 mask) fg backdrop true
 
-    let private samplingSource (bitmap: SKBitmap) (placement: SKRect) cellWidth cellHeight =
+    let private samplingSource (bitmap: RgbaBitmap) (placement: RectF) cellWidth cellHeight =
         let width, height = float placement.Width, float placement.Height
 
         {
@@ -718,7 +717,7 @@ module internal CompanionEncoder =
         else
             struct (max 0 (first - guard), min count (last + guard))
 
-    let affectedCells bitmap placement cellWidth cellHeight mode columns rows (dirty: SKRectI) =
+    let affectedCells bitmap placement cellWidth cellHeight mode columns rows (dirty: RectI) =
         let source = samplingSource bitmap placement cellWidth cellHeight
         let struct (tapsX, tapsY) = tapsPerCell mode
         let guardX, guardY = if mode = CellDisplay.Pixel then 2, 1 else 0, 0
@@ -730,7 +729,7 @@ module internal CompanionEncoder =
         let struct (top, bottom) =
             affectedAxis source.Top (source.CellHeight / float tapsY) tapsY rows guardY dirty.Top dirty.Bottom
 
-        SKRectI(left, top, min columns right, min rows bottom)
+        RectI(left, top, min columns right, min rows bottom)
 
     let encodeRegion
         (templates: Lazy<Template array>)
@@ -744,12 +743,12 @@ module internal CompanionEncoder =
         backdrop
         foreground
         (cells: CellFrame)
-        (region: SKRectI)
+        (region: RectI)
         =
         let columns, rows = cells.Columns, cells.Rows
 
         let region =
-            SKRectI(max 0 region.Left, max 0 region.Top, min columns region.Right, min rows region.Bottom)
+            RectI(max 0 region.Left, max 0 region.Top, min columns region.Right, min rows region.Bottom)
 
         if region.Width > 0 && region.Height > 0 then
             let source = samplingSource bitmap placement cellWidth cellHeight
@@ -800,7 +799,7 @@ module internal CompanionEncoder =
             let band worker =
                 let first = region.Top + worker * region.Height / workers
                 let last = region.Top + (worker + 1) * region.Height / workers
-                let bandRegion = SKRectI(region.Left, first, region.Right, last)
+                let bandRegion = RectI(region.Left, first, region.Right, last)
 
                 let ys =
                     axisTable
@@ -810,7 +809,7 @@ module internal CompanionEncoder =
                         (first * tapsY - guardY)
                         ((last - first) * tapsY + 2 * guardY)
 
-                let pixels = bitmap.GetPixelSpan()
+                let pixels = bitmap.Pixels.AsSpan()
 
                 match mode with
                 | CellDisplay.Chars ->
@@ -838,4 +837,4 @@ module internal CompanionEncoder =
             backdrop
             foreground
             cells
-            (SKRectI(0, 0, cells.Columns, cells.Rows))
+            (RectI(0, 0, cells.Columns, cells.Rows))

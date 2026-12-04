@@ -8,7 +8,6 @@ open System.IO
 open System.Threading
 open System.Threading.Tasks
 open Expecto
-open SkiaSharp
 open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
