@@ -311,27 +311,22 @@ let child =
     }
 
 let sessions () =
-    initial ()
-    |> openPanel PanelKind.Hub
-    |> panelState (
-        PanelPage.Hub
-            { HubModel.Empty with
-                page =
-                    Some(
-                        "",
-                        SessionPage.create
-                            ([ root; child ]
-                             |> List.map (fun snapshot ->
-                                 {
-                                     snapshot = snapshot |> SessionSummary.ofDetail
-                                     activity = ""
-                                     priority = 2L
-                                     last_activity = 1L
-                                 }))
-                            (Some "older")
-                    )
-            }
+    let rows =
+        [ root; child ]
+        |> List.map (fun snapshot ->
+            {
+                snapshot = SessionSummary.ofDetail snapshot
+                activity = ""
+                priority = 2L
+                last_activity = 1L
+            })
 
+    let state = initial () |> openPanel PanelKind.Hub
+    let index = (state.sessions, rows) ||> List.fold (fun index row -> index.list row)
+
+    { state with sessions = index }
+    |> panelState (
+        PanelPage.Hub(HubModel.accept SessionsQuery.empty (SessionPage.create rows (Some "older")) index HubModel.Empty)
     )
 
 let tools () =

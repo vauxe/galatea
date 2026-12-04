@@ -257,7 +257,7 @@ let tests =
                         Expect.isEmpty receiptEffects "rename receipt performs no I/O effect"
 
                         Expect.equal
-                            (SessionDisplay.snapshot confirmed.sessions["s"])
+                            (SessionDisplay.snapshot (confirmed.sessions.detail "s").Value)
                             "New session"
                             "title waits for Session update"
 
@@ -275,7 +275,7 @@ let tests =
                                 confirmed
 
                         Expect.equal
-                            (SessionDisplay.snapshot refreshed.sessions["s"])
+                            (SessionDisplay.snapshot (refreshed.sessions.detail "s").Value)
                             "中文标题 🌟"
                             "notification updates title"
                     testCase "rename refusal keeps the title and reports the error"
@@ -313,7 +313,7 @@ let tests =
                         Expect.equal refused.notice (Some "rename refused") "error is visible"
 
                         Expect.equal
-                            (SessionDisplay.snapshot refused.sessions["s"])
+                            (SessionDisplay.snapshot (refused.sessions.detail "s").Value)
                             "Before"
                             "failed rename does not change title"
                     testCase "session display falls back to preview then generic label"
@@ -550,7 +550,7 @@ let tests =
                             "accepted content remains visible"
 
                         Expect.equal
-                            accepted.sessions["s"].state
+                            (accepted.sessions.detail "s").Value.state
                             SessionRunState.Running
                             "accepting a message does not interrupt the active work"
                     testCase "one shell action owns a noninteractive effect and shares capture completeness once"
@@ -1013,7 +1013,7 @@ let tests =
                         Expect.isNone accepted.panel.Value.request "admission clears the pending indicator"
 
                         Expect.equal
-                            accepted.sessions["s"].binding
+                            (accepted.sessions.detail "s").Value.binding
                             session.binding
                             "receipt does not invent a resulting binding"
                     testCase "saved settings seed only unbound choices"

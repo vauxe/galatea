@@ -507,18 +507,17 @@ type internal AgentService
     let publishedRows read idOf =
         lock gate (fun () -> read () |> List.filter (fun row -> not (provisionalRoots.Contains(idOf row))))
 
-    let snapshotRows includeClosed =
-        publishedRows (fun () -> store.ListingSummaries(defaultArg includeClosed true)) (fun (s, _, _) -> s.session.id)
+    let snapshotRows () =
+        publishedRows (fun () -> store.ListingSummaries(false)) (fun (s, _, _) -> s.session.id)
         |> listingFacts agent.SteppingSessions
         |> List.map (fun ((summary, _, _, _, _, _) as facts) -> summary.session.id, listingRow facts)
-        |> List.sortBy (fun (_, row) -> -row.lastActivity, row.snapshot.session)
 
     do
         try
             presentation <-
                 { presentation with
                     presented =
-                        snapshotRows (Some false)
+                        snapshotRows ()
                         |> List.map (fun (id, row) ->
                             id,
                             (row.snapshot,
@@ -924,13 +923,10 @@ type internal AgentService
         task {
             let request =
                 match command with
-                | GroupRequest.CreateFromPreset(name, workdir) ->
-                    GroupPresets.get directory name
-                    |> Result.map (fun preset ->
-                        GroupRequest.Create(preset.title, List.map (GroupPreset.memberSpec workdir) preset.members))
+                | GroupRequest.CreateFromPreset(name, workdir) -> GroupPresets.expand directory name workdir
                 | _ -> Ok command
 
-            match request |> Result.bind GroupRequest.validate with
+            match request with
             | Error reason -> return Error reason
             | Ok(GroupRequest.Subscribe target) ->
                 return
@@ -1245,11 +1241,8 @@ type internal AgentService
     member _.OpenSessionSnapshots() =
         Presentation.openSnapshots (Volatile.Read(&presentation))
 
-    /// Current listing rows share one store transaction.
-    member _.Snapshots(?includeClosed: bool) =
-        snapshotRows includeClosed |> List.map snd
-
     member _.SessionPage(query: SessionsQuery) =
+        let query = SessionsQuery.normalize query
         let stepping = agent.SteppingSessions
 
         let version, index =
@@ -1285,7 +1278,9 @@ type internal AgentService
 
                     [
                         defaultArg row.title ""
-                        BackendProjection.preview row.firstUser
+                        row.firstUser
+                        |> Option.map (BackendProjection.textOf >> fun s -> s.ReplaceLineEndings " ")
+                        |> Option.defaultValue ""
                         id
                         defaultArg row.selector id
                         yield! Option.toList row.directory

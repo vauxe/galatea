@@ -600,7 +600,7 @@ module ClientPresentation =
 
                 let old =
                     previous
-                    |> Option.bind (fun earlier -> earlier.groups.TryFind view.snapshot.group_id)
+                    |> Option.bind (fun earlier -> earlier.groupView view.snapshot.group_id)
 
                 let changed =
                     (previous |> Option.forall (fun earlier -> earlier.active <> state.active))

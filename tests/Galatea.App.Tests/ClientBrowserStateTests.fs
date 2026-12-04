@@ -174,7 +174,7 @@ let tests =
 
                             Expect.equal
                                 returned.panel.Value.sessionPage
-                                (Some(page [ "original" ] (Some "original-next")))
+                                (Some(HubPage.create ([ "original" ]) (Some "original-next")))
                                 "result and cursor stay with their page"
 
                             let actions =
@@ -322,7 +322,8 @@ let tests =
                                           { SessionsQuery.empty with
                                               query = Some "original"
                                           }
-                                          (SessionPage.create [] (Some "next")))
+                                          (SessionPage.create [] (Some "next"))
+                                          SessionIndex.Empty)
                                       panel with
                                     request = None
                                 })
@@ -705,7 +706,7 @@ let tests =
 
                         let initial =
                             { initial with
-                                sessions = Map.ofList [ session.session, session ]
+                                sessions = QueryResponseFixtures.cached [ session.session, session ]
                                 conversations =
                                     initial.conversations.Add(
                                         "draft",
@@ -719,12 +720,11 @@ let tests =
                         let changed =
                             { opened with
                                 sessions =
-                                    opened.sessions.Add(
-                                        session.session,
-                                        { session with
+                                    opened.sessions.observe
+                                        DetailSource.Read
+                                        ({ session with
                                             question = Some(question "next")
-                                        }
-                                    )
+                                        })
                             }
 
                         let refreshed = changed |> act (ClientAction.OpenPanel PanelKind.Question) |> fst
@@ -1020,7 +1020,7 @@ let tests =
 
                         let _, effects = act (ClientAction.OpenPanel PanelKind.Hub) filtered
                         let reopened = payload effects
-                        Expect.equal reopened.query (Some "") "clears the dismissed query"
+                        Expect.isNone reopened.query "clears the dismissed query"
                         Expect.isNone reopened.directory "clears the dismissed directory"
                         Expect.isNone reopened.state "clears the dismissed state filter"
                 ]

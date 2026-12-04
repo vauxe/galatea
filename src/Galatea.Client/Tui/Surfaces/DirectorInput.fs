@@ -49,7 +49,7 @@ module internal DirectorInput =
                     || member_.state = Some SessionRunState.Waiting
                     || member_.question.IsSome
                 then
-                    snapshot.sessions.TryFind member_.session_id
+                    snapshot.sessions.detail member_.session_id
                 else
                     None)
         | None -> ClientState.selectedSession snapshot
@@ -70,7 +70,7 @@ module internal DirectorInput =
                 snapshot.director.session
                 |> Option.filter (fun id ->
                     group.snapshot.members |> List.exists (fun member_ -> member_.session_id = id))
-                |> Option.bind snapshot.sessions.TryFind))
+                |> Option.bind snapshot.sessions.detail))
 
     let private conversationFor session (snapshot: ClientSnapshot) =
         session
@@ -123,7 +123,7 @@ module internal DirectorInput =
             surface = snapshot.active
             transitionMs = snapshot.nowMs
             session = session
-            sessionRefreshed = sessionId |> Option.exists snapshot.liveSessions.Contains
+            sessionRefreshed = sessionId |> Option.exists snapshot.sessions.live
             signals = snapshot.director
             transportConnected = snapshot.connected
             calls =

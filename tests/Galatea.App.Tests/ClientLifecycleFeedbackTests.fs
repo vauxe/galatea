@@ -292,7 +292,7 @@ let tests =
                     receive
                         (ServerFrame.Event(
                             HostEvent.Session
-                                { failed.sessions["main"] with
+                                { (failed.sessions.detail "main").Value with
                                     state = SessionRunState.Waiting
                                 }
                         ))
@@ -301,7 +301,9 @@ let tests =
                 shows "Waiting for your input" waiting
 
                 let blocked =
-                    { failed with sessions = Map.empty }
+                    { failed with
+                        sessions = SessionIndex.Empty
+                    }
                     |> receive (
                         ServerFrame.Event(
                             HostEvent.Task(

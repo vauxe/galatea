@@ -647,14 +647,17 @@ let private team =
                         request (
                             Request.Settings(
                                 "tools-" + spec.handle,
-                                SettingsRequest.Capabilities
-                                    {
-                                        session_id = Some member_.session_id
-                                        profile = None
-                                        query = ""
-                                        cursor = None
-                                        page_size = 100
-                                    }
+                                SettingsRequest.Capabilities(
+                                    CapabilityQuery.create
+                                        {
+                                            session_id = Some member_.session_id
+                                            profile = None
+                                            query = ""
+                                            cursor = None
+                                            page_size = 100
+                                        }
+                                    |> Result.defaultWith (invalidArg "query")
+                                )
                             )
                         )
 

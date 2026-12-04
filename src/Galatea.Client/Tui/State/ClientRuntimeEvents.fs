@@ -303,9 +303,7 @@ module internal ClientRuntimeEvents =
             { state with
                 reconnecting = false
                 connected = true
-                liveSessions = Set.empty
-                confirmedSessions = Set.empty
-                sessionInstance = None
+                sessions = state.sessions.disconnect ()
                 host = None
                 metadataRefresh =
                     state.selected :: (state.conversations |> Map.keys |> Seq.toList)

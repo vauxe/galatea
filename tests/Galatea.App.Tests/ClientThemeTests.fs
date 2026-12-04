@@ -1902,7 +1902,7 @@ let tests =
 
                 let hub =
                     { HubModel.Empty with
-                        page = Some("", page)
+                        page = Some("", (HubPage.create (page.entries |> List.map _.snapshot.session) (page.cursor)))
                         expandedSessions = Set.singleton "root"
                         focusedRow = Some(HubRowId.Session "first")
                     }
@@ -1912,7 +1912,10 @@ let tests =
                 let element =
                     ClientPresentationFixture.renderPanels
                         { palette = p; dispatch = ignore }
-                        { initial with panel = Some panel }
+                        { initial with
+                            panel = Some panel
+                            sessions = QueryResponseFixtures.listed page.entries
+                        }
                         80
                         20
 

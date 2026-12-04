@@ -228,6 +228,11 @@ module SessionsQuery =
             page_size = None
         }
 
+    let normalize (query: SessionsQuery) =
+        { query with
+            query = Option.filter ((<>) "") query.query
+        }
+
     let validate (query: SessionsQuery) =
         result {
             do!
@@ -235,7 +240,7 @@ module SessionsQuery =
                     (query.page_size |> Option.forall (fun count -> count >= 1 && count <= 100))
                     "$.page_size must be between 1 and 100."
 
-            return query
+            return normalize query
         }
 
 

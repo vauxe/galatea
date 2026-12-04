@@ -4,16 +4,9 @@ open Galatea.App.Common
 
 module J = JsonCodec
 
-let boundedNonblank maximum =
-    J.utf8String maximum |> J.stringPattern @"\S"
+open ProtocolFields
 
 let private displayText = J.utf8String SessionSummary.maxDisplayBytes
-
-let identity = boundedNonblank 256
-
-let profileName =
-    J.string
-    |> J.stringPattern (@"^(?!all(?![\s\S]))" + RequestChecks.profileNamePattern)
 
 let handleName =
     J.string
@@ -21,7 +14,6 @@ let handleName =
 
 let nonnegative = J.int64Range 0L System.Int64.MaxValue |> J.refine
 let positive = J.int64Range 1L System.Int64.MaxValue |> J.refine
-let sizedPage maximum = J.intRange 1 maximum |> J.refine
 
 let toolNames =
     J.arrayLength 0 ClientLimits.maxToolNames identity
@@ -867,23 +859,7 @@ let configurationSection: J.Codec<ConfigurationSection> =
          | ConfigurationSection.Hooks hooksDto -> writeHooks hooksDto)
     |> J.named "ConfigurationSection"
 
-let capabilityQuery: J.Codec<CapabilityQuery> =
-    J.record (fun session_id profile query cursor page_size ->
-        {
-            session_id = session_id
-            profile = profile
-            query = query
-            cursor = cursor
-            page_size = page_size
-        })
-    |> J.opt "session_id" identity (fun (x: CapabilityQuery) -> x.session_id)
-    |> J.opt "profile" profileName _.profile
-    |> J.req "query" (J.stringLength 0 256 |> J.refine) _.query
-    |> J.opt "cursor" J.string _.cursor
-    |> J.req "page_size" (sizedPage 100) _.page_size
-    |> J.objectCodec
-    |> J.exclusiveFields "session_id" "profile" (fun query -> query.session_id.IsSome && query.profile.IsSome)
-    |> J.named "CapabilityQuery"
+let capabilityQuery = CapabilityQuery.codec
 
 let settingsRequest: J.Codec<SettingsRequest> =
     let getCase, writeGet =
@@ -1898,6 +1874,10 @@ let groupPresetReply: J.Codec<GroupPresetReply> =
     |> J.named "GroupPresetReply"
 
 let inlineAgentSpec: J.Codec<InlineAgentSpec> =
+    let workdir =
+        let check = RequestChecks.nonBlank "$.workdir"
+        J.tryMap check (check >> Result.defaultWith (invalidArg "workdir")) J.string
+
     J.record (fun handle role_prompt profile is_coordinator workspace workdir provider model reasoning_effort ->
         {
             handle = handle
@@ -1915,7 +1895,7 @@ let inlineAgentSpec: J.Codec<InlineAgentSpec> =
     |> J.opt "profile" profileName _.profile
     |> J.req "is_coordinator" J.bool _.is_coordinator
     |> J.req "workspace" groupWorkspace _.workspace
-    |> J.opt "workdir" J.string _.workdir
+    |> J.opt "workdir" workdir _.workdir
     |> J.opt "provider" identity _.provider
     |> J.opt "model" identity _.model
     |> J.optDefault "reasoning_effort" Change.Keep effortChange _.reasoning_effort

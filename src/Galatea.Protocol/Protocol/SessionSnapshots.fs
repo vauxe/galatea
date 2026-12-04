@@ -168,16 +168,6 @@ type SessionDetail =
 module SessionDetail =
     let maxTitleBytes = 4096L
 
-    let matchesQuery (query: string) (snapshot: SessionDetail) =
-        [
-            defaultArg snapshot.title ""
-            snapshot.preview
-            snapshot.session
-            snapshot.selector
-            yield! WorkspaceSnapshot.directory snapshot.workspace |> Option.toList
-        ]
-        |> List.exists (fun value -> value.Contains(query, StringComparison.OrdinalIgnoreCase))
-
 type SessionSummary =
     {
         session: string

@@ -13,7 +13,7 @@ module internal ClientDrafts =
     let private available surface (state: ClientSnapshot) =
         match surface with
         | ActiveSurface.Session key -> state.conversations.ContainsKey key
-        | ActiveSurface.Group cid -> state.groups.ContainsKey cid
+        | ActiveSurface.Group cid -> (state.groupView cid).IsSome
 
     let visibleRecovery (draft: RecoveredDraft) (state: ClientSnapshot) =
         draft.surface = state.active || not (available draft.surface state)

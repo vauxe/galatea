@@ -111,7 +111,7 @@ let private withSession sessionState runningCalls blockedCalls =
 
     { initial with
         connected = true
-        sessions = Map.ofList [ session.session, session ]
+        sessions = QueryResponseFixtures.cached [ session.session, session ]
         records = Map.ofList [ session.session, records ]
         conversations =
             initial.conversations.Add(
@@ -348,13 +348,13 @@ let tests =
                         let childSession = withSession SessionRunState.Idle [] []
 
                         let child =
-                            { childSession.sessions["session-1"] with
+                            { (childSession.sessions.detail "session-1").Value with
                                 parent = Some "parent"
                             }
 
                         let childLanding =
                             { childSession with
-                                sessions = Map.add child.session child childSession.sessions
+                                sessions = childSession.sessions.observe DetailSource.Read child
                             }
                             |> enableAvatar
                             |> render
@@ -648,7 +648,7 @@ let tests =
                                 SessionRunState.Waiting, [], [ "call-2" ]
                             ] do
                             let state = withSession sessionState runningCalls blockedCalls
-                            let session = state.sessions["session-1"]
+                            let session = (state.sessions.detail "session-1").Value
 
                             Expect.equal
                                 (ClientState.runningCalls session state)

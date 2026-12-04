@@ -103,14 +103,17 @@ let tests =
                 let query length =
                     Request.Settings(
                         "q",
-                        SettingsRequest.Capabilities
-                            {
-                                session_id = None
-                                profile = None
-                                query = String.replicate length "🌊"
-                                cursor = None
-                                page_size = 1
-                            }
+                        SettingsRequest.Capabilities(
+                            CapabilityQuery.create
+                                {
+                                    session_id = None
+                                    profile = None
+                                    query = String.replicate length "🌊"
+                                    cursor = None
+                                    page_size = 1
+                                }
+                            |> Result.defaultWith (invalidArg "query")
+                        )
                     )
 
                 for length in [ 129; 256 ] do
@@ -423,8 +426,8 @@ let tests =
                     Expect.isFalse (after.pending.ContainsKey "q") "client retires the invalid page"
 
                     Expect.equal
-                        (after.records, after.groups)
-                        (initial.records, initial.groups)
+                        (after.records, after.groupDirectory)
+                        (initial.records, initial.groupDirectory)
                         "no foreign records merged"
 
                     match receive (Protocol.encode frame) with

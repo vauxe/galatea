@@ -116,7 +116,20 @@ module SettingsOperation =
         | SettingsOperation.Capabilities -> "capabilities"
         | SettingsOperation.AvailableModels -> "available_models"
 
-type CapabilityQuery =
+module internal ProtocolFields =
+    let boundedNonblank maximum =
+        JsonCodec.utf8String maximum |> JsonCodec.stringPattern @"\S"
+
+    let identity = boundedNonblank 256
+
+    let profileName =
+        JsonCodec.string
+        |> JsonCodec.stringPattern (@"^(?!all(?![\s\S]))" + RequestChecks.profileNamePattern)
+
+    let sizedPage maximum =
+        JsonCodec.intRange 1 maximum |> JsonCodec.refine
+
+type CapabilityQueryFields =
     {
         session_id: string option
         profile: string option
@@ -124,6 +137,43 @@ type CapabilityQuery =
         cursor: string option
         page_size: int
     }
+
+type CapabilityQuery =
+    private
+    | CapabilityQuery of CapabilityQueryFields
+
+    member this.fields = let (CapabilityQuery fields) = this in fields
+    member this.session_id = this.fields.session_id
+    member this.profile = this.fields.profile
+    member this.cursor = this.fields.cursor
+    member this.query = this.fields.query
+    member this.page_size = this.fields.page_size
+
+module CapabilityQuery =
+    let private fields =
+        JsonCodec.record (fun session_id profile query cursor page_size ->
+            {
+                session_id = session_id
+                profile = profile
+                query = query
+                cursor = cursor
+                page_size = page_size
+            })
+        |> JsonCodec.opt "session_id" ProtocolFields.identity (fun (x: CapabilityQueryFields) -> x.session_id)
+        |> JsonCodec.opt "profile" ProtocolFields.profileName _.profile
+        |> JsonCodec.req "query" (JsonCodec.stringLength 0 256 |> JsonCodec.refine) _.query
+        |> JsonCodec.opt "cursor" JsonCodec.string _.cursor
+        |> JsonCodec.req "page_size" (ProtocolFields.sizedPage 100) _.page_size
+        |> JsonCodec.objectCodec
+        |> JsonCodec.exclusiveFields "session_id" "profile" (fun query ->
+            query.session_id.IsSome && query.profile.IsSome)
+
+    let create input =
+        JsonCodec.checkValue fields input |> Result.map CapabilityQuery
+
+    let internal codec =
+        JsonCodec.imap CapabilityQuery _.fields fields
+        |> JsonCodec.named "CapabilityQuery"
 
 [<RequireQualifiedAccess>]
 type SettingsRequest =
@@ -148,12 +198,6 @@ module SettingsRequest =
             | SettingsRequest.Update(expected, sections) ->
                 do! check (not (RequestChecks.isBlank expected)) "$.expected_version must not be empty."
                 do! check (not sections.IsEmpty) "$.values must contain at least one section."
-            | SettingsRequest.Capabilities query ->
-                do! check (UnicodeText.scalarCount query.query <= 256) "$.query is too long."
-                let! _ = RequestChecks.size "$.page_size" 30 100 (Some(int64 query.page_size))
-                let! _ = traverseOption (RequestChecks.identity "$.session_id") query.session_id
-                let! _ = traverseOption (RequestChecks.profileName "$.profile") query.profile
-                do! check (query.session_id.IsNone || query.profile.IsNone) "$.profile is only available for drafts."
             | SettingsRequest.AvailableModels(Some provider) ->
                 do!
                     check

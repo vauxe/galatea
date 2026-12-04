@@ -328,52 +328,18 @@ module internal GroupLimits =
     let maximumContentBytes = 16_384L
     let historyPageSize = 8
 
-    let content text =
-        check
-            (not (RequestChecks.isBlank text)
-             && (RequestChecks.utf8Length text
-                 |> Option.exists (fun bytes -> int64 bytes <= maximumContentBytes)))
-            "$.content must be nonempty and at most 16 KiB of UTF-8."
-
-    let title text = RequestChecks.identity "$.title" text
-
 module GroupRequest =
-    let private identify = RequestChecks.identity "$.group_id"
-    let private handle = CollaborationChecks.handle "$.handle"
-    let private sessionId = RequestChecks.identity "$.session_id"
-
-    let private validateMember =
-        function
-        | GroupMemberSpec.ExistingSession(session, name, _) ->
-            result {
-                let! _ = RequestChecks.identity "$.session_id" session
-                let! _ = traverseOption handle name
-                return ()
-            }
-        | GroupMemberSpec.InlineAgent spec ->
-            result {
-                let! _ = handle spec.handle
-                let! _ = traverseOption (RequestChecks.profileName "$.profile") spec.profile
-
-                let! _ = traverseOption (RequestChecks.nonBlank "$.workdir") spec.workdir
-
-                do!
-                    check
-                        (spec.workspace = GroupWorkspace.None
-                         || (spec.workdir |> Option.exists Path.IsPathFullyQualified))
-                        "$.workdir must be an absolute path for coding members."
-
-                let! _ =
-                    traverseOption
-                        (RequestChecks.boundedText "$.role_prompt" ClientLimits.maxInstructionsUtf8Bytes)
-                        spec.role_prompt
-
-                do! RequestChecks.modelOptions spec.provider spec.model (Change.apply None spec.reasoning_effort)
-            }
-
     let private validateAdditions specs =
         result {
-            let! _ = traverse validateMember specs
+            for member_ in specs do
+                match member_ with
+                | GroupMemberSpec.InlineAgent spec ->
+                    do!
+                        check
+                            (spec.workspace = GroupWorkspace.None
+                             || (spec.workdir |> Option.exists Path.IsPathFullyQualified))
+                            "$.workdir must be an absolute path for coding members."
+                | GroupMemberSpec.ExistingSession _ -> ()
 
             let roles, handles =
                 specs
@@ -393,20 +359,10 @@ module GroupRequest =
     let validate request =
         result {
             match request with
-            | GroupRequest.List cursor ->
-                let! _ = traverseOption (RequestChecks.identity "$.cursor") cursor
-                ()
-            | GroupRequest.CreateFromPreset(name, workdir) ->
-                let! _ = RequestChecks.profileName "$.name" name
+            | GroupRequest.CreateFromPreset(_, workdir) ->
                 do! check (Path.IsPathFullyQualified workdir) "$.workdir must be absolute."
-            | GroupRequest.Create(title, members) ->
-                let! _ = GroupLimits.title title
-                do! validateAdditions members
-            | GroupRequest.Edit(group, changes) ->
-                let! _ = identify group
-                let! _ = traverseOption GroupLimits.title changes.title
-                let ids = changes.members |> List.map _.sessionId
-
+            | GroupRequest.Create(_, members) -> do! validateAdditions members
+            | GroupRequest.Edit(_, changes) ->
                 let rosterEdits =
                     changes.members
                     |> List.choose (function
@@ -423,29 +379,8 @@ module GroupRequest =
 
                 do! check (List.distinct rosterEdits = rosterEdits) "$.members must contain unique roster edits."
 
-                let! _ = traverse sessionId ids
                 do! validateAdditions changes.additions
-            | GroupRequest.Delete group
-            | GroupRequest.Continue group ->
-                let! _ = identify group
-                ()
-            | GroupRequest.Post(group, content, dispatch) ->
-                let! _ = identify group
-                do! GroupLimits.content content
-
-                match dispatch with
-                | GroupDispatch.Handles(names, _) ->
-                    do! check (not names.IsEmpty) "At least one handle is required."
-                    let! _ = traverse handle names
-                    ()
-                | _ -> ()
-            | GroupRequest.History(group, after) ->
-                let! _ = identify group
-                let! _ = RequestChecks.nonnegative "$.after" after
-                ()
-            | GroupRequest.Subscribe group ->
-                let! _ = traverseOption identify group
-                ()
+            | _ -> ()
 
             return request
         }
@@ -488,8 +423,6 @@ module GroupPreset =
 
     let validate (preset: GroupPreset) =
         result {
-            let! _ = RequestChecks.profileName "$.name" preset.name
-
             let! _ =
                 GroupRequest.validate (GroupRequest.Create(preset.title, List.map (memberSpec "/") preset.members))
 
@@ -498,23 +431,9 @@ module GroupPreset =
 
 module GroupPresetRequest =
     let validate request =
-        result {
-            match request with
-            | GroupPresetRequest.List -> ()
-            | GroupPresetRequest.Get name
-            | GroupPresetRequest.Delete name ->
-                let! _ = RequestChecks.profileName "$.name" name
-                ()
-            | GroupPresetRequest.SaveGroup(name, group) ->
-                let! _ = RequestChecks.profileName "$.name" name
-                let! _ = RequestChecks.identity "$.group_id" group
-                ()
-            | GroupPresetRequest.Save preset ->
-                let! _ = GroupPreset.validate preset
-                ()
-
-            return request
-        }
+        match request with
+        | GroupPresetRequest.Save preset -> GroupPreset.validate preset |> Result.map GroupPresetRequest.Save
+        | _ -> Ok request
 
     let matches request reply =
         match request, reply with

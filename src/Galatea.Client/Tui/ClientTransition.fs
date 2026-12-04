@@ -296,6 +296,8 @@ module ClientTransition =
             else
                 changed
 
+        let changed = changed.retainSessions state
+
         let navigated = ClientNavigation.afterPrepared state event changed
 
         let setupMessage =
@@ -414,7 +416,7 @@ module ClientTransition =
                 state, []
         | ClientEvent.Act(ClientAction.OpenBrowserSession id) ->
             match state.panel with
-            | Some { state = PanelPage.Hub browser } when HubActions.canOpenSession id browser ->
+            | Some { state = PanelPage.Hub browser } when HubActions.canOpenSession id state.sessions browser ->
                 act (ClientAction.SelectSession id) state
             | _ -> state, []
         | ClientEvent.Act(ClientAction.OpenConversationLink(session, target)) ->

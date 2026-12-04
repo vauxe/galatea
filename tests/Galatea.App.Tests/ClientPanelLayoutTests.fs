@@ -19,7 +19,7 @@ let private existingTests =
                 testCase "wide conversation uses the full pane and independently activates Session strip chips"
                 <| fun () ->
                     let sessions =
-                        Map.ofList
+                        QueryResponseFixtures.cached
                             [
                                 "root", root
                                 "child",
@@ -154,7 +154,7 @@ let private existingTests =
 
                     let active =
                         { state with
-                            sessions = state.sessions.Add("root", session)
+                            sessions = state.sessions.observe DetailSource.Read (session)
                         }
                         |> ClientTransition.commitPreparedReaders (Map.ofList [ state.readerKey, reader ])
                         |> apply (ClientAction.InsertComposerText "follow-up")

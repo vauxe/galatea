@@ -512,7 +512,7 @@ let private companionTests =
                     let idle = state false
 
                     let stream chunks pressure =
-                        let current = idle.sessions["main"]
+                        let current = (idle.sessions.detail "main").Value
 
                         { idle with
                             director =
@@ -520,15 +520,14 @@ let private companionTests =
                                     streamingChunks = chunks
                                 }
                             sessions =
-                                idle.sessions.Add(
-                                    "main",
-                                    { current with
+                                idle.sessions.observe
+                                    DetailSource.Read
+                                    ({ current with
                                         context =
                                             { current.context with
                                                 estimated_tokens = Some pressure
                                             }
-                                    }
-                                )
+                                    })
                         }
                         |> withItems [ item "stream" ItemKind.Assistant ItemState.Streaming "streaming" None ]
 
@@ -1574,7 +1573,7 @@ let private cadenceTests =
 
                     let running =
                         { snapshot with
-                            sessions = Map.ofList [ "main", session true ]
+                            sessions = QueryResponseFixtures.cached [ "main", session true ]
                         }
 
                     view.PublishScenario(84, 24, interaction, running)
@@ -1877,7 +1876,7 @@ let private pmxTests =
                     let tired =
                         { snapshot with
                             sessions =
-                                Map.ofList
+                                QueryResponseFixtures.cached
                                     [
                                         "main",
                                         { session true with

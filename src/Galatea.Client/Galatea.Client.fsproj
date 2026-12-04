@@ -114,6 +114,7 @@
     <Compile Include="Tui/ClientGit.fs" />
     <Compile Include="Tui/State/AvatarInteraction.fs" />
     <Compile Include="Tui/State/SessionRecords.fs" />
+    <Compile Include="Tui/State/SessionIndex.fs" />
     <Compile Include="Tui/Features/HubModel.fs" />
     <Compile Include="Tui/Features/GroupEditorModel.fs" />
     <Compile Include="Tui/Features/QuestionModel.fs" />

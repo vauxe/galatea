@@ -87,7 +87,7 @@ module internal ToolsView =
         let panel = frame.panel
         let dispatch = send frame << PanelMsg.Tools
         let conversation = ClientState.conversation state
-        let session = conversation.session |> Option.bind state.sessions.TryFind
+        let session = conversation.session |> Option.bind state.sessions.detail
         let capabilities = conversation.capabilities
         let query = (ClientEditors.pageText panel FormField.CapabilityQuery "").Trim()
 

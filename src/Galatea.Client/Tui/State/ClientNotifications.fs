@@ -12,12 +12,10 @@ module internal ClientNotifications =
     open ClientState
     open ClientDrafts
 
-    let private applySessionFacts key (snapshot: SessionDetail) (state: ClientSnapshot) =
+    let private applySessionFacts live key (snapshot: SessionDetail) (state: ClientSnapshot) =
         let next =
             { state with
-                sessionInstance = Some snapshot.instance
-                confirmedSessions = state.confirmedSessions.Add snapshot.session
-                sessions = state.sessions.Add(snapshot.session, snapshot)
+                sessions = state.sessions.observe (if live then DetailSource.Live else DetailSource.Read) snapshot
                 metadataRefresh = state.metadataRefresh |> List.filter ((<>) key)
                 feedback = ClientFeedback.resolve (operationOwner key ClientOperation.SessionMetadata) state.feedback
             }
@@ -99,7 +97,7 @@ module internal ClientNotifications =
 
     let private showNewQuestion key (snapshot: SessionDetail) (state: ClientSnapshot) (next: ClientSnapshot) =
         let previousQuestion =
-            state.sessions.TryFind snapshot.session
+            state.sessions.detail snapshot.session
             |> Option.bind _.question
             |> Option.map _.id
 
@@ -124,7 +122,7 @@ module internal ClientNotifications =
             next
 
     let private applySession live (snapshot: SessionDetail) (state: ClientSnapshot) =
-        let previousOpt = state.sessions.TryFind snapshot.session
+        let previousOpt = state.sessions.detail snapshot.session
 
         let pathChanged = headRewound snapshot state
 
@@ -212,7 +210,7 @@ module internal ClientNotifications =
                     None
             | _ -> None
 
-        let next = applySessionFacts key snapshot state
+        let next = applySessionFacts live key snapshot state
 
         let next =
             if
@@ -335,7 +333,7 @@ module internal ClientNotifications =
             if
                 live
                 && state.connected
-                && state.liveSessions.Contains snapshot.session
+                && state.sessions.live snapshot.session
                 && state.preferences.notifications <> NotificationMode.Off
                 && not state.windowFocused
             then
@@ -363,19 +361,11 @@ module internal ClientNotifications =
 
         let next = showNewQuestion key snapshot state next
 
-        let next =
-            if live then
-                { next with
-                    liveSessions = next.liveSessions.Add snapshot.session
-                }
-            else
-                next
-
         next, effects @ Option.toList notice
 
     let private staleSession (snapshot: SessionDetail) (state: ClientSnapshot) =
-        (state.sessionInstance |> Option.exists ((<>) snapshot.instance))
-        || (state.sessions.TryFind snapshot.session
+        (state.sessions.instance |> Option.exists ((<>) snapshot.instance))
+        || (state.sessions.detail snapshot.session
             |> Option.exists (fun prior -> prior.instance = snapshot.instance && prior.revision > snapshot.revision))
 
     let private receivedSession live (snapshot: SessionDetail) (state: ClientSnapshot) =
@@ -1402,16 +1392,32 @@ module internal ClientNotifications =
 
                 PanelRouter.reply pending id apply next, []
             | Request.Sessions(_, query), true ->
-                PanelRouter.reply
-                    pending
-                    id
-                    (fun panel ->
-                        { ClientPanel.updateSessions (HubModel.accept query data) panel with
-                            request = None
-                            notice = None
-                        })
-                    next,
-                []
+                let owner =
+                    Seq.append (Option.toList next.panel) (Seq.map fst next.coveredPanels)
+                    |> Seq.tryFind (PanelRouter.matchesRequest pending id)
+                    |> Option.bind _.sessions
+
+                match owner with
+                | None -> next, []
+                | Some browser ->
+                    let index =
+                        (next.sessions, data.entries)
+                        ||> List.fold (fun index row ->
+                            if browser.changed.Contains row.snapshot.session then
+                                index
+                            else
+                                index.list row)
+
+                    PanelRouter.reply
+                        pending
+                        id
+                        (fun panel ->
+                            { ClientPanel.updateSessions (HubModel.accept query data index) panel with
+                                request = None
+                                notice = None
+                            })
+                        { next with sessions = index },
+                    []
             | _ -> next, []
 
     let private receivedCapabilities id (data: CapabilityPage) (state: ClientSnapshot) =
@@ -1691,12 +1697,15 @@ module internal ClientNotifications =
                 feedback = ClientFeedback.progress "Shutting down…" state.feedback
             },
             []
-        | ServerFrame.Event(HostEvent.Host host) when state.sessionInstance |> Option.exists ((<>) host.instance) ->
+        | ServerFrame.Event(HostEvent.Host host) when state.sessions.instance |> Option.exists ((<>) host.instance) ->
             state, []
         | ServerFrame.Event(HostEvent.Host host) ->
             { state with
                 host = Some host
-                sessionInstance = Some host.instance
+                sessions =
+                    { state.sessions with
+                        instance = Some host.instance
+                    }
             },
             []
         | ServerFrame.Reply(HostReply.SessionDetail(id, detail)) ->
@@ -1721,27 +1730,41 @@ module internal ClientNotifications =
                     | _ -> receivedSession false detail next
                 | _ -> next, []
         | ServerFrame.Event(HostEvent.SummaryUpdated entry) ->
-            let next =
-                PanelRouter.map (ClientPanel.updateSessions (HubModel.updateSummary entry)) state
+            let id = entry.snapshot.session
 
-            next, []
+            let referenced = state.sessions.entries.ContainsKey id
+
+            let next =
+                if referenced then
+                    { state with
+                        sessions = state.sessions.list entry
+                    }
+                else
+                    state
+
+            PanelRouter.map
+                (fun panel ->
+                    ClientPanel.updateSessions
+                        (HubModel.updateSummary (referenced && panel.request.IsSome) entry)
+                        panel)
+                next,
+            []
         | ServerFrame.Event(HostEvent.SessionRemoved session) -> ClientManagementReplies.removeSessions session state
         | ServerFrame.Event(HostEvent.Session snapshot) when staleSession snapshot state ->
-            if state.sessionInstance = Some snapshot.instance then
+            match state.sessions.detail snapshot.session with
+            | Some newer when state.sessions.instance = Some snapshot.instance ->
                 { state with
-                    confirmedSessions = state.confirmedSessions.Add snapshot.session
-                    liveSessions = state.liveSessions.Add snapshot.session
+                    sessions = state.sessions.observe DetailSource.Live newer
                 },
                 []
-            else
-                state, []
+            | _ -> state, []
         | ServerFrame.Event(HostEvent.Session snapshot) ->
             let next, effects = applySession true snapshot state
 
             let next =
                 match snapshot.state with
                 | SessionRunState.Idle
-                | SessionRunState.Closed when next.sessionInstance = Some snapshot.instance ->
+                | SessionRunState.Closed when next.sessions.instance = Some snapshot.instance ->
                     settleCompaction snapshot.session next
                 | _ -> next
 
@@ -1755,7 +1778,7 @@ module internal ClientNotifications =
             let next, refresh =
                 if
                     (conversation next).session = Some snapshot.session
-                    && (state.sessions.TryFind snapshot.session
+                    && (state.sessions.detail snapshot.session
                         |> Option.forall (fun prior ->
                             prior.head <> snapshot.head
                             || prior.context <> snapshot.context

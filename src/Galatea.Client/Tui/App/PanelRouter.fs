@@ -5,9 +5,15 @@ open Galatea.Terminal
 
 module internal PanelRouter =
     let update transform (state: ClientSnapshot) =
-        { state with
-            panel = Option.map transform state.panel
-        }
+        match state.panel with
+        | Some panel ->
+            let mapped = transform panel
+
+            if obj.ReferenceEquals(mapped, panel) then
+                state
+            else
+                { state with panel = Some mapped }
+        | None -> state
 
     let notify notice state =
         update (fun panel -> { panel with notice = Some notice }) state, []
@@ -308,10 +314,26 @@ module internal PanelRouter =
     let openPanel page state = switch page (cover state)
 
     let map transform (state: ClientSnapshot) =
-        { state with
-            panel = state.panel |> Option.map transform
-            coveredPanels = state.coveredPanels |> List.map (fun (panel, focus) -> transform panel, focus)
-        }
+        let next = update transform state
+
+        let rec mapCovered stack =
+            match stack with
+            | (panel, focus) :: rest ->
+                let mapped = transform panel
+                let tail = mapCovered rest
+
+                if obj.ReferenceEquals(mapped, panel) && obj.ReferenceEquals(tail, rest) then
+                    stack
+                else
+                    (mapped, focus) :: tail
+            | [] -> []
+
+        let covered = mapCovered state.coveredPanels
+
+        if obj.ReferenceEquals(covered, state.coveredPanels) then
+            next
+        else
+            { next with coveredPanels = covered }
 
     let mapConfiguration transform state =
         map
@@ -513,6 +535,12 @@ module internal PanelRouter =
                 outcome
             | _ -> panel, PanelOutcome.Stay
 
+        let sessions =
+            if exists (matchesRequest pending id) state then
+                state.sessions.recordParents status.sessions
+            else
+                state.sessions
+
         let active = state.panel |> Option.map (accept state.focusOrigin.key)
 
         let covered =
@@ -532,19 +560,13 @@ module internal PanelRouter =
 
         let next =
             { state with
+                sessions = sessions
                 panel = active |> Option.map fst
                 coveredPanels = covered
             }
 
         active
         |> Option.fold (fun current (_, outcome) -> applyFocus outcome current) next
-
-    let statusSnapshots (state: ClientSnapshot) =
-        pages state
-        |> List.choose (fun panel ->
-            match panel.state with
-            | PanelPage.Status local -> local.snapshot
-            | _ -> None)
 
     let mapStatus transform =
         map (fun panel ->

@@ -280,7 +280,7 @@ let private unitTests =
 
                 let current = waiting |> baseline "last" fresh
                 let late = current |> baseline "first" { fresh with title = "stale" }
-                Expect.equal late.groups[fresh.group_id].snapshot.title "current" "late baseline ignored"
+                Expect.equal (late.groupView fresh.group_id).Value.snapshot.title "current" "late baseline ignored"
                 Expect.equal late.pending current.pending "foreign reply cannot retire requests"
 
             testCase "a focused Group suppresses attention for its Session members"
@@ -369,7 +369,59 @@ let private unitTests =
                     Expect.equal browser.focusOrigin initial.focusOrigin "first page preserves focus"
 
                     Expect.equal (browserIds browser) [ "group" ] "the complete index is loaded"
-                    Expect.isFalse (browser.groups.ContainsKey "group") "the index does not populate group detail"
+                    Expect.isFalse ((browser.groupView "group").IsSome) "the index does not populate group detail"
+
+            testCase "a stale Group list cannot roll back a subscribed rename"
+            <| fun () ->
+                let original = { group [] with title = "Original" }
+                let active, _ = enter original (baseState ())
+                let hub, effects = act ClientAction.OpenHubGroups active
+                let id = groupRequest (GroupRequest.List None) effects
+                let renamed = { original with title = "Renamed" }
+                let hub = note (ServerFrame.Event(HostEvent.GroupUpdated renamed)) hub
+
+                let complete =
+                    note
+                        (ServerFrame.Reply(
+                            HostReply.Group(id, GroupReply.Listed([ GroupSummary.ofSnapshot original ], None))
+                        ))
+                        hub
+
+                Expect.equal (complete.groupSummaries |> List.map _.title) [ "Renamed" ] "Hub keeps the new title"
+                Expect.equal (complete.groupView original.group_id).Value.snapshot.title "Renamed" "detail agrees"
+
+            testCase "Group deletion on Host A does not hide the same ID on Host B"
+            <| fun () ->
+                let g = { group [] with group_id = "g" }
+
+                let host name =
+                    note (
+                        ServerFrame.Event(
+                            HostEvent.Host
+                                {
+                                    instance = name
+                                    mode = HostMode.Shared
+                                }
+                        )
+                    )
+
+                let onA =
+                    listed [ g ] (baseState () |> host "A")
+                    |> note (ServerFrame.Event(HostEvent.GroupDeleted "g"))
+
+                let offline, _ =
+                    ClientTransition.update 0L (ClientEvent.Disconnected "Host A stopped") onA
+
+                let onB, effects = ClientTransition.update 0L ClientEvent.Reconnected offline
+                let id = groupRequest (GroupRequest.List None) effects
+
+                let shown =
+                    note
+                        (ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed([ GroupSummary.ofSnapshot g ], None))))
+                        (host "B" onB)
+
+                Expect.equal shown.host.Value.instance "B" "connected to a distinct host"
+                Expect.equal (browserIds shown) [ "g" ] "new host owns its directory"
 
             testCase "Hub continues a group list and joins a split roster"
             <| fun () ->
@@ -377,11 +429,19 @@ let private unitTests =
                 let drawer, effects = act ClientAction.OpenHubGroups (baseState ())
                 let id = groupRequest (GroupRequest.List None) effects
 
+                Expect.exists
+                    (sends effects)
+                    (function
+                    | Request.Sessions(_, q) -> q.query.IsNone
+                    | _ -> false)
+                    "default Hub uses the unfiltered index"
+
                 let partial, effects =
                     receive
                         (ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed([ summary ], Some "1:group"))))
                         drawer
 
+                Expect.isEmpty partial.groupSummaries "a partial roster stays out of the directory"
                 let next = groupRequest (GroupRequest.List(Some "1:group")) effects
 
                 let complete =
@@ -458,7 +518,7 @@ let private unitTests =
                     manageGroup
                         snapshot
                         { state with
-                            sessions = state.sessions.Add("closed", stale)
+                            sessions = state.sessions.observe DetailSource.Read (stale)
                         }
                     |> manage GroupAction.ConfirmDelete
 
@@ -507,7 +567,7 @@ let private unitTests =
                         (ActiveSurface.Session "private")
                         "deletion returns to the private Session"
 
-                    Expect.isFalse (result.groups.ContainsKey snapshot.group_id) "the group is evicted"
+                    Expect.isFalse ((result.groupView snapshot.group_id).IsSome) "the group is evicted"
                     Expect.isEmpty result.coveredPanels "the dead Manage page is removed"
 
             testCase "Group copies use the Group for clipboard status and errors"
@@ -1134,7 +1194,7 @@ let private unitTests =
 
                     let after = note (ServerFrame.Event(HostEvent.SessionRemoved "private")) fallback
 
-                    Expect.isFalse (after.sessions.ContainsKey "private") "the unrelated Session was removed"
+                    Expect.isFalse (after.sessions.entries.ContainsKey "private") "the unrelated Session was removed"
                     Expect.stringContains after.notice.Value expected "eviction feedback survives removal"
 
                     let details = ClientState.noticeDetails after
@@ -1394,13 +1454,20 @@ let private unitTests =
                 let invalid, _ =
                     receive (history "group" [] (Some System.Int64.MaxValue) firstId) subscribed
 
-                Expect.equal invalid.groups["group"].syncedThrough 0L "an empty page cannot jump past unread history"
+                Expect.equal
+                    (invalid.groupView "group").Value.syncedThrough
+                    0L
+                    "an empty page cannot jump past unread history"
+
                 Expect.isFalse (invalid.pending.ContainsKey firstId) "invalid read completes with a protocol error"
 
                 let buffered =
                     subscribed |> note (post snapshot 125L None "me" "live during catch-up" |> live)
 
-                Expect.equal buffered.groups["group"].syncedThrough 0L "live does not jump over unread history"
+                Expect.equal
+                    (buffered.groupView "group").Value.syncedThrough
+                    0L
+                    "live does not jump over unread history"
 
                 let next, effects =
                     receive
@@ -1428,7 +1495,7 @@ let private unitTests =
                 Expect.isEmpty effects "stops at the observed high-water mark"
 
                 Expect.equal
-                    (Map.keys next.groups["group"].messages |> Seq.toList)
+                    (Map.keys (next.groupView "group").Value.messages |> Seq.toList)
                     [ 5L; 24L; 80L; 125L ]
                     "merge and deduplication"
 
@@ -1436,7 +1503,7 @@ let private unitTests =
                     receive (post snapshot 490L None "me" "valid sparse live event" |> live) next
 
                 Expect.isEmpty effects "sparse live sequence does not fetch history"
-                Expect.equal liveNext.groups["group"].syncedThrough 490L "live sequence advances coverage"
+                Expect.equal (liveNext.groupView "group").Value.syncedThrough 490L "live sequence advances coverage"
 
                 let disconnected, _ =
                     ClientTransition.update 0L (ClientEvent.Disconnected "socket down") liveNext
@@ -1449,7 +1516,7 @@ let private unitTests =
                 let current =
                     note (history "group" [ post snapshot 740L None "me" "missed while disconnected" ] None id) tracking
 
-                Expect.equal current.groups["group"].syncedThrough 740L "reconnect repairs coverage"
+                Expect.equal (current.groupView "group").Value.syncedThrough 740L "reconnect repairs coverage"
                 Expect.equal (current.interaction.reader current.readerKey).Entries.Length 6 "retains old messages"
 
             testCase "simultaneous member streams are ordered, bounded and settled independently"
@@ -1490,14 +1557,14 @@ let private unitTests =
                 let disconnected, _ =
                     ClientTransition.update 0L (ClientEvent.Disconnected "offline") next
 
-                Expect.isEmpty disconnected.groups["group"].streams "disconnect clears provisional replies"
+                Expect.isEmpty (disconnected.groupView "group").Value.streams "disconnect clears provisional replies"
 
                 let settled =
                     next
                     |> note (post snapshot 18L (Some alpha.session_id) "alpha" "**final**" |> live)
 
                 Expect.equal
-                    (Map.keys settled.groups["group"].streams |> Seq.toList)
+                    (Map.keys (settled.groupView "group").Value.streams |> Seq.toList)
                     [ beta.session_id ]
                     "commit retires only the matching stream"
 
@@ -1535,7 +1602,7 @@ let private unitTests =
                     )
 
                 Expect.isTrue
-                    (waiting.groups["group"].streams.ContainsKey beta.session_id)
+                    ((waiting.groupView "group").Value.streams.ContainsKey beta.session_id)
                     "approval pauses a stream without discarding it"
 
                 for members in states do
@@ -1543,7 +1610,7 @@ let private unitTests =
                         settled
                         |> note (ServerFrame.Event(HostEvent.GroupUpdated { snapshot with members = members }))
 
-                    Expect.isEmpty next.groups["group"].streams "stale stream removed on member settlement"
+                    Expect.isEmpty (next.groupView "group").Value.streams "stale stream removed on member settlement"
 
                     let late =
                         next
@@ -1551,7 +1618,7 @@ let private unitTests =
                             ServerFrame.Event(HostEvent.GroupDelta("group", beta.session_id, beta.handle, "late delta"))
                         )
 
-                    Expect.isEmpty late.groups["group"].streams "late deltas cannot reopen a settled stream"
+                    Expect.isEmpty (late.groupView "group").Value.streams "late deltas cannot reopen a settled stream"
 
                 let _, effects = act ClientAction.Escape opened
                 Expect.isEmpty (sends effects) "Escape never sends group-wide cancellation"
@@ -1812,7 +1879,7 @@ let private unitTests =
                     note (ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved created))) browser
 
                 Expect.equal (browserIds updated) [ "created"; "group" ] "the saved group joins the workspace"
-                Expect.isTrue (updated.groups.ContainsKey "created") "the group is cached after closing the form"
+                Expect.isTrue ((updated.groupView "created").IsSome) "the group is cached after closing the form"
                 Expect.equal updated.panel.Value.scope browser.panel.Value.scope "reply keeps the browser open"
 
             testCase "an edit refusal preserves the complete form"
@@ -1984,7 +2051,7 @@ let private unitTests =
                     note (ServerFrame.Event(HostEvent.GroupDeleted snapshot.group_id)) loading
 
                 let late, _ = subscribe snapshot removed
-                Expect.isFalse (late.groups.ContainsKey snapshot.group_id) "the group stays deleted"
+                Expect.isFalse ((late.groupView snapshot.group_id).IsSome) "the group stays deleted"
                 Expect.isEmpty (browserIds late) "the summary stays deleted"
 
             testCase "group deletion and reconnect refusal retire only the group's answers and drafts"
@@ -2253,7 +2320,11 @@ let private unitTests =
 
                 Expect.isNone saved.panel.Value.request "the save completes"
                 Expect.isNone saved.panel.Value.notice "the editor has no save error"
-                Expect.equal saved.groups["group"].snapshot.members snapshot.members "the editor accepts the new member"
+
+                Expect.equal
+                    (saved.groupView "group").Value.snapshot.members
+                    snapshot.members
+                    "the editor accepts the new member"
 
             testCase "the Group strip counts hidden members and pending questions at 80 by 24"
             <| fun () ->
@@ -2910,16 +2981,44 @@ let private interactions =
                                     first.Disconnect()
                                     do! view.WaitFor("Connection dropped", token)
                                     view.Push "\u0010reconnect\r"
-                                    do! confirmSession second (Some reviewer.session_id)
+                                    let mutable groupRequestId = None
+                                    let mutable detailRequestId = None
 
-                                    let! id =
-                                        read second "reconnected Group subscription" (groupSubscription (Some "group"))
+                                    let! groupId, detailId =
+                                        read second "Group subscription and reviewer detail lookup" (fun request ->
+                                            match request with
+                                            | Request.SessionSubscription(_, Some sid) ->
+                                                failtestf
+                                                    "Session %s subscribed before reconnect detail confirmation"
+                                                    sid
+                                            | Request.Group(id, GroupRequest.Subscribe(Some "group")) ->
+                                                groupRequestId <- Some id
+                                            | Request.GetSession(id, sid) when sid = reviewer.session_id ->
+                                                detailRequestId <- Some id
+                                            | _ -> ()
+
+                                            Option.map2
+                                                (fun group detail -> group, detail)
+                                                groupRequestId
+                                                detailRequestId)
+
+                                    do!
+                                        second.Notify(
+                                            ServerFrame.Reply(
+                                                HostReply.SessionDetail(detailId, session reviewer.session_id)
+                                            ),
+                                            token
+                                        )
+
+                                    do! confirmSession second (Some reviewer.session_id)
 
                                     let latest = { snapshot with latest_seq = 76L }
 
                                     do!
                                         second.Notify(
-                                            ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed(Some latest))),
+                                            ServerFrame.Reply(
+                                                HostReply.Group(groupId, GroupReply.Subscribed(Some latest))
+                                            ),
                                             token
                                         )
 

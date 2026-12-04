@@ -33,6 +33,7 @@ module internal UnixFileStatus =
         val mutable mode: uint16
         val mutable links: uint16
         val mutable inode: uint64
+        val mutable owner: uint32
 
     [<DllImport("libc", SetLastError = true)>]
     extern int private statx(int directory, string path, int flags, uint32 mask, LinuxStatus& status)
@@ -44,48 +45,101 @@ module internal UnixFileStatus =
     extern int private fstat64(int descriptor, DarwinStatus& status)
 
     [<DllImport("libc", SetLastError = true)>]
-    extern int private lstat(string path, DarwinStatus& status)
+    extern int private fstatat(int parent, string name, DarwinStatus& status, int flags)
 
-    [<DllImport("libc", EntryPoint = "lstat$INODE64", SetLastError = true)>]
-    extern int private lstat64(string path, DarwinStatus& status)
+    [<DllImport("libc", EntryPoint = "fstatat$INODE64", SetLastError = true)>]
+    extern int private fstatat64(int parent, string name, DarwinStatus& status, int flags)
 
-    let private inspect descriptor path =
-        let code, mode, device, inode =
+    type FileStatus =
+        {
+            mode: uint16
+            owner: uint32
+            device: uint64
+            inode: uint64
+        }
+
+    // An empty name inspects the open descriptor; executable lookup follows the leaf.
+    let private readStatus parent name follow mask =
+        let code, complete, status =
             if OperatingSystem.IsLinux() then
                 let mutable status = Unchecked.defaultof<LinuxStatus>
-                let flags = if path = "" then 0x1000 else 0x100
-                let code = statx (descriptor, path, flags, 0x101u, &status)
 
-                if code = 0 && status.mask &&& 0x101u <> 0x101u then
-                    raise (IOException $"Cannot verify file identity for '%s{path}'.")
+                let flags =
+                    if name = "" then 0x1000
+                    elif follow then 0
+                    else 0x100
 
-                code, status.mode, (uint64 status.major <<< 32) ||| uint64 status.minor, status.inode
-            else
+                let code = statx (parent, name, flags, mask, &status)
+
+                code,
+                status.mask &&& mask = mask,
+                {
+                    mode = status.mode
+                    owner = status.owner
+                    inode = status.inode
+                    device = (uint64 status.major <<< 32) ||| uint64 status.minor
+                }
+            elif OperatingSystem.IsMacOS() then
                 let mutable status = Unchecked.defaultof<DarwinStatus>
                 let arm = RuntimeInformation.ProcessArchitecture = Architecture.Arm64
+                let flags = if follow then 0 else 0x20
 
                 let code =
-                    if path = "" then
+                    if name = "" then
                         if arm then
-                            fstat (descriptor, &status)
+                            fstat (parent, &status)
                         else
-                            fstat64 (descriptor, &status)
+                            fstat64 (parent, &status)
                     elif arm then
-                        lstat (path, &status)
+                        fstatat (parent, name, &status, flags)
                     else
-                        lstat64 (path, &status)
+                        fstatat64 (parent, name, &status, flags)
 
-                code, status.mode, uint64 status.device, status.inode
+                code,
+                true,
+                {
+                    mode = status.mode
+                    owner = status.owner
+                    inode = status.inode
+                    device = uint64 status.device
+                }
 
-        if code = 0 then
-            Some(int mode &&& 0xF000, device, inode)
-        else
-            match Marshal.GetLastPInvokeError() with
-            | 2
-            | 20 -> None
-            | error -> raise (IOException($"Cannot inspect '%s{path}'.", Win32Exception error))
+            else
+                raise (PlatformNotSupportedException "Unix file status requires Linux or macOS.")
 
-    let entry path = inspect -100 path
+        if code <> 0 then Error(Some(Marshal.GetLastPInvokeError()))
+        elif complete then Ok status
+        else Error None
+
+    let private checkedStatus missing parent name mask =
+        match readStatus parent name false mask with
+        | Ok status -> Some status
+        | Error(Some error) when missing error -> None
+        | Error(Some error) -> raise (IOException($"Cannot inspect '{name}'.", Win32Exception error))
+        | Error None -> raise (IOException $"Cannot verify file status for '{name}'.")
+
+    let private cwd () =
+        if OperatingSystem.IsMacOS() then -2 else -100
+
+    let statusAt parent name =
+        checkedStatus (fun err -> err = 2 && name <> "") parent name 0x10bu
+
+    let pathStatus path = statusAt (cwd ()) path
+
+    let tryExecutableMode path =
+        readStatus (cwd ()) path true 0x3u |> Result.toOption |> Option.map _.mode
+
+    let tryPathPermissions path =
+        readStatus (cwd ()) path false 0xbu |> Result.toOption
+
+    let private identity status =
+        int status.mode &&& 0xf000, status.device, status.inode
+
+    let private inspect parent path =
+        checkedStatus (fun err -> err = 2 || err = 20) parent path 0x101u
+        |> Option.map identity
+
+    let entry path = inspect (cwd ()) path
 
     let descriptorType descriptor =
         match inspect descriptor "" with
@@ -93,38 +147,64 @@ module internal UnixFileStatus =
         | None -> raise (IOException "Cannot inspect the open file.")
 
     [<DllImport("libc", SetLastError = true)>]
-    extern int private openat(int parent, string name, int flags)
+    extern int openat(int parent, string name, int flags)
 
     [<DllImport("libc", SetLastError = true)>]
     extern int private flock(int descriptor, int operation)
 
     [<DllImport("libc", SetLastError = true)>]
-    extern int private mkdir(string path, uint32 mode)
+    extern int mkdir(string path, uint32 mode)
 
     let createPrivateDirectory path =
         if mkdir (path, 0o700u) <> 0 then
             raise (IOException($"Cannot create directory '{path}'.", Win32Exception(Marshal.GetLastPInvokeError())))
 
-    let private flags =
-        // O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+    type OpenFlags =
+        {
+            nonBlock: int
+            noFollow: int
+            directory: int
+            closeOnExec: int
+            search: int
+        }
+
+        member this.readOnly refuseLink =
+            this.nonBlock ||| this.closeOnExec ||| (if refuseLink then this.noFollow else 0)
+
+        member this.openDirectory = this.directory ||| this.closeOnExec
+
+    let openFlags () =
         if OperatingSystem.IsMacOS() then
-            0x100 ||| 0x4 ||| 0x1000000
-        else
-            let noFollow =
+            {
+                nonBlock = 0x4
+                noFollow = 0x100
+                directory = 0x100000
+                closeOnExec = 0x1000000
+                search = 0x40000000
+            }
+        elif OperatingSystem.IsLinux() then
+            let noFollow, directory =
                 match RuntimeInformation.ProcessArchitecture with
-                | Architecture.Arm
-                | Architecture.Arm64 -> 0x8000
-                | Architecture.X86
-                | Architecture.X64 -> 0x20000
-                | _ -> raise (PlatformNotSupportedException "Unsupported Linux open flags.")
+                | Architecture.Arm64
+                | Architecture.Arm -> 0x8000, 0x4000
+                | Architecture.X64
+                | Architecture.X86 -> 0x20000, 0x10000
+                | _ -> raise (PlatformNotSupportedException "unsupported Linux file-open flags")
 
-            noFollow ||| 0x800 ||| 0x80000
-
+            {
+                nonBlock = 0x800
+                noFollow = noFollow
+                directory = directory
+                closeOnExec = 0x80000
+                search = 0x200000
+            }
+        else
+            raise (PlatformNotSupportedException "bounded non-blocking file input is unsupported on this OS")
 
     let descriptor (handle: SafeFileHandle) = int (handle.DangerousGetHandle())
 
     let tryOpenAt parent name relative =
-        let fd = openat (parent, name, flags)
+        let fd = openat (parent, name, (openFlags ()).readOnly true)
 
         if fd >= 0 then
             Some(new SafeFileHandle(nativeint fd, true))

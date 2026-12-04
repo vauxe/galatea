@@ -3,66 +3,20 @@ namespace Galatea.App.Transport
 open System
 open System.IO
 open System.Net.Sockets
-open System.Runtime.InteropServices
 open System.Text
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
 module internal BackendDiscovery =
-    // The unused tail accommodates the complete native stat structure.
-    [<Struct; StructLayout(LayoutKind.Sequential, Size = 256)>]
-    type private DarwinStatus =
-        val mutable device: uint32
-        val mutable mode: uint16
-        val mutable links: uint16
-        val mutable inode: uint64
-        val mutable owner: uint32
-
-    module private Native =
-        [<DllImport("libc")>]
-        extern uint32 geteuid()
-
-        [<DllImport("libc", SetLastError = true)>]
-        extern int lstat(string path, DarwinStatus& status)
-
-        [<DllImport("libc", EntryPoint = "lstat$INODE64", SetLastError = true)>]
-        extern int lstatInode64(string path, DarwinStatus& status)
-
     let private fileMode = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
     let private directoryMode = fileMode ||| UnixFileMode.UserExecute
 
     let private inspect path =
-        let code, owner, mode, inode =
-            if OperatingSystem.IsLinux() then
-                let mutable status = Unchecked.defaultof<HostFilePath.LinuxStatus>
-                let code = HostFilePath.statx (-100, path, 0x100, 0x109u, &status)
-
-                if code = 0 && status.mask &&& 0x109u <> 0x109u then
-                    raise (IOException "Cannot verify backend discovery type and ownership.")
-
-                code, status.owner, status.mode, status.inode
-            elif OperatingSystem.IsMacOS() then
-                let mutable status = Unchecked.defaultof<DarwinStatus>
-
-                let code =
-                    if RuntimeInformation.ProcessArchitecture = Architecture.Arm64 then
-                        Native.lstat (path, &status)
-                    else
-                        Native.lstatInode64 (path, &status)
-
-                code, status.owner, status.mode, status.inode
-            else
-                raise (PlatformNotSupportedException "Unix host discovery requires Linux or macOS.")
-
-        if code = 0 then
-            Some(owner, int mode &&& 0xF000, enum<UnixFileMode>(int mode &&& 0xFFF), inode)
-        elif Marshal.GetLastPInvokeError() = 2 then
-            None
-        else
-            raise (IOException("Cannot inspect " + path, ComponentModel.Win32Exception(Marshal.GetLastPInvokeError())))
+        Galatea.UnixFileStatus.pathStatus path
+        |> Option.map (fun s -> s.owner, int s.mode &&& 0xf000, enum<UnixFileMode>(int s.mode &&& 0xfff), s.inode)
 
     let private requireOwner (owner, _, _, _) =
-        check (owner = Native.geteuid ()) "Backend discovery must belong to the current user."
+        check (owner = HostFilePath.geteuid ()) "Backend discovery must belong to the current user."
 
     let private requirePrivate expectedMode (_, _, mode, _ as entry) =
         result {

@@ -24,8 +24,39 @@ module internal ClientGroups =
 
     let private change cid transform (state: ClientSnapshot) =
         { state with
-            groups = state.groups |> Map.change cid (Option.map transform)
+            groupDirectory =
+                state.groupDirectory
+                |> Map.change cid (Option.map (fun entry -> entry.mapView transform))
         }
+
+    let private deleted id (state: ClientSnapshot) =
+        match state.groupDirectory.TryFind id with
+        | Some GroupDirectoryEntry.Deleted -> true
+        | _ -> false
+
+    let private updateDirectory id entry (state: ClientSnapshot) =
+        match entry with
+        | GroupDirectoryEntry.Listed _ when
+            deleted id state
+            || (state.groupRead |> Option.exists (fun read -> read.changed.Contains id))
+            ->
+            state
+        | GroupDirectoryEntry.Viewed _ when deleted id state -> state
+        | _ ->
+            let read =
+                match entry with
+                | GroupDirectoryEntry.Viewed _ ->
+                    state.groupRead
+                    |> Option.map (fun read ->
+                        { read with
+                            changed = read.changed.Add id
+                        })
+                | _ -> state.groupRead
+
+            { state with
+                groupDirectory = state.groupDirectory.Add(id, entry)
+                groupRead = read
+            }
 
     let private canStream (member_: GroupMember) =
         not member_.muted
@@ -89,7 +120,7 @@ module internal ClientGroups =
         let snapshot = { snapshot with members = members }
         let cid = snapshot.group_id
 
-        let view = state.groups.TryFind cid |> Option.defaultWith (fun () -> empty snapshot)
+        let view = state.groupView cid |> Option.defaultWith (fun () -> empty snapshot)
 
         let streamingMembers =
             snapshot.members |> List.filter canStream |> List.map _.session_id |> Set.ofList
@@ -110,32 +141,19 @@ module internal ClientGroups =
                 settleQuestions cid settled.Contains state
 
         let state = clearAnswerErrors cid retained state
-        let summary = GroupSummary.ofSnapshot snapshot
 
-        { state with
-            groupSummaries =
-                state.groupSummaries
-                |> List.map (fun group -> if group.group_id = cid then summary else group)
-            groups =
-                state.groups.Add(
-                    cid,
-                    { view with
-                        snapshot =
-                            { snapshot with
-                                latest_seq = max view.snapshot.latest_seq snapshot.latest_seq
-                            }
-                        streams =
-                            view.streams
-                            |> Map.filter (fun sessionId _ -> streamingMembers.Contains sessionId)
+        let view =
+            { view with
+                snapshot =
+                    { snapshot with
+                        latest_seq = max view.snapshot.latest_seq snapshot.latest_seq
                     }
-                )
-        }
+                streams =
+                    view.streams
+                    |> Map.filter (fun sessionId _ -> streamingMembers.Contains sessionId)
+            }
 
-    let private applySnapshot (snapshot: GroupSnapshot) (state: ClientSnapshot) =
-        if state.deletedGroups.Contains snapshot.group_id then
-            state
-        else
-            mergeSnapshot snapshot state
+        updateDirectory cid (GroupDirectoryEntry.Viewed view) state
 
     let private send cid scope operation state =
         let id, next = requestId state
@@ -161,7 +179,13 @@ module internal ClientGroups =
             && not (groupListPending state)
         then
             let id, next = requestId state
-            let next = { next with groupListError = None }
+
+            let next =
+                { next with
+                    groupListError = None
+                    groupRead = Some GroupListRead.Empty
+                }
+
             sendBackground state.selected None RequestContext.Default (Request.Group(id, GroupRequest.List None)) next
         else
             state, []
@@ -181,7 +205,7 @@ module internal ClientGroups =
         state.feedback.conditions.TryFind(operationOwner cid ClientOperation.GroupHistory)
 
     let catchUp cid (state: ClientSnapshot) =
-        match state.groups.TryFind cid with
+        match state.groupView cid with
         | Some view when
             state.connected
             && desiredGroupSubscription state = Some cid
@@ -237,9 +261,9 @@ module internal ClientGroups =
         state |> PanelRouter.openPanel (editorPanel view.snapshot), []
 
     let openGroup cid (state: ClientSnapshot) =
-        if state.groups.ContainsKey cid then
+        if (state.groupView cid).IsSome then
             show cid state |> catchUp cid
-        elif state.connected && not (state.deletedGroups.Contains cid) then
+        elif state.connected && not (deleted cid state) then
             { state with
                 groupOpenVersion = state.groupOpenVersion + 1L
             }
@@ -269,7 +293,7 @@ module internal ClientGroups =
 
     let returnToGroup (state: ClientSnapshot) =
         match state.groupReturn with
-        | Some returning when state.groups.ContainsKey returning.groupId ->
+        | Some returning when (state.groupView returning.groupId).IsSome ->
             let key = ReaderKey.Group returning.groupId
             let reader = (state.interaction.reader key).RestoreBookmark returning.bookmark
 
@@ -324,8 +348,8 @@ module internal ClientGroups =
         else
             state
 
-    let private receiveHistory id (page: GroupHistory) state =
-        match state.groups.TryFind page.group_id with
+    let private receiveHistory id (page: GroupHistory) (state: ClientSnapshot) =
+        match state.groupView page.group_id with
         | Some view when view.historyRequest = Some id ->
             let cursor =
                 page.next_after
@@ -623,19 +647,26 @@ module internal ClientGroups =
         | GroupRequest.List _ ->
             { state with
                 groupListError = Some reason
+                groupRead = None
             }
         | _ -> state
 
     let disconnected (state: ClientSnapshot) =
         { state with
             subscribedGroup = None
-            groups =
-                state.groups
-                |> Map.map (fun _ view ->
-                    { view with
-                        historyRequest = None
-                        streams = Map.empty
-                    })
+            groupRead = None
+            groupDirectory =
+                state.groupDirectory
+                |> Map.filter (fun _ entry ->
+                    match entry with
+                    | GroupDirectoryEntry.Deleted -> false
+                    | _ -> true)
+                |> Map.map (fun _ entry ->
+                    entry.mapView (fun view ->
+                        { view with
+                            historyRequest = None
+                            streams = Map.empty
+                        }))
         }
 
     let private delete cid (state: ClientSnapshot) =
@@ -664,10 +695,7 @@ module internal ClientGroups =
                     }
 
         let next =
-            { state with
-                groups = state.groups.Remove cid
-                groupSummaries = List.filter (fun group -> group.group_id <> cid) state.groupSummaries
-                deletedGroups = state.deletedGroups.Add cid
+            { updateDirectory cid GroupDirectoryEntry.Deleted state with
                 subscribedGroup = state.subscribedGroup |> Option.filter ((<>) cid)
                 groupReturn = state.groupReturn |> Option.filter (fun returning -> returning.groupId <> cid)
                 interaction =
@@ -774,12 +802,56 @@ module internal ClientGroups =
             },
             []
 
-    let private saveSummary (snapshot: GroupSnapshot) (state: ClientSnapshot) =
-        { state with
-            groupSummaries =
-                GroupSummary.ofSnapshot snapshot
-                :: List.filter (fun group -> group.group_id <> snapshot.group_id) state.groupSummaries
-        }
+    let private listPage (summaries: GroupSummary list) continued (state: ClientSnapshot) =
+        let read = state.groupRead |> Option.defaultValue GroupListRead.Empty
+
+        let rows =
+            match read.partial, summaries with
+            | Some prior, first :: rest when prior.group_id = first.group_id ->
+                { first with
+                    handles = prior.handles @ first.handles
+                }
+                :: rest
+            | partial, rows -> Option.toList partial @ rows
+
+        // The final row can continue on the next page. Publish only complete rosters.
+        let rows, partial =
+            match continued, List.rev rows with
+            | true, last :: rest -> List.rev rest, Some last
+            | _ -> rows, None
+
+        let next =
+            (state, rows)
+            ||> List.fold (fun current row ->
+                updateDirectory row.group_id (GroupDirectoryEntry.Listed(row, current.groupView row.group_id)) current)
+
+        let members =
+            (read.members, rows) ||> List.fold (fun ids row -> ids.Add row.group_id)
+
+        if continued then
+            { next with
+                groupRead =
+                    Some
+                        { read with
+                            members = members
+                            partial = partial
+                        }
+            }
+        else
+            let directory =
+                next.groupDirectory
+                |> Map.toSeq
+                |> Seq.choose (fun (id, entry) ->
+                    if members.Contains id || read.changed.Contains id || deleted id next then
+                        Some(id, entry)
+                    else
+                        entry.view |> Option.map (fun view -> id, GroupDirectoryEntry.Unlisted view))
+                |> Map.ofSeq
+
+            { next with
+                groupDirectory = directory
+                groupRead = None
+            }
 
     let private reply id response (state: ClientSnapshot) =
         match state.pending.TryFind id with
@@ -793,25 +865,8 @@ module internal ClientGroups =
             let completed = PanelRouter.complete pending id next
 
             match pending.request, response with
-            | Request.Group(_, GroupRequest.List cursor), GroupReply.Listed(summaries, nextCursor) ->
-                let groups =
-                    summaries
-                    |> List.filter (fun group -> not (next.deletedGroups.Contains group.group_id))
-
-                let previous = if cursor.IsSome then next.groupSummaries else []
-
-                let groups =
-                    match List.tryLast previous, groups with
-                    | Some prior, first :: rest when prior.group_id = first.group_id ->
-                        let merged =
-                            { first with
-                                handles = prior.handles @ first.handles
-                            }
-
-                        List.take (previous.Length - 1) previous @ (merged :: rest)
-                    | _ -> previous @ groups
-
-                let next = { next with groupSummaries = groups }
+            | Request.Group(_, GroupRequest.List _), GroupReply.Listed(summaries, nextCursor) ->
+                let next = listPage summaries nextCursor.IsSome next
 
                 match nextCursor with
                 | None -> next, []
@@ -835,21 +890,18 @@ module internal ClientGroups =
                     },
                 []
             | _, GroupReply.Deleted cid -> delete cid completed |> closeDeletedDetail cid, []
-            | Request.Group(_, GroupRequest.Edit _), GroupReply.Saved snapshot when
-                not (next.deletedGroups.Contains snapshot.group_id)
-                ->
+            | Request.Group(_, GroupRequest.Edit _), GroupReply.Saved snapshot when not (deleted snapshot.group_id next) ->
                 let cid = snapshot.group_id
                 // A subscribed group receives the current snapshot before the edit receipt.
                 let next =
                     if next.subscribedGroup = Some cid then
                         next
                     else
-                        applySnapshot snapshot next
+                        mergeSnapshot snapshot next
 
-                let saved = next.groups[cid].snapshot
+                let saved = (next.groupView cid).Value.snapshot
 
                 next
-                |> saveSummary saved
                 |> PanelRouter.reply pending id (fun panel ->
                     { panel with
                         request = None
@@ -858,9 +910,9 @@ module internal ClientGroups =
                     })
                 |> catchUp cid
             | Request.Group(_, (GroupRequest.Create _ | GroupRequest.CreateFromPreset _)), GroupReply.Saved snapshot when
-                not (next.deletedGroups.Contains snapshot.group_id)
+                not (deleted snapshot.group_id next)
                 ->
-                let next = applySnapshot snapshot completed |> saveSummary snapshot
+                let next = mergeSnapshot snapshot completed
 
                 if ownsPage then
                     show snapshot.group_id next |> catchUp snapshot.group_id
@@ -873,11 +925,12 @@ module internal ClientGroups =
         match notification with
         | ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed(Some snapshot))) when
             desiredGroupSubscription state = Some snapshot.group_id
+            && not (deleted snapshot.group_id state)
             ->
             let cid = snapshot.group_id
 
             let next =
-                applySnapshot
+                mergeSnapshot
                     snapshot
                     { state with
                         subscribedGroup = Some cid
@@ -898,8 +951,8 @@ module internal ClientGroups =
             },
             []
         | ServerFrame.Reply(HostReply.Group(id, response)) -> reply id response state
-        | ServerFrame.Event(HostEvent.GroupUpdated snapshot) when state.groups.ContainsKey snapshot.group_id ->
-            applySnapshot snapshot state, []
+        | ServerFrame.Event(HostEvent.GroupUpdated snapshot) when (state.groupView snapshot.group_id).IsSome ->
+            mergeSnapshot snapshot state, []
         | ServerFrame.Event(HostEvent.GroupDeleted cid) -> delete cid state |> closeDeletedDetail cid, []
         | ServerFrame.Event(HostEvent.GroupMessage(cid, _, _, message)) -> receiveMessage cid message state, []
         | ServerFrame.Event(HostEvent.GroupDelta(cid, sid, handle, text)) -> receiveDelta cid sid handle text state, []

@@ -70,6 +70,15 @@ module JsonCodec =
     let private documentOptions = JsonDocumentOptions(MaxDepth = maxDepth)
     let compact = JsonWriterOptions(MaxDepth = maxDepth)
 
+    /// Checks a locally built form against the same field constraints as its wire representation.
+    let checkValue codec value =
+        try
+            use writer = new Utf8JsonWriter(System.IO.Stream.Null, compact)
+            encode codec writer value
+            Ok value
+        with :? ArgumentException as error ->
+            Error error.Message
+
     let internal withCompactBytes prepared inner =
         let write (writer: Utf8JsonWriter) value =
             match prepared value with

@@ -364,7 +364,6 @@ type internal SessionRow =
         activity: string
         priority: int64
         lastActivity: int64
-        closed: bool
     }
 
 module internal Listing =
@@ -376,22 +375,7 @@ module internal Listing =
             activity = activity
             priority = priority
             lastActivity = summary.lastActivityAt.ToUnixTimeMilliseconds()
-            closed = summary.session.closed
         }
-
-    let private matches (query: SessionsQuery) (row: SessionRow) =
-        let snapshot = row.snapshot
-
-        query.session_id |> Option.forall ((=) snapshot.session)
-        && (query.include_ended || not row.closed)
-        && (query.directory
-            |> Option.forall (fun directory ->
-                WorkspaceSnapshot.directory snapshot.workspace
-                |> Option.exists (HostFilePath.samePath directory)))
-        && (query.state |> Option.forall ((=) snapshot.state))
-        && (not query.attention_only || row.priority = 0L)
-        && (query.query
-            |> Option.forall (fun text -> SessionDetail.matchesQuery text snapshot))
 
     /// A page of matching Sessions: those needing attention first, then the most recently active.
     let select (query: SessionsQuery) key matches rows =
@@ -504,17 +488,9 @@ module internal Listing =
         else
             fit candidates.Count
 
-    let page query rows =
-        select query (fun row -> row.priority, -row.lastActivity, row.snapshot.session) (matches query) rows
-        |> Result.map finish
-
 module internal Capabilities =
     let page (tools: Map<string, ToolSpec * string>) (selected: Set<string>) (query: CapabilityQuery) =
         result {
-            do!
-                SettingsRequest.validate (SettingsRequest.Capabilities query)
-                |> Result.map ignore
-
             let selected = Set.difference selected Host.AutomaticToolNames
 
             let matches =
@@ -575,7 +551,7 @@ module internal Capabilities =
                     }
 
                 if
-                    Result.isOk (CapabilityPage.validate inherited)
+                    Result.isOk (RequestChecks.toolNames "inherited_tools" inherited.inherited_tools)
                     && (JsonCodec.encodeToBytes ProtocolCodecs.capabilityPage inherited).Length
                        <= ClientLimits.maxReplyUtf8Bytes
                 then

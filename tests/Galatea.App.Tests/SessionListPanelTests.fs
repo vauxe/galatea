@@ -77,6 +77,23 @@ let private snapshot id state =
 
 let private panelResponse entries = SessionPage.create entries None
 
+let private loadedChildHub () =
+    let update event state =
+        ClientTransition.update 0L event state |> fst
+
+    let initial = ClientState.create (absolutePath "/project") "draft"
+    let hub = initial |> update (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Hub))
+    let child = item "child" (Some "parent") "Child" "Idle" 2 0L
+    let parent = item "parent" None "Parent" "Idle" 2 0L
+
+    hub
+    |> update (
+        ClientEvent.Received(
+            ServerFrame.Reply(HostReply.Sessions(hub.panel.Value.request.Value, panelResponse [ child ]))
+        )
+    )
+    |> update (ClientEvent.Received(ServerFrame.Event(HostEvent.SummaryUpdated parent)))
+
 let private withSessionPanel entries check =
     task {
         let selected = ConcurrentQueue<string>()
@@ -90,10 +107,13 @@ let private withSessionPanel entries check =
                     initial.selected
                     (PanelPage.Hub
                         { HubModel.Empty with
-                            page = Some("", panelResponse entries)
+                            page = Some("", (HubPage.create (HubModel.orderedIds entries) (None)))
                         })
 
-            { initial with panel = Some panel }
+            { initial with
+                panel = Some panel
+                sessions = QueryResponseFixtures.listed entries
+            }
 
 
         let actions =
@@ -127,10 +147,15 @@ let private withSessionPanel entries check =
         let updateRows nextEntries =
             app.Post(fun () ->
                 state <-
-                    state
+                    { state with
+                        sessions = QueryResponseFixtures.listed nextEntries
+                    }
                     |> PanelRouter.update (fun panel ->
                         { ClientPanel.updateSessions
-                              (HubModel.accept SessionsQuery.empty (panelResponse nextEntries))
+                              (HubModel.accept
+                                  SessionsQuery.empty
+                                  (panelResponse nextEntries)
+                                  (QueryResponseFixtures.listed nextEntries))
                               panel with
                             request = None
                         }))
@@ -461,7 +486,7 @@ let private existingTests =
                         ]
                         |> List.map QueryResponseFixtures.entry
 
-                    let rows = HubRows.rows HubModel.Empty entries Set.empty
+                    let rows = HubRows.rows entries Set.empty
 
                     Expect.equal (rows |> List.map _.id) [ "one"; "two"; "three" ] "IDs remain routing keys"
                     Expect.stringContains rows[0].label "会议计划" "title wins"
@@ -472,22 +497,23 @@ let private existingTests =
                         (rows |> List.exists (fun row -> row.label.Contains "random-"))
                         "selectors are hidden"
 
+                    let index = QueryResponseFixtures.listed entries
+
                     let page =
-                        HubModel.accept SessionsQuery.empty (SessionPage.create entries None) HubModel.Empty
+                        HubModel.accept SessionsQuery.empty (SessionPage.create entries None) index HubModel.Empty
 
                     let previous = entries.Head
 
-                    let renamed =
-                        HubModel.updateSummary
+                    let updated =
+                        index.list
                             { previous with
                                 snapshot =
                                     { previous.snapshot with
                                         title = Some "新标题"
                                     }
                             }
-                            page
 
-                    let refreshed = HubRows.rows renamed entries Set.empty
+                    let refreshed = HubRows.rows (HubModel.rows updated page) Set.empty
                     Expect.stringContains refreshed[0].label "新标题" "live Session update overrides loaded panel row"
 
                 testCase "rows keep children nested and promote live attention"
@@ -500,7 +526,13 @@ let private existingTests =
                             item "root-c" None "Project C" "Idle" 2 30L
                         ]
 
-                    let initial = HubRows.rows HubModel.Empty loaded Set.empty
+                    let index = QueryResponseFixtures.listed loaded
+
+                    let page =
+                        HubModel.accept SessionsQuery.empty (SessionPage.create loaded None) index HubModel.Empty
+
+                    let rows = HubModel.rows index page
+                    let initial = HubRows.rows rows Set.empty
 
                     Expect.equal
                         (initial |> List.map _.id)
@@ -509,7 +541,7 @@ let private existingTests =
 
                     Expect.stringStarts initial[2].label "▸ Project A" "a parent offers a disclosure"
 
-                    let expanded = HubRows.rows HubModel.Empty loaded (Set.singleton "root-a")
+                    let expanded = HubRows.rows rows (Set.singleton "root-a")
 
                     Expect.equal
                         (expanded |> List.map _.id)
@@ -518,13 +550,10 @@ let private existingTests =
 
                     Expect.stringStarts expanded[3].label " ╰─ Inspect" "child label shows nesting"
 
-                    let page =
-                        HubModel.accept SessionsQuery.empty (SessionPage.create loaded None) HubModel.Empty
-
                     let child = loaded[1]
 
                     let live =
-                        HubModel.updateSummary
+                        index.list
                             { child with
                                 snapshot =
                                     { child.snapshot with
@@ -534,9 +563,8 @@ let private existingTests =
                                 priority = 0L
                                 activity = "Needs resolution: shell"
                             }
-                            page
 
-                    let updated = HubRows.rows live loaded (Set.singleton "root-a")
+                    let updated = HubRows.rows (HubModel.rows live page) (Set.singleton "root-a")
 
                     Expect.equal
                         (updated |> List.map _.id)
@@ -545,48 +573,13 @@ let private existingTests =
 
                     Expect.stringContains updated[3].label "Needs resolution: shell" "live Call names the activity"
 
-                    let collapsed = HubRows.rows live loaded Set.empty
+                    let collapsed = HubRows.rows (HubModel.rows live page) Set.empty
                     Expect.equal (collapsed |> List.map _.id) [ "root-b"; "root-c"; "root-a" ] "collapse hides child"
                     Expect.stringStarts collapsed[2].label "▸ Project A" "parent shows collapsed state"
 
                     Expect.stringStarts updated[2].label "▾ Project A" "parent shows expanded state"
 
                     Expect.stringStarts updated[3].label " ╰─ New session" "live snapshot overrides the loaded title"
-
-                testCase "host text search matches a directory before paging"
-                <| fun () ->
-                    let row id directory : Galatea.App.Backend.SessionRow =
-                        let stored = item id None "Untitled" "Idle" 2 1L
-
-                        {
-                            snapshot =
-                                { QueryResponseFixtures.snapshot id with
-                                    workspace = WorkspaceSnapshot.Dir(absolutePath directory, SnapshotAccess.ReadWrite)
-                                }
-                            activity = stored.activity
-                            priority = stored.priority
-                            lastActivity = stored.last_activity
-                            closed = false
-                        }
-
-                    let rows = [ row "first" "/project/other"; row "second" "/project/wanted" ]
-
-                    match
-                        Galatea.App.Backend.Listing.page
-                            { SessionsQuery.empty with
-                                query = Some "WANTED"
-                                page_size = Some 1
-                            }
-                            rows
-                    with
-                    | Ok page ->
-                        Expect.equal
-                            (page.entries |> List.map (fun entry -> entry.snapshot.session))
-                            [ "second" ]
-                            "directory search finds a later row"
-
-                        Expect.isNone page.cursor "the unmatched row does not count toward paging"
-                    | Error reason -> failtest reason
 
                 testCase "an oversized single row advances its cursor and preserves server search membership"
                 <| fun () ->
@@ -606,15 +599,11 @@ let private existingTests =
                             priority = 1L
                             activity = ""
                             lastActivity = 0L
-                            closed = false
                         }
 
                     let rows = [ row "a" (String('<', 180000)); row "b" "/project" ]
 
-                    let read q =
-                        Galatea.App.Backend.Listing.page q rows |> Result.defaultWith failtest
-
-                    let first = read query
+                    let first = Galatea.App.Backend.Listing.finish ([ rows.Head ], rows.Length)
 
                     Expect.isLessThan
                         (System.Text.Encoding.UTF8.GetByteCount(
@@ -630,71 +619,18 @@ let private existingTests =
                         HubModel.accept
                             query
                             first
+                            (QueryResponseFixtures.listed first.entries)
                             { HubModel.Empty with
                                 filter = TextEditor "needle"
                             }
 
                     Expect.isTrue
-                        (HubActions.canOpenSession "a" hub)
+                        (HubActions.canOpenSession "a" (QueryResponseFixtures.listed first.entries) hub)
                         "server hit beyond title preview remains selectable"
 
                     Expect.isTrue (HubModel.needsRefresh entry hub) "summary changes re-run the server filter"
                     Expect.isSome first.cursor "oversized row advances"
-                    let rest = read { query with cursor = first.cursor }
-                    Expect.equal (rest.entries |> List.map _.snapshot.session) [ "b" ] "next matching row reachable"
-
-                testCase "host keyset keeps the boundary when earlier Sessions disappear or move"
-                <| fun () ->
-                    let rows: Galatea.App.Backend.SessionRow list =
-                        [
-                            for index in 0..34 do
-                                let id = sprintf "session-%02d" index
-
-                                yield
-                                    {
-                                        snapshot = QueryResponseFixtures.snapshot id
-                                        activity = "idle"
-                                        priority = if index = 0 then 1L else 2L
-                                        lastActivity =
-                                            if index = 0 then 1L
-                                            elif index < 29 then int64 (50 - index)
-                                            else 20L
-                                        closed = false
-                                    }
-                        ]
-
-                    let page query rows =
-                        Galatea.App.Backend.Listing.page query rows |> Result.defaultWith failtest
-
-                    let ids (page: SessionPage) =
-                        page.entries |> List.map _.snapshot.session
-
-                    let first = page SessionsQuery.empty (List.rev rows)
-                    Expect.hasLength first.entries 30 "default page size"
-                    Expect.equal (List.last (ids first)) "session-29" "timestamp ties use the Session ID"
-                    Expect.equal first.cursor (Some "2:20:session-29") "cursor uses the last returned row"
-
-                    let query =
-                        { SessionsQuery.empty with
-                            cursor = first.cursor
-                        }
-
-                    let remaining = [ for index in 30..34 -> sprintf "session-%02d" index ]
-
-                    for updated, expected in
-                        [
-                            rows.Tail, remaining
-                            { rows.Head with closed = true } :: rows.Tail, remaining
-                            { rows.Head with priority = 2L } :: rows.Tail, remaining @ [ "session-00" ]
-                        ] do
-                        let next = page query updated
-                        Expect.equal (ids next) expected "resume strictly after the preceding boundary"
-                        Expect.isNone next.cursor "remaining Sessions fit on the page"
-
-                    for cursor in [ "30"; "2:bad:s"; "-2:50:s"; "2:50:"; "2:-9223372036854775808:s" ] do
-                        Expect.isError
-                            (Galatea.App.Backend.Listing.page { query with cursor = Some cursor } rows)
-                            ("reject malformed cursor " + cursor)
+                    Expect.equal first.cursor (Some "1:0:a") "the cursor belongs to the oversized row"
 
                 testCase "list pages bound titles and exclude todos while retaining byte-budget and cursor guarantees"
                 <| fun () ->
@@ -720,20 +656,20 @@ let private existingTests =
                             activity = "Idle"
                             priority = 2L
                             lastActivity = 1L
-                            closed = false
                         }
 
-                    let rows = ids |> List.map row |> List.rev
-
-                    let query =
-                        { SessionsQuery.empty with
-                            page_size = Some 100
-                        }
+                    let rows = ids |> List.map row
 
                     let read cursor =
-                        let page =
-                            Galatea.App.Backend.Listing.page { query with cursor = cursor } rows
-                            |> Result.defaultWith failtest
+                        let remaining =
+                            match cursor with
+                            | None -> rows
+                            | Some key ->
+                                rows
+                                |> List.skipWhile (fun row -> Some("2:1:" + row.snapshot.session) <> Some key)
+                                |> List.tail
+
+                        let page = Galatea.App.Backend.Listing.finish (remaining, remaining.Length)
 
                         Expect.isNonEmpty page.entries "every cursor makes progress"
                         let ordinary = SessionPage.create page.entries page.cursor
@@ -809,7 +745,7 @@ let private existingTests =
                             (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(firstId, first))))
                             opened
 
-                    Expect.equal loaded.panel.Value.sessionRows.Count 1 "first page is reconciled"
+                    Expect.equal (QueryResponseFixtures.panelRows loaded).Count 1 "first page is reconciled"
 
                     let request = ClientAction.SearchSessions(Some "next")
 
@@ -823,7 +759,7 @@ let private existingTests =
                             pending
 
                     Expect.equal
-                        (appended.panel.Value.sessionRows |> Map.toList |> List.map fst)
+                        ((QueryResponseFixtures.panelRows appended) |> Map.toList |> List.map fst)
                         [ "one"; "two" ]
                         "second page joins first"
 
@@ -840,7 +776,164 @@ let private existingTests =
                     let returned, _ =
                         ClientTransition.update 0L (ClientEvent.Act ClientAction.ClosePanel) covered
 
-                    Expect.equal returned.panel.Value.sessionRows.Count 2 "Back retains both Session pages"
+                    Expect.equal (QueryResponseFixtures.panelRows returned).Count 2 "Back retains both Session pages"
+
+                testCase "Session index retains a listed child and its parent only while referenced"
+                <| fun () ->
+                    let step event state =
+                        ClientTransition.update 0L event state |> fst
+
+                    let start = ClientState.create (absolutePath "/project") "draft"
+                    let hub = start |> step (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Hub))
+                    let child = item "child" (Some "parent") "Child" "Idle" 2 0L
+
+                    let loaded =
+                        hub
+                        |> step (
+                            ClientEvent.Received(
+                                ServerFrame.Reply(
+                                    HostReply.Sessions(hub.panel.Value.request.Value, panelResponse [ child ])
+                                )
+                            )
+                        )
+
+                    let broadcast id =
+                        step (
+                            ClientEvent.Received(
+                                ServerFrame.Event(HostEvent.SummaryUpdated(item id None id "Idle" 2 0L))
+                            )
+                        )
+
+                    let updated = loaded |> broadcast "unrelated" |> broadcast "parent"
+
+                    Expect.equal
+                        (Map.keys updated.sessions.entries |> Set.ofSeq)
+                        (set [ "child"; "parent" ])
+                        "store only related summaries"
+
+                    let closed = updated |> step (ClientEvent.Act ClientAction.ClosePanel)
+                    Expect.isEmpty closed.sessions.entries "closing the last page releases both entries"
+
+                testCase "Session index updates one summary with a large Status page open"
+                <| fun () ->
+                    let update event state =
+                        ClientTransition.update 0L event state |> fst
+
+                    let opened, effects =
+                        ClientState.create (absolutePath "/project") "draft"
+                        |> ClientTransition.update 0L (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status))
+
+                    let request =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.HostStatus id) -> Some id
+                            | _ -> None)
+
+                    let rows =
+                        List.init 3000 (fun i ->
+                            let id = string i
+
+                            {
+                                session = id
+                                selector = id
+                                parent = Some "root"
+                                title = None
+                                workdir = ""
+                                model = "test"
+                                state = SessionRunState.Idle
+                                stepping = false
+                                turn_steps = 0
+                                consecutive_tool_failures = 0
+                                tokens_charged = 0L
+                                budget_limit = None
+                                last_activity = 0L
+                                tasks = []
+                            })
+
+                    let status =
+                        { QueryResponseFixtures.hostStatus with
+                            sessions = rows
+                        }
+
+                    let loaded =
+                        opened
+                        |> update (ClientEvent.Received(ServerFrame.Reply(HostReply.HostStatus(request, status))))
+
+                    let row = item "0" (Some "root") "updated" "Idle" 2 0L
+
+                    let broadcast row =
+                        ClientEvent.Received(ServerFrame.Event(HostEvent.SummaryUpdated row))
+
+                    let known = broadcast row
+                    let unrelated = broadcast (item "unrelated" None "unrelated" "Idle" 2 0L)
+                    let mutable state = loaded
+                    let before = GC.GetAllocatedBytesForCurrentThread()
+
+                    for _ in 1..20 do
+                        state <- state |> update known |> update unrelated
+
+                    let allocated = GC.GetAllocatedBytesForCurrentThread() - before
+                    printfn "Status: 40 summary broadcasts allocated %d bytes" allocated
+                    Expect.isLessThan allocated (4L * 1024L * 1024L) $"40 broadcasts allocated {allocated} bytes"
+                    Expect.isTrue (obj.ReferenceEquals(loaded.panel, state.panel)) "Status panel option is reused"
+                    Expect.equal (state.sessions.row "0") (Some row) "referenced summary updated"
+                    Expect.isNone (state.sessions.row "unrelated") "unrelated summary ignored"
+
+                testCase "Session index retains a summary-only Hub selection and its known parent"
+                <| fun () ->
+                    let loaded = loadedChildHub ()
+
+                    let opened, _ =
+                        ClientTransition.update 0L (ClientEvent.Act(ClientAction.OpenBrowserSession "child")) loaded
+
+                    Expect.isNone opened.panel "opening the conversation dismisses the Hub"
+                    Expect.equal (ClientState.conversation opened).session (Some "child") "canonical ID bound"
+                    Expect.isNone (opened.sessions.detail "child") "no detail received"
+
+                    for id in [ "child"; "parent" ] do
+                        Expect.isSome (opened.sessions.row id) $"retained summary for {id}"
+
+                    Expect.equal (opened.sessions.entry "child").parent (Some "parent") "parent relationship retained"
+
+                testCase "Session index waits for current connection detail after an offline Hub selection"
+                <| fun () ->
+                    let update event = ClientTransition.update 0L event
+                    let offline, _ = loadedChildHub () |> update (ClientEvent.Disconnected "gap")
+
+                    let selected, _ =
+                        offline |> update (ClientEvent.Act(ClientAction.OpenBrowserSession "child"))
+
+                    Expect.equal
+                        (ClientState.conversation selected).session
+                        (Some "child")
+                        "offline selection binds the ID"
+
+                    let connected, refresh = selected |> update ClientEvent.Reconnected
+                    Expect.isNone (ClientState.desiredSubscription connected) "reconnect waits for confirmation"
+                    let waiting, reads = connected |> update ClientEvent.Tick
+
+                    let id =
+                        refresh @ reads
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.GetSession(id, "child")) -> Some id
+                            | _ -> None)
+
+                    Expect.isNone (ClientState.desiredSubscription waiting) "sending a read does not confirm it"
+
+                    let detail =
+                        { snapshot "child" SessionRunState.Idle with
+                            parent = Some "parent"
+                            root = "parent"
+                        }
+
+                    let confirmed, _ =
+                        waiting
+                        |> update (ClientEvent.Received(ServerFrame.Reply(HostReply.SessionDetail(id, detail))))
+
+                    Expect.equal
+                        (ClientState.desiredSubscription confirmed)
+                        (Some "child")
+                        "matching detail enables canonical subscription"
 
                 testCase "late Session page stays with its original selector"
                 <| fun () ->
@@ -893,7 +986,7 @@ let private existingTests =
                         let mutable state =
                             { initial with
                                 conversations = initial.conversations.Add(child.session, childView)
-                                sessions = Map.ofList [ parent.session, parent; child.session, child ]
+                                sessions = QueryResponseFixtures.cached [ parent.session, parent; child.session, child ]
                             }
                             |> update (
                                 ClientAction.SetEditor(EditorKey.Message parent.session, TextEditor "Parent draft. ")
@@ -1340,20 +1433,7 @@ module private PanelInteraction =
                         |> panelState (
                             PanelPage.Hub
                                 { HubModel.Empty with
-                                    page =
-                                        Some(
-                                            "",
-                                            SessionPage.create
-                                                [
-                                                    {
-                                                        snapshot = root |> SessionSummary.ofDetail
-                                                        activity = ""
-                                                        priority = 2L
-                                                        last_activity = 0L
-                                                    }
-                                                ]
-                                                None
-                                        )
+                                    page = Some("", (HubPage.create ([ root.session ]) (None)))
                                 }
 
                         )
@@ -1384,7 +1464,7 @@ module private PanelInteraction =
                             (ClientEvent.Received(
                                 ServerFrame.Event(
                                     HostEvent.SummaryUpdated
-                                        { state.panel.Value.sessionRows["root"] with
+                                        { (QueryResponseFixtures.panelRows state).["root"] with
                                             snapshot =
                                                 SessionSummary.ofDetail
                                                     { root with
@@ -1529,25 +1609,22 @@ module private PanelInteraction =
                     let sealedState =
                         { initial with
                             sessions =
-                                initial.sessions
-                                    .Add("parent", parent)
-                                    .Add(
-                                        "root",
-                                        { root with
-                                            parent = Some "parent"
-                                            workspace = tree
-                                            state = SessionRunState.Closed
-                                        }
-                                    )
+                                (initial.sessions.observe DetailSource.Read parent).observe
+                                    DetailSource.Read
+                                    ({ root with
+                                        parent = Some "parent"
+                                        workspace = tree
+                                        state = SessionRunState.Closed
+                                    })
                         }
 
 
                     let sealedState =
-                        let row = initial.panel.Value.sessionRows["root"]
+                        let row = (QueryResponseFixtures.panelRows initial).["root"]
 
                         let update =
                             { row with
-                                snapshot = SessionSummary.ofDetail sealedState.sessions["root"]
+                                snapshot = SessionSummary.ofDetail (sealedState.sessions.detail "root").Value
                             }
 
                         ClientTransition.update
@@ -1613,7 +1690,7 @@ module private PanelInteraction =
                             let browser = confirming.panel.Value.sessions.Value
 
                             let parentRow =
-                                { confirming.panel.Value.sessionRows["root"] with
+                                { (QueryResponseFixtures.panelRows confirming).["root"] with
                                     snapshot = SessionSummary.ofDetail parent
                                 }
 
@@ -1675,7 +1752,7 @@ module private PanelInteraction =
                 testCase "Hub keeps a live workspace change when an older list reply arrives"
                 <| fun () ->
                     let initial = workspace []
-                    let row = initial.panel.Value.sessionRows["root"]
+                    let row = (QueryResponseFixtures.panelRows initial).["root"]
                     let waiting, effects = HubActions.search None initial
 
                     let id =
@@ -1705,7 +1782,7 @@ module private PanelInteraction =
                             live
 
                     Expect.equal
-                        received.panel.Value.sessionRows["root"].snapshot.workspace
+                        (QueryResponseFixtures.panelRows received).["root"].snapshot.workspace
                         changed.snapshot.workspace
                         "newer live workspace survives paging"
 

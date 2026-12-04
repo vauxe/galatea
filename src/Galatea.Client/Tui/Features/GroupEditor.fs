@@ -148,7 +148,7 @@ module internal GroupEditor =
         ]
 
     let private sessionLabel (frame: PanelRenderFrame) (editor: GroupEditorModel) id =
-        frame.state.sessions.TryFind id
+        frame.state.sessions.detail id
         |> Option.map SessionSummary.ofDetail
         |> Option.orElseWith (fun () ->
             editor.candidates
@@ -324,12 +324,12 @@ module internal GroupEditor =
             }
         | GroupDetail.ConfirmDelete(id, title) ->
             let active =
-                frame.state.groups.TryFind id
+                frame.state.groupView id
                 |> Option.map (fun group ->
                     group.snapshot.members
                     |> List.filter (fun m ->
                         m.state <> Some SessionRunState.Closed
-                        && (match frame.state.sessions.TryFind m.session_id with
+                        && (match frame.state.sessions.detail m.session_id with
                             | Some s ->
                                 s.state <> SessionRunState.Closed
                                 && (match s.workspace with

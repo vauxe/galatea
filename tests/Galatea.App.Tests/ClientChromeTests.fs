@@ -55,7 +55,7 @@ let private state () =
         nowMs = 4000L
         turnTimings = Map.ofList [ "abcd-one", { startedMs = 0L; stepStartedMs = 0L } ]
         sessions =
-            Map.ofList
+            QueryResponseFixtures.cached
                 [
                     "abcd-one", session "abcd-one" "Fix login"
                     "abcd-two", session "abcd-two" "Fix login"
@@ -104,7 +104,10 @@ let private existingTests =
                         "⠋ ↓"
                         "an offline local shell still runs behind the reader"
 
-                    let missing = { running with sessions = Map.empty }
+                    let missing =
+                        { running with
+                            sessions = SessionIndex.Empty
+                        }
 
                     Expect.equal
                         (ClientChrome.execution missing)
@@ -125,7 +128,7 @@ let private existingTests =
                 testCase "Status shows the selected Worktree and the latest host facts for each tool"
                 <| fun () ->
                     let initial = state ()
-                    let current = initial.sessions["abcd-one"]
+                    let current = (initial.sessions.detail "abcd-one").Value
 
                     let session =
                         { current with
@@ -154,7 +157,7 @@ let private existingTests =
                     let text =
                         statusText
                             { initial with
-                                sessions = initial.sessions.Add(session.session, session)
+                                sessions = initial.sessions.observe DetailSource.Read (session)
                                 records = Map.ofList [ session.session, records ]
                             }
 
@@ -269,9 +272,9 @@ let private existingTests =
                     let original = state ()
 
                     let snapshot =
-                        { original.sessions["abcd-one"] with
+                        { (original.sessions.detail "abcd-one").Value with
                             binding =
-                                { original.sessions["abcd-one"].binding with
+                                { (original.sessions.detail "abcd-one").Value.binding with
                                     reasoning_effort = Some "high"
                                 }
                             context =
@@ -283,7 +286,7 @@ let private existingTests =
 
                     let current =
                         { original with
-                            sessions = original.sessions.Add("abcd-one", snapshot)
+                            sessions = original.sessions.observe DetailSource.Read (snapshot)
                             conversations =
                                 original.conversations.Add(
                                     "main",
@@ -354,7 +357,7 @@ let private existingTests =
                             950L, "95%", palette.GaugeError
                         ] do
                         let snapshot =
-                            { original.sessions["abcd-one"] with
+                            { (original.sessions.detail "abcd-one").Value with
                                 context =
                                     {
                                         estimated_tokens = Some estimated
@@ -364,7 +367,7 @@ let private existingTests =
 
                         let current =
                             { original with
-                                sessions = original.sessions.Add("abcd-one", snapshot)
+                                sessions = original.sessions.observe DetailSource.Read (snapshot)
                             }
 
                         let spans = BottomChrome.horizonSpans palette 120 0 current
@@ -383,7 +386,7 @@ let private existingTests =
                             "idle", [], false, "Offline", palette.Attention
                         ] do
                         let snapshot =
-                            { original.sessions["abcd-one"] with
+                            { (original.sessions.detail "abcd-one").Value with
                                 state = (SessionRunState.tryOfKey stateName |> Option.get)
                                 context =
                                     {
@@ -395,7 +398,7 @@ let private existingTests =
                         let current =
                             { original with
                                 connected = connected
-                                sessions = original.sessions.Add("abcd-one", snapshot)
+                                sessions = original.sessions.observe DetailSource.Read (snapshot)
                             }
 
                         let horizon = BottomChrome.horizonSpans palette 120 0 current
@@ -485,7 +488,7 @@ let private existingTests =
                     let first =
                         { initial with
                             sessions =
-                                Map.ofList
+                                QueryResponseFixtures.cached
                                     [
                                         firstId, session firstId "Same title"
                                         secondId, session secondId "Same title"
@@ -575,20 +578,19 @@ let private existingTests =
                         tip |> Option.filter (fun _ -> height < 10)
 
                     Expect.equal (waiting initial) (Some "Waiting for model…") "no active block or assistant body yet"
-                    let current = initial.sessions["abcd-one"]
+                    let current = (initial.sessions.detail "abcd-one").Value
 
                     let initial =
                         { initial with
                             sessions =
-                                initial.sessions.Add(
-                                    "abcd-one",
-                                    { current with
+                                initial.sessions.observe
+                                    DetailSource.Read
+                                    ({ current with
                                         binding =
                                             { current.binding with
                                                 provider = Some "custom-provider"
                                             }
-                                    }
-                                )
+                                    })
                         }
 
                     let delayed = ClientTransition.update 13000L ClientEvent.Tick initial |> fst
@@ -719,13 +721,13 @@ let private existingTests =
                             Some "Active project"
                         ] do
                         let session =
-                            { original.sessions["abcd-one"] with
+                            { (original.sessions.detail "abcd-one").Value with
                                 title = title
                             }
 
                         let current =
                             { original with
-                                sessions = original.sessions.Add(session.session, session)
+                                sessions = original.sessions.observe DetailSource.Read (session)
                             }
 
                         let line = BottomChrome.horizonSpans palette 80 0 current |> spanText
@@ -874,9 +876,9 @@ let private existingTests =
                     let fullModel = "vendor/gpt-6-luna-2026-09-29"
 
                     let snapshot =
-                        { original.sessions["abcd-one"] with
+                        { (original.sessions.detail "abcd-one").Value with
                             binding =
-                                { original.sessions["abcd-one"].binding with
+                                { (original.sessions.detail "abcd-one").Value.binding with
                                     model = fullModel
                                     reasoning_effort = Some "high"
                                 }
@@ -889,7 +891,7 @@ let private existingTests =
 
                     let current =
                         { original with
-                            sessions = original.sessions.Add("abcd-one", snapshot)
+                            sessions = original.sessions.observe DetailSource.Read (snapshot)
                         }
 
                     let wide = BottomChrome.horizonSpans palette 160 0 current |> spanText
@@ -913,16 +915,15 @@ let private existingTests =
                     let zeroWindow =
                         { original with
                             sessions =
-                                original.sessions.Add(
-                                    "abcd-one",
-                                    { original.sessions["abcd-one"] with
+                                original.sessions.observe
+                                    DetailSource.Read
+                                    ({ (original.sessions.detail "abcd-one").Value with
                                         context =
                                             {
                                                 estimated_tokens = Some 620L
                                                 window_tokens = 0L
                                             }
-                                    }
-                                )
+                                    })
                         }
 
                     Expect.isFalse
@@ -932,16 +933,15 @@ let private existingTests =
                     let known =
                         { original with
                             sessions =
-                                original.sessions.Add(
-                                    "abcd-one",
-                                    { original.sessions["abcd-one"] with
+                                original.sessions.observe
+                                    DetailSource.Read
+                                    ({ (original.sessions.detail "abcd-one").Value with
                                         context =
                                             {
                                                 estimated_tokens = Some 620L
                                                 window_tokens = 1000L
                                             }
-                                    }
-                                )
+                                    })
                         }
 
                     let horizon = BottomChrome.horizonSpans palette 38 0 known |> spanText
@@ -956,20 +956,19 @@ let private existingTests =
                     let current =
                         { original with
                             sessions =
-                                original.sessions.Add(
-                                    "abcd-one",
-                                    { original.sessions["abcd-one"] with
+                                original.sessions.observe
+                                    DetailSource.Read
+                                    ({ (original.sessions.detail "abcd-one").Value with
                                         context =
                                             {
                                                 estimated_tokens = Some 620L
                                                 window_tokens = 1000L
                                             }
                                         binding =
-                                            { original.sessions["abcd-one"].binding with
+                                            { (original.sessions.detail "abcd-one").Value.binding with
                                                 reasoning_effort = Some "high"
                                             }
-                                    }
-                                )
+                                    })
                         }
 
                     let line = BottomChrome.horizonSpans palette 120 0 current |> spanText
@@ -979,12 +978,11 @@ let private existingTests =
                     let closed =
                         { current with
                             sessions =
-                                current.sessions.Add(
-                                    "abcd-one",
-                                    { current.sessions["abcd-one"] with
+                                current.sessions.observe
+                                    DetailSource.Read
+                                    ({ (current.sessions.detail "abcd-one").Value with
                                         state = SessionRunState.Closed
-                                    }
-                                )
+                                    })
                         }
 
                     Expect.stringContains
@@ -998,15 +996,14 @@ let private existingTests =
                     let withMode mode =
                         { initial with
                             sessions =
-                                initial.sessions.Add(
-                                    "abcd-one",
-                                    { initial.sessions["abcd-one"] with
+                                initial.sessions.observe
+                                    DetailSource.Read
+                                    ({ (initial.sessions.detail "abcd-one").Value with
                                         binding =
-                                            { initial.sessions["abcd-one"].binding with
+                                            { (initial.sessions.detail "abcd-one").Value.binding with
                                                 permission_mode = mode
                                             }
-                                    }
-                                )
+                                    })
                         }
 
                     for mode, label in
@@ -1041,12 +1038,12 @@ let private existingTests =
                     let current =
                         { original with
                             sessions =
-                                original.sessions.Add(
-                                    "abcd-one",
-                                    { original.sessions["abcd-one"] with
+                                original.sessions.observe
+                                    DetailSource.Read
+                                    ({ (original.sessions.detail "abcd-one").Value with
                                         title = Some "Investigate a very long project issue"
                                         binding =
-                                            { original.sessions["abcd-one"].binding with
+                                            { (original.sessions.detail "abcd-one").Value.binding with
                                                 model = fullModel
                                                 reasoning_effort = Some "high"
                                             }
@@ -1055,8 +1052,7 @@ let private existingTests =
                                                 estimated_tokens = Some 620L
                                                 window_tokens = 1000L
                                             }
-                                    }
-                                )
+                                    })
                             conversations =
                                 original.conversations.Add(
                                     "main",

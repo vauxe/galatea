@@ -35,8 +35,11 @@ module internal GroupEditorActions =
                 <> Some(GroupMemberEdit.Remove member_.session_id))
 
 
+    let private checkForm codec rules value =
+        Galatea.App.Common.JsonCodec.checkValue codec value |> Result.bind rules
+
     let private submit operation state =
-        match GroupRequest.validate operation with
+        match checkForm ProtocolCodecs.groupRequest GroupRequest.validate operation with
         | Ok request -> ClientGroups.manage request state
         | Error reason -> notice reason state
 
@@ -83,7 +86,7 @@ module internal GroupEditorActions =
         editor.selection = Some(GroupEditorSelection.Inline index)
 
     let private presetRequest operation state =
-        match GroupPresetRequest.validate operation with
+        match checkForm ProtocolCodecs.groupPresetRequest GroupPresetRequest.validate operation with
         | Error reason -> notice reason state
         | Ok operation ->
             let id, next = requestId state
@@ -300,7 +303,7 @@ module internal GroupEditorActions =
             presetRequest GroupPresetRequest.List next
         | GroupAction.CreateGroup, Some { state = PanelPage.Hub _ } -> seed state
         | GroupAction.Open cid, Some { state = PanelPage.Hub _ } when
-            state.groupSummaries |> List.exists (fun group -> group.group_id = cid)
+            state.groupDirectory.TryFind cid |> Option.bind _.summary |> Option.isSome
             ->
             ClientGroups.openGroup cid state
         | _,

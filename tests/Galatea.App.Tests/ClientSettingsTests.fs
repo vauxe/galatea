@@ -1686,14 +1686,17 @@ let private unitTests =
                                         }
                                 )
                             ]
-                        SettingsRequest.Capabilities
-                            {
-                                session_id = Some "session"
-                                profile = None
-                                query = "files"
-                                cursor = Some "cursor"
-                                page_size = 17
-                            }
+                        SettingsRequest.Capabilities(
+                            CapabilityQuery.create
+                                {
+                                    session_id = Some "session"
+                                    profile = None
+                                    query = "files"
+                                    cursor = Some "cursor"
+                                    page_size = 17
+                                }
+                            |> Result.defaultWith (invalidArg "query")
+                        )
                     ]
 
                 for settings in requests do
@@ -1790,14 +1793,17 @@ let private unitTests =
                 let catalog =
                     Request.Settings(
                         "r",
-                        SettingsRequest.Capabilities
-                            {
-                                session_id = Some "s"
-                                profile = None
-                                query = ""
-                                cursor = None
-                                page_size = 30
-                            }
+                        SettingsRequest.Capabilities(
+                            CapabilityQuery.create
+                                {
+                                    session_id = Some "s"
+                                    profile = None
+                                    query = ""
+                                    cursor = None
+                                    page_size = 30
+                                }
+                            |> Result.defaultWith (invalidArg "query")
+                        )
                     )
 
                 Expect.isFalse

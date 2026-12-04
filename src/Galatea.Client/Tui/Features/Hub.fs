@@ -19,46 +19,14 @@ type SessionListRow =
     override this.ToString() = this.label
 
 module HubRows =
-    let rows (browser: HubModel) (loaded: SessionListEntry list) (expanded: Set<string>) =
+    let rows (loaded: SessionListEntry list) (expanded: Set<string>) =
         let entries = loaded
 
-        let order (item: SessionListEntry) =
-            item.priority, -(item.last_activity), item.snapshot.session
-
         let known = entries |> List.map _.snapshot.session |> Set.ofList
-
-        let childrenByParent =
-            entries
-            |> List.groupBy (fun entry -> entry.snapshot.parent |> Option.defaultValue "")
-            |> Map.ofList
-            |> Map.map (fun _ children -> List.sortBy order children)
+        let childrenByParent = entries |> List.groupBy _.snapshot.parent |> Map.ofList
 
         let children parent =
-            childrenByParent.TryFind parent |> Option.defaultValue []
-
-        let familyOrders = Dictionary<string, int64 * int64 * string>()
-
-        let visiting = HashSet<string>(StringComparer.Ordinal)
-
-        let rec groupOrder (item: SessionListEntry) =
-            let id = item.snapshot.session
-
-            match familyOrders.TryGetValue id with
-            | true, value -> value
-            | _ when not (visiting.Add id) -> item.priority, -(item.last_activity), id
-            | _ ->
-                let priority, activity =
-                    children id
-                    |> List.fold
-                        (fun (priority, activity) child ->
-                            let childPriority, childActivity, _ = groupOrder child
-                            min priority childPriority, min activity childActivity)
-                        (item.priority, -(item.last_activity))
-
-                let value = priority, activity, id
-                visiting.Remove id |> ignore
-                familyOrders.Add(id, value)
-                value
+            childrenByParent.TryFind(Some parent) |> Option.defaultValue []
 
         let rec visibleChildren ancestors guides parent =
             let ancestors = Set.add parent ancestors
@@ -82,7 +50,6 @@ module HubRows =
         |> List.filter (fun item ->
             let parent = item.snapshot.parent |> Option.defaultValue ""
             parent = "" || not (Set.contains parent known))
-        |> List.sortBy groupOrder
         |> List.collect (fun item ->
             let id = item.snapshot.session
 
@@ -91,7 +58,6 @@ module HubRows =
             else
                 [ item, "", false ])
         |> List.map (fun (item, guides, isLast) ->
-            let item = HubModel.current item browser
             let id = item.snapshot.session
             let parent = item.snapshot.parent |> Option.defaultValue ""
 
@@ -162,9 +128,9 @@ module internal Hub =
         | HubRowId.NewGroup -> "new-group"
 
 
-    let private attentionDestination (state: ClientSnapshot) (panel: ClientPanel) id =
-        let snapshot = HubActions.session id panel state
-        let listed = panel.sessionRows.TryFind id
+    let private attentionDestination (state: ClientSnapshot) id =
+        let snapshot = HubActions.session id state
+        let listed = state.sessions.row id
         let blocked = ClientState.blockedCalls id state |> List.tryHead |> Option.map _.call
 
         if
@@ -184,10 +150,8 @@ module internal Hub =
         let label = $"{group.title} · {group.handles.Length} members"
         if group.archived then label + " · Archived" else label
 
-    let private sessionEntries query browser (panel: ClientPanel) =
-        panel.sessionPage
-        |> Option.map _.entries
-        |> Option.defaultValue []
+    let private sessionEntries query browser index =
+        HubModel.rows index browser
         |> List.filter (fun entry -> HubActions.sessionSearchMatches query entry browser)
 
     let private view (frame: PanelRenderFrame) (browser: HubModel) =
@@ -203,8 +167,8 @@ module internal Hub =
 
         let cursor = HubModel.cursor panel.request.IsSome browser
 
-        let sessionRows = sessionEntries query browser panel
-        let values = HubRows.rows browser sessionRows browser.expandedSessions
+        let sessionRows = sessionEntries query browser state.sessions
+        let values = HubRows.rows sessionRows browser.expandedSessions
         let sessions = values |> List.map (fun row -> row.id, row) |> Map.ofList
 
         let groupRows =
@@ -326,11 +290,11 @@ module internal Hub =
             | _ -> ()
 
         let attention id =
-            attentionDestination state panel id
+            attentionDestination state id
             |> Option.iter (fun destination -> dispatch (ClientAction.VisitSession(id, destination)))
 
         let followUp id =
-            HubActions.session id panel state
+            HubActions.session id state
             |> Option.bind (fun session ->
                 match session.state, session.parent with
                 | SessionRunState.Closed, Some parent ->
@@ -368,22 +332,22 @@ module internal Hub =
                         | Some(HubRowId.Session id) ->
                             yield renderButton frame "detail:delete" "Delete…" (fun () -> delete (HubRowId.Session id))
 
-                            if HubActions.canClose id panel state then
+                            if HubActions.canClose id state then
                                 yield
                                     renderButton frame "detail:close" "Close…" (fun () ->
                                         confirm DetailAction.ConfirmSessionClose id)
 
-                            if (HubActions.applyTarget id panel state).IsSome then
+                            if (HubActions.applyTarget id state).IsSome then
                                 yield
                                     renderButton frame "detail:apply" "Apply to repo…" (fun () ->
                                         confirm DetailAction.ConfirmWorktreeApply id)
 
-                            if (HubActions.reclaimable id panel state).IsSome then
+                            if (HubActions.reclaimable id state).IsSome then
                                 yield
                                     renderButton frame "detail:reclaim" "Reclaim worktree…" (fun () ->
                                         dispatch (ClientAction.Detail(DetailAction.ConfirmWorktreeReclaim id)))
 
-                            if (attentionDestination state panel id).IsSome then
+                            if (attentionDestination state id).IsSome then
                                 yield renderButton frame "visit-attention" "Inspect attention" (fun () -> attention id)
 
                         | _ -> ()
@@ -419,7 +383,7 @@ module internal Hub =
                             "Stop the active descendants and permanently delete this entire subtree?"
 
                     let name =
-                        HubActions.session id panel state
+                        HubActions.session id state
                         |> Option.map (fun s -> SessionDisplay.name s.title s.preview)
                         |> Option.defaultValue id
 
@@ -608,7 +572,7 @@ module internal Hub =
     let presentation frame width browser =
         let count =
             browser.page
-            |> Option.map (snd >> _.entries >> List.length)
+            |> Option.map (snd >> _.ids >> List.length)
             |> Option.defaultValue 0
 
         let header =

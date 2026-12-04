@@ -39,17 +39,3 @@ type CapabilityPage =
         cursor: string option
         inherited_tools: string list option
     }
-
-module internal CapabilityPage =
-    let validate page =
-        result {
-            let! _ = traverseOption (RequestChecks.identity "$.items.session_id") page.session_id
-
-            do!
-                check
-                    (page.session_id.IsNone || page.inherited_tools.IsNone)
-                    "$.items.inherited_tools is only available for drafts."
-
-            do! RequestChecks.toolNames "$.items.inherited_tools" page.inherited_tools
-            return page
-        }

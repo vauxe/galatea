@@ -208,7 +208,7 @@ let private bridgeTests =
                         observe
                             0.
                             { snapshot with
-                                sessions = Map.ofList [ "main", value ]
+                                sessions = QueryResponseFixtures.cached [ "main", value ]
                             }
                             AvatarDirectorFixture.initial
 
@@ -266,7 +266,7 @@ let private bridgeTests =
                     observe
                         0.
                         { snapshot with
-                            sessions = Map.ofList [ "main", current ]
+                            sessions = QueryResponseFixtures.cached [ "main", current ]
                         }
                         AvatarDirectorFixture.initial
 
@@ -442,8 +442,8 @@ let private bridgeTests =
                 let snapshot =
                     { snapshot with
                         active = ActiveSurface.Group "group"
-                        groups = Map.ofList [ "group", view ]
-                        sessions = snapshot.sessions.Add("claude", claude)
+                        groupDirectory = Map.ofList [ "group", GroupDirectoryEntry.Viewed view ]
+                        sessions = snapshot.sessions.observe DetailSource.Read (claude)
                     }
 
                 Expect.equal
@@ -452,7 +452,10 @@ let private bridgeTests =
                     "active member"
 
                 Expect.equal
-                    (DirectorInput.activeCharacterHint { snapshot with sessions = Map.empty })
+                    (DirectorInput.activeCharacterHint
+                        { snapshot with
+                            sessions = SessionIndex.Empty
+                        })
                     (Some "deepseek-reasoner", Some "test")
                     "conversation fallback"
 
@@ -473,15 +476,14 @@ let private bridgeTests =
 
                 let finished =
                     { snapshot with
-                        groups = Map.ofList [ "group", idleView ]
+                        groupDirectory = Map.ofList [ "group", GroupDirectoryEntry.Viewed idleView ]
                         sessions =
-                            snapshot.sessions.Add(
-                                "claude",
-                                { claude with
+                            snapshot.sessions.observe
+                                DetailSource.Read
+                                ({ claude with
                                     stepping = false
                                     state = SessionRunState.Idle
-                                }
-                            )
+                                })
                     }
 
                 let finished =
@@ -559,7 +561,7 @@ let private outcomeTests =
                     sending
                     |> receive (ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Message, id, "main", "next", 1L)))
 
-                Expect.isFalse accepted.sessions["main"].stepping "receipt arrives before stepping"
+                Expect.isFalse (accepted.sessions.detail "main").Value.stepping "receipt arrives before stepping"
                 Expect.isFalse (accepted.pending.ContainsKey id) "the send is acknowledged"
                 let acknowledged, acceptedTracker = observe 244. accepted sent
                 Expect.isNone acknowledged.CacheAgeSeconds "acknowledgement keeps the old cue clear"
@@ -615,7 +617,7 @@ let private outcomeTests =
 
                     { initial with
                         sessions =
-                            Map.ofList
+                            QueryResponseFixtures.cached
                                 [
                                     id,
                                     { session stepping with
@@ -694,7 +696,7 @@ let private outcomeTests =
                 let running =
                     { state true with
                         active = ActiveSurface.Group "group"
-                        groups = Map.ofList [ "group", view ]
+                        groupDirectory = Map.ofList [ "group", GroupDirectoryEntry.Viewed view ]
                     }
 
                 let _, tracker = observe 0. running AvatarDirectorFixture.initial
@@ -714,7 +716,7 @@ let private outcomeTests =
 
                 let idle =
                     { settle running with
-                        groups = Map.ofList [ "group", idleView ]
+                        groupDirectory = Map.ofList [ "group", GroupDirectoryEntry.Viewed idleView ]
                     }
 
                 let _, tracker = observe 1. idle tracker
@@ -809,7 +811,10 @@ let private outcomeTests =
                         ClientTransition.update 0L (ClientEvent.Disconnected "test outage") before
                         |> fst
 
-                    Expect.equal offline.sessions["main"].stepping wasStepping "disconnect retains the last Session"
+                    Expect.equal
+                        (offline.sessions.detail "main").Value.stepping
+                        wasStepping
+                        "disconnect retains the last Session"
 
                     let disconnected, tracker = observe 2. offline tracker
                     let during, tracker = observe 300. offline tracker
@@ -869,7 +874,7 @@ let private outcomeTests =
 
                 Expect.isFalse (ClientState.hasPendingMetadata None empty) "the metadata request has retired"
                 Expect.isEmpty empty.metadataRefresh "the refresh queue is empty"
-                Expect.isTrue empty.sessions["main"].stepping "the previous Session still says stepping"
+                Expect.isTrue (empty.sessions.detail "main").Value.stepping "the previous Session still says stepping"
                 let input, tracker = observe 4. empty tracker
                 Expect.isFalse tracker.Connected "the Session is still stale"
                 Expect.isFalse input.IsThinking "stale stepping cannot resume"
@@ -1035,7 +1040,7 @@ let private outcomeTests =
 
                     let nextTurn =
                         { stopped with
-                            sessions = Map.ofList [ "main", session true ]
+                            sessions = QueryResponseFixtures.cached [ "main", session true ]
                         }
 
                     let restarted, tracker = observe 5. nextTurn tracker
@@ -1062,7 +1067,7 @@ let private outcomeTests =
 
                 let running =
                     { idle with
-                        sessions = idle.sessions.Add("main", session true)
+                        sessions = idle.sessions.observe DetailSource.Read (session true)
                     }
 
                 let loading, _ =
@@ -1121,7 +1126,7 @@ let private outcomeTests =
                 let waiting =
                     { state false with
                         sessions =
-                            Map.ofList
+                            QueryResponseFixtures.cached
                                 [
                                     "main",
                                     { session false with
@@ -1305,7 +1310,7 @@ let private outcomeTests =
                 let running =
                     { compacting with
                         pending = Map.empty
-                        sessions = Map.ofList [ "main", session true ]
+                        sessions = QueryResponseFixtures.cached [ "main", session true ]
                     }
 
                 let _, tracker = observe 0.1 running tracker

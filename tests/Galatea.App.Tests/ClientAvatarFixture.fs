@@ -78,7 +78,7 @@ let state stepping =
 
     { initial with
         connected = true
-        sessions = Map.ofList [ "main", current ]
+        sessions = QueryResponseFixtures.cached [ "main", current ]
         conversations =
             initial.conversations.Add(
                 "main",
@@ -119,7 +119,7 @@ let withItems (items: ClientItem list) (snapshot: ClientSnapshot) =
 
 let settle (snapshot: ClientSnapshot) =
     { snapshot with
-        sessions = snapshot.sessions.Add("main", session false)
+        sessions = snapshot.sessions.observe DetailSource.Read (session false)
     }
 
 let waitFor label condition =
@@ -306,7 +306,7 @@ let switchTo target stepping (snapshot: ClientSnapshot) =
 
     { snapshot with
         active = ActiveSurface.Session target
-        sessions = snapshot.sessions.Add(target, current)
+        sessions = snapshot.sessions.observe DetailSource.Read (current)
         conversations =
             snapshot.conversations.Add(
                 target,

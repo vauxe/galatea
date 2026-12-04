@@ -244,9 +244,8 @@ module internal OmniPalette =
                 else
                     None
 
-            snapshot.sessions
-            |> Map.toList
-            |> List.map snd
+            snapshot.sessions.details
+            |> Seq.toList
             |> List.filter (fun item -> Some item.session <> currentSessionId)
             |> List.sortBy (fun item ->
                 let isChild = currentSessionId.IsSome && item.parent = currentSessionId

@@ -193,14 +193,17 @@ let private requests: (string * Request) list =
         "settings capabilities",
         Request.Settings(
             "s",
-            SettingsRequest.Capabilities
-                {
-                    session_id = Some "s"
-                    profile = None
-                    query = "tool"
-                    cursor = Some "c"
-                    page_size = 10
-                }
+            SettingsRequest.Capabilities(
+                CapabilityQuery.create
+                    {
+                        session_id = Some "s"
+                        profile = None
+                        query = "tool"
+                        cursor = Some "c"
+                        page_size = 10
+                    }
+                |> Result.defaultWith (invalidArg "query")
+            )
         )
     ]
 
@@ -225,19 +228,35 @@ let tests =
                     | Ok decoded -> Expect.equal decoded request name
                     | Error found -> failtestf "%s: %O" name found
 
+            testCase "inline Group member rejects a blank workdir from a form and from the wire"
+            <| fun () ->
+                let codec = ProtocolCodecs.inlineAgentSpec
+                let memberJson = """{"workspace":"none","handle":"reader","is_coordinator":false}"""
+
+                let member_ =
+                    JsonCodec.decodeText codec memberJson |> Result.defaultWith (string >> failwith)
+
+                let blank = { member_ with workdir = Some " " }
+                Expect.isError (JsonCodec.checkValue codec blank) "local form"
+                let wire = memberJson.Replace("}", ""","workdir":" "}""")
+                Expect.isError (JsonCodec.decodeText codec wire) "wire field"
+
             testCase "draft capability queries omit the session ID and validate identity"
             <| fun () ->
                 let request =
                     Request.Settings(
                         "draft-tools",
-                        SettingsRequest.Capabilities
-                            {
-                                session_id = None
-                                profile = Some "reviewer"
-                                query = ""
-                                cursor = None
-                                page_size = 30
-                            }
+                        SettingsRequest.Capabilities(
+                            CapabilityQuery.create
+                                {
+                                    session_id = None
+                                    profile = Some "reviewer"
+                                    query = ""
+                                    cursor = None
+                                    page_size = 30
+                                }
+                            |> Result.defaultWith (invalidArg "query")
+                        )
                     )
 
                 let wire = ClientProtocol.encode request

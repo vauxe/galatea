@@ -103,6 +103,47 @@ type GroupView =
     }
 
 [<RequireQualifiedAccess>]
+type GroupDirectoryEntry =
+    | Listed of GroupSummary * GroupView option
+    | Viewed of GroupView
+    | Unlisted of GroupView
+    | Deleted
+
+    member this.view =
+        match this with
+        | GroupDirectoryEntry.Listed(_, view) -> view
+        | GroupDirectoryEntry.Viewed view
+        | GroupDirectoryEntry.Unlisted view -> Some view
+        | GroupDirectoryEntry.Deleted -> None
+
+    member this.summary =
+        match this with
+        | GroupDirectoryEntry.Listed(row, _) -> Some row
+        | GroupDirectoryEntry.Viewed view -> Some(GroupSummary.ofSnapshot view.snapshot)
+        | _ -> None
+
+    member this.mapView change =
+        match this with
+        | GroupDirectoryEntry.Listed(row, view) -> GroupDirectoryEntry.Listed(row, Option.map change view)
+        | GroupDirectoryEntry.Viewed view -> GroupDirectoryEntry.Viewed(change view)
+        | GroupDirectoryEntry.Unlisted view -> GroupDirectoryEntry.Unlisted(change view)
+        | GroupDirectoryEntry.Deleted -> this
+
+type GroupListRead =
+    {
+        members: Set<string>
+        changed: Set<string>
+        partial: GroupSummary option
+    }
+
+    static member Empty =
+        {
+            members = Set.empty
+            changed = Set.empty
+            partial = None
+        }
+
+[<RequireQualifiedAccess>]
 type PanelPage =
     | Hub of HubModel
     | GroupEditor of GroupDetail
@@ -333,15 +374,6 @@ type ClientPanel =
         | _ -> None
 
     member this.sessionPage = this.sessions |> Option.bind _.page |> Option.map snd
-
-    member this.sessionRows =
-        this.sessions
-        |> Option.bind (fun browser -> browser.page |> Option.map (fun (_, page) -> browser, page))
-        |> Option.map (fun (browser, page) ->
-            page.entries
-            |> List.map (fun entry -> entry.snapshot.session, HubModel.current entry browser)
-            |> Map.ofList)
-        |> Option.defaultValue Map.empty
 
 module ClientPanel =
     let create scope owner state =
@@ -1362,13 +1394,11 @@ type ClientSnapshot =
         nowMs: int64
         turnTimings: Map<string, TurnTiming>
         director: DirectorSignals
-        liveSessions: Set<string>
         lastSession: string
         groupReturn: GroupReturn option
-        groups: Map<string, GroupView>
-        groupSummaries: GroupSummary list
+        groupDirectory: Map<string, GroupDirectoryEntry>
+        groupRead: GroupListRead option
         groupListError: string option
-        deletedGroups: Set<string>
         subscribedGroup: string option
         groupOpenVersion: int64
         groupAnswerOptions: Map<string * string * string, string>
@@ -1383,10 +1413,8 @@ type ClientSnapshot =
         conversations: Map<string, ConversationState>
         /// Conversation owners enqueue presentation work; the complete transition drains it.
         presentationUpdates: Set<string>
-        confirmedSessions: Set<string>
-        sessionInstance: string option
         host: HostSnapshot option
-        sessions: Map<string, SessionDetail>
+        sessions: SessionIndex
         /// Messages and tasks read for each Session ID; display items derive from them.
         records: Map<string, SessionRecords>
         pending: Map<string, PendingRequest>
@@ -1415,6 +1443,75 @@ type ClientSnapshot =
         attention: Set<string>
     }
 
+    member private this.boundSessions = this.conversations.Values |> Seq.choose _.session
+
+    member private this.panels =
+        Seq.append (Option.toList this.panel) (Seq.map fst this.coveredPanels)
+
+    member private this.sessionPages =
+        [
+            for panel in this.panels do
+                match panel.state with
+                | PanelPage.Status { snapshot = Some status } -> yield box status.sessions
+                | PanelPage.Hub { page = Some(_, page) } -> yield box page.ids
+                | _ -> ()
+        ]
+
+    member this.retainSessions(previous: ClientSnapshot) =
+        let samePages =
+            (obj.ReferenceEquals(this.panel, previous.panel)
+             && obj.ReferenceEquals(this.coveredPanels, previous.coveredPanels))
+            || (let current = this.sessionPages
+                let prior = previous.sessionPages
+
+                current.Length = prior.Length
+                && List.forall2 (fun a b -> obj.ReferenceEquals(a, b)) current prior)
+
+        let sameBindings =
+            obj.ReferenceEquals(this.conversations, previous.conversations)
+            || Set.ofSeq this.boundSessions = Set.ofSeq previous.boundSessions
+
+        if samePages && sameBindings then
+            this
+        else
+            let withParent id =
+                seq {
+                    yield id
+                    yield! Option.toList (this.sessions.entry id).parent
+                }
+
+            let references =
+                seq {
+                    for detail in this.sessions.details do
+                        yield detail.session
+                        yield! Option.toList detail.parent
+
+                    for id in this.boundSessions do
+                        yield! withParent id
+
+                    for panel in this.panels do
+                        match panel.state with
+                        | PanelPage.Status { snapshot = Some status } ->
+                            for row in status.sessions do
+                                yield row.session
+                                yield! Option.toList row.parent
+                        | PanelPage.Hub { page = Some(_, page) } ->
+                            for id in page.ids do
+                                yield! withParent id
+                        | _ -> ()
+                }
+
+            let retained =
+                references
+                |> Seq.fold (fun (entries: Map<_, _>) id -> entries.Add(id, this.sessions.entry id)) Map.empty
+
+            { this with
+                sessions =
+                    { this.sessions with
+                        entries = retained
+                    }
+            }
+
     member this.groupQuestion =
         this.panel
         |> Option.bind (fun panel ->
@@ -1427,9 +1524,15 @@ type ClientSnapshot =
         | ActiveSurface.Session key -> key
         | ActiveSurface.Group _ -> this.lastSession
 
+    member this.groupView id =
+        this.groupDirectory.TryFind id |> Option.bind _.view
+
+    member this.groupSummaries =
+        this.groupDirectory.Values |> Seq.choose _.summary |> List.ofSeq
+
     member this.activeGroup =
         match this.active with
-        | ActiveSurface.Group cid -> this.groups.TryFind cid
+        | ActiveSurface.Group cid -> this.groupView cid
         | ActiveSurface.Session _ -> None
 
     member this.readerKey =

@@ -304,7 +304,8 @@ let private projectionTests =
                 let selected = Set.ofList [ "b-description"; "d-unrelated" ]
 
                 let page query =
-                    Capabilities.page catalog selected query |> Result.defaultWith failtest
+                    Capabilities.page catalog selected (CapabilityQuery.create query |> Result.defaultWith failtest)
+                    |> Result.defaultWith failtest
 
                 let first = page query
 
@@ -356,7 +357,10 @@ let private projectionTests =
                     [ for i in 1..count -> string<int> i + suffix ] |> Set.ofList
 
                 let page tools =
-                    Capabilities.page catalog (Set.add "read" tools) query
+                    Capabilities.page
+                        catalog
+                        (Set.add "read" tools)
+                        (CapabilityQuery.create query |> Result.defaultWith failtest)
                     |> Result.defaultWith failtest
 
                 Expect.equal (page (names 4095 "")).inherited_tools.Value.Length 4096 "the count boundary is inclusive"
@@ -2642,7 +2646,10 @@ let private e2eTests =
                                 (fun row -> row.session = session)
                                 "host status shows the live Session"
 
-                            Expect.equal (PanelRouter.statusSnapshots state) [ status ] "TUI retains the host reply"
+                            match state.panel |> Option.map _.state with
+                            | Some(PanelPage.Status local) ->
+                                Expect.equal local.snapshot (Some status) "TUI retains the host reply"
+                            | _ -> failtest "the Status page is missing"
                         | other -> failtestf "Expected host status, got %O" other
 
                         let! _ = act (ClientAction.OpenPanel PanelKind.Profiles) |> roundTrip
@@ -2680,7 +2687,9 @@ let private e2eTests =
                             (ClientState.conversation state).session
                             "deleted selection falls back to a draft"
 
-                        Expect.isFalse (state.sessions.ContainsKey session) "deletion clears the cached snapshot"
+                        Expect.isFalse
+                            (state.sessions.entries.ContainsKey session)
+                            "deletion clears the cached snapshot"
                     })
 
             testCaseTask "a message streams, replies, and reads back as history"
@@ -3502,7 +3511,12 @@ let private e2eTests =
                                 }
 
                             let request id query =
-                                Request.Settings(id, SettingsRequest.Capabilities query)
+                                Request.Settings(
+                                    id,
+                                    SettingsRequest.Capabilities(
+                                        CapabilityQuery.create query |> Result.defaultWith failtest
+                                    )
+                                )
 
                             let page =
                                 function
@@ -3611,14 +3625,17 @@ let private e2eTests =
                             client.Ask(
                                 Request.Settings(
                                     "catalog",
-                                    SettingsRequest.Capabilities
-                                        {
-                                            session_id = Some session
-                                            profile = None
-                                            query = ""
-                                            cursor = None
-                                            page_size = 20
-                                        }
+                                    SettingsRequest.Capabilities(
+                                        CapabilityQuery.create
+                                            {
+                                                session_id = Some session
+                                                profile = None
+                                                query = ""
+                                                cursor = None
+                                                page_size = 20
+                                            }
+                                        |> Result.defaultWith (invalidArg "query")
+                                    )
                                 )
                             )
 
@@ -3684,14 +3701,17 @@ let private e2eTests =
                                                 client.Ask(
                                                     Request.Settings(
                                                         id,
-                                                        SettingsRequest.Capabilities
-                                                            {
-                                                                session_id = Some session
-                                                                profile = None
-                                                                query = ""
-                                                                cursor = None
-                                                                page_size = 30
-                                                            }
+                                                        SettingsRequest.Capabilities(
+                                                            CapabilityQuery.create
+                                                                {
+                                                                    session_id = Some session
+                                                                    profile = None
+                                                                    query = ""
+                                                                    cursor = None
+                                                                    page_size = 30
+                                                                }
+                                                            |> Result.defaultWith (invalidArg "query")
+                                                        )
                                                     )
                                                 )
                                             with
@@ -4921,6 +4941,23 @@ let private summaryTests =
                             services
                         )
 
+                    for session in
+                        [
+                            empty
+                            multi
+                            compacted
+                            rewound
+                            queuedOnly
+                            permission
+                            ask
+                            closed
+                            running
+                        ] do
+                        let published =
+                            service.PublishedDetail(BackendProjection.sessionText session.id) |> Option.get
+
+                        Expect.isNone published.context.estimated_tokens "startup metadata omits context estimates"
+
                     let runtime = service.Host.Runtime
 
                     let mutable invalidated = false
@@ -5182,7 +5219,127 @@ let private summaryTests =
 
                     store.DeleteRows observed.id |> ignore
 
-                    let rows = service.Snapshots()
+                    let list query =
+                        service.SessionPage query |> Result.defaultWith failtest
+
+                    let seed i =
+                        let id = SessionId(sprintf "session-%02d" i)
+
+                        let stamp =
+                            if i = 0 then 100
+                            elif i < 29 then 50 - i
+                            else 20
+
+                        let start = DateTimeOffset.FromUnixTimeMilliseconds(int64 stamp)
+
+                        store.CreateSession(settings, None, Some "keyset-run", start, id = id)
+                        |> Result.defaultWith failtest
+
+                    let seeded = [ for i in 0..34 -> seed i ]
+
+                    let query =
+                        { SessionsQuery.empty with
+                            query = Some "keyset-run"
+                        }
+
+                    let first = list query
+                    Expect.hasLength first.entries 30 "default page size"
+                    Expect.equal first.cursor (Some "2:20:session-29") "ties use canonical ID"
+
+                    let rest () =
+                        (list { query with cursor = first.cursor }).entries
+                        |> List.map _.snapshot.session
+
+                    let tail = [ for i in 30..34 -> sprintf "session-%02d" i ]
+
+                    store.UpdateSession(seeded.Head.id, fun session -> { session with closed = true })
+                    |> ignore
+
+                    Expect.equal (rest ()) tail "closing an earlier row preserves the cursor"
+                    store.DeleteRows seeded.Head.id |> ignore
+                    Expect.equal (rest ()) tail "deleting an earlier row preserves the cursor"
+
+                    store.CreateSession(
+                        settings,
+                        None,
+                        Some "keyset-run",
+                        DateTimeOffset.UnixEpoch,
+                        id = seeded.Head.id
+                    )
+                    |> Result.defaultWith failtest
+                    |> ignore
+
+                    Expect.equal (rest ()) (tail @ [ "session-00" ]) "an earlier row can move below the boundary"
+
+                    for bad in [ "30"; "2:bad:s"; "-2:50:s"; "2:50:"; "2:-9223372036854775808:s" ] do
+                        Expect.isError (service.SessionPage { query with cursor = Some bad }) ("reject " + bad)
+
+                    for session in seeded do
+                        store.DeleteRows session.id |> ignore
+
+                    let probe =
+                        store.CreateSession(
+                            { settings with
+                                workspace = Workspace.Dir(directory + "/WANTED", WorkspaceAccess.ReadWrite)
+                            },
+                            None,
+                            Some(String('x', 600) + "needle"),
+                            at
+                        )
+                        |> Result.defaultWith failtest
+
+                    append probe 1. (user (String('x', 600) + "buried preview")) |> ignore
+
+                    let capture q =
+                        let mutable indexSql = ""
+
+                        let page, _ =
+                            traceStoreQueries
+                                (fun sql ->
+                                    if sql.StartsWith("WITH unfinished AS", StringComparison.Ordinal) then
+                                        indexSql <- sql)
+                                store
+                                (fun () -> list q)
+
+                        Expect.isNonEmpty indexSql "observed the index query"
+                        page, indexSql
+
+                    let _, sql =
+                        capture
+                            { SessionsQuery.empty with
+                                query = Some ""
+                            }
+
+                    Expect.stringContains
+                        sql
+                        "closed,NULL,NULL,"
+                        "empty search skips settings and message preview columns"
+
+                    for needle in [ "wanted"; "needle"; "buried preview" ] do
+                        let page, sql =
+                            capture
+                                { SessionsQuery.empty with
+                                    query = Some needle
+                                    page_size = Some 1
+                                }
+
+                        Expect.stringContains sql "closed,settings," "text search loads search facts"
+
+                        Expect.equal
+                            (page.entries |> List.map _.snapshot.session)
+                            [ BackendProjection.sessionText probe.id ]
+                            "filter full facts before paging"
+
+                        Expect.isNone page.cursor "unmatched rows do not count toward paging"
+
+                    store.DeleteRows probe.id |> ignore
+
+                    let rows =
+                        (list
+                            { SessionsQuery.empty with
+                                include_ended = true
+                            })
+                            .entries
 
                     Expect.hasLength rows 9 "every stored Session has a row"
 
@@ -5194,9 +5351,9 @@ let private summaryTests =
 
                     let openRows =
                         rows
+                        |> List.filter (fun row -> row.snapshot.state <> SessionRunState.Closed)
+                        |> List.sortBy (fun row -> -row.last_activity, row.snapshot.session)
                         |> List.map _.snapshot
-                        |> List.filter (fun s -> s.state <> SessionRunState.Closed)
-                        |> List.map SessionSummary.ofDetail
 
                     Expect.sequenceEqual handshake openRows "handshake uses open Session metadata"
 
@@ -5207,14 +5364,7 @@ let private summaryTests =
                         let opened = service.ObserveSession id |> Option.get
                         let estimate = Some(service.Host.EstimateContext(session, activePath view))
                         Expect.equal opened.snapshot.context.estimated_tokens estimate "opening loads the active path"
-                        Expect.isNone row.snapshot.context.estimated_tokens "metadata contains no context estimate"
-
-                        let metadata =
-                            { opened.snapshot with
-                                context = row.snapshot.context
-                            }
-
-                        Expect.equal row { opened with snapshot = metadata } "the rest of the Session metadata matches"
+                        Expect.equal row.snapshot (SessionSummary.ofDetail opened.snapshot) "list and detail agree"
 
                     let row (session: Session) =
                         rows
@@ -5227,12 +5377,13 @@ let private summaryTests =
                         "creating the Session did not create a selector file"
 
                     Expect.equal
-                        (service.Snapshots(includeClosed = false) |> List.map _.closed)
+                        ((list SessionsQuery.empty).entries
+                         |> List.map (fun row -> row.snapshot.state = SessionRunState.Closed))
                         (List.replicate 8 false)
                         "filtered snapshots omit closed Sessions"
 
                     Expect.equal
-                        (row empty).lastActivity
+                        (row empty).last_activity
                         (at.ToUnixTimeMilliseconds())
                         "empty Sessions use creation time"
 
@@ -5242,7 +5393,7 @@ let private summaryTests =
                         "compaction preserves the first user's capped preview"
 
                     Expect.equal
-                        (row compacted).lastActivity
+                        (row compacted).last_activity
                         (at.AddSeconds(5.).ToUnixTimeMilliseconds())
                         "the last queued input takes precedence"
 
@@ -5259,22 +5410,22 @@ let private summaryTests =
                     Expect.equal (row permission).priority 0L "permission prompts need attention"
 
                     Expect.equal
-                        (row ask).snapshot.question.Value.options
+                        (service.ReadDetail ask.id).Value.question.Value.options
                         [ "Deny"; "Approve once" ]
                         "ask_user choices survive projection"
 
                     Expect.equal
-                        (row ask).snapshot.question.Value.kind
+                        (service.ReadDetail ask.id).Value.question.Value.kind
                         QuestionKind.Prompt
                         "approval-like ask_user text stays a prompt"
 
                     Expect.equal
-                        (row permission).snapshot.question.Value.kind
+                        (service.ReadDetail permission.id).Value.question.Value.kind
                         QuestionKind.Approval
                         "permission task projects as approval"
 
                     Expect.equal (row running).priority 1L "running work follows prompts"
-                    Expect.isTrue (row closed).closed "closed Sessions remain listed")
+                    Expect.equal (row closed).snapshot.state SessionRunState.Closed "closed Sessions remain listed")
         ]
 
 let private configTests =
@@ -7417,14 +7568,17 @@ let private shellHostTests =
                                     client.Ask(
                                         Request.Settings(
                                             "catalog-" + string enabled,
-                                            SettingsRequest.Capabilities
-                                                {
-                                                    session_id = Some session
-                                                    profile = None
-                                                    query = "shell"
-                                                    page_size = 20
-                                                    cursor = None
-                                                }
+                                            SettingsRequest.Capabilities(
+                                                CapabilityQuery.create
+                                                    {
+                                                        session_id = Some session
+                                                        profile = None
+                                                        query = "shell"
+                                                        page_size = 20
+                                                        cursor = None
+                                                    }
+                                                |> Result.defaultWith (invalidArg "query")
+                                            )
                                         )
                                     )
                                 with

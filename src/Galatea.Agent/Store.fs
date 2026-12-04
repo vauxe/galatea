@@ -1512,6 +1512,7 @@ type Store
     member internal _.ListingIndex(includeClosed, search, directoryFilter, ?sessionId: string) =
         read (fun tx ->
             let version = dataVersion tx
+            let labels = if search then "selector,title" else "NULL,NULL"
             let workspace = if search || directoryFilter then "settings" else "NULL"
             let preview = if search then previewColumn else "NULL"
 
@@ -1537,7 +1538,7 @@ type Store
                     ("WITH unfinished AS (SELECT session_id,json_group_array(json_array(id,json(state))) AS states FROM tasks WHERE done=0"
                      + taskFilter
                      + " GROUP BY session_id) "
-                     + $"SELECT sessions.id,selector,title,last_activity_at,closed,%s{workspace},%s{preview},coalesce(states,'[]') "
+                     + $"SELECT sessions.id,%s{labels},last_activity_at,closed,%s{workspace},%s{preview},coalesce(states,'[]') "
                      + "FROM sessions LEFT JOIN unfinished ON unfinished.session_id=sessions.id"
                      + predicate)
                     [

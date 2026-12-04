@@ -3978,7 +3978,7 @@ let tests =
                                     | Request.Sessions(_, body) ->
                                         Expect.equal
                                             body.query
-                                            (Some "")
+                                            None
                                             "Sessions starts unfiltered after conversation search"
                                     | _ -> failtest "Expected Sessions query."
 

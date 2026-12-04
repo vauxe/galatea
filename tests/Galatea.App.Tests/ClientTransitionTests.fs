@@ -504,13 +504,12 @@ let private existingTests =
                     let busy =
                         { initial with
                             sessions =
-                                initial.sessions.Add(
-                                    session.session,
-                                    { session with
+                                initial.sessions.observe
+                                    DetailSource.Read
+                                    ({ session with
                                         state = SessionRunState.Running
                                         stepping = true
-                                    }
-                                )
+                                    })
                         }
 
                     Expect.isFalse (ClientState.canBacktrack busy) "execution owns cancellation"
@@ -572,7 +571,10 @@ let private existingTests =
 
                     let restarted =
                         { cached with
-                            sessionInstance = Some "restarted-host"
+                            sessions =
+                                { cached.sessions with
+                                    instance = Some "restarted-host"
+                                }
                         }
 
                     let _, effects = apply ClientAction.RefreshSelectedSessionMetadata restarted
@@ -1616,7 +1618,7 @@ let private existingTests =
                             (ClientEvent.Received(ServerFrame.Reply(HostReply.Deleted("not-pending", "s", 1))))
                             seeded
 
-                    Expect.isTrue (seeded.sessions.ContainsKey "s") "foreign deletion has no authority"
+                    Expect.isTrue (seeded.sessions.entries.ContainsKey "s") "foreign deletion has no authority"
                     let offline, _ = update (ClientEvent.Disconnected "gap") seeded
                     let connected, refresh = update ClientEvent.Reconnected offline
                     let waiting, more = update ClientEvent.Tick connected
@@ -1684,7 +1686,7 @@ let private existingTests =
                         "same-host retry restores subscription"
 
                     let removed, _ = update (ClientEvent.Received(ServerFrame.Problem missing)) waiting
-                    Expect.isFalse (removed.sessions.ContainsKey "s") "deleted detail removed"
+                    Expect.isFalse (removed.sessions.entries.ContainsKey "s") "deleted detail removed"
                     Expect.isFalse (removed.conversations.ContainsKey "main") "deleted view retired"
                     Expect.isNone (ClientState.conversation removed).session "selection is a new draft"
                     Expect.notEqual removed.selected "main" "fresh selector"
@@ -1706,7 +1708,12 @@ let private existingTests =
                             active
 
                     let retained, _ = update (ClientEvent.Received(ServerFrame.Problem missing)) active
-                    Expect.equal retained.sessions["s"] latest "an intervening publication supersedes an old not_found"
+
+                    Expect.equal
+                        (retained.sessions.detail "s").Value
+                        latest
+                        "an intervening publication supersedes an old not_found"
+
                     Expect.isFalse (retained.pending.ContainsKey id) "the stale error settles the read"
 
                     let readFirst, _ =
@@ -1715,13 +1722,13 @@ let private existingTests =
                     let confirmed, _ = push session readFirst
 
                     Expect.equal
-                        confirmed.sessions["s"]
+                        (confirmed.sessions.detail "s").Value
                         latest
                         "an older subscription baseline preserves the newer read"
 
-                    Expect.isTrue (confirmed.liveSessions.Contains "s") "baseline still confirms the live subscription"
+                    Expect.isTrue (confirmed.sessions.live "s") "baseline still confirms the live subscription"
 
-                    Expect.equal result.sessions["s"] latest "late detail cannot roll back title or head"
+                    Expect.equal (result.sessions.detail "s").Value latest "late detail cannot roll back title or head"
                     Expect.isFalse (result.pending.ContainsKey id) "stale receipt still completes the read"
 
                 testCase "unchanged long title closes without renaming"
@@ -1802,7 +1809,7 @@ let private existingTests =
                             withLive
 
                     Expect.equal
-                        updated.sessions["s"].state
+                        (updated.sessions.detail "s").Value.state
                         SessionRunState.Closed
                         "a live event does not cancel a fresher query"
 
@@ -1899,10 +1906,8 @@ let private existingTests =
                     Expect.equal
                         (decode
                             """{"v":2,"type":"request","id":"false","op":"session.list","args":{"include_ended":false,"attention_only":false,"query":""}}""")
-                        { SessionsQuery.empty with
-                            query = Some ""
-                        }
-                        "false flags and an explicit empty search remain valid"
+                        SessionsQuery.empty
+                        "explicit false flags and an empty query select the unfiltered listing"
 
                     for fields in
                         [
@@ -2616,7 +2621,7 @@ let private existingTests =
                             | _ -> None)
 
                     Expect.isTrue payload.attention_only "server filters before paging"
-                    Expect.equal payload.query (Some "") "attention shows the full set"
+                    Expect.isNone payload.query "attention shows the full set"
                     let reopened, _ = apply ClientAction.ClosePanel opened
                     let restored = reopened.panel.Value.sessions.Value
 
@@ -3024,7 +3029,7 @@ let private existingTests =
                     let restored = step ClientAction.ClosePanel received
 
                     Expect.isTrue
-                        (restored.panel.Value.sessionRows.ContainsKey "retained-session")
+                        ((QueryResponseFixtures.panelRows restored).ContainsKey "retained-session")
                         "return reconciles the accepted background page"
 
                     Expect.equal (restored.panel |> Option.map _.name) (Some PanelKind.Hub) "Back restores the browser"
@@ -3112,7 +3117,7 @@ let private existingTests =
                         "the earlier return stack survives"
 
                     Expect.isTrue
-                        (restored.panel.Value.sessionRows.ContainsKey "retained-session")
+                        ((QueryResponseFixtures.panelRows restored).ContainsKey "retained-session")
                         "deeply covered browser accepts its response once"
 
                     Expect.isEmpty restored.coveredPanels "all return frames were consumed"

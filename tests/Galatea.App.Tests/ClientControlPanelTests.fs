@@ -54,7 +54,7 @@ let private initial panelName =
 
     { created with
         connected = true
-        sessions = Map.ofList [ selected.session, selected ]
+        sessions = QueryResponseFixtures.cached [ selected.session, selected ]
         conversations =
             created.conversations.Add(
                 "draft",
@@ -295,7 +295,7 @@ let private existingTests =
                         let initial =
                             { initial with
                                 connected = true
-                                sessions = Map.ofList [ root.session, root; child.session, child ]
+                                sessions = QueryResponseFixtures.cached [ root.session, root; child.session, child ]
                                 conversations =
                                     initial.conversations.Add(
                                         child.session,
@@ -398,7 +398,7 @@ let private existingTests =
 
                         let state =
                             { state with
-                                sessions = state.sessions.Add(child.session, child)
+                                sessions = state.sessions.observe DetailSource.Read (child)
                                 conversations =
                                     state.conversations.Add(
                                         "draft",
@@ -725,7 +725,7 @@ let private existingTests =
 
                     let state =
                         { initial with
-                            sessions = initial.sessions.Add("child", child)
+                            sessions = initial.sessions.observe DetailSource.Read (child)
                         }
                         |> ClientConversations.change "draft" (fun view -> (view |> ConversationState.bind ("child")))
                         |> receive (
@@ -822,12 +822,11 @@ let private existingTests =
                                 { state with
                                     connected = false
                                     sessions =
-                                        state.sessions.Add(
-                                            "child",
-                                            { child with
+                                        state.sessions.observe
+                                            DetailSource.Read
+                                            ({ child with
                                                 workspace = WorkspaceSnapshot.None
-                                            }
-                                        )
+                                            })
                                 }
 
                             do! replace offline
@@ -1448,7 +1447,7 @@ let private existingTests =
                 testCaseTask "Status displays diagnostics without empty rows or copy buttons"
                 <| fun () ->
                     let state = initial PanelKind.Status
-                    let root = state.sessions["root"]
+                    let root = (state.sessions.detail "root").Value
 
                     let idle =
                         { root with
@@ -1480,7 +1479,7 @@ let private existingTests =
 
                     let state =
                         { state with
-                            sessions = state.sessions.Add(root.session, idle)
+                            sessions = state.sessions.observe DetailSource.Read (idle)
                             conversationDefaults = Some defaults
                         }
                         |> ClientConversations.change "draft" (fun view ->
@@ -1554,7 +1553,7 @@ let private existingTests =
 
                         let state =
                             { state with
-                                sessions = Map.empty
+                                sessions = QueryResponseFixtures.listed [ QueryResponseFixtures.entry row ]
                                 panel =
                                     Some
                                         { state.panel.Value with
@@ -1562,13 +1561,7 @@ let private existingTests =
                                                 PanelPage.Hub
                                                     { HubModel.Empty with
                                                         focusedRow = Some(HubRowId.Session "root")
-                                                        page =
-                                                            Some(
-                                                                "",
-                                                                SessionPage.create
-                                                                    [ QueryResponseFixtures.entry row ]
-                                                                    None
-                                                            )
+                                                        page = Some("", HubPage.create [ "root" ] None)
                                                     }
                                         }
                             }
@@ -1618,7 +1611,7 @@ let private existingTests =
                             let opened = initial PanelKind.Settings
 
                             { opened with
-                                sessions = opened.sessions.Add(child.session, child)
+                                sessions = opened.sessions.observe DetailSource.Read (child)
                             }
                             |> ClientConversations.change "draft" (fun view ->
                                 (view |> ConversationState.bind (child.session)))
@@ -1783,13 +1776,11 @@ let private existingTests =
                         let state =
                             { setup with
                                 sessions =
-                                    setup.sessions
-                                    |> Map.change
-                                        "root"
-                                        (Option.map (fun session ->
-                                            { session with
-                                                state = SessionRunState.Waiting
-                                            }))
+                                    setup.sessions.observe
+                                        DetailSource.Read
+                                        { (setup.sessions.detail "root").Value with
+                                            state = SessionRunState.Waiting
+                                        }
                                 records =
                                     Map.ofList
                                         [

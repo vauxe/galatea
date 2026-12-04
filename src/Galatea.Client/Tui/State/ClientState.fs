@@ -113,13 +113,11 @@ module internal ClientState =
             nowMs = 0L
             turnTimings = Map.empty
             director = DirectorSignals.empty
-            liveSessions = Set.empty
             lastSession = selector
             groupReturn = None
-            groups = Map.empty
-            groupSummaries = []
+            groupDirectory = Map.empty
+            groupRead = None
             groupListError = None
-            deletedGroups = Set.empty
             subscribedGroup = None
             groupOpenVersion = 0L
             groupAnswerOptions = Map.empty
@@ -133,10 +131,8 @@ module internal ClientState =
             workdir = workdir
             conversations = Map.ofList [ selector, fresh workdir ]
             presentationUpdates = Set.singleton selector
-            confirmedSessions = Set.empty
-            sessionInstance = None
             host = None
-            sessions = Map.empty
+            sessions = SessionIndex.Empty
             records = Map.empty
             pending = Map.empty
             messageOrder = []
@@ -245,7 +241,7 @@ module internal ClientState =
 
         let current =
             view.session
-            |> Option.bind state.sessions.TryFind
+            |> Option.bind state.sessions.detail
             |> Option.map _.binding.permission_mode
             |> Option.orElse view.setup.permissionMode
             |> Option.orElse view.setup.profilePermissionMode
@@ -262,8 +258,10 @@ module internal ClientState =
         match state.active with
         | ActiveSurface.Session key ->
             match (conversation state).session with
-            | Some id when state.sessions.ContainsKey id && not (state.confirmedSessions.Contains id) -> None
-            | Some id -> Some id
+            | Some id ->
+                match (state.sessions.entry id).observation with
+                | SessionObservation.Cached _ -> None
+                | _ -> Some id
             | None -> Some key |> Option.filter (String.IsNullOrWhiteSpace >> not)
         | ActiveSurface.Group _ -> None
 
@@ -336,12 +334,8 @@ module internal ClientState =
 
     let selectedSession state =
         match (conversation state).session with
-        | Some id -> state.sessions.TryFind id
-        | None ->
-            state.sessions
-            |> Map.toSeq
-            |> Seq.map snd
-            |> Seq.tryFind (fun s -> s.selector = state.selected)
+        | Some id -> state.sessions.detail id
+        | None -> state.sessions.details |> Seq.tryFind (fun s -> s.selector = state.selected)
 
     let allowedTools (session: SessionDetail) (state: ClientSnapshot) =
         state.pending
@@ -547,7 +541,7 @@ module internal ClientState =
         if snapshot.root = snapshot.session then
             Some snapshot
         else
-            state.sessions.TryFind snapshot.root
+            state.sessions.detail snapshot.root
 
     /// The tokens left in the budget that a Session charges: its root's limit less the root's spend.
     let balance snapshot state =
@@ -780,8 +774,8 @@ module internal ClientState =
             [ ClientEffect.ReadGitBranch(state.selected, id, view.workdir) ]
 
     let liveRevision session (state: ClientSnapshot) =
-        if state.liveSessions.Contains session then
-            state.sessions.TryFind session
+        if state.sessions.live session then
+            state.sessions.detail session
             |> Option.map (fun detail -> detail.instance, detail.revision)
         else
             None
@@ -982,7 +976,7 @@ module internal ClientState =
     /// that holds the host's head is current already.
     let private behind target (state: ClientSnapshot) =
         state.conversations[target].session
-        |> Option.bind state.sessions.TryFind
+        |> Option.bind state.sessions.detail
         |> Option.exists (fun snapshot -> missingHead snapshot state)
 
     let synchronizeHistory initiatedByUser target state =
@@ -1212,7 +1206,7 @@ module internal ClientState =
             ClientFeedback.selectWhere
                 (function
                 | FeedbackOwner.Request(cid, ClientOperation.GroupSubscription, _) ->
-                    showGroup || not (state.groups.ContainsKey cid)
+                    showGroup || not ((state.groupView cid).IsSome)
                 | FeedbackOwner.Local(_, operation)
                 | FeedbackOwner.Request(_, operation, _) -> showGroup || not operation.isGroup
                 | _ -> true)
@@ -1517,8 +1511,8 @@ module internal ClientState =
                             })
                         state
 
-                let request =
-                    SettingsRequest.Capabilities
+                match
+                    CapabilityQuery.create
                         {
                             session_id = session
                             profile = conversation.setup.profile
@@ -1526,8 +1520,11 @@ module internal ClientState =
                             page_size = 30
                             cursor = cursor
                         }
-
-                querySettings (RequestContext.CapabilitySearch followUp) request next
+                with
+                | Ok request ->
+                    querySettings (RequestContext.CapabilitySearch followUp) (SettingsRequest.Capabilities request) next
+                | Error reason ->
+                    validationFailed (ClientOperation.Settings SettingsOperation.Capabilities) reason state
         | _ -> state, []
 
     let requestCapabilities query cursor state =
@@ -1774,11 +1771,11 @@ module internal ClientState =
         match (conversation state).session with
         | None -> state, []
         | Some session when
-            state.sessions.TryFind session
+            state.sessions.detail session
             |> Option.exists (fun snapshot ->
                 snapshot.state <> SessionRunState.Closed
-                && state.sessionInstance = Some snapshot.instance
-                && state.confirmedSessions.Contains session)
+                && state.sessions.instance = Some snapshot.instance
+                && state.sessions.confirmed session)
             ->
             state, []
         | Some _ when not state.connected ->
@@ -1798,7 +1795,7 @@ module internal ClientState =
             if state.conversations.ContainsKey key then
                 state
             else
-                let snapshot = state.sessions.TryFind id
+                let snapshot = state.sessions.detail id
 
                 let view =
                     ((draft
@@ -1838,11 +1835,11 @@ module internal ClientState =
 
         let result, effects =
             if
-                next.sessions.TryFind id
+                next.sessions.detail id
                 |> Option.exists (fun snapshot ->
                     snapshot.state <> SessionRunState.Closed
-                    && next.sessionInstance = Some snapshot.instance
-                    && next.confirmedSessions.Contains id)
+                    && next.sessions.instance = Some snapshot.instance
+                    && next.sessions.confirmed id)
             then
                 next, historyEffects
             else
@@ -1950,6 +1947,6 @@ module internal LeaveChoices =
     let hasRunningWork (state: ClientSnapshot) =
         match state.host |> Option.map _.mode with
         | Some HostMode.Shared ->
-            state.sessions
-            |> Map.exists (fun _ session -> session.state = SessionRunState.Running)
+            state.sessions.details
+            |> Seq.exists (fun session -> session.state = SessionRunState.Running)
         | _ -> false

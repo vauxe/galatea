@@ -389,7 +389,7 @@ module FileTools =
         path
         parent
         name
-        (entry: HostFilePath.FileStatus option)
+        (entry: Galatea.UnixFileStatus.FileStatus option)
         bytes
         (cancellation: CancellationToken)
         =
@@ -415,7 +415,7 @@ module FileTools =
 
                 let edit parent name openInput verified =
                     result {
-                        let entry = HostFilePath.statusAt parent name
+                        let entry = Galatea.UnixFileStatus.statusAt parent name
                         do! check entry.IsSome $"File not found: %s{path}"
 
                         let! current, _ =
@@ -512,7 +512,7 @@ module FileTools =
 
                 let write parent name openInput verified =
                     result {
-                        let entry = HostFilePath.statusAt parent name
+                        let entry = Galatea.UnixFileStatus.statusAt parent name
 
                         do!
                             check

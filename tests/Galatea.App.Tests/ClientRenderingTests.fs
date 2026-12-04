@@ -66,8 +66,7 @@ let private makeState (session: SessionDetail) (items: ClientItem list) =
         connected = true
         nowMs = 4000L
         turnTimings = Map.ofList [ session.session, { startedMs = 0L; stepStartedMs = 0L } ]
-        sessionInstance = Some session.instance
-        sessions = Map.ofList [ session.session, session ]
+        sessions = SessionIndex.Empty.observe DetailSource.Read session
         conversations =
             baseState.conversations.Add(
                 "main",
@@ -1401,7 +1400,7 @@ let tests =
 
                         let withSubagent =
                             { idleZero with
-                                sessions = idleZero.sessions.Add("child-01", childSession)
+                                sessions = idleZero.sessions.observe DetailSource.Read (childSession)
                             }
 
                         Expect.stringContains

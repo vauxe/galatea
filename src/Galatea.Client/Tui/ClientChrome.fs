@@ -84,7 +84,7 @@ module ClientChrome =
         else prefix (columns - marker.Length) text + marker
 
     let private shortId (state: ClientSnapshot) (id: string) =
-        let candidates = state.sessions |> Map.toList |> List.map fst
+        let candidates = state.sessions.details |> Seq.map _.session |> List.ofSeq
 
         let length =
             [ min 4 id.Length .. id.Length ]
@@ -103,17 +103,16 @@ module ClientChrome =
         match conversation.session with
         | None -> abbreviate columns "New conversation"
         | Some id ->
-            let title =
-                state.sessions.TryFind id |> Option.bind _.title |> Option.map singleLine
+            let title = state.sessions.detail id |> Option.bind _.title |> Option.map singleLine
 
             let label = title |> Option.defaultValue ("#" + shortId state id)
 
             let duplicate =
                 title
                 |> Option.exists (fun title ->
-                    state.sessions
-                    |> Map.exists (fun other session ->
-                        other <> id && session.title |> Option.map singleLine = Some title))
+                    state.sessions.details
+                    |> Seq.exists (fun session ->
+                        session.session <> id && session.title |> Option.map singleLine = Some title))
 
             if not duplicate && TextWidth.measure label <= columns then
                 label
@@ -136,11 +135,11 @@ module ClientChrome =
                     if name = "" then suffix else name + " " + suffix
 
     let private selected (state: ClientSnapshot) =
-        (ClientState.conversation state).session |> Option.bind state.sessions.TryFind
+        (ClientState.conversation state).session |> Option.bind state.sessions.detail
 
     let internal waitingForInput (state: ClientSnapshot) =
         let sessionWaiting sid =
-            (state.sessions.TryFind sid
+            (state.sessions.detail sid
              |> Option.exists (fun session -> session.state = SessionRunState.Waiting))
             || (ClientState.activeCalls sid state
                 |> List.exists (fun call -> call.state = CallRunState.Blocked))
@@ -161,7 +160,7 @@ module ClientChrome =
         selected state
         |> Option.filter (fun snapshot ->
             state.connected
-            && state.sessionInstance = Some snapshot.instance
+            && state.sessions.instance = Some snapshot.instance
             && ClientState.missingHead snapshot state)
         |> Option.map (fun _ ->
             if view.historyRequest.IsSome then
@@ -360,9 +359,8 @@ module ClientChrome =
 
         match conversation.session with
         | Some currentId ->
-            state.sessions
-            |> Map.toList
-            |> List.map snd
+            state.sessions.details
+            |> Seq.toList
             |> List.filter (fun s ->
                 s.parent = Some currentId
                 && (s.state = SessionRunState.Running || s.state = SessionRunState.Waiting))

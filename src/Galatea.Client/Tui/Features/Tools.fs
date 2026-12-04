@@ -62,7 +62,7 @@ module internal Tools =
         else
             match view.session with
             | Some id ->
-                match state.sessions.TryFind id with
+                match state.sessions.detail id with
                 | Some session when session.state <> SessionRunState.Closed ->
                     let tools = toggle tool (allowedTools session state)
 

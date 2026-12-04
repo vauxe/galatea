@@ -11,28 +11,12 @@ module internal SafeFs =
         [<DllImport("libc", EntryPoint = "open", SetLastError = true)>]
         extern int openFile(string path, int flags)
 
-        [<DllImport("libc", SetLastError = true)>]
-        extern int openat(int dirfd, string pathname, int flags)
 
         [<DllImport("libc", SetLastError = true)>]
         extern nativeint readlinkat(int dirfd, string pathname, byte[] buffer, unativeint size)
 
         [<DllImport("libc")>]
         extern int close(int fd)
-
-    let private unixFlags () =
-        if OperatingSystem.IsMacOS() then
-            0x4, 0x100, 0x100000, 0x1000000
-        elif OperatingSystem.IsLinux() then
-            match RuntimeInformation.ProcessArchitecture with
-            | Architecture.Arm64
-            | Architecture.Arm -> 0x800, 0x8000, 0x4000, 0x80000
-            | Architecture.X64
-            | Architecture.X86 -> 0x800, 0x20000, 0x10000, 0x80000
-            | _ -> raise (PlatformNotSupportedException "unsupported Linux file-open flags")
-        else
-            raise (PlatformNotSupportedException "bounded non-blocking file input is unsupported on this OS")
-
 
     // The runtime shim passes the variadic mode argument correctly on Darwin arm64.
     [<DllImport("System.Native", SetLastError = true)>]
@@ -41,8 +25,6 @@ module internal SafeFs =
     [<DllImport("libc", SetLastError = true)>]
     extern int private mkdirat(int parent, string name, uint32 mode)
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int private mkdir(string path, uint32 mode)
 
     [<DllImport("libc", SetLastError = true)>]
     extern int private renameat(int parent, string name, int targetParent, string target)
@@ -91,22 +73,18 @@ module internal SafeFs =
             reraise ()
 
     let openFile refuseFinalLink path =
-        let nonBlock, noFollow, _, closeOnExec = unixFlags ()
-        let flags = nonBlock ||| closeOnExec ||| (if refuseFinalLink then noFollow else 0)
+        let flags = (Galatea.UnixFileStatus.openFlags ()).readOnly refuseFinalLink
         NativeFile.openFile (path, flags) |> checkDescriptor |> regularStream
 
     let openAt parent name =
-        let nonBlock, noFollow, _, closeOnExec = unixFlags ()
-
-        NativeFile.openat (parent, name, nonBlock ||| noFollow ||| closeOnExec)
+        Galatea.UnixFileStatus.openat (parent, name, (Galatea.UnixFileStatus.openFlags ()).readOnly true)
         |> checkDescriptor
         |> regularStream
 
     let withParent directoryPath (parts: string array) create action =
-        let _, noFollow, directory, closeOnExec = unixFlags ()
+        let flags = Galatea.UnixFileStatus.openFlags ()
         // Ancestors only need search permission. Linux O_PATH and Darwin O_SEARCH supply a dirfd for openat.
-        let search = if OperatingSystem.IsMacOS() then 0x40000000 else 0x200000
-        let parentFlags = search ||| directory ||| closeOnExec
+        let parentFlags = flags.search ||| flags.openDirectory
 
         let mutable parent =
             NativeFile.openFile (directoryPath, parentFlags) |> checkDescriptor
@@ -116,7 +94,7 @@ module internal SafeFs =
                 let segment = parts[index]
 
                 let openSegment () =
-                    NativeFile.openat (parent, segment, parentFlags ||| noFollow)
+                    Galatea.UnixFileStatus.openat (parent, segment, parentFlags ||| flags.noFollow)
 
                 let mutable next = openSegment ()
 
@@ -160,10 +138,10 @@ module internal SafeFs =
             fail "sync directory" (Marshal.GetLastPInvokeError())
 
     let private withSyncDirectory directory action =
-        let _, _, directoryFlag, cloexec = unixFlags ()
 
         let fd =
-            NativeFile.openFile (directory, directoryFlag ||| cloexec) |> checkDescriptor
+            NativeFile.openFile (directory, (Galatea.UnixFileStatus.openFlags ()).openDirectory)
+            |> checkDescriptor
 
         try
             action fd
@@ -176,7 +154,7 @@ module internal SafeFs =
         if not (Directory.Exists directory) then
             let parent = Path.GetDirectoryName directory |> nonNull
             ensurePrivateDirectory syncParent parent
-            let created = mkdir (directory, 0o700u) = 0
+            let created = Galatea.UnixFileStatus.mkdir (directory, 0o700u) = 0
 
             if not created then
                 let code = Marshal.GetLastPInvokeError()
@@ -202,10 +180,10 @@ module internal SafeFs =
 
         use handle = new SafeFileHandle(fd, true)
         use output = new FileStream(handle, FileAccess.Write)
-        let created = HostFilePath.statusAt (int fd) "" |> Option.get
+        let created = Galatea.UnixFileStatus.statusAt (int fd) "" |> Option.get
 
         let stillOwned () =
-            HostFilePath.statusAt parent temporary
+            Galatea.UnixFileStatus.statusAt parent temporary
             |> Option.exists (fun entry -> entry.device = created.device && entry.inode = created.inode)
 
         let mutable published = false
@@ -214,7 +192,7 @@ module internal SafeFs =
             if not (stillOwned ()) then
                 raise (IOException "Prepared temporary file changed before publication.")
 
-            match HostFilePath.statusAt parent name with
+            match Galatea.UnixFileStatus.statusAt parent name with
             | Some entry when entry.mode &&& 0xf000us = 0xa000us ->
                 raise (IOException("Write path contains a symbolic link: " + name))
             | _ -> ()
@@ -250,8 +228,8 @@ module internal SafeFs =
         result
 
     let syncWorkspaceParent parent =
-        let _, _, directory, cloexec = unixFlags ()
-        let fd = NativeFile.openat (parent, ".", directory ||| cloexec)
+        let fd =
+            Galatea.UnixFileStatus.openat (parent, ".", (Galatea.UnixFileStatus.openFlags ()).openDirectory)
 
         // Search and write permission suffice for publication in a workspace.
         if fd >= 0 then

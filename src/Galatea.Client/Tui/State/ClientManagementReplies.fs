@@ -212,29 +212,16 @@ module internal ClientManagementReplies =
         finish id (fun pending next -> PanelRouter.acceptHostStatus pending id status next, [])
 
     let private subtree root (state: ClientSnapshot) =
-        let snapshots =
-            seq {
-                yield! state.sessions.Values |> Seq.map SessionSummary.ofDetail
-
-                for panel in Seq.append (Option.toList state.panel) (Seq.map fst state.coveredPanels) do
-                    for page in Option.toList panel.sessionPage do
-                        yield! page.entries |> Seq.map _.snapshot
-            }
-
         let children =
             seq {
-                for snapshot in snapshots do
-                    for parent in Option.toList snapshot.parent do
-                        yield parent, snapshot.session
+                for KeyValue(id, entry) in state.sessions.entries do
+                    for parent in Option.toList entry.parent do
+                        yield parent, id
 
-                for snapshot in state.sessions.Values do
+                for snapshot in state.sessions.details do
                     if snapshot.root = root && snapshot.session <> root then
                         yield root, snapshot.session
 
-                for status in PanelRouter.statusSnapshots state do
-                    for session in status.sessions do
-                        for parent in Option.toList session.parent do
-                            yield parent, session.session
             }
             |> Seq.groupBy fst
             |> Seq.map (fun (parent, links) -> parent, Seq.map snd links |> Seq.toList)
@@ -326,10 +313,8 @@ module internal ClientManagementReplies =
         let next =
             { state with
                 conversations = filter state.conversations
-                sessions = state.sessions |> Map.filter (fun id _ -> keepSession id)
+                sessions = state.sessions.remove ids
                 turnTimings = state.turnTimings |> Map.filter (fun id _ -> keepSession id)
-                confirmedSessions = Set.difference state.confirmedSessions ids
-                liveSessions = Set.difference state.liveSessions ids
                 records = state.records |> Map.filter (fun id _ -> keepSession id)
                 attention = Set.difference state.attention ids
                 presentationUpdates = Set.difference state.presentationUpdates targets

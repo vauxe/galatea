@@ -33,7 +33,7 @@ type Observation =
         |> Option.exists (fun snapshot ->
             this.Connected
             && (snapshot.director.session
-                |> Option.bind snapshot.sessions.TryFind
+                |> Option.bind snapshot.sessions.detail
                 |> Option.exists _.stepping))
 
     member this.Compacting =

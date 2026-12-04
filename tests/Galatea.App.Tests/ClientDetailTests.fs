@@ -1023,11 +1023,10 @@ let private existingTests =
 
                     let id =
                         match sent effects with
-                        | [ Request.Settings(id,
-                                             SettingsRequest.Capabilities {
-                                                                              session_id = None
-                                                                              profile = Some "reviewer"
-                                                                          }) ] -> id
+                        | [ Request.Settings(id, SettingsRequest.Capabilities query) ] when
+                            query.session_id.IsNone && query.profile = Some "reviewer"
+                            ->
+                            id
                         | actual -> failtestf "Expected the draft's catalog, got %O" actual
 
                     let entries =
@@ -1631,7 +1630,7 @@ let private existingTests =
 
                     let start =
                         { start with
-                            sessions = Map.ofList [ "root", root; "child", child; "other", survivor ]
+                            sessions = QueryResponseFixtures.cached [ "root", root; "child", child; "other", survivor ]
                             records = Map.ofList [ "child", SessionRecords.empty ]
                             attention = Set.singleton "child"
                         }
@@ -1735,7 +1734,7 @@ let private existingTests =
                         "late shell events cannot re-create the deleted chat"
 
                     Expect.equal
-                        (Map.keys next.sessions |> Seq.toList)
+                        (Map.keys next.sessions.entries |> Seq.toList)
                         [ "other" ]
                         "only the surviving session is cached"
 

@@ -56,9 +56,6 @@ module ClientProtocol =
                             do! check (not groups.IsEmpty) "A continued group page requires an entry."
                             return notification
                         }
-                    | ServerFrame.Reply(HostReply.Capabilities(id, page)) ->
-                        CapabilityPage.validate page
-                        |> Result.map (fun page -> ServerFrame.Reply(HostReply.Capabilities(id, page)))
                     | notification when not (Response.consistent notification) ->
                         Error "Conflicting targets in host frame."
                     | notification -> Ok notification)

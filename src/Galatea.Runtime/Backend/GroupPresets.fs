@@ -39,16 +39,19 @@ module internal GroupPresets =
                 model = model
                 reasoning_effort = Change.ofOverride reasoning_effort
             })
-        |> JsonCodec.req "handle" JsonCodec.string (fun (value: GroupPresetMember) -> value.handle)
-        |> JsonCodec.opt "role_prompt" JsonCodec.string _.role_prompt
-        |> JsonCodec.opt "profile" JsonCodec.string _.profile
+        |> JsonCodec.req "handle" ProtocolCodecs.handleName (fun (value: GroupPresetMember) -> value.handle)
+        |> JsonCodec.opt
+            "role_prompt"
+            (ProtocolFields.boundedNonblank ClientLimits.maxInstructionsUtf8Bytes)
+            _.role_prompt
+        |> JsonCodec.opt "profile" ProtocolFields.profileName _.profile
         |> JsonCodec.req "is_coordinator" JsonCodec.bool _.is_coordinator
         |> JsonCodec.req "workspace" workspace _.workspace
-        |> JsonCodec.opt "provider" JsonCodec.string _.provider
-        |> JsonCodec.opt "model" JsonCodec.string _.model
+        |> JsonCodec.opt "provider" ProtocolFields.identity _.provider
+        |> JsonCodec.opt "model" ProtocolFields.identity _.model
         |> JsonCodec.opt
             "reasoning_effort"
-            (JsonCodec.option JsonCodec.string)
+            (JsonCodec.option ProtocolFields.identity)
             (_.reasoning_effort >> Change.toOverride)
         |> JsonCodec.objectCodec
 
@@ -59,30 +62,37 @@ module internal GroupPresets =
                 title = title
                 members = members
             })
-        |> JsonCodec.req "name" JsonCodec.string (fun (value: GroupPreset) -> value.name)
-        |> JsonCodec.req "title" JsonCodec.string _.title
+        |> JsonCodec.req "name" ProtocolFields.profileName (fun (value: GroupPreset) -> value.name)
+        |> JsonCodec.req "title" ProtocolFields.identity _.title
         |> JsonCodec.req "members" (JsonCodec.list memberFile) _.members
         |> JsonCodec.objectCodec
 
-    let private parse (text: string) =
-        JsonCodec.decodeText presetFile text
-        |> Result.mapError string
-        |> Result.bind GroupPreset.validate
-
-    let get data name =
+    let private read data name =
         PresetFiles.guard (fun () ->
             result {
                 let! _, path = target data name
                 let bytes = BoundedIO.readDirectFile maximumBytes "Group preset" path
-                let! preset = parse (UTF8Encoding(false, true).GetString bytes)
+
+                let! preset =
+                    JsonCodec.decodeText presetFile (UTF8Encoding(false, true).GetString bytes)
+                    |> Result.mapError string
+
                 do! check (preset.name = name) "Group preset name must match its filename."
                 return preset
             })
 
-    let save data preset =
+    let get data name =
+        read data name |> Result.bind GroupPreset.validate
+
+    let expand data name workdir =
+        read data name
+        |> Result.bind (fun preset ->
+            GroupRequest.Create(preset.title, List.map (GroupPreset.memberSpec workdir) preset.members)
+            |> GroupRequest.validate)
+
+    let save data (preset: GroupPreset) =
         PresetFiles.guard (fun () ->
             result {
-                let! preset = GroupPreset.validate preset
                 let! folder, path = target data preset.name
                 let text = JsonCodec.encodeToString presetFile preset
                 do! check (Encoding.UTF8.GetByteCount text <= maximumBytes) "Group preset exceeds the file size limit."
@@ -149,6 +159,7 @@ module internal GroupPresets =
         function
         | GroupPresetRequest.SaveGroup(name, id) ->
             fromGroup host store name id
+            |> Result.bind GroupPreset.validate
             |> Result.bind (save data)
             |> Result.map GroupPresetReply.Saved
         | GroupPresetRequest.List -> list data |> Result.map GroupPresetReply.Listed

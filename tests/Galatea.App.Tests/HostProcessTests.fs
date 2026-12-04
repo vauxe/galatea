@@ -2327,15 +2327,18 @@ let private reloadProcessTests =
                                                     ClientProtocol.encode (
                                                         Request.Settings(
                                                             id,
-                                                            SettingsRequest.Capabilities
-                                                                {
-                                                                    session_id =
-                                                                        Some(SessionTarget.ofSelector "default")
-                                                                    profile = None
-                                                                    query = "skill"
-                                                                    page_size = 30
-                                                                    cursor = None
-                                                                }
+                                                            SettingsRequest.Capabilities(
+                                                                CapabilityQuery.create
+                                                                    {
+                                                                        session_id =
+                                                                            Some(SessionTarget.ofSelector "default")
+                                                                        profile = None
+                                                                        query = "skill"
+                                                                        page_size = 30
+                                                                        cursor = None
+                                                                    }
+                                                                |> Result.defaultWith failtest
+                                                            )
                                                         )
                                                     )
                                                 )

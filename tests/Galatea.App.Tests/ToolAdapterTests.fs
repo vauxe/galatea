@@ -416,7 +416,7 @@ let private atomicWriteTests =
                 Expect.throwsT<IOException>
                     (fun () ->
                         SafeFs.withFileParent path false (fun parent name ->
-                            let entry = HostFilePath.statusAt parent name
+                            let entry = Galatea.UnixFileStatus.statusAt parent name
 
                             let context =
                                 { h.context with

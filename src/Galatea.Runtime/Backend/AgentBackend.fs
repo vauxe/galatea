@@ -883,12 +883,11 @@ module internal AgentRequests =
                 | Some target ->
                     service.Resolve target
                     |> Result.bind (fun session ->
-                        Capabilities.page
-                            (service.ToolCatalog session)
-                            session.settings.tools
-                            { query with
+                        Capabilities.page (service.ToolCatalog session) session.settings.tools query
+                        |> Result.map (fun page ->
+                            { page with
                                 session_id = Some(text session.id)
-                            })
+                            }))
                 | None ->
                     service.DraftToolCatalog query.profile
                     |> Result.bind (fun (catalog, selected) -> Capabilities.page catalog selected query)

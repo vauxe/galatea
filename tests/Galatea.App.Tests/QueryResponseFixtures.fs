@@ -3,6 +3,33 @@ module Galatea.App.QueryResponseFixtures
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Protocol
+open Galatea.Tui
+
+let cached (details: (string * SessionDetail) list) =
+    { SessionIndex.Empty with
+        detailedIds = details |> Seq.map fst |> Set.ofSeq
+        entries =
+            details
+            |> List.map (fun (id, detail) ->
+                id,
+                { SessionEntry.Empty with
+                    parent = detail.parent
+                    observation = SessionObservation.Cached(Some detail)
+                })
+            |> Map.ofList
+    }
+
+let listed (rows: SessionListEntry list) =
+    List.fold (fun (index: SessionIndex) row -> index.list row) SessionIndex.Empty rows
+
+let panelRows (state: ClientSnapshot) =
+    state.panel
+    |> Option.bind _.sessions
+    |> Option.map (HubModel.rows state.sessions)
+    |> Option.defaultValue []
+    |> List.map (fun row -> row.snapshot.session, row)
+    |> Map.ofList
+
 
 let snapshot session : SessionDetail =
     {

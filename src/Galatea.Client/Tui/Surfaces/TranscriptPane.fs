@@ -32,8 +32,7 @@ module internal TranscriptPane =
         | _ -> ClientActions.actOpenPanel PanelKind.Hub state
 
     let private children parent (state: ClientSnapshot) =
-        state.sessions
-        |> Map.values
+        state.sessions.details
         |> Seq.filter (fun session -> session.parent = Some parent)
         |> Seq.toList
 
@@ -56,7 +55,7 @@ module internal TranscriptPane =
         | None ->
             let peers =
                 match state.groupReturn with
-                | Some returning -> members state.groups[returning.groupId]
+                | Some returning -> members (state.groupView returning.groupId).Value
                 | None ->
                     parent state
                     |> Option.map (fun id -> children id state |> List.map _.session)

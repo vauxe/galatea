@@ -25,11 +25,30 @@ type HubStart =
     | Groups
     | Sessions
 
+type HubPage =
+    private
+        {
+            ordered: string list
+            members: Set<string>
+            next: string option
+        }
+
+    member this.ids = this.ordered
+    member this.cursor = this.next
+    member this.contains id = this.members.Contains id
+
+    static member create ids cursor =
+        {
+            ordered = ids
+            members = Set.ofList ids
+            next = cursor
+        }
+
 type HubModel =
     {
         filter: TextEditor
-        page: (string * SessionPage) option
-        updates: Map<string, SessionListEntry>
+        page: (string * HubPage) option
+        changed: Set<string>
         expandedSessions: Set<string>
         focusedRow: HubRowId option
         hubStart: HubStart
@@ -42,7 +61,7 @@ type HubModel =
         {
             filter = EmptyEditor.value
             page = None
-            updates = Map.empty
+            changed = Set.empty
             expandedSessions = Set.empty
             focusedRow = None
             hubStart = HubStart.Relevant
@@ -61,56 +80,67 @@ module HubModel =
             attention_only = model.attentionOnly
             query = Some(model.filter.Text.Trim())
         }
+        |> SessionsQuery.normalize
 
     let cursor pending (model: HubModel) =
         match model.page with
         | Some(query, page) when not pending && query = model.filter.Text.Trim() -> page.cursor
         | _ -> None
 
-    let current (row: SessionListEntry) (model: HubModel) =
-        Map.tryFind row.snapshot.session model.updates |> Option.defaultValue row
-
-    let private retainParents (entries: SessionListEntry list) (updates: Map<string, SessionListEntry>) =
-        let parents = entries |> List.choose (fun row -> row.snapshot.parent) |> Set.ofList
-        let listed = entries |> List.map _.snapshot.session |> Set.ofList
-
-        updates
-        |> Map.filter (fun id _ -> parents.Contains id && not (listed.Contains id))
-
     let beginQuery model =
-        let page =
-            model.page
-            |> Option.map (fun (key, page) ->
-                key, SessionPage.create (page.entries |> List.map (fun row -> current row model)) page.cursor)
-
         { model with
-            page = page
-            updates =
-                page
-                |> Option.map (fun (_, p) -> retainParents p.entries model.updates)
-                |> Option.defaultValue Map.empty
+            changed = Set.empty
             refreshNeeded = false
         }
 
-    let accept (query: SessionsQuery) (page: SessionPage) (browser: HubModel) =
+    let rows (index: SessionIndex) (model: HubModel) =
+        model.page
+        |> Option.map (snd >> _.ids >> List.choose index.row)
+        |> Option.defaultValue []
 
+    let orderedIds (entries: SessionListEntry list) =
+        let order (item: SessionListEntry) =
+            item.priority, -(item.last_activity), item.snapshot.session
+
+
+        let known = entries |> List.map _.snapshot.session |> Set.ofList
+        let children = entries |> List.groupBy _.snapshot.parent |> Map.ofList
+
+        // Only roots have a family rank. Their reachable subtrees are disjoint.
+        let rec family (item: SessionListEntry) =
+            let priority, activity, _ = order item
+
+            let children =
+                children.TryFind(Some item.snapshot.session) |> Option.defaultValue []
+
+            ((priority, activity), children)
+            ||> List.fold (fun (priority, activity) child ->
+                let p, a = family child
+                min p priority, min a activity)
+
+        entries
+        |> List.sortBy (fun row ->
+            if row.snapshot.parent |> Option.exists known.Contains then
+                order row
+            else
+                let p, a = family row in p, a, row.snapshot.session)
+        |> List.map _.snapshot.session
+
+    let accept (query: SessionsQuery) (page: SessionPage) (index: SessionIndex) (browser: HubModel) =
         let previous =
             if query.cursor.IsSome then
-                browser.page |> Option.map (snd >> _.entries) |> Option.defaultValue []
+                browser.page |> Option.map (snd >> _.ids) |> Option.defaultValue []
             else
                 []
 
-        let entries =
-            previous @ page.entries
-            |> List.rev
-            |> List.distinctBy _.snapshot.session
-            |> List.rev
-            |> List.map (fun row -> current row browser)
+        let incoming = page.entries |> List.map _.snapshot.session
+        let ids = previous @ incoming |> List.distinct
+        let entries = ids |> List.choose index.row
 
         let focusedRow, expanded =
             match browser.focusedRow, query.cursor with
             | Some(HubRowId.MoreSessions selected), Some cursor when selected = cursor ->
-                let existing = previous |> List.map _.snapshot.session |> Set.ofList
+                let existing = Set.ofList previous
 
                 let firstNew =
                     page.entries
@@ -136,10 +166,10 @@ module HubModel =
             | _ -> browser.focusedRow, browser.expandedSessions
 
         { browser with
-            updates = retainParents entries browser.updates
+            changed = Set.empty
             focusedRow = focusedRow
             expandedSessions = expanded
-            page = Some(defaultArg query.query "", SessionPage.create entries page.cursor)
+            page = Some(defaultArg query.query "", HubPage.create (orderedIds entries) page.cursor)
         }
 
     let needsRefresh (entry: SessionListEntry) model =
@@ -147,30 +177,18 @@ module HubModel =
         | Some(query, page) ->
             query <> ""
             || (not model.attentionOnly || entry.priority = 0L)
-               && not (
-                   page.entries
-                   |> List.exists (fun row -> row.snapshot.session = entry.snapshot.session)
-               )
+               && not (page.contains entry.snapshot.session)
         | None -> true
 
-    let updateSummary (entry: SessionListEntry) model =
-        let model =
-            { model with
-                refreshNeeded = model.refreshNeeded || needsRefresh entry model
-            }
-
-        match model.page with
-        | None -> model
-        | Some(_, page) when
-            page.entries
-            |> List.exists (fun row ->
-                row.snapshot.session = entry.snapshot.session
-                || (current row model).snapshot.parent = Some entry.snapshot.session)
-            ->
-            { model with
-                updates = Map.add entry.snapshot.session entry model.updates
-            }
-        | _ -> model
+    let updateSummary pending (entry: SessionListEntry) model =
+        { model with
+            changed =
+                if pending then
+                    model.changed.Add entry.snapshot.session
+                else
+                    model.changed
+            refreshNeeded = model.refreshNeeded || needsRefresh entry model
+        }
 
     let remove ids model =
         let keep id = not (Set.contains id ids)
@@ -178,12 +196,8 @@ module HubModel =
         { model with
             page =
                 model.page
-                |> Option.map (fun (query, page) ->
-                    query,
-                    SessionPage.create
-                        (List.filter (fun entry -> keep entry.snapshot.session) page.entries)
-                        page.cursor)
-            updates = model.updates |> Map.filter (fun key _ -> keep key)
+                |> Option.map (fun (query, page) -> query, HubPage.create (List.filter keep page.ids) page.cursor)
+            changed = Set.difference model.changed ids
             expandedSessions = Set.difference model.expandedSessions ids
             confirmation =
                 model.confirmation

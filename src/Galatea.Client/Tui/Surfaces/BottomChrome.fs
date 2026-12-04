@@ -788,7 +788,7 @@ module BottomChrome =
 
             let back =
                 snapshot.groupReturn
-                |> Option.bind (fun returning -> snapshot.groups.TryFind returning.groupId)
+                |> Option.bind (fun returning -> snapshot.groupView returning.groupId)
                 |> Option.map (fun group ->
                     "Return to group #"
                     + ClientChrome.abbreviate (max 1 (columns / 4)) (singleLine group.snapshot.title))
