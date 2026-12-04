@@ -30,6 +30,9 @@ extern int private ioctlSetSizeAppleArm64(
     byte[] size
 )
 
+[<DllImport("libc", SetLastError = true)>]
+extern int private dup2(int source, int target)
+
 type private InputPipe() =
     let descriptors = Array.zeroCreate<int> 2
     let mutable closed = false
@@ -93,6 +96,19 @@ let runPtyProbe () =
         let pending = device.Read cancellation.Token
         cancellation.Cancel()
         do! cancelled pending
+        device.Stop()
+
+        // Both standard descriptors refer to the same slave in this isolated probe.
+        device.Start()
+        use pipe = new InputPipe()
+        Expect.equal (dup2 (pipe.Input, 0)) 0 "temporarily replace stdin with a pipe"
+
+        try
+            Expect.throwsT<IO.IOException> device.Stop "tcsetattr on the pipe must report failure"
+        finally
+            Expect.equal (dup2 (1, 0)) 0 "reattach the still-raw PTY"
+
+        device.Start()
         device.Stop()
     }
 
@@ -235,7 +251,7 @@ let tests =
                     Expect.isGreaterThanOrEqual statusFlags 0 "read file status flags"
                     Expect.equal (descriptorFlags &&& 1) 1 "FD_CLOEXEC is set"
                     Expect.equal (statusFlags &&& nonblocking) nonblocking "O_NONBLOCK is set"
-            testCaseTask "a real PTY reports size, resizes, reads raw input and restores termios"
+            testCaseTask "a real PTY reports size, reads raw input and restores original termios after a failed stop"
             <| verifyPty
             testCaseTask "wake pulses preserve a pending read and input arrives immediately"
             <| fun () ->

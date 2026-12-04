@@ -265,15 +265,17 @@ type LatestFrame<'T when 'T :> IDisposable>() =
     let mutable closed = false
 
     member _.Publish(value: 'T) =
-        lock gate (fun () ->
-            if closed then
-                value.Dispose()
-                false
-            else
-                let notify = current.IsNone
-                current |> Option.iter (fun old -> old.Dispose())
-                current <- Some value
-                notify)
+        let struct (retired, notify) =
+            lock gate (fun () ->
+                if closed then
+                    struct (Some value, false)
+                else
+                    let old = current
+                    current <- Some value
+                    struct (old, old.IsNone))
+
+        retired |> Option.iter _.Dispose()
+        notify
 
     member _.Take() =
         lock gate (fun () ->
@@ -283,10 +285,14 @@ type LatestFrame<'T when 'T :> IDisposable>() =
 
     interface IDisposable with
         member _.Dispose() =
-            lock gate (fun () ->
-                closed <- true
-                current |> Option.iter (fun old -> old.Dispose())
-                current <- None)
+            let retired =
+                lock gate (fun () ->
+                    closed <- true
+                    let old = current
+                    current <- None
+                    old)
+
+            retired |> Option.iter _.Dispose()
 
 module FrameAcceptance =
     /// Viewport, playback mode, and discrete intent must match. All continuous

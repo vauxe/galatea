@@ -6,6 +6,17 @@ open System.Diagnostics
 open System.Threading
 open System.Threading.Tasks
 
+type private PreparedFocus =
+    {
+        Root: Arranged option
+        Targets: FocusTarget list
+        Interaction: UiInteractionState
+    }
+
+    member this.Node =
+        this.Root
+        |> Option.bind (UiLayout.tryFind (fun node -> node.Element.Key = this.Interaction.FocusedKey))
+
 /// Runs an element view on a terminal: draws frames when state changes and
 /// dispatches input to the focused element and its ancestors.
 ///
@@ -19,7 +30,6 @@ type UiApp
         ?themeFor: TerminalCapabilities -> Theme,
         ?frameView: unit -> Element,
         ?environment: string -> string option,
-        ?gate: obj,
         ?interaction: unit -> UiInteractionState,
         ?onInteractionChange: UiInteractionState -> unit,
         ?frameInterval: TimeSpan,
@@ -37,44 +47,94 @@ type UiApp
     do validateFrameInterval frameInterval
 
     let themeFor = defaultArg themeFor (fun _ -> Theme.Plain)
-    let gate = defaultArg gate (obj ())
+
+    [<VolatileField>]
+    let mutable displayed: PresentedLayout option = None
 
     let mutable fallback: string -> FocusTarget list -> FocusTarget option =
         fun _ _ -> None
 
+    [<VolatileField>]
     let mutable windowFocused = true
+
     let mutable focusChanged: bool -> unit = ignore
     let mutable afterUpdate: unit -> unit = ignore
     let mutable userActivity: unit -> unit = ignore
     let mutable frameDrawn: CellBuffer -> unit = ignore
     let mutable frameCompleted: UiFrameTiming -> unit = ignore
+
+    [<VolatileField>]
     let mutable compositionSequence = 0L
+
     let mutable frameCommitted: (UiFrameTiming * PresentedLayout -> unit) option = None
     let mutable beforeFrame: unit -> unit = ignore
     let mutable layoutPrepared: (string -> Rect option) -> unit = ignore
     let mutable localInteraction = UiInteractionState.Empty
     let interaction = defaultArg interaction (fun () -> localInteraction)
 
+    [<VolatileField>]
+    let mutable prepared =
+        {
+            Root = None
+            Targets = []
+            Interaction = UiInteractionState.Empty
+        }
+
+    // Loop callbacks are synchronous but may run on different threads after an await.
+    let callbackScope = obj ()
+
+    let onLoop callback arg =
+        lock callbackScope (fun () ->
+            let result = callback arg
+            let state = interaction ()
+
+            if not (obj.ReferenceEquals(prepared.Interaction, state)) then
+                prepared <- { prepared with Interaction = state }
+
+            result)
+
+    let currentInteraction () =
+        if Monitor.IsEntered callbackScope then
+            interaction ()
+        else
+            prepared.Interaction
+
+    let currentFocus () =
+        if Monitor.IsEntered callbackScope then
+            { prepared with
+                Interaction = interaction ()
+            }
+        else
+            prepared
+
     let publishInteraction =
         defaultArg onInteractionChange (fun next -> localInteraction <- next)
 
-    let updateInteraction change =
+    let commitInteraction change =
         let current = interaction ()
         let next = change current
 
         if next <> current then
             publishInteraction next
 
-    let updateFocus (change: UiInteractionState -> UiInteractionState) =
-        updateInteraction (fun state ->
-            let next = change state
+        next
 
-            if next.FocusedKey <> state.FocusedKey || next.FocusedRegion <> state.FocusedRegion then
-                { next with
-                    View = next.View.ClearManualScrolls()
-                }
-            else
-                next)
+    let updateInteraction change =
+        let next = commitInteraction change
+        prepared <- { prepared with Interaction = next }
+
+    let clearScrollOnFocusChange change (state: UiInteractionState) =
+        let next: UiInteractionState = change state
+
+        if next.FocusedKey <> state.FocusedKey || next.FocusedRegion <> state.FocusedRegion then
+            { next with
+                View = next.View.ClearManualScrolls()
+            }
+        else
+            next
+
+    let updateFocus change =
+        updateInteraction (clearScrollOnFocusChange change)
 
     let environment = TerminalCapabilities.environment device environment
 
@@ -88,19 +148,12 @@ type UiApp
 
             cancellation.ThrowIfCancellationRequested()
 
-            let run =
-                {
-                    Inbox = new UiMailbox()
-                    Cancellation = new CancellationTokenSource()
-                    Phase = UiRunPhase.Starting
-                    Suspension = None
-                    CancellationCompletion = Task.CompletedTask
-                }
+            let run = UiRun()
 
             currentRun <- Some run
             run)
 
-    let requestStop run =
+    let requestStop (run: UiRun) =
         lock lifecycleGate (fun () ->
             match currentRun with
             | Some active when obj.ReferenceEquals(active, run) && run.Phase <> UiRunPhase.Stopping ->
@@ -110,7 +163,7 @@ type UiApp
                 run.CancellationCompletion <- run.Cancellation.CancelAsync()
             | _ -> ())
 
-    let activateRun run =
+    let activateRun (run: UiRun) =
         lock lifecycleGate (fun () ->
             run.Cancellation.Token.ThrowIfCancellationRequested()
             run.Phase <- UiRunPhase.Running(obj ()))
@@ -133,7 +186,6 @@ type UiApp
     let modes = TerminalModeState()
     let mutable theme = Theme.Plain
     let mutable focusRequest: (FocusTarget list -> FocusTarget option) option = None
-    let mutable arranged: Arranged option = None
     // Pointer coordinates describe the frame the user could see, even when
     // earlier queued input has prepared a newer, unpainted keyboard view.
     let presentation = TerminalPresentation<PresentedLayout>()
@@ -142,11 +194,10 @@ type UiApp
     let inputView () =
         pointerView |> Option.defaultWith (fun () -> (interaction ()).View)
 
-    let mutable targets: FocusTarget list = []
     let bindings = Dictionary<Arranged, Bindings>(HashIdentity.Reference)
 
     let chain () =
-        match arranged with
+        match prepared.Root with
         | None -> []
         | Some root ->
             match UiLayout.path (interaction ()).FocusedKey root with
@@ -154,7 +205,7 @@ type UiApp
             | None -> [ root ]
 
     let move direction =
-        updateFocus (UiFocus.move direction targets)
+        updateFocus (UiFocus.move direction prepared.Targets)
 
     let focusControl =
         { new IFocusControl with
@@ -162,10 +213,10 @@ type UiApp
             member _.FocusPrevious() = move -1
 
             member _.FocusVertical delta =
-                updateFocus (UiFocus.moveVertical delta targets)
+                updateFocus (UiFocus.moveVertical delta prepared.Targets)
 
             member _.FocusHorizontal delta =
-                updateFocus (UiFocus.moveHorizontal delta targets)
+                updateFocus (UiFocus.moveHorizontal delta prepared.Targets)
 
             member _.Focus key =
                 updateFocus (fun state -> { state with FocusedKey = key })
@@ -184,62 +235,73 @@ type UiApp
             bindings[node] <- created
             created
 
+    let focusTargets root =
+        UiLayout.focusables (UiFocus.scopeOf root) ""
+
     let resolveFocus root =
-        targets <- UiLayout.focusables (UiFocus.scopeOf root) ""
+        let targets = focusTargets root
         let requested = focusRequest |> Option.bind (fun request -> request targets)
         let resolve = UiFocus.resolve targets requested fallback
 
         if requested.IsSome then
-            updateFocus resolve
+            commitInteraction (clearScrollOnFocusChange resolve) |> ignore
             focusRequest <- None
         else
-            updateInteraction resolve
+            commitInteraction resolve |> ignore
+
+        targets
 
     let prepareView view =
-        lock gate (fun () ->
-            let struct (width, height) = device.Size
-            let width, height = max 1 width, max 1 height
+        let struct (width, height) = device.Size
+        let width, height = max 1 width, max 1 height
 
-            let bounds =
-                {
-                    X = 0
-                    Y = 0
-                    Width = width
-                    Height = height
-                }
+        let bounds =
+            {
+                X = 0
+                Y = 0
+                Width = width
+                Height = height
+            }
 
-            let element = view ()
+        let element = view ()
 
-            let before = interaction ()
-            let first = UiLayout.arrange before.View before.FocusedKey element bounds bounds
-            resolveFocus first
-            let after = interaction ()
+        let before = interaction ()
+        let first = UiLayout.arrange before.View before.FocusedKey element bounds bounds
+        let targets = resolveFocus first
+        let after = interaction ()
 
-            // Re-arrange when focus moved so a scrolling area and focus-dependent views reflect it.
-            let root =
-                if
-                    after.FocusedKey <> before.FocusedKey
-                    || after.FocusedRegion <> before.FocusedRegion
-                then
-                    let refreshed = view ()
-                    let state = interaction ()
-                    UiLayout.arrange state.View state.FocusedKey refreshed bounds bounds
-                else
-                    first
+        // Re-arrange when focus moved so a scrolling area and focus-dependent views reflect it.
+        let root, targets =
+            if
+                after.FocusedKey <> before.FocusedKey
+                || after.FocusedRegion <> before.FocusedRegion
+            then
+                let refreshed = view ()
+                let state = interaction ()
+                let root = UiLayout.arrange state.View state.FocusedKey refreshed bounds bounds
+                root, focusTargets root
+            else
+                first, targets
 
-            updateInteraction (fun state ->
+        let interaction =
+            commitInteraction (fun state ->
                 { state with
                     View = UiPrepare.update state.View root
                 })
 
-            arranged <- Some root
+        prepared <-
+            {
+                Root = Some root
+                Targets = targets
+                Interaction = interaction
+            }
 
-            layoutPrepared (fun key ->
-                UiLayout.tryFind (fun node -> node.Element.Key = key) root
-                |> Option.map _.Bounds)
+        layoutPrepared (fun key ->
+            UiLayout.tryFind (fun node -> node.Element.Key = key) root
+            |> Option.map _.Bounds)
 
-            bindings.Clear()
-            root, width, height)
+        bindings.Clear()
+        root, width, height
 
     let prepare () = prepareView view
     let frameView = defaultArg frameView view
@@ -260,57 +322,56 @@ type UiApp
         let startedAt = Stopwatch.GetTimestamp()
         beforeFrame ()
 
-        lock gate (fun () ->
-            let root, width, height = prepareView frameView
-            let state = interaction ()
-            let buffer = presentation.NextBuffer(width, height)
+        let root, width, height = prepareView frameView
+        let state = interaction ()
+        let buffer = presentation.NextBuffer(width, height)
 
-            let focusPath = HashSet<Arranged>(HashIdentity.Reference)
+        let focusPath = HashSet<Arranged>(HashIdentity.Reference)
 
-            UiLayout.path state.FocusedKey root
-            |> Option.iter (List.iter (focusPath.Add >> ignore))
+        UiLayout.path state.FocusedKey root
+        |> Option.iter (List.iter (focusPath.Add >> ignore))
 
-            let cursor =
-                UiDraw.draw theme state.View state.FocusedKey focusPath state.Hover theme.Text buffer root
+        let cursor =
+            UiDraw.draw theme state.View state.FocusedKey focusPath state.Hover theme.Text buffer root
 
-            let pointerScope = pointer.ScopeOf root
-            pointer.Highlight(root, buffer)
+        let pointerScope = pointer.ScopeOf root
+        pointer.Highlight(root, buffer)
 
-            frameDrawn buffer
+        frameDrawn buffer
 
-            let frame =
-                {
-                    Cells = buffer
-                    Cursor = cursor
-                    CursorColor = theme.CursorColor
-                }
+        let frame =
+            {
+                Cells = buffer
+                Cursor = cursor
+                CursorColor = theme.CursorColor
+            }
 
-            let options =
-                modes.Capabilities
-                |> Option.map _.Output
-                |> Option.defaultValue OutputOptions.Conservative
+        let options =
+            modes.Capabilities
+            |> Option.map _.Output
+            |> Option.defaultValue OutputOptions.Conservative
 
-            let scope = UiFocus.scopeOf root
+        let scope = UiFocus.scopeOf root
 
-            compositionSequence <- compositionSequence + 1L
+        compositionSequence <- compositionSequence + 1L
 
-            let layout =
-                {
-                    CompositionSequence = compositionSequence
-                    Root = root
-                    PointerRoot =
-                        if pointerScope.Modal.IsNone && scope.Element.FocusScope then
-                            scope
-                        else
-                            root
-                    Scope = pointerScope
-                    Targets = UiLayout.focusables scope ""
-                    FocusedKey = state.FocusedKey
-                    View = state.View
-                }
+        let layout =
+            {
+                CompositionSequence = compositionSequence
+                Root = root
+                PointerRoot =
+                    if pointerScope.Modal.IsNone && scope.Element.FocusScope then
+                        scope
+                    else
+                        root
+                Scope = pointerScope
+                Targets = prepared.Targets
+                FocusedKey = state.FocusedKey
+                View = state.View
+            }
 
-            bindings.Clear()
-            presentation.Prepare(options, frame, layout, startedAt))
+        bindings.Clear()
+        presentation.Prepare(options, frame, layout, startedAt)
 
     let keyEvent (press: KeyPress) =
         chain ()
@@ -501,48 +562,47 @@ type UiApp
         | Reply _ -> ()
 
     let dispatch event =
-        lock gate (fun () ->
-            match event with
-            | MouseInput mouse when mouse.Action = Move ->
-                if pointer.Active then
-                    dispatchInput event
-                    true
-                else
-                    pointer.Move mouse
-            | _ ->
+        match event with
+        | MouseInput mouse when mouse.Action = Move ->
+            if pointer.Active then
                 dispatchInput event
-                true)
+                true
+            else
+                pointer.Move mouse
+        | _ ->
+            dispatchInput event
+            true
 
     let loop =
         TerminalRunLoop(
             device,
             environment,
-            gate,
             frameInterval,
             modes,
             presentation,
             {
                 Starting =
-                    fun () ->
+                    onLoop (fun () ->
                         pointer.ClearSelection()
 
                         if not windowFocused then
                             windowFocused <- true
-                            focusChanged true
-                Stopped = pointer.Reset
+                            focusChanged true)
+                Stopped = onLoop pointer.Reset
                 ClearSelection = pointer.ClearSelection
-                Render = render
-                PrepareLayout = fun () -> prepare () |> ignore
-                Dispatch = dispatch
-                AfterUpdate = fun () -> afterUpdate ()
+                Render = onLoop render
+                PrepareLayout = onLoop (prepare >> ignore)
+                Dispatch = onLoop dispatch
+                AfterUpdate = onLoop (fun () -> afterUpdate ())
                 FrameCompleted =
-                    fun timing ->
+                    onLoop (fun timing ->
+                        displayed <- presentation.Displayed
                         frameCompleted timing
 
                         match frameCommitted, presentation.Displayed with
                         | Some observe, Some layout -> observe (timing, layout)
-                        | _ -> ()
-                CapabilitiesChanged = fun caps -> theme <- themeFor caps
+                        | _ -> ())
+                CapabilitiesChanged = onLoop (fun caps -> theme <- themeFor caps)
             },
             acquireRun,
             activateRun,
@@ -550,7 +610,7 @@ type UiApp
             releaseRun
         )
 
-    member _.WindowFocused = lock gate (fun () -> windowFocused)
+    member _.WindowFocused = windowFocused
 
     member internal _.SelectionStyle
         with set callback = pointer.SelectionStyle <- callback
@@ -578,19 +638,23 @@ type UiApp
             | _ -> Task.FromResult(Error "Terminal is not available for copying.")
 
     member this.NotifyAttention(applicationId: string, message: string, forceBell: bool) =
-        lock lifecycleGate (fun () ->
-            match currentRun with
-            | Some run when run.Phase <> UiRunPhase.Stopping ->
-                let protocol =
-                    if forceBell then
-                        NotificationProtocol.Bell
-                    else
-                        TerminalCapabilities.notificationProtocol environment this.Capabilities.Name
+        let inbox =
+            lock lifecycleGate (fun () ->
+                match currentRun with
+                | Some run when run.Phase <> UiRunPhase.Stopping -> Some run.Inbox
+                | _ -> None)
 
-                run.Inbox.NotifyAttention(TerminalCapabilities.formatNotification applicationId protocol message)
-            | _ -> ())
+        inbox
+        |> Option.iter (fun mailbox ->
+            let protocol =
+                if forceBell then
+                    NotificationProtocol.Bell
+                else
+                    TerminalCapabilities.notificationProtocol environment this.Capabilities.Name
 
-    /// Runs after each input batch, posted action, or resize, outside the state gate.
+            mailbox.NotifyAttention(TerminalCapabilities.formatNotification applicationId protocol message))
+
+    /// Runs after each input batch, posted action, or resize.
     member _.AfterUpdate
         with set (callback: unit -> unit) = afterUpdate <- callback
 
@@ -605,16 +669,16 @@ type UiApp
     member internal _.FrameDrawn
         with set (callback: CellBuffer -> unit) = frameDrawn <- callback
 
-    /// Runs after successful frame output, outside the state gate.
+    /// Runs after successful frame output.
     member _.FrameCompleted
         with set (callback: UiFrameTiming -> unit) = frameCompleted <- callback
 
-    member internal _.CompositionSequence = lock gate (fun () -> compositionSequence)
+    member internal _.CompositionSequence = compositionSequence
 
     member internal _.FrameCommitted
         with set callback = frameCommitted <- Some callback
 
-    /// Runs on the UI loop immediately before a scheduled frame, outside the state gate.
+    /// Runs on the UI loop immediately before a scheduled frame.
     member _.BeforeFrame
         with set (callback: unit -> unit) = beforeFrame <- callback
 
@@ -634,7 +698,7 @@ type UiApp
     member _.TryPost(action: unit -> unit) =
         lock lifecycleGate (fun () ->
             match currentRun with
-            | Some run when run.Phase <> UiRunPhase.Stopping -> run.Inbox.TryPost action
+            | Some run when run.Phase <> UiRunPhase.Stopping -> run.Inbox.TryPost(onLoop action)
             | _ -> false)
 
     /// Await admission from an external producer without blocking the UI loop.
@@ -646,7 +710,7 @@ type UiApp
                 | _ -> None)
 
         match mailbox with
-        | Some inbox -> inbox.PostAsync(action, cancellation)
+        | Some inbox -> inbox.PostAsync(onLoop action, cancellation)
         | None -> Task.FromResult false
 
     /// Run an action on the loop. Reject overflow explicitly; never block the UI thread.
@@ -662,49 +726,47 @@ type UiApp
         modes.Capabilities |> Option.defaultValue TerminalCapabilities.Unknown
 
     member _.Size = device.Size
-    member _.FocusedKey = lock gate (fun () -> (interaction ()).FocusedKey)
-    member _.Targets = lock gate (fun () -> targets)
+    member _.FocusedKey = (currentInteraction ()).FocusedKey
+    member _.Targets = prepared.Targets
 
     member _.FocusedTarget =
-        lock gate (fun () -> UiFocus.target (interaction ()).FocusedKey targets)
+        let focus = currentFocus ()
+        UiFocus.target focus.Interaction.FocusedKey focus.Targets
 
     member _.FocusedRegion =
-        lock gate (fun () -> arranged |> Option.bind (UiFocus.region (interaction ()).FocusedKey))
+        let focus = currentFocus ()
+        focus.Root |> Option.bind (UiFocus.region focus.Interaction.FocusedKey)
 
-    /// The unmasked editor that has focus, if any.
     member _.FocusedEditor =
-        match chain () |> List.tryLast with
-        | Some node ->
+        (currentFocus ()).Node
+        |> Option.bind (fun node ->
             match node.Element.Node with
-            | Edit(spec, false) when node.Element.Key = (interaction ()).FocusedKey -> Some(spec.Editor, spec.OnChange)
-            | _ -> None
-        | None -> None
+            | Edit(spec, false) -> Some(spec.Editor, spec.OnChange)
+            | _ -> None)
 
-    /// The current item of the focused list, if a list has focus.
     member _.FocusedListItem =
-        match chain () |> List.tryLast with
-        | Some node when node.Element.Key = (interaction ()).FocusedKey ->
-            match node.Element.Node with
-            | ListBox spec when not spec.Items.IsEmpty ->
-                List.tryItem ((interaction ()).View.ListIndex((interaction ()).FocusedKey, spec)) spec.Items
-            | _ -> None
-        | _ -> None
+        let focus = currentFocus ()
 
-    /// Focus an element by key now; missing keys fall back after the next frame.
+        focus.Node
+        |> Option.bind (fun node ->
+            match node.Element.Node with
+            | ListBox spec ->
+                List.tryItem (focus.Interaction.View.ListIndex(focus.Interaction.FocusedKey, spec)) spec.Items
+            | _ -> None)
+
+    /// On the loop or before startup, focus an element by key now; missing keys fall back after the next frame.
     member _.Focus(key: string) =
-        lock gate (fun () ->
-            updateFocus (fun state -> { state with FocusedKey = key })
-            focusRequest <- None)
+        updateFocus (fun state -> { state with FocusedKey = key })
+        focusRequest <- None
 
     /// Choose the element to focus from the current targets, or from the
     /// next frame's targets when none is chosen now.
     member _.FocusBy(choose: FocusTarget list -> FocusTarget option) =
-        lock gate (fun () ->
-            match choose targets with
-            | Some target ->
-                updateFocus (fun state -> { state with FocusedKey = target.Key })
-                focusRequest <- Some choose
-            | None -> focusRequest <- Some choose)
+        match choose prepared.Targets with
+        | Some target ->
+            updateFocus (fun state -> { state with FocusedKey = target.Key })
+            focusRequest <- Some choose
+        | None -> focusRequest <- Some choose
 
     /// Choose a replacement when the focused element disappears, from the
     /// region it was in and the frame's targets.
@@ -713,29 +775,30 @@ type UiApp
 
     /// The bounds of any element with a key in the last frame.
     member _.Bounds(key: string) =
-        lock gate (fun () ->
-            presentation.Displayed
-            |> Option.bind (fun displayed -> UiLayout.tryFind (fun node -> node.Element.Key = key) displayed.Root)
-            |> Option.map _.Bounds)
+        displayed
+        |> Option.bind (fun displayed -> UiLayout.tryFind (fun node -> node.Element.Key = key) displayed.Root)
+        |> Option.map _.Bounds
 
-    member _.FocusNext() = lock gate (fun () -> move 1)
+    member _.FocusNext() = move 1
 
     /// True while the event loop owns the live terminal.
-    member _.Running =
-        lock lifecycleGate (fun () ->
-            match currentRun with
-            | Some { Phase = UiRunPhase.Running _ } -> true
-            | _ -> false)
+    member _.Running = lock lifecycleGate (fun () -> currentRun |> Option.exists _.Running)
 
-    /// Called on the loop. Runs external work after terminal cleanup and returns its result to the loop.
+    /// Runs external work after terminal cleanup and returns its result to the loop.
     member internal _.Suspend(work: CancellationToken -> Task<unit -> unit>) =
         lock lifecycleGate (fun () ->
             match currentRun with
-            | Some({ Phase = UiRunPhase.Running _ } as run) ->
-                pointer.Reset()
-                run.Suspension <- Some work
+            | Some run when run.Running ->
+                run.Suspension <-
+                    Some(fun token ->
+                        task {
+                            let! resume = work token
+                            return onLoop resume
+                        })
+
                 run.Inbox.CloseClipboard()
                 run.Phase <- UiRunPhase.Suspended
+                run.Inbox.Signal UiSignal.Invalidate
                 true
             | _ -> false)
 

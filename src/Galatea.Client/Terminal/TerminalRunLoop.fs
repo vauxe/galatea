@@ -14,14 +14,24 @@ type internal UiRunPhase =
     | Suspended
     | Stopping
 
-type internal UiRun =
-    {
-        Inbox: UiMailbox
-        Cancellation: CancellationTokenSource
-        mutable Phase: UiRunPhase
-        mutable Suspension: (CancellationToken -> Task<unit -> unit>) option
-        mutable CancellationCompletion: Task
-    }
+type internal UiRun() =
+    [<VolatileField>]
+    let mutable suspension: (CancellationToken -> Task<unit -> unit>) option = None
+
+    member val Inbox = new UiMailbox()
+    member val Cancellation = new CancellationTokenSource()
+    member val Phase = UiRunPhase.Starting with get, set
+
+    member this.Running =
+        match this.Phase with
+        | UiRunPhase.Running _ -> true
+        | _ -> false
+
+    member _.Suspension
+        with get () = suspension
+        and set value = suspension <- value
+
+    member val CancellationCompletion = Task.CompletedTask with get, set
 
 type internal TerminalModeState() =
     [<VolatileField>]
@@ -54,7 +64,6 @@ type internal TerminalRunLoop<'Layout>
     (
         device: ITerminalDevice,
         environment: string -> string option,
-        gate: obj,
         frameInterval: TimeSpan,
         modes: TerminalModeState,
         presentation: TerminalPresentation<'Layout>,
@@ -117,9 +126,8 @@ type internal TerminalRunLoop<'Layout>
 
     member private _.RunTerminal(run: UiRun, buffered: Queue<UiDelivery>, resume: (unit -> unit) option) =
         task {
-            lock gate (fun () ->
-                lastAttention <- None
-                callbacks.Starting())
+            lastAttention <- None
+            callbacks.Starting()
 
             let inbox = run.Inbox
             use stop = CancellationTokenSource.CreateLinkedTokenSource(run.Cancellation.Token)
@@ -147,7 +155,7 @@ type internal TerminalRunLoop<'Layout>
             let draw () =
                 let frame = callbacks.Render()
 
-                lock gate (fun () -> presentation.SubmitFrame(writer, frame, stop.Token, outputReady))
+                presentation.SubmitFrame(writer, frame, stop.Token, outputReady)
                 |> Option.iter callbacks.FrameCompleted
 
                 frame.Text <> ""
@@ -333,7 +341,7 @@ type internal TerminalRunLoop<'Layout>
                         let signals = inbox.TakeSignals()
 
                         if signals &&& UiSignal.Resize <> UiSignal.None then
-                            lock gate callbacks.ClearSelection
+                            callbacks.ClearSelection()
                             presentation.Reset()
 
                             if modes.Capabilities |> Option.exists _.CellPixels.IsSome then
@@ -345,7 +353,7 @@ type internal TerminalRunLoop<'Layout>
                         if signals &&& UiSignal.Invalidate <> UiSignal.None then
                             dirty <- true
 
-                        lock gate presentation.Poll |> Option.iter callbacks.FrameCompleted
+                        presentation.Poll() |> Option.iter callbacks.FrameCompleted
 
                         if writingAttention && presentation.IsIdle then
                             writingAttention <- false

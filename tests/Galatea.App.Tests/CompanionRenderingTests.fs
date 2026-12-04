@@ -834,6 +834,70 @@ let private rendererTests =
                                         (Rgb(220uy, 160uy, 100uy))
                                         "exact flat sprite color"
                 ]
+            testCase "request deduplication uses asset identity and visible dissolve steps"
+            <| fun () ->
+                use fixture = new PackFixture()
+                let pack = fixture.Load()
+
+                let source =
+                    { renderRequest pack with
+                        PreviousFaceKey = Some "calm_blink"
+                        DissolveProgress = 0.25f
+                    }
+
+                let same request = source = request
+
+                let reload =
+                    { source with
+                        Pack =
+                            { pack with
+                                DisplayName = "different metadata"
+                                Faces = Map.empty
+                            }
+                        DissolveProgress = 0.38f
+                    }
+
+                Expect.isTrue
+                    (same reload)
+                    "equivalent asset identity and dissolve step ignore catalog metadata and maps"
+
+                Expect.equal (hash source) (hash reload) "equal render inputs have the same hash"
+                let before = GC.GetAllocatedBytesForCurrentThread()
+                let mutable matches = 0
+
+                for _ in 1..1024 do
+                    if same reload then
+                        matches <- matches + 1
+
+                let bytes = GC.GetAllocatedBytesForCurrentThread() - before
+                Expect.equal matches 1024 "all frame comparisons ran"
+                Expect.equal bytes 0L "request equality allocates no managed memory"
+
+                Expect.isFalse (same { reload with DissolveProgress = 0.66f }) "next dissolve step renders"
+
+                Expect.isFalse
+                    (same
+                        { reload with
+                            PreviousFaceKey = Some "cheerful"
+                        })
+                    "source face affects the dissolve"
+
+                Expect.isFalse
+                    (same
+                        { reload with
+                            Pack = { pack with AssetRevision = "updated" }
+                        })
+                    "revised in place"
+
+                Expect.isFalse
+                    (same
+                        { reload with
+                            Pack =
+                                { pack with
+                                    RootDirectory = fixture.Root + "-moved"
+                                }
+                        })
+                    "same revision at another path"
             testCase "asset revisions refresh both bitmap and frame caches at the same paths"
             <| fun () ->
                 use fixture = new PackFixture()

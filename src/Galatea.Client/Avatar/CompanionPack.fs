@@ -268,6 +268,8 @@ type CompanionPack =
         Overlays: Map<EmoteOverlay, string>
     }
 
+    member this.Identity = struct (this.Id, this.AssetRevision, this.RootDirectory)
+
 module CompanionPack =
     open ResultWorkflow
     type CanvasJson = { width: int; height: int }

@@ -5,6 +5,25 @@ open System.Collections.Generic
 open System.IO
 open SkiaSharp
 
+[<Struct; NoComparison>]
+type private CompanionRequestKey =
+    {
+        Assets: struct (string * string * string)
+        Grid: struct (int * int * int * int)
+        Pose: PoseSlot
+        Face: string
+        PreviousFace: string option
+        Dissolve: float32
+        Emote: EmoteOverlay
+        Mode: CellDisplay
+        FitCanvas: bool
+        Silhouette: bool
+        Color: StageColor
+        Backdrop: struct (byte * byte * byte)
+        Foreground: struct (byte * byte * byte)
+    }
+
+[<CustomEquality; NoComparison>]
 type CompanionRenderRequest =
     {
         Pack: CompanionPack
@@ -26,10 +45,50 @@ type CompanionRenderRequest =
         ForegroundColor: struct (byte * byte * byte)
     }
 
+    member internal this.DissolveStep =
+        float32 (Math.Round(float this.DissolveProgress * 3.)) / 3.f
+
+    member private this.Key =
+        let progress = this.DissolveStep
+        let previous = if progress = 1.f then None else this.PreviousFaceKey
+
+        {
+            Assets = this.Pack.Identity
+            Grid = struct (this.Columns, this.Rows, this.CellPixelWidth, this.CellPixelHeight)
+            Pose = this.Pose
+            Face = this.FaceKey
+            PreviousFace = previous
+            Dissolve = if previous.IsNone then 1.f else progress
+            Emote =
+                if this.EmotesEnabled then
+                    this.Emote
+                else
+                    EmoteOverlay.NoEmote
+            Mode = this.Mode
+            FitCanvas = this.FitCanvas
+            Silhouette = this.Silhouette
+            Color = this.Color
+            Backdrop = this.BackdropColor
+            Foreground = this.ForegroundColor
+        }
+
+    override this.GetHashCode() = this.Key.GetHashCode()
+
+    override this.Equals(other: obj) =
+        match other with
+        | :? CompanionRenderRequest as request -> this.Key = request.Key
+        | _ -> false
+
+    interface IEquatable<CompanionRenderRequest> with
+        member this.Equals(other) =
+            match other with
+            | null -> false
+            | request -> this.Key = request.Key
+
 [<Struct>]
 type private CompanionFrameKey =
     {
-        Revision: string
+        PackIdentity: struct (string * string * string)
         Pose: PoseSlot
         PosePath: string
         FacePath: string option
@@ -339,7 +398,7 @@ type CompanionRenderer
 
     let frameKey (req: CompanionRenderRequest) =
         {
-            Revision = req.Pack.AssetRevision
+            PackIdentity = req.Pack.Identity
             Pose = req.Pose
             PosePath = req.Pack.Poses[req.Pose]
             FacePath = facePath req req.FaceKey
@@ -407,7 +466,7 @@ type CompanionRenderer
             let node = nonNull next
             let struct (old, image, _) = node.Value
 
-            if old.Pack = req.Pack && frameGeometry old = geometry then
+            if obj.ReferenceEquals(old.Pack, req.Pack) && frameGeometry old = geometry then
                 let dirty = canvasChanges old req
 
                 let region =
@@ -493,7 +552,7 @@ type CompanionRenderer
             else
                 PoseSlot.Natural
 
-        let progress = float32 (Math.Round(float request.DissolveProgress * 3.)) / 3.f
+        let progress = request.DissolveStep
 
         let req =
             { request with

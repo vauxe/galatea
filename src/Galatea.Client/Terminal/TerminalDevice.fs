@@ -290,25 +290,49 @@ type UnixTerminalDevice() =
     let sizeRequest = if OperatingSystem.IsMacOS() then 0x40087468un else 0x5413un
 
     let restore () =
-        lock gate (fun () ->
-            if raw then
-                Libc.tcsetattr (input, 0, original) |> ignore
-                raw <- false)
+        if raw && Libc.tcsetattr (input, 0, original) <> 0 then
+            Some(Marshal.GetLastPInvokeError())
+        else
+            raw <- false
+            None
 
-    let onExit = EventHandler(fun _ _ -> restore ())
+    let onExit = EventHandler(fun _ _ -> lock gate (restore >> ignore))
     do AppDomain.CurrentDomain.ProcessExit.AddHandler onExit
 
-    let stopDevice () =
-        lock gate (fun () ->
-            registration |> Option.iter _.Dispose()
-            registration <- None
-            reader |> Option.iter (fun active -> (active :> IDisposable).Dispose())
-            reader <- None
-            restore ()
+    let mutable stopping = false
 
-            if writer >= 0 then
-                Libc.close writer |> ignore
-                writer <- -1)
+    let waitForStop () =
+        while stopping do
+            Monitor.Wait gate |> ignore
+
+    let stopDevice () =
+        let activeRegistration, activeReader, activeWriter =
+            lock gate (fun () ->
+                waitForStop ()
+                stopping <- true
+                let resources = registration, reader, writer
+                registration <- None
+                reader <- None
+                writer <- -1
+                resources)
+
+        try
+            try
+                activeRegistration |> Option.iter _.Dispose()
+            finally
+                activeReader |> Option.iter (fun active -> (active :> IDisposable).Dispose())
+        finally
+            lock gate (fun () ->
+                try
+                    if activeWriter >= 0 then
+                        Libc.close activeWriter |> ignore
+
+                    match restore () with
+                    | Some error -> raise (IOException $"Cannot restore terminal settings (errno %d{error}).")
+                    | None -> ()
+                finally
+                    stopping <- false
+                    Monitor.PulseAll gate)
 
     /// Whether standard input and output are both terminals.
     static member Available = Libc.isatty 0 = 1 && Libc.isatty 1 = 1
@@ -328,6 +352,7 @@ type UnixTerminalDevice() =
 
         member _.Start() =
             lock gate (fun () ->
+                waitForStop ()
                 ObjectDisposedException.ThrowIf(disposed, "UnixTerminalDevice")
 
                 if not raw then
@@ -438,11 +463,9 @@ type UnixTerminalDevice() =
 
     interface IDisposable with
         member _.Dispose() =
-            lock gate (fun () ->
-                if not disposed then
-                    disposed <- true
-                    stopDevice ()
-                    AppDomain.CurrentDomain.ProcessExit.RemoveHandler onExit)
+            lock gate (fun () -> disposed <- true)
+            stopDevice ()
+            AppDomain.CurrentDomain.ProcessExit.RemoveHandler onExit
 
 module TerminalDevice =
     /// The terminal of this process, or an error when it has none.

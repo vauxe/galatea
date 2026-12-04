@@ -1121,28 +1121,32 @@ let tests =
                     <| fun () ->
                         task {
                             let device = TestTerminalDevice(24, 3)
-                            let gate = obj ()
                             let mutable value, published = 0, 0
                             let mutable completed = Unchecked.defaultof<UiFrameTiming>
                             use updated = new ManualResetEventSlim(false)
                             use release = new ManualResetEventSlim(false)
                             use written = new ManualResetEventSlim(false)
-                            let app = UiApp(device, (fun () -> Ui.text (string published)), gate = gate)
+                            let app = UiApp(device, (fun () -> Ui.text (string published) |> Ui.key "value"))
 
                             app.AfterUpdate <-
                                 fun () ->
-                                    Expect.isFalse (Monitor.IsEntered gate) "publication is outside the drawing lock"
                                     published <- value
 
                                     if value = 42 then
                                         hold updated release ()
+
+                            let firstFrame =
+                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                             let mutable composedValue = 0
                             app.BeforeFrame <- fun () -> composedValue <- published
 
                             app.FrameCompleted <-
                                 fun timing ->
-                                    Expect.isFalse (Monitor.IsEntered gate) "observations run outside the drawing lock"
+                                    Expect.isSome (app.Bounds "value") "completion sees the committed frame"
+
+                                    if composedValue = 0 then
+                                        firstFrame.TrySetResult() |> ignore
 
                                     if composedValue = 42 then
                                         Expect.isTrue (device.Contains "42") "output has reached the device"
@@ -1156,7 +1160,7 @@ let tests =
                                 (Galatea.TestSupport.withAsyncCleanup
                                     (fun () ->
                                         task {
-                                            do! waitScreen device "0"
+                                            do! firstFrame.Task.WaitAsync(cancellation.Token)
 
                                             do!
                                                 onDedicatedThread (fun () ->
@@ -1166,6 +1170,10 @@ let tests =
                                                         Expect.isTrue
                                                             (updated.Wait(TimeSpan.FromSeconds 2.))
                                                             "mutation is published without requiring a frame"
+
+                                                        Expect.isSome
+                                                            (app.Bounds "value")
+                                                            "can observe committed layout during a paused update"
 
                                                         Expect.equal published 42 "the input snapshot is current"
 
@@ -1206,12 +1214,14 @@ let tests =
                                         }))
                         }
 
-                    testCaseTask "before-frame consumes the latest update outside the state gate"
+                    testCaseTask "before-frame consumes the latest update before composition"
                     <| fun () ->
                         task {
                             let device = TestTerminalDevice(24, 3)
-                            let gate = obj ()
                             let mutable latest, consumed, callbacks = 0, -1, 0
+
+                            use composing = new ManualResetEventSlim(false)
+                            use observed = new ManualResetEventSlim(false)
 
                             let extraFrame =
                                 TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -1219,18 +1229,16 @@ let tests =
                             let app =
                                 UiApp(
                                     device,
-                                    (fun () -> Ui.text (string consumed)),
-                                    gate = gate,
+                                    (fun () -> Ui.text (string consumed) |> Ui.key "value"),
                                     frameInterval = TimeSpan.FromMilliseconds 100.
                                 )
 
                             app.BeforeFrame <-
                                 fun () ->
-                                    Expect.isFalse
-                                        (Monitor.IsEntered gate)
-                                        "conversion must not hold the shared state gate"
-
                                     consumed <- Volatile.Read(&latest)
+
+                                    if consumed = 100 then
+                                        hold composing observed ()
 
                                     if Interlocked.Increment(&callbacks) > 2 then
                                         extraFrame.TrySetResult() |> ignore
@@ -1244,6 +1252,19 @@ let tests =
                                     (fun () ->
                                         task {
                                             do! waitScreen device "0"
+
+                                            let observation =
+                                                onDedicatedThread (fun () ->
+                                                    try
+                                                        Expect.isTrue
+                                                            (composing.Wait(TimeSpan.FromSeconds 3.))
+                                                            "before-frame reached"
+
+                                                        Expect.isSome
+                                                            (app.Bounds "value")
+                                                            "display queries complete while composition is paused"
+                                                    finally
+                                                        observed.Set())
 
                                             app.Post(fun () ->
                                                 for value in 1..100 do
@@ -1260,6 +1281,7 @@ let tests =
                                                 )
 
                                             Expect.isTrue (awaited19) "updates reach the UI loop"
+                                            do! observation
                                             do! waitScreen device "100"
                                             let! redrew = TestWait.ForTask(extraFrame.Task, 150)
                                             Expect.isFalse redrew "idle output does not call the hook"
@@ -1547,6 +1569,106 @@ let tests =
                             Expect.isTrue (device.Read _.CursorVisible) "cursor restored"
                             Expect.equal (device.Read _.KeyboardFlags) 0 "keyboard flags popped"
                             Expect.isFalse (device.Read(fun screen -> screen.ModeEnabled 1006)) "mouse reporting off"
+                        }
+
+                    testCaseTask "first frame draws resolved focus and traversal uses its replacement button"
+                    <| fun () ->
+                        task {
+                            let device = TestTerminalDevice(32, 4)
+                            let mutable focusedKey = fun () -> ""
+
+                            let view () =
+                                let key = focusedKey ()
+                                let second = if key = "" then "old" else "new"
+
+                                Ui.vertical
+                                    [
+                                        Ui.text ("focus=" + key)
+                                        Ui.button "First" ignore |> Ui.key "first"
+                                        Ui.button second ignore |> Ui.key second
+                                    ]
+
+                            let app = UiApp(device, view)
+                            focusedKey <- fun () -> app.FocusedKey
+
+                            let firstFrame =
+                                TaskCompletionSource<string * string>(
+                                    TaskCreationOptions.RunContinuationsAsynchronously
+                                )
+
+                            app.FrameCompleted <-
+                                fun _ ->
+                                    if not firstFrame.Task.IsCompleted then
+                                        app.FocusNext()
+                                        firstFrame.SetResult((device.Text, app.FocusedKey))
+
+                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                            let running = app.RunAsync cancellation.Token
+
+                            do!
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        let! screen, key = firstFrame.Task.WaitAsync cancellation.Token
+
+                                        Expect.stringContains
+                                            screen
+                                            "focus=first"
+                                            "the first committed frame draws the resolved key"
+
+                                        Expect.isSome (app.Bounds "new") "the replacement button was drawn"
+                                        Expect.equal key "new" "traversal uses the final layout"
+                                    })
+                        }
+
+                    testCaseTask "posted focus changes are live inside the callback and published on return"
+                    <| fun () ->
+                        task {
+                            let device = TestTerminalDevice(32, 4)
+                            let mutable state = UiInteractionState.Empty
+
+                            let view () =
+                                Ui.vertical [ for key in [ "one"; "two" ] -> Ui.button key ignore |> Ui.key key ]
+
+                            let app =
+                                UiApp(
+                                    device,
+                                    view,
+                                    interaction = (fun () -> state),
+                                    onInteractionChange = (fun next -> state <- next)
+                                )
+
+                            let waitForFrame = observeScreen device app
+
+                            let inside =
+                                TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            use release = new ManualResetEventSlim()
+                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                            let running = app.RunAsync cancellation.Token
+
+                            do!
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        let! _ = waitForFrame "one"
+
+                                        try
+                                            app.Post(fun () ->
+                                                state <- { state with FocusedKey = "two" }
+                                                inside.SetResult(app.FocusedKey)
+                                                release.Wait cancellation.Token)
+
+                                            let! key = inside.Task.WaitAsync cancellation.Token
+                                            Expect.equal key "two" "the loop reads the current interaction owner"
+
+                                            Expect.equal
+                                                app.FocusedKey
+                                                "one"
+                                                "other threads see the last published snapshot"
+                                        finally
+                                            release.Set()
+
+                                        do! waitUntil "posted focus published" (fun () -> app.FocusedKey = "two")
+                                    })
                         }
 
                     testCaseTask "resolving focus publishes key, region, and bounds together"
@@ -2096,15 +2218,14 @@ let tests =
                                         }))
                         }
 
-                    testCaseTask "terminal frame output does not hold the shared state gate"
+                    testCaseTask "terminal frame output allows observation and posted actions"
                     <| fun () ->
                         task {
                             let inner = TestTerminalDevice(20, 3)
                             use writing = new ManualResetEventSlim(false)
                             use release = new ManualResetEventSlim(false)
-                            let gate = obj ()
                             let device = BlockingFrameDevice(inner, writing, release)
-                            let app = UiApp(device, (fun () -> Ui.text "BLOCK"), gate = gate)
+                            let app = UiApp(device, (fun () -> Ui.text "BLOCK" |> Ui.key "pending"))
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
 
@@ -2119,13 +2240,18 @@ let tests =
                                                 )
 
                                             Expect.isTrue (awaited86) "frame write begins"
-                                            let acquired = Task.Run(fun () -> lock gate (fun () -> true))
 
-                                            let! awaited87 =
-                                                Galatea.TestSupport.TestWait.ForTask(acquired, TimeSpan.FromSeconds 1.)
+                                            let observed =
+                                                TaskCompletionSource<_>(
+                                                    TaskCreationOptions.RunContinuationsAsynchronously
+                                                )
 
-                                            Expect.isTrue (awaited87) "state gate remains available during Write"
-                                            return Expect.isTrue acquired.Result "state gate was acquired"
+                                            app.Post(fun () -> observed.SetResult(app.Bounds "pending"))
+                                            let! bounds = observed.Task.WaitAsync(TimeSpan.FromSeconds 1.)
+
+                                            Expect.isNone
+                                                bounds
+                                                "the loop processes work while its first frame is still unwritten"
                                         })
                                     (fun () ->
                                         task {

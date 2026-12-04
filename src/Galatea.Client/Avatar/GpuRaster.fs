@@ -264,13 +264,18 @@ module GpuRaster =
         if result = 0 then
             invalidOp ("GPU renderer: " + nativeText handle Native.avatar_gpu_error)
 
-    /// One worker owns this renderer; calls may move between threads.
+    /// Create, render, reset, and dispose each instance on its owning thread.
     type Renderer(model: Model, ?gpu: string, ?materialProfile: string, ?bounds: Vector3 array) =
         do
             if model.Materials.Length < 1 || model.Materials.Length > Model.maximumMaterials then
                 invalidArg "model" (sprintf "Avatar models require 1 to %d materials." Model.maximumMaterials)
 
-        let gate = obj ()
+        let owner = Environment.CurrentManagedThreadId
+
+        let requireOwner () =
+            if Environment.CurrentManagedThreadId <> owner then
+                invalidOp "The GPU renderer must be used and disposed on its creating thread."
+
         let modelHeight = model.Height
         let boneCount = model.Bones.Length
         let morphCount = model.Morphs.Length
@@ -820,78 +825,78 @@ module GpuRaster =
         member _.Anisotropy = anisotropy
 
         member internal _.ResetAnimation(reset) =
-            lock gate (fun () ->
-                ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
-                reset ()
-                Native.avatar_gpu_reset handle)
+            requireOwner ()
+            ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
+            reset ()
+            Native.avatar_gpu_reset handle
 
         member _.Reset() =
-            lock gate (fun () ->
-                ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
-                Native.avatar_gpu_reset handle)
+            requireOwner ()
+            ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
+            Native.avatar_gpu_reset handle
 
         member private _.Render
             (state: SceneState, pose: unit -> Pose, columns, rows, capture, token: CancellationToken)
             =
-            lock gate (fun () ->
-                ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
+            requireOwner ()
+            ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
 
-                if
-                    columns < 1
-                    || rows < 1
-                    || columns > 1024
-                    || rows > 1024
-                    || int64 columns * int64 rows > 262144L
-                then
-                    invalidArg "columns" "Terminal grids require positive dimensions and at most 262144 cells."
+            if
+                columns < 1
+                || rows < 1
+                || columns > 1024
+                || rows > 1024
+                || int64 columns * int64 rows > 262144L
+            then
+                invalidArg "columns" "Terminal grids require positive dimensions and at most 262144 cells."
 
-                token.ThrowIfCancellationRequested()
-                let parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
-                let frame = new CellFrame(columns, rows)
+            token.ThrowIfCancellationRequested()
+            let parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
+            let frame = new CellFrame(columns, rows)
 
-                try
+            try
+                if capture then
+                    Native.avatar_gpu_submit_capture (handle, columns, rows, parameters) |> check
+                else
+                    Native.avatar_gpu_submit_cells (handle, 0n, columns, rows, parameters) |> check
+
+                let samples =
                     if capture then
-                        Native.avatar_gpu_submit_capture (handle, columns, rows, parameters) |> check
+                        Array.zeroCreate<uint32>(columns * rows * 128 * 2)
                     else
-                        Native.avatar_gpu_submit_cells (handle, 0n, columns, rows, parameters) |> check
+                        Array.empty
 
-                    let samples =
-                        if capture then
-                            Array.zeroCreate<uint32>(columns * rows * 128 * 2)
-                        else
-                            Array.empty
+                GpuCompletion.wait
+                    (fun () ->
+                        let status = Native.avatar_gpu_wait_cells handle
 
-                    GpuCompletion.wait
-                        (fun () ->
-                            let status = Native.avatar_gpu_wait_cells handle
+                        if status < 0 then
+                            check 0
 
-                            if status < 0 then
-                                check 0
+                        status = 1)
+                    token
+                    (TimeSpan.FromSeconds 10.)
 
-                            status = 1)
-                        token
-                        (TimeSpan.FromSeconds 10.)
+                let bytes = unativeint (columns * rows * 20)
 
-                    let bytes = unativeint (columns * rows * 20)
+                if capture then
+                    Native.avatar_gpu_collect_capture (
+                        handle,
+                        frame.Buffer,
+                        bytes,
+                        samples,
+                        unativeint (samples.Length * 4)
+                    )
+                    |> check
+                else
+                    Native.avatar_gpu_collect_cells (handle, frame.Buffer, bytes) |> check
 
-                    if capture then
-                        Native.avatar_gpu_collect_capture (
-                            handle,
-                            frame.Buffer,
-                            bytes,
-                            samples,
-                            unativeint (samples.Length * 4)
-                        )
-                        |> check
-                    else
-                        Native.avatar_gpu_collect_cells (handle, frame.Buffer, bytes) |> check
-
-                    GC.KeepAlive(handle)
-                    frame, samples
-                with _ ->
-                    Native.avatar_gpu_cancel_cells handle
-                    (frame :> IDisposable).Dispose()
-                    reraise ())
+                GC.KeepAlive(handle)
+                frame, samples
+            with _ ->
+                Native.avatar_gpu_cancel_cells handle
+                (frame :> IDisposable).Dispose()
+                reraise ()
 
         member this.RenderFrame(state, pose, columns, rows, ?cancellationToken: CancellationToken) =
             this.Render(state, pose, columns, rows, false, defaultArg cancellationToken CancellationToken.None)
@@ -911,6 +916,7 @@ module GpuRaster =
                 token: CancellationToken,
                 ?graphicsFormat: GraphicsFormat
             ) =
+            requireOwner ()
             let width, height = graphicsOutputSize columns rows cellPixelWidth cellPixelHeight
             let sampleLen = width * height * 2
             let rented = ArrayPool<uint32>.Shared.Rent sampleLen
@@ -919,39 +925,38 @@ module GpuRaster =
                 let frame = new CellFrame(columns, rows, ?graphicsFormat = graphicsFormat)
 
                 try
-                    lock gate (fun () ->
-                        ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
-                        token.ThrowIfCancellationRequested()
-                        let parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
+                    ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
+                    token.ThrowIfCancellationRequested()
+                    let parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
 
-                        try
-                            Native.avatar_gpu_submit_graphics (handle, columns, rows, width, height, parameters)
-                            |> check
+                    try
+                        Native.avatar_gpu_submit_graphics (handle, columns, rows, width, height, parameters)
+                        |> check
 
-                            GpuCompletion.wait
-                                (fun () ->
-                                    let status = Native.avatar_gpu_wait_cells handle
+                        GpuCompletion.wait
+                            (fun () ->
+                                let status = Native.avatar_gpu_wait_cells handle
 
-                                    if status < 0 then
-                                        check 0
+                                if status < 0 then
+                                    check 0
 
-                                    status = 1)
-                                token
-                                (TimeSpan.FromSeconds 10.)
+                                status = 1)
+                            token
+                            (TimeSpan.FromSeconds 10.)
 
-                            Native.avatar_gpu_collect_capture (
-                                handle,
-                                frame.Buffer,
-                                unativeint (columns * rows * 20),
-                                rented,
-                                unativeint (sampleLen * 4)
-                            )
-                            |> check
+                        Native.avatar_gpu_collect_capture (
+                            handle,
+                            frame.Buffer,
+                            unativeint (columns * rows * 20),
+                            rented,
+                            unativeint (sampleLen * 4)
+                        )
+                        |> check
 
-                            GC.KeepAlive(handle)
-                        with _ ->
-                            Native.avatar_gpu_cancel_cells handle
-                            reraise ())
+                        GC.KeepAlive(handle)
+                    with _ ->
+                        Native.avatar_gpu_cancel_cells handle
+                        reraise ()
 
                     let struct (utf8Buf, utf8Len) = encodeUtf8 width height rented
                     frame.SetGraphicsUtf8(utf8Buf, utf8Len)
@@ -966,49 +971,49 @@ module GpuRaster =
         member _.RenderPixels(state, pose: unit -> Pose, width, height, ?cancellationToken: CancellationToken) =
             let token = defaultArg cancellationToken CancellationToken.None
 
-            lock gate (fun () ->
-                ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
+            requireOwner ()
+            ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
 
-                if
-                    width < 8
-                    || height < 16
-                    || width > 8192
-                    || height > 8192
-                    || width % 8 <> 0
-                    || height % 16 <> 0
-                then
-                    invalidArg "width" "Pixel viewports require multiples of 8 by 16, up to 8192 per dimension."
+            if
+                width < 8
+                || height < 16
+                || width > 8192
+                || height > 8192
+                || width % 8 <> 0
+                || height % 16 <> 0
+            then
+                invalidArg "width" "Pixel viewports require multiples of 8 by 16, up to 8192 per dimension."
 
-                token.ThrowIfCancellationRequested()
-                let parameters = prepare state (pose ()) width height 1.f
-                let mutable frame: PixelFrame option = None
+            token.ThrowIfCancellationRequested()
+            let parameters = prepare state (pose ()) width height 1.f
+            let mutable frame: PixelFrame option = None
 
-                try
-                    Native.avatar_gpu_submit_pixels (handle, width, height, parameters) |> check
+            try
+                Native.avatar_gpu_submit_pixels (handle, width, height, parameters) |> check
 
-                    let owned = new PixelFrame(width, height)
-                    frame <- Some owned
+                let owned = new PixelFrame(width, height)
+                frame <- Some owned
 
-                    GpuCompletion.wait
-                        (fun () ->
-                            let status = Native.avatar_gpu_wait_cells handle
+                GpuCompletion.wait
+                    (fun () ->
+                        let status = Native.avatar_gpu_wait_cells handle
 
-                            if status < 0 then
-                                check 0
+                        if status < 0 then
+                            check 0
 
-                            status = 1)
-                        token
-                        (TimeSpan.FromSeconds 10.)
+                        status = 1)
+                    token
+                    (TimeSpan.FromSeconds 10.)
 
-                    Native.avatar_gpu_collect_pixels (handle, owned.Buffer, unativeint (width * height * 8))
-                    |> check
+                Native.avatar_gpu_collect_pixels (handle, owned.Buffer, unativeint (width * height * 8))
+                |> check
 
-                    GC.KeepAlive(handle)
-                    owned
-                with _ ->
-                    Native.avatar_gpu_cancel_cells handle
-                    frame |> Option.iter (fun value -> (value :> IDisposable).Dispose())
-                    reraise ())
+                GC.KeepAlive(handle)
+                owned
+            with _ ->
+                Native.avatar_gpu_cancel_cells handle
+                frame |> Option.iter (fun value -> (value :> IDisposable).Dispose())
+                reraise ()
 
         /// Explicit diagnostics only; ordinary rendering never reads back source samples.
         member this.CaptureFrame(state, pose, columns, rows, ?cancellationToken: CancellationToken) =
@@ -1026,7 +1031,8 @@ module GpuRaster =
 
         interface IDisposable with
             member _.Dispose() =
-                lock gate (fun () ->
-                    if not disposed then
-                        disposed <- true
-                        handle.Dispose())
+                requireOwner ()
+
+                if not disposed then
+                    disposed <- true
+                    handle.Dispose()

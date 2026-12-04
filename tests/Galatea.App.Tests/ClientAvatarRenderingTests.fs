@@ -17,10 +17,191 @@ open Galatea.App.TerminalInteractionTests
 
 open Galatea.App.ClientAvatarFixture
 
+let private backpressure =
+    testCaseTask "blocked output preserves displayed hits and the latest companion while input fills"
+    <| fun () ->
+        task {
+            use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+            let token = lifetime.Token
+
+            let signal () =
+                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let writing, committed, clicked, full = signal (), signal (), signal (), signal ()
+            let oldStarted, newStarted, tileStarted = signal (), signal (), signal ()
+            use releaseOld = new ManualResetEventSlim()
+            use releaseNew = new ManualResetEventSlim()
+            use releaseUi = new ManualResetEventSlim()
+
+            let terminal =
+                TestTerminalDevice(
+                    40,
+                    14,
+                    beforeWrite =
+                        (fun text cancellation ->
+                            if text.Contains("BLOCK", StringComparison.Ordinal) then
+                                writing.TrySetResult() |> ignore
+                                cancellation.WaitHandle.WaitOne() |> ignore
+                                cancellation.ThrowIfCancellationRequested())
+                )
+
+            let inner = terminal :> ITerminalDevice
+            let mutable reads = 0
+
+            let device =
+                { new ITerminalDevice with
+                    member _.Size = inner.Size
+                    member _.Start() = inner.Start()
+                    member _.Stop() = inner.Stop()
+                    member _.Write(text, cancellation) = inner.Write(text, cancellation)
+
+                    member _.Read cancellation =
+                        task {
+                            let! bytes = inner.Read cancellation
+
+                            if bytes = "x"B && Interlocked.Increment(&reads) = 33 then
+                                full.TrySetResult() |> ignore
+
+                            return bytes
+                        }
+
+                    [<CLIEvent>]
+                    member _.Resized = inner.Resized
+                }
+
+            use packs = new Packs()
+            use renderer = new CompanionRenderer()
+            let mutable tiles = 0
+            let mutable invalidate = ignore
+
+            use companion =
+                new CompanionView(
+                    Some packs.Directory,
+                    (fun () -> invalidate ()),
+                    getTimestamp = (fun () -> 0L),
+                    renderFrame =
+                        (fun request ->
+                            if request.FitCanvas then
+                                if request.Silhouette then
+                                    tileStarted.TrySetResult() |> ignore
+                                else
+                                    Interlocked.Increment(&tiles) |> ignore
+                            elif request.Pack.Id = "deepseek" then
+                                oldStarted.SetResult()
+                                releaseOld.Wait token
+                            else
+                                newStarted.SetResult()
+                                releaseNew.Wait token
+
+                            renderer.Render request)
+                )
+
+            let mutable moved = false
+
+            let element () =
+                Ui.vertical
+                    [
+                        if moved then
+                            Ui.text "BLOCK"
+                        Ui.button "Select" (fun () -> clicked.TrySetResult() |> ignore)
+                        |> Ui.key "select"
+                        yield! companion.LayoutBackdrop(40, 10, interaction, ignore) |> Option.toList
+                    ]
+
+            let app = UiApp(device, element, frameInterval = TimeSpan.Zero)
+            invalidate <- app.Invalidate
+            app.FrameCompleted <- fun _ -> committed.TrySetResult() |> ignore
+
+            let stage id =
+                let snapshot = state false |> selectCompanion (CompanionMode.Character id)
+                companion.PublishScenario(40, 10, interaction, snapshot)
+                companion.RenderBackdrop(40, 10, interaction, ignore, palette) |> ignore
+
+            let running = app.RunAsync token
+
+            use _run =
+                { new IAsyncDisposable with
+                    member _.DisposeAsync() =
+                        app.Stop()
+                        releaseUi.Set()
+                        releaseNew.Set()
+                        releaseOld.Set()
+                        ValueTask(running)
+                }
+
+            do! committed.Task.WaitAsync token
+
+            app.Post(fun () ->
+                moved <- true
+                stage "deepseek")
+
+            do! writing.Task.WaitAsync token
+            do! oldStarted.Task.WaitAsync token
+            let selected = signal ()
+
+            app.Post(fun () ->
+                stage "claude"
+                let pack = companion.Packs |> List.find (fun p -> p.Id = "claude")
+
+                let tile =
+                    companion.GalleryRequest(12, 6, CompanionOptions.defaults, pack, false, palette)
+
+                companion.RequestGallery
+                    [
+                        tile
+                        { tile with
+                            Pack = { pack with DisplayName = "Reloaded" }
+                        }
+                        { tile with Silhouette = true }
+                    ]
+
+                selected.SetResult())
+
+            do! selected.Task.WaitAsync token
+            releaseOld.Set()
+            do! newStarted.Task.WaitAsync token
+            Expect.equal (Volatile.Read(&tiles)) 0 "pending stage has priority over the new gallery"
+
+            let checkedFrame = signal ()
+
+            app.Post(fun () ->
+                expectPlaceholder 40 10 (companion.RenderBackdrop(40, 10, interaction, ignore, palette))
+                Expect.isFalse (companion.Poke(20, 5)) "obsolete result supplies no hit map"
+                checkedFrame.SetResult())
+
+            do! checkedFrame.Task.WaitAsync token
+            releaseNew.Set()
+            do! tileStarted.Task.WaitAsync token
+            Expect.equal (Volatile.Read(&tiles)) 1 "equal tiles in a complete gallery message render once"
+            Expect.equal (app.Bounds "select" |> Option.map _.Y) (Some 0) "displayed control stays on row zero"
+            terminal.Push "\u001b[<0;2;1M\u001b[<0;2;1m"
+            do! clicked.Task.WaitAsync token
+            let held = signal ()
+
+            app.Post(fun () ->
+                companion.BeforeFrame() |> Option.iter failtest
+                Expect.isTrue (companion.Poke(20, 5)) "new selection owns the accepted image"
+                held.SetResult()
+                releaseUi.Wait token)
+
+            do! held.Task.WaitAsync token
+
+            for _ in 1..96 do
+                terminal.Push "x"
+
+            do! full.Task.WaitAsync token
+            app.Stop()
+            releaseUi.Set()
+            do! running.WaitAsync token
+            Expect.equal reads 33 "32 admitted input batches plus one read awaiting space"
+            Expect.isFalse (terminal.Contains "BLOCK") "cancelled output did not replace the committed layout"
+        }
+
 let private companionTests =
     testList
         "companion"
         [
+            backpressure
             testCaseTask "input backdrop layouts preserve stage geometry without rasterizing"
             <| fun () ->
                 task {
@@ -1240,8 +1421,10 @@ let private cadenceTests =
 
                         expectPlaceholder 80 24 (request 80)
                         do! started.Task.WaitAsync lifetime.Token
+                        let originalWaiter = view.WaitForRenderAsync()
                         expectPlaceholder 81 24 (request 81)
                         expectPlaceholder 80 24 (request 80)
+                        Expect.isFalse originalWaiter.IsCompleted "replacing blocked work keeps its waiter pending"
                         release.Set()
                         do! latestStarted.Task.WaitAsync lifetime.Token
 
@@ -1253,9 +1436,15 @@ let private cadenceTests =
                         Expect.equal latest first "the newest request is structurally equal to the obsolete request"
                         Expect.isFalse (obj.ReferenceEquals(first, latest)) "the requests are distinct instances"
                         let idle = view.WaitForRenderAsync()
+
+                        Expect.isFalse
+                            originalWaiter.IsCompleted
+                            "the original waiter still waits for the latest render"
+
                         Expect.isFalse idle.IsCompleted "an obsolete failure cannot complete the latest request"
                         Expect.isNone (view.BeforeFrame()) "obsolete failure never reaches frame feedback"
                         releaseLatest.Set()
+                        do! originalWaiter.WaitAsync lifetime.Token
                         do! idle.WaitAsync lifetime.Token
 
                         Expect.isSome
@@ -1277,6 +1466,47 @@ let private cadenceTests =
                         "disposed view cannot enqueue work"
 
                     Expect.equal (Volatile.Read(&invalidations)) afterDispose "no callbacks after disposal"
+                }
+            testCaseTask "disposing a companion cancels its render waiter while the worker drains"
+            <| fun () ->
+                task {
+                    use packs = new Packs()
+                    use renderer = new CompanionRenderer()
+                    use release = new ManualResetEventSlim()
+                    use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                    let started =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    use view =
+                        new CompanionView(
+                            Some packs.Directory,
+                            ignore,
+                            renderFrame =
+                                (fun request ->
+                                    started.SetResult()
+                                    release.Wait lifetime.Token
+                                    renderer.Render request)
+                        )
+
+                    try
+                        view.PublishScenario(80, 24, interaction, state false)
+                        view.RenderBackdrop(80, 24, interaction, ignore, palette) |> ignore
+                        do! started.Task.WaitAsync lifetime.Token
+                        let waiting = view.WaitForRenderAsync()
+                        let disposal = (view :> IAsyncDisposable).DisposeAsync().AsTask()
+
+                        try
+                            do! waiting.WaitAsync lifetime.Token
+                        with :? OperationCanceledException when waiting.IsCanceled ->
+                            ()
+
+                        Expect.isTrue waiting.IsCanceled "disposal cancels the pending waiter"
+                        Expect.isFalse disposal.IsCompleted "the blocked render still owns the worker"
+                        release.Set()
+                        do! disposal.WaitAsync lifetime.Token
+                    finally
+                        release.Set()
                 }
             testCaseTask "idle companion schedules isolated wakeups instead of a frame loop"
             <| fun () ->
@@ -1400,6 +1630,34 @@ let private cadenceTests =
                     view.NotifyUserActivity()
                     view.PublishScenario(80, 24, interaction, idle)
                     Expect.equal view.Output.Value.Pose PoseSlot.Natural "application input wakes immediately"
+                }
+            testCaseTask "scheduled invalidation faults reach frame preparation and shutdown"
+            <| fun () ->
+                task {
+                    use packs = new Packs()
+                    let fired = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let view =
+                        new CompanionView(
+                            Some packs.Directory,
+                            (fun () ->
+                                fired.TrySetResult() |> ignore
+                                raise (InvalidOperationException "timer presentation failed")),
+                            inactivitySleepSeconds = 0.05
+                        )
+
+                    view.PublishScenario(80, 24, interaction, state false)
+                    do! fired.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+
+                    try
+                        do! (view :> IAsyncDisposable).DisposeAsync()
+                        failtest "shutdown lost the timer callback failure"
+                    with :? InvalidOperationException as error ->
+                        Expect.equal error.Message "timer presentation failed" "shutdown observes the callback"
+
+                    Expect.throwsT<InvalidOperationException>
+                        (fun () -> view.BeforeFrame() |> ignore)
+                        "presentation observes the same failure"
                 }
             for stop in [ "dispose"; "suspend"; "narrow" ] do
                 testCaseTask (stop + " cancels pending wakeups without stray invalidations")

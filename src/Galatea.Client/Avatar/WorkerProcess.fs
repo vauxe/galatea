@@ -424,6 +424,11 @@ type internal IAvatarRenderer =
     abstract Render: FrameRequest * CancellationToken -> Task<CellFrame>
     abstract Pan: int * int * int * int * SceneState -> SceneState
 
+type private WorkerConnection =
+    | Dormant
+    | Starting of Task<(NamedPipeServerStream * Process) option>
+    | Started of NamedPipeServerStream * Process
+
 /// Construction is pure; the render coordinator starts and initializes the child.
 /// The client process uses no native renderer, model loader, or GPU resource.
 type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessStartInfo, ?deadlines: WorkerDeadlines) =
@@ -437,8 +442,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
     [<VolatileField>]
     let mutable metadata: WorkerCamera option = None
 
-    let mutable pipe: NamedPipeServerStream option = None
-    let mutable child: Process option = None
+    let mutable connectionState = Dormant
     let mutable cleanup: Task option = None
     let mutable disposed = false
     let mutable rendering = false
@@ -450,51 +454,56 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
         match cleanup with
         | Some work -> work
         | None ->
-            let connection, workerProcess = pipe, child
+            let state = connectionState
             let graceful = not force && not rendering && metadata.IsSome
 
             let work =
                 Task.Run(
                     Func<Task>(fun () ->
                         task {
-                            try
-                                match workerProcess, connection with
-                                | Some workerProcess, Some connection ->
-                                    if graceful then
-                                        let mutable stopped = false
+                            let! resources =
+                                match state with
+                                | Dormant -> Task.FromResult None
+                                | Starting started -> started
+                                | Started(pipe, child) -> Task.FromResult(Some(pipe, child))
 
-                                        try
-                                            use timeout = new CancellationTokenSource(deadlines.Shutdown)
-                                            do! WorkerProtocol.write connection WorkerProtocol.stop [||] timeout.Token
-                                            do! workerProcess.WaitForExitAsync(timeout.Token)
-                                            stopped <- true
-                                        // boundary: Best-effort graceful stop; the caller escalates when the worker did not stop.
-                                        with _ ->
-                                            ()
+                            match resources with
+                            | None -> ()
+                            | Some(connection, workerProcess) ->
+                                use connection = connection
+                                use workerProcess = workerProcess
 
-                                        if stopped && workerProcess.ExitCode <> 0 then
-                                            raise (
-                                                IOException(
-                                                    sprintf
-                                                        "Avatar worker cleanup failed (exit %d)."
-                                                        workerProcess.ExitCode
-                                                )
-                                            )
-
-                                    connection.Dispose()
+                                if graceful then
+                                    let mutable stopped = false
 
                                     try
-                                        if not workerProcess.HasExited then
-                                            workerProcess.Kill true
-                                    with :? InvalidOperationException when workerProcess.HasExited ->
+                                        use timeout = new CancellationTokenSource(deadlines.Shutdown)
+                                        do! WorkerProtocol.write connection WorkerProtocol.stop [||] timeout.Token
+                                        do! workerProcess.WaitForExitAsync(timeout.Token)
+                                        stopped <- true
+                                    // boundary: Best-effort graceful stop; the caller escalates when the worker did not stop.
+                                    with _ ->
                                         ()
 
-                                    use exitDeadline = new CancellationTokenSource(deadlines.Shutdown)
-                                    do! workerProcess.WaitForExitAsync(exitDeadline.Token)
-                                | _ -> ()
-                            finally
-                                connection |> Option.iter _.Dispose()
-                                workerProcess |> Option.iter _.Dispose()
+                                    if stopped && workerProcess.ExitCode <> 0 then
+                                        raise (
+                                            IOException(
+                                                sprintf
+                                                    "Avatar worker cleanup failed (exit %d)."
+                                                    workerProcess.ExitCode
+                                            )
+                                        )
+
+                                connection.Dispose()
+
+                                try
+                                    if not workerProcess.HasExited then
+                                        workerProcess.Kill true
+                                with :? InvalidOperationException when workerProcess.HasExited ->
+                                    ()
+
+                                use exitDeadline = new CancellationTokenSource(deadlines.Shutdown)
+                                do! workerProcess.WaitForExitAsync(exitDeadline.Token)
                         })
                 )
 
@@ -528,12 +537,20 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
             let info = launch name
 
-            let connection =
-                lock lifecycle (fun () ->
-                    requireOpen ()
-                    token.ThrowIfCancellationRequested()
+            let started =
+                TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                    let connection =
+            lock lifecycle (fun () ->
+                requireOpen ()
+                token.ThrowIfCancellationRequested()
+                connectionState <- Starting started.Task)
+
+            // Shutdown can claim the startup receipt before the OS returns the child.
+            let mutable resources = None
+
+            let connection =
+                try
+                    let pipe =
                         new NamedPipeServerStream(
                             name,
                             PipeDirection.InOut,
@@ -542,27 +559,30 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                             WorkerProcess.pipeOptions
                         )
 
-                    pipe <- Some connection
-                    let workerProcess = new Process(StartInfo = info)
+                    let child =
+                        try
+                            match Process.Start info with
+                            | null -> invalidOp "Avatar worker did not start."
+                            | running -> running
+                        with _ ->
+                            pipe.Dispose()
+                            reraise ()
 
-                    try
-                        if not (workerProcess.Start()) then
-                            invalidOp "Avatar worker did not start."
-                    with error ->
-                        workerProcess.Dispose()
-                        raise error
+                    resources <- Some(pipe, child)
+                    child.StandardInput.Close()
 
-                    child <- Some workerProcess
-
-                    workerProcess.StandardInput.Close()
-
-                    workerProcess.StandardOutput.BaseStream.CopyToAsync(Stream.Null)
+                    child.StandardOutput.BaseStream.CopyToAsync(Stream.Null)
                     |> WorkerProcess.observe
 
-                    workerProcess.StandardError.BaseStream.CopyToAsync(Stream.Null)
-                    |> WorkerProcess.observe
+                    child.StandardError.BaseStream.CopyToAsync(Stream.Null) |> WorkerProcess.observe
 
-                    connection)
+                    lock lifecycle (fun () ->
+                        requireOpen ()
+                        connectionState <- Started(pipe, child))
+
+                    pipe
+                finally
+                    started.SetResult resources
 
             use timeout = CancellationTokenSource.CreateLinkedTokenSource token
             timeout.CancelAfter deadlines.Startup
@@ -623,7 +643,10 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                     let connection =
                         lock lifecycle (fun () ->
                             requireOpen ()
-                            pipe.Value)
+
+                            match connectionState with
+                            | Started(pipe, _) -> pipe
+                            | _ -> invalidOp "Avatar worker has not started.")
 
                     use timeout = CancellationTokenSource.CreateLinkedTokenSource token
                     timeout.CancelAfter deadlines.Frame
