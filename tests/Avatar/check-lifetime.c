@@ -1,10 +1,7 @@
 /* Optional Unix hardware check. Join includes native thread-local destructors. */
 #include <pthread.h>
-#include <stdio.h>
+#include "check-assets.h"
 
-typedef struct Renderer Renderer;
-extern Renderer *avatar_gpu_create(const char *, int, int,
-                                      const char *, char *, int);
 extern const char *avatar_gpu_description(Renderer *);
 extern const char *avatar_gpu_error(Renderer *);
 extern void avatar_gpu_destroy(Renderer *);
@@ -12,6 +9,7 @@ extern int avatar_gpu_lighting(Renderer *, const float *);
 
 typedef struct {
   const char *shaders;
+  const char *studio;
   const char *gpu;
   int succeeded;
 } Check;
@@ -19,8 +17,13 @@ typedef struct {
 static void *run(void *argument) {
   Check *check = argument;
   char error[4096] = "";
-  Renderer *renderer = avatar_gpu_create(
-      check->shaders, 0, 1, check->gpu, error, sizeof(error));
+  AvatarAsset assets[AVATAR_ASSET_COUNT] = {0};
+  if (!read_assets(assets, check->shaders, check->studio)) { free_assets(assets); return NULL; }
+  Renderer *renderer = avatar_gpu_create_from_assets(
+      assets, AVATAR_ASSET_COUNT, 0, 1, check->gpu, error, sizeof(error));
+  /* Exercise deferred studio upload after every caller buffer has been invalidated. */
+  for (int i = 0; i < AVATAR_ASSET_COUNT; i++) memset((void *)assets[i].data, 0xff, assets[i].size);
+  free_assets(assets);
   if (!renderer) {
     fprintf(stderr, "Renderer creation failed: %s\n", error);
     return NULL;
@@ -42,12 +45,12 @@ static void *run(void *argument) {
 }
 
 int main(int argc, char **argv) {
-  if (argc < 2 || argc > 3) {
-    fprintf(stderr, "Usage: check-lifetime SHADER_DIRECTORY [GPU_SELECTOR]\n");
+  if (argc < 3 || argc > 4) {
+    fprintf(stderr, "Usage: check-lifetime SHADER_DIRECTORY STUDIO_BIN [GPU_SELECTOR]\n");
     return 2;
   }
   for (int attempt = 0; attempt < 2; ++attempt) {
-    Check check = {argv[1], argc == 3 ? argv[2] : NULL, 0};
+    Check check = {argv[1], argv[2], argc == 4 ? argv[3] : NULL, 0};
     pthread_t thread;
     if (pthread_create(&thread, NULL, run, &check) != 0 ||
         pthread_join(thread, NULL) != 0 || !check.succeeded)

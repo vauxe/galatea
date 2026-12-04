@@ -47,6 +47,7 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 
 ## Deployment limits
 
+- Full-application NativeAOT publishing remains open. A Linux x64 Release probe statically links the avatar bridge and wgpu and reads back a studio-lit frame. `sqlite-native` builds the static archive under `artifacts/sqlite-native/<rid>/` from the SHA-256 and SHA3-256 pinned official SQLite 3.53.4 amalgamation on Linux, macOS, and Windows. The macOS and Windows builds and Linux musl execution await host verification. JIT uses the existing SQLite bundle.
 - Project `.galatea/config.json` sets Session model defaults only; parent-directory discovery, trust registries, and project hooks are intentionally absent.
 - Managed Git worktrees require a Git repository and run under a sibling directory outside `GALATEA_HOME` so the OS sandbox masks `GALATEA_HOME` and `<worktreeRoot>` selectively; non-Git directories reject `worktree` requests cleanly. Dirty or foreign-root worktrees are sealed and preserved on startup recovery rather than deleted automatically. Host Git filter sanitization clears static repository-local `filter.*` entries before checkout, diff inspection, and controlled apply (which applies non-ignored changes up to 16 MiB as unstaged edits into clean same-repository roots while refusing managed worktree targets and submodule gitlink changes); concurrent untrusted modification of `.git/config` during worktree creation falls outside the single-user host threat model.
 - Directory identity and no-follow backup traversal have Linux regression coverage. Native verification on both case-sensitive and case-insensitive macOS volumes remains pending.
@@ -63,7 +64,7 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 |---|---|
 | Managed suites | Verified on Linux/WSL2 (`lint`, `unit`, and `full`, including real PTY and Unix-socket IPC fixtures); earlier full runs also passed on macOS arm64 and Linux arm64 containers. The descriptor-relative file replacement and regular-file offset checks await a run on those two platforms. |
 | Shell execution | Bubblewrap mount and PID-namespace isolation and unsandboxed `setsid` process-group termination verified on Linux/WSL2; macOS Seatbelt and macOS process-tree termination require a host run. |
-| Native avatar and GPU | Verified on a discrete GPU under Linux/WSL2 (`avatar-native`, `check-renderer`, `check-stability`, `check-glyphs`, `check-lifetime`, `check-studio`) plus Vulkan `llvmpipe`; integrated GPUs and macOS remain unqualified. |
+| Native avatar and GPU | The embedded asset ABI has Vulkan `llvmpipe` coverage. Earlier renderer revisions were verified on a discrete GPU under Linux/WSL2 (`avatar-native`, `check-renderer`, `check-stability`, `check-glyphs`, `check-lifetime`, `check-studio`) plus Vulkan `llvmpipe`; integrated GPUs and macOS remain unqualified. |
 | Providers | Local HTTP fixtures cover standalone and host-backed model discovery, including gateway catalogs larger than 200 entries. Live-provider runs predate current code. |
 | Terminal UI | Automated virtual-terminal and Linux PTY journeys pass; real desktop terminal, IME, clipboard, and screen-reader checks remain open (see [real-terminal acceptance](testing.md#real-terminal-acceptance)). |
 

@@ -18,9 +18,9 @@ let private withDirectory action =
 let private publish (version: string) staging =
     File.WriteAllText(Path.Combine(staging, "Galatea.App"), version)
     File.WriteAllText(Path.Combine(staging, "Galatea.App.dll"), version + " assembly")
-    let assets = Path.Combine(staging, "avatar", "shaders")
+    let assets = Path.Combine(staging, "runtimes", "linux-x64", "native")
     Directory.CreateDirectory assets |> ignore
-    File.WriteAllText(Path.Combine(assets, "studio.bin"), version + " shader")
+    File.WriteAllText(Path.Combine(assets, "libe_sqlite3.so"), version + " library")
 
 let private expectClean root bin =
     Expect.sequenceEqual
@@ -92,9 +92,9 @@ let tests =
                         "assembly name is preserved"
 
                     Expect.equal
-                        (File.ReadAllText(Path.Combine(app, "avatar", "shaders", "studio.bin")))
-                        "first shader"
-                        "nested avatar assets are preserved"
+                        (File.ReadAllText(Path.Combine(app, "runtimes", "linux-x64", "native", "libe_sqlite3.so")))
+                        "first library"
+                        "nested runtime assets are preserved"
 
                     expectClean root bin))
             testCase "normalizes install paths and the absolute command link target" (fun () ->

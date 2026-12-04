@@ -40,8 +40,10 @@ module AgentDirectory =
         else
             Error "Invalid provider name for an API key file."
 
+    type private ResourceAnchor = ResourceAnchor
+
     let internal openDefaultConfig () =
-        System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream "Galatea.default-config.json"
+        typeof<ResourceAnchor>.Assembly.GetManifestResourceStream "Galatea.default-config.json"
         |> Option.ofObj
         |> Option.defaultWith (fun () -> invalidOp "Missing bundled configuration.")
 

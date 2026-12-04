@@ -6,7 +6,7 @@ open System.Buffers.Binary
 open System.Diagnostics
 open System.IO
 open System.Numerics
-open System.Reflection
+open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
 open Expecto
@@ -60,7 +60,7 @@ let private startInfo arguments =
 
     // Short-lived diagnostic sockets can disappear while another fixture mounts its offline sandbox.
     info.Environment["DOTNET_EnableDiagnostics"] <- "0"
-    info.ArgumentList.Add(Assembly.GetExecutingAssembly().Location)
+    info.ArgumentList.Add(Environment.GetCommandLineArgs().[0])
     arguments |> List.iter info.ArgumentList.Add
     info
 
@@ -206,6 +206,64 @@ let private adapter (renderer: WorkerRenderer) =
             renderer.Pan(width, height, dx, dy, state)
 
         member _.Dispose() = (renderer :> IDisposable).Dispose()
+    }
+
+// Called inside FSI so its load context and native import cache belong to a foreign host.
+let checkExternalHost (app: string) =
+    Expect.notEqual
+        (Path.TrimEndingDirectorySeparator AppContext.BaseDirectory)
+        (Path.GetDirectoryName app |> nonNull)
+        "foreign base directory"
+
+    Expect.isTrue (File.Exists app) "application output"
+    AppContext.SetData("Galatea.App.Path", app)
+    let info = WorkerProcess.startInfo "test-pipe"
+    Expect.equal (Seq.toList info.ArgumentList) [ app; "--avatar-worker"; "test-pipe" ] "dotnet worker target"
+
+    NativeLibrary.SetDllImportResolver(
+        typeof<AvatarOptions>.Assembly,
+        fun name _ _ ->
+            if name = "galatea-avatar-gpu" then
+                NativeLibrary.GetMainProgramHandle()
+            else
+                0n
+    )
+
+    try
+        use _renderer = GpuRaster.createWithAssets [||] 0 1 "cpu"
+        failtest "A library without the asset entry point created a renderer."
+    with :? InvalidOperationException as error ->
+        Expect.stringContains error.Message "avatar-native" "rebuild instructions"
+
+        match error.InnerException with
+        | :? EntryPointNotFoundException as missing ->
+            Expect.stringContains missing.Message "avatar_gpu_create_from_assets" "asset table ABI"
+        | _ -> failtestf "Expected a missing native export: %O" error
+
+let private runFsi directory args =
+    task {
+        let info =
+            ProcessStartInfo(
+                "dotnet",
+                WorkingDirectory = directory,
+                UseShellExecute = false,
+                RedirectStandardError = true
+            )
+
+        for arg in "fsi" :: args do
+            info.ArgumentList.Add arg
+
+        info.Environment["DOTNET_EnableDiagnostics"] <- "0"
+        use child = Process.Start info |> nonNull
+
+        try
+            let diagnostic = child.StandardError.ReadToEndAsync()
+            do! child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds 30.)
+            let! stderr = diagnostic
+            return child.ExitCode, stderr
+        finally
+            if not child.HasExited then
+                child.Kill(true)
     }
 
 let tests =
@@ -555,6 +613,64 @@ let tests =
             testList
                 "integration"
                 [
+                    testCaseTask "FSI loads the client outside its base and reports an incompatible native library"
+                    <| fun () ->
+                        temporary (fun root ->
+                            task {
+                                let script = Path.Combine(root, "host.fsx")
+
+                                File.WriteAllText(
+                                    script,
+                                    "#r \"Galatea.App.Tests.dll\"\nGalatea.App.AvatarWorkerTests.checkExternalHost fsi.CommandLineArgs[1]"
+                                )
+
+                                let! code, diagnostic =
+                                    runFsi
+                                        root
+                                        [
+                                            "-I:" + AppContext.BaseDirectory
+                                            script
+                                            Path.Combine(AppContext.BaseDirectory, "Galatea.App.dll")
+                                        ]
+
+                                Expect.equal code 0 diagnostic
+                            })
+
+                    testCaseTask "capture resolves equivalent FSI library directories before creating output"
+                    <| fun () ->
+                        temporary (fun root ->
+                            task {
+                                let script =
+                                    Path.GetFullPath(
+                                        Path.Combine(__SOURCE_DIRECTORY__, "../../tools/Avatar/capture.fsx")
+                                    )
+
+                                let output = Path.Combine(root, "output")
+                                let model = Path.Combine(root, "missing.pmx")
+                                let args = [ script; "--"; "--model"; model; "--output"; output ]
+                                let refs = AppContext.BaseDirectory
+
+                                let! code, diagnostic =
+                                    runFsi
+                                        root
+                                        ([ "-I"; refs; "--lib:" + Path.Combine(refs, "."); "/I:" + refs ] @ args)
+
+                                Expect.notEqual code 0 "missing model"
+                                Expect.stringContains diagnostic "FileNotFoundException" diagnostic
+                                Expect.stringContains diagnostic model "normalized to one binary directory"
+                                Expect.isFalse (Directory.Exists output) "no output created"
+
+                                File.Copy(
+                                    Path.Combine(refs, "Galatea.Client.dll"),
+                                    Path.Combine(root, "Galatea.Client.dll")
+                                )
+
+                                let! code, diagnostic = runFsi root ([ "-I:" + refs; "/I"; root ] @ args)
+                                Expect.notEqual code 0 "ambiguous binary directories"
+                                Expect.stringContains diagnostic "Pass one Galatea.Client output directory" diagnostic
+                                Expect.isFalse (Directory.Exists output) "ambiguous input created no output"
+                            })
+
                     testCaseTask "creation is lazy and successful frames preserve metadata and ownership"
                     <| fun () ->
                         task {

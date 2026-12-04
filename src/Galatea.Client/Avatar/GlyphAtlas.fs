@@ -59,7 +59,7 @@ module GlyphAtlas =
         then
             invalid ()
 
-    let decode (bytes: byte array) =
+    let readBytes (bytes: byte array) =
         let word offset =
             BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(offset, 4))
 
@@ -97,6 +97,8 @@ module GlyphAtlas =
                 Coverage = coverage
             })
 
+    let decode bytes = readBytes bytes
+
     let encode (glyphs: Glyph array) =
         if glyphs.Length = 0 || glyphs.Length > MaximumGlyphs then
             invalid ()
@@ -132,4 +134,4 @@ module GlyphAtlas =
 
         let bytes = Array.zeroCreate<byte>(int stream.Length)
         stream.ReadExactly bytes
-        decode bytes
+        readBytes bytes

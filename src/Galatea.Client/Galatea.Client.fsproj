@@ -1,4 +1,21 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../AvatarNative.props" />
+
+  <ItemGroup>
+    <EmbeddedResource Include="../Galatea.App/Avatar/Assets/licenses/Fairfax-HD-OFL.txt" LogicalName="avatar/licenses/Fairfax-HD-OFL.txt" />
+    <EmbeddedResource Include="../Galatea.App/Avatar/Assets/licenses/NOTICE.txt" LogicalName="avatar/licenses/NOTICE.txt" />
+    <EmbeddedResource Include="../Galatea.App/Avatar/Assets/licenses/wgpu-APACHE.txt" LogicalName="avatar/licenses/wgpu-APACHE.txt" />
+    <EmbeddedResource Include="../Galatea.App/Avatar/Assets/licenses/wgpu-MIT.txt" LogicalName="avatar/licenses/wgpu-MIT.txt" />
+    <EmbeddedResource Include="../Galatea.App/Avatar/Assets/shaders/adaptive.wgsl" LogicalName="avatar/shaders/adaptive.wgsl" />
+    <EmbeddedResource Include="../Galatea.App/Avatar/Assets/shaders/bloom.wgsl" LogicalName="avatar/shaders/bloom.wgsl" />
+    <EmbeddedResource Include="../Galatea.App/Avatar/Assets/shaders/glyphs.bin" LogicalName="avatar/shaders/glyphs.bin" />
+    <EmbeddedResource Include="../Galatea.App/Avatar/Assets/shaders/resolve.wgsl" LogicalName="avatar/shaders/resolve.wgsl" />
+    <EmbeddedResource Include="../Galatea.App/Avatar/Assets/shaders/scene.wgsl" LogicalName="avatar/shaders/scene.wgsl" />
+    <EmbeddedResource Include="../Galatea.App/Avatar/Assets/shaders/skinning.wgsl" LogicalName="avatar/shaders/skinning.wgsl" />
+    <EmbeddedResource Include="../Galatea.App/Avatar/Assets/shaders/stage-visuals.wgsl" LogicalName="avatar/shaders/stage-visuals.wgsl" />
+    <EmbeddedResource Include="../Galatea.App/Avatar/Native/vendor/directx-headers/LICENSE" LogicalName="avatar/licenses/DirectX-Headers-LICENSE" />
+    <EmbeddedResource Include="$(AvatarNativeDir)/studio.bin" LogicalName="avatar/shaders/studio.bin" Condition="Exists('$(AvatarNativeDir)/studio.bin')" />
+  </ItemGroup>
 
   <ItemGroup>
     <Compile Include="../Shared/ImageInput.fs" Link="ImageInput.fs" />
@@ -23,7 +40,7 @@
     <Compile Include="Terminal/TerminalRunLoop.fs" />
     <Compile Include="Terminal/UiApp.fs" />
     <Compile Include="Terminal/TerminalDevice.fs" />
-    <Compile Include="Avatar/NativeLibraries.fs" />
+    <Compile Include="Avatar/AvatarAssets.fs" />
     <Compile Include="Avatar/StageVisuals.fs" />
     <Compile Include="Avatar/GlyphAtlas.fs" />
     <Compile Include="Avatar/GlyphCatalog.fs" />

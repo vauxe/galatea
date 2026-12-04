@@ -160,7 +160,7 @@ let tests =
             <| fun () ->
                 task {
                     let start = ProcessStartInfo("dotnet", UseShellExecute = false)
-                    start.ArgumentList.Add(typeof<Tree>.Assembly.Location)
+                    start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Galatea.App.Tests.dll"))
                     start.ArgumentList.Add("--json-readers-probe")
                     start.Environment["DOTNET_SYSTEM_TEXT_JSON_IS_REFLECTION_ENABLED_BY_DEFAULT"] <- "false"
                     start.Environment["DOTNET_EnableDiagnostics"] <- "0"

@@ -29,6 +29,10 @@ type internal WorkerDeadlines =
 
 module internal WorkerProcess =
     let argument = "--avatar-worker"
+
+    let startInfo pipe =
+        HelperProcess.startInfo [ argument; pipe ]
+
     let pipeOptions = PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly
 
     let deadlines =
@@ -434,8 +438,7 @@ type private WorkerConnection =
 type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessStartInfo, ?deadlines: WorkerDeadlines) =
     let deadlines = defaultArg deadlines WorkerProcess.deadlines
 
-    let launch =
-        defaultArg launch (fun pipe -> HelperProcess.startInfo [ WorkerProcess.argument; pipe ])
+    let launch = defaultArg launch WorkerProcess.startInfo
 
     let lifecycle = obj ()
 

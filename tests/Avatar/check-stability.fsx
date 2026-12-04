@@ -58,7 +58,8 @@ let model =
     }
 
 let glyphs =
-    GlyphAtlas.read (Path.Combine(NativeLibraries.AssetDirectory, "shaders/glyphs.bin"))
+    AvatarAssets.read "avatar/shaders/glyphs.bin"
+    |> GlyphAtlas.readBytes
     |> Array.map (fun g -> uint32 g.Codepoint, g.Coverage)
     |> dict
 

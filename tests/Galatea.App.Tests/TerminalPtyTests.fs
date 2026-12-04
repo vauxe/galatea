@@ -179,7 +179,9 @@ let private startPty assembly arguments repository agentDirectory (environmentOv
         Linux.close master |> ignore
         reraise ()
 
-let private startClientWith = startPty typeof<CliInvocation>.Assembly.Location
+let private startClientWith =
+    startPty (Path.Combine(AppContext.BaseDirectory, "Galatea.App.dll"))
+
 let private startClient = startClientWith [ "attach" ]
 
 let private fieldAt (item: JsonElement) (path: string) =
@@ -2906,7 +2908,7 @@ let private runSpatialNavigation groupJourney () =
 
         let pid, master =
             startPty
-                typeof<WindowSize>.Assembly.Location
+                (Path.Combine(AppContext.BaseDirectory, "Galatea.App.Tests.dll"))
                 [
                     if groupJourney then
                         "--group-pty-child"

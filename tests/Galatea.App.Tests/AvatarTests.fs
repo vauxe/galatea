@@ -1906,6 +1906,114 @@ let tests =
                                     MotionActive = true
                                 })
                             "continuous camera and pacing may lead"
+                    testCase "avatar manifest contains the shader, atlas and license bytes"
+                    <| fun () ->
+                        let repo = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
+                        let source = Path.Combine(repo, "src/Galatea.App/Avatar")
+
+                        let studio =
+                            Path.Combine(
+                                repo,
+                                "artifacts/avatar-native/gpu",
+                                System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier,
+                                "studio.bin"
+                            )
+
+                        let expected =
+                            [
+                                for name in
+                                    [
+                                        "adaptive.wgsl"
+                                        "bloom.wgsl"
+                                        "resolve.wgsl"
+                                        "scene.wgsl"
+                                        "skinning.wgsl"
+                                        "stage-visuals.wgsl"
+                                        "glyphs.bin"
+                                    ] do
+                                    yield "avatar/shaders/" + name, Path.Combine(source, "Assets/shaders", name)
+                                for name in [ "Fairfax-HD-OFL.txt"; "NOTICE.txt"; "wgpu-APACHE.txt"; "wgpu-MIT.txt" ] do
+                                    yield "avatar/licenses/" + name, Path.Combine(source, "Assets/licenses", name)
+                                yield
+                                    "avatar/licenses/DirectX-Headers-LICENSE",
+                                    Path.Combine(source, "Native/vendor/directx-headers/LICENSE")
+                                if File.Exists studio then
+                                    yield "avatar/shaders/studio.bin", studio
+                            ]
+
+                        let names =
+                            typeof<GlyphAtlas.Glyph>.Assembly.GetManifestResourceNames()
+                            |> Array.filter (fun name -> name.StartsWith("avatar/", StringComparison.Ordinal))
+
+                        Expect.equal
+                            (Set.ofArray names)
+                            (expected |> List.map fst |> Set.ofList)
+                            "exact embedded avatar manifest"
+
+                        for name, path in expected do
+                            Expect.sequenceEqual (AvatarAssets.read name) (File.ReadAllBytes path) name
+
+                    testCase "material descriptor has the native 264-byte inline layout"
+                    <| fun () ->
+                        Expect.isFalse
+                            (RuntimeHelpers.IsReferenceOrContainsReferences<GpuRaster.AvatarMaterialDesc>())
+                            "no managed pointers"
+
+                        Expect.equal (sizeof<GpuRaster.AvatarMaterialDesc>) 264 "managed stride"
+
+                        Expect.equal
+                            (System.Runtime.InteropServices.Marshal.SizeOf<GpuRaster.AvatarMaterialDesc>())
+                            264
+                            "native stride"
+
+                    testCase "native error decoding accepts a full buffer without a terminator"
+                    <| fun () ->
+                        let full = Array.create 4096 (byte 'x')
+                        Expect.equal (GpuRaster.decodeError full) (String('x', full.Length)) "full native diagnostic"
+                        full[1] <- 0uy
+                        Expect.equal (GpuRaster.decodeError full) "x" "terminated diagnostic"
+
+                    testCase "native bridge rejects malformed asset tables before adapter selection"
+                    <| fun () ->
+                        let extension = if OperatingSystem.IsMacOS() then ".dylib" else ".so"
+
+                        if
+                            not (
+                                File.Exists(Path.Combine(AppContext.BaseDirectory, "libgalatea-avatar-gpu" + extension))
+                            )
+                        then
+                            skiptest "Build avatar-native to exercise the native validation boundary."
+
+                        let bytes = [| 1uy; 2uy; 3uy |]
+
+                        let reject entries message =
+                            try
+                                use _renderer = GpuRaster.createWithAssets entries 0 1 "cpu"
+                                failtest "Invalid assets created a renderer."
+                            with :? InvalidOperationException as error ->
+                                Expect.equal error.Message ("GPU renderer: " + message) "native refusal"
+
+                            Expect.sequenceEqual bytes [| 1uy; 2uy; 3uy |] "caller data remained intact"
+
+                        for missing in AvatarAssets.gpuNames do
+                            let entries =
+                                AvatarAssets.gpuNames
+                                |> List.filter ((<>) missing)
+                                |> List.map (fun n -> n, bytes)
+                                |> List.toArray
+
+                            reject entries ("Missing GPU asset: " + missing)
+
+                        reject [| "scene.wgsl", bytes; "scene.wgsl", bytes |] "Duplicate GPU asset: scene.wgsl"
+
+                        reject [||] "Missing GPU asset: scene.wgsl"
+                        reject (Array.create 9 ("", bytes)) "Invalid GPU asset table."
+                        reject [| "other.wgsl", bytes |] "Unknown GPU asset name."
+                        reject [| "stage-visuals.wgsl" + String('x', 4078), bytes |] "Unknown GPU asset name."
+
+                        for entry in [ "", bytes; "scene.wgsl", [||]; "studio.bin", Array.zeroCreate 1048577 ] do
+                            reject [| entry |] "Invalid GPU asset name, data, or size."
+
                     testCase "GPU renderer imports keep the SafeHandle alive for every native operation"
                     <| fun () ->
                         use file =
@@ -1921,7 +2029,7 @@ let tests =
                                 let name = metadata.GetString m.Name
 
                                 name.StartsWith("avatar_gpu_", StringComparison.Ordinal)
-                                && name <> "avatar_gpu_create"
+                                && name <> "avatar_gpu_create_from_assets"
                                 && name <> "avatar_gpu_destroy")
                             |> Seq.toList
 

@@ -10,6 +10,7 @@
 #include <webgpu/wgpu.h>
 #include "gpu-selection.h"
 #include "gpu-device.h"
+#include "avatar-assets.h"
 #include "glyph-atlas.h"
 #include "studio-format.h"
 #ifdef __linux__
@@ -92,7 +93,7 @@ static void yield_readback(void) {
 
 typedef enum { ShadowOff, ShadowSoft } ShadowMode;
 
-typedef struct {
+struct Renderer {
   WGPUInstance instance;
   WGPUAdapter adapter;
   WGPUDevice device;
@@ -119,8 +120,8 @@ typedef struct {
   float lighting[16];
   float post[4];
   ShadowMode shadow_mode;
-  int environment_ready;
-  char asset_directory[4096];
+  unsigned char *studio;
+  size_t studio_size;
   Texture *textures;
   Material *materials;
   Texture color, picking, depth, geometry;
@@ -144,7 +145,7 @@ typedef struct {
   size_t tex_linear_cap;
   DeviceState lifecycle;
   char description[512];
-} Renderer;
+};
 
 static int fail(Renderer *r, const char *msg) {
   return device_state_fail(&r->lifecycle, msg);
@@ -189,93 +190,66 @@ API void avatar_gpu_cancel_cells(Renderer *r) {
   }
 }
 
-static unsigned char *file_data(Renderer *r, const char *directory,
-                                const char *name, size_t *size) {
-  char path[4096];
-  if (snprintf(path, sizeof(path), "%s/%s", directory, name) >=
-      (int)sizeof(path)) {
-    fail(r, "Asset path too long.");
-    return NULL;
+enum AssetIndex { Scene, Bloom, Adaptive, Resolve, Skinning, StageVisuals, Glyphs, Studio };
+_Static_assert(Studio + 1 == AVATAR_ASSET_COUNT, "GPU asset table size");
+static const char *const asset_names[AVATAR_ASSET_COUNT] = {
+  "scene.wgsl", "bloom.wgsl", "adaptive.wgsl", "resolve.wgsl", "skinning.wgsl",
+  "stage-visuals.wgsl", "glyphs.bin", "studio.bin"
+};
+
+static int resolve_assets(Renderer *r, const AvatarAsset *assets, int count,
+                          const AvatarAsset *required[AVATAR_ASSET_COUNT]) {
+  if (count < 0 || count > AVATAR_ASSET_COUNT || (count && !assets)) return fail(r, "Invalid GPU asset table.");
+  for (int i = 0; i < count; i++) {
+    const AvatarAsset *asset = &assets[i];
+    if (!asset->name || !asset->name[0] || !asset->data || !asset->size || asset->size > 1048576)
+      return fail(r, "Invalid GPU asset name, data, or size.");
+    int slot = 0;
+    while (slot < AVATAR_ASSET_COUNT && strncmp(asset->name, asset_names[slot], strlen(asset_names[slot]) + 1)) slot++;
+    if (slot == AVATAR_ASSET_COUNT) return fail(r, "Unknown GPU asset name.");
+    if (required[slot]) {
+      char message[256];
+      snprintf(message, sizeof(message), "Duplicate GPU asset: %s", asset_names[slot]);
+      return fail(r, message);
+    }
+    required[slot] = asset;
   }
-  FILE *f;
-#ifdef _WIN32
-  wchar_t wide[4096];
-  if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
-                           4096)) {
-    fail(r, "Invalid UTF-8 asset path.");
-    return NULL;
+  for (int i = 0; i < AVATAR_ASSET_COUNT; i++) {
+    if (!required[i]) {
+      char message[256];
+      snprintf(message, sizeof(message), "Missing GPU asset: %s", asset_names[i]);
+      return fail(r, message);
+    }
   }
-  f = _wfopen(wide, L"rb");
-#else
-  f = fopen(path, "rb");
-#endif
-  if (!f) {
-    snprintf(path, sizeof(path), "Missing GPU asset: %s", name);
-    fail(r, path);
-    return NULL;
-  }
-  if (fseek(f, 0, SEEK_END)) {
-    fclose(f);
-    fail(r, "Asset is not seekable.");
-    return NULL;
-  }
-  long n = ftell(f);
-  if (n < 1 || n > 1048576) {
-    fclose(f);
-    fail(r, "GPU asset exceeds 1 MiB or is empty.");
-    return NULL;
-  }
-  rewind(f);
-  unsigned char *p = malloc((size_t)n + 1);
-  if (!p) {
-    fclose(f);
-    fail(r, "Asset allocation failed.");
-    return NULL;
-  }
-  size_t got = fread(p, 1, (size_t)n, f);
-  fclose(f);
-  if (got != (size_t)n) {
-    free(p);
-    fail(r, "Asset read failed.");
-    return NULL;
-  }
-  p[n] = 0;
-  *size = (size_t)n;
-  return p;
+  return 1;
 }
 
-static unsigned char *shader_code(Renderer *r, const char *directory,
-                                  const char *name, int stage_visuals, size_t *size) {
-  unsigned char *code = file_data(r, directory, name, size);
-  if (!code || !stage_visuals) return code;
-  size_t prefix_size;
-  unsigned char *prefix = file_data(r, directory, "stage-visuals.wgsl", &prefix_size);
-  unsigned char *joined = prefix ? realloc(prefix, prefix_size + 1 + *size + 1) : NULL;
-  if (joined) {
-    joined[prefix_size] = '\n';
-    memcpy(joined + prefix_size + 1, code, *size + 1);
-    *size += prefix_size + 1;
-  } else if (prefix) {
-    free(prefix);
-    fail(r, "Shader allocation failed.");
-  }
-  free(code);
-  return joined;
+static unsigned char *join_shader(Renderer *r, const AvatarAsset *asset,
+                                  const AvatarAsset *prefix, size_t *size) {
+  size_t offset = prefix->size + 1;
+  *size = offset + asset->size;
+  unsigned char *code = malloc(*size);
+  if (!code) { fail(r, "Shader allocation failed."); return NULL; }
+  memcpy(code, prefix->data, prefix->size);
+  code[prefix->size] = '\n';
+  memcpy(code + offset, asset->data, asset->size);
+  return code;
 }
 
-static WGPUShaderModule shader(Renderer *r, const char *directory,
-                               const char *name, int stage_visuals) {
-  size_t n;
-  unsigned char *p = shader_code(r, directory, name, stage_visuals, &n);
-  if (!p)
-    return NULL;
+static WGPUShaderModule shader(Renderer *r, const AvatarAsset *asset, const AvatarAsset *prefix) {
+  size_t size = asset->size;
+  unsigned char *joined = NULL;
+  if (prefix) {
+    joined = join_shader(r, asset, prefix, &size);
+    if (!joined) return NULL;
+  }
   WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
-  source.code = (WGPUStringView){(char *)p, n};
+  source.code = (WGPUStringView){(const char *)(joined ? joined : asset->data), size};
   WGPUShaderModuleDescriptor d = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
   d.nextInChain = &source.chain;
-  d.label = S(name);
+  d.label = S(asset->name);
   WGPUShaderModule result = wgpuDeviceCreateShaderModule(r->device, &d);
-  free(p);
+  free(joined);
   return result;
 }
 
@@ -465,6 +439,7 @@ API void avatar_gpu_destroy(Renderer *r) {
   DROP(Device, r->device);
   DROP(Adapter, r->adapter);
   DROP(Instance, r->instance);
+  free(r->studio);
   free(r->tex_encoded);
   free(r->tex_linear);
   free(r->textures);
@@ -503,19 +478,16 @@ static void upload_half(Renderer *r,Texture *target,int level,int width,int heig
 }
 
 static int prepare_environment(Renderer *r) {
-  if(r->environment_ready) return 1;
-  size_t size=0;
-  unsigned char *data=file_data(r,r->asset_directory,"studio.bin",&size);
-  if(!data) return 0;
-  if(!studio_data_decode(data,size)) {
-    free(data);return fail(r,"Invalid studio reflection asset; rebuild avatar-native.");
-  }
+  if (!r->studio) return 1;
+  unsigned char *data = r->studio;
+  if (!studio_data_decode(data, r->studio_size))
+    return fail(r,"Invalid studio reflection asset; rebuild avatar-native.");
   uint16_t *pixels=(uint16_t *)(data+8);
   free_texture(&r->environment);free_texture(&r->environment_brdf);
   r->environment=texture(r,256,128,STUDIO_LEVELS,WGPUTextureFormat_RGBA16Float,WGPUTextureUsage_TextureBinding|WGPUTextureUsage_CopyDst);
   r->environment_brdf=texture(r,128,128,1,WGPUTextureFormat_RGBA16Float,WGPUTextureUsage_TextureBinding|WGPUTextureUsage_CopyDst);
   if(!r->environment.texture || !r->environment_brdf.texture || atomic_load(&r->lifecycle.failed)) {
-    free(data);return fail(r,"Studio reflection texture allocation failed.");
+    return fail(r,"Studio reflection texture allocation failed.");
   }
   size_t offset=0;
   for(int level=0;level<STUDIO_LEVELS;level++) {
@@ -524,7 +496,9 @@ static int prepare_environment(Renderer *r) {
     offset+=(size_t)width*height*4;
   }
   upload_half(r,&r->environment_brdf,0,128,128,pixels+offset);
-  free(data);bind_lighting(r);r->environment_ready=1;
+  free(r->studio);
+  r->studio = NULL;
+  bind_lighting(r);
   return !atomic_load(&r->lifecycle.failed);
 }
 
@@ -857,19 +831,22 @@ static int choose_device(Renderer *r, const char *selector, const char *wsl_name
   return fail(r, message);
 }
 
-API Renderer *avatar_gpu_create(const char *directory, int textures,
+API Renderer *avatar_gpu_create_from_assets(const AvatarAsset *assets, int asset_count, int textures,
                                 int materials, const char *selection,
                                 char *error, int capacity) {
+  if (!error || capacity < 1) return NULL;
   Renderer *r = calloc(1, sizeof(*r));
   if (!r) {
     snprintf(error, capacity, "Renderer allocation failed.");
     return NULL;
   }
   if (!device_state_init(&r->lifecycle)) goto failed;
-  if(!directory || strlen(directory)>=sizeof(r->asset_directory)) {
-    fail(r,"Invalid shader directory.");goto failed;
-  }
-  strcpy(r->asset_directory,directory);
+  const AvatarAsset *required[AVATAR_ASSET_COUNT] = {0};
+  if (!resolve_assets(r, assets, asset_count, required)) goto failed;
+  r->studio_size = required[Studio]->size;
+  r->studio = malloc(r->studio_size);
+  if (!r->studio) { fail(r, "Studio asset allocation failed."); goto failed; }
+  memcpy(r->studio, required[Studio]->data, r->studio_size);
   const char *selector = selection;
   char wsl_name[512] = "";
   int wsl_discrete = 0;
@@ -947,7 +924,7 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
   r->limits = (WGPULimits)WGPU_LIMITS_INIT;
   wgpuDeviceGetLimits(r->device, &r->limits);
   r->queue = wgpuDeviceGetQueue(r->device);
-  WGPUShaderModule module = shader(r, directory, "scene.wgsl", 0);
+  WGPUShaderModule module = shader(r, required[Scene], NULL);
   if (!module || atomic_load(&r->lifecycle.failed)) {
     DROP(ShaderModule, module);
     goto failed;
@@ -969,7 +946,7 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
   r->shadow_shader = module;
   if (atomic_load(&r->lifecycle.failed))
     goto failed;
-  module = shader(r, directory, "bloom.wgsl", 0);
+  module = shader(r, required[Bloom], NULL);
   if (!module || atomic_load(&r->lifecycle.failed)) {
     DROP(ShaderModule, module);
     goto failed;
@@ -978,12 +955,7 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
   DROP(ShaderModule, module);
   if (atomic_load(&r->lifecycle.failed))
     goto failed;
-  size_t glyph_size;
-  unsigned char *glyphs = file_data(r, directory, "glyphs.bin", &glyph_size);
-  if (!glyphs)
-    goto failed;
-  uint32_t *geometry = glyph_atlas_decode(glyphs, glyph_size, &r->glyph_bytes);
-  free(glyphs);
+  uint32_t *geometry = glyph_atlas_decode(required[Glyphs]->data, required[Glyphs]->size, &r->glyph_bytes);
   if (!geometry) {
     fail(r, "Invalid or unsupported avatar glyph atlas.");
     goto failed;
@@ -996,7 +968,7 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
   r->glyphs = buffer(r, r->glyph_bytes,
                      WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, geometry);
   free(geometry);
-  module = shader(r, directory, "adaptive.wgsl", 1);
+  module = shader(r, required[Adaptive], required[StageVisuals]);
   if (!module || atomic_load(&r->lifecycle.failed)) {
     DROP(ShaderModule, module);
     goto failed;
@@ -1010,7 +982,7 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
   r->adaptive = wgpuDeviceCreateComputePipeline(r->device, &compute);
   DROP(ShaderModule, module);
   if (atomic_load(&r->lifecycle.failed)) goto failed;
-  module = shader(r, directory, "resolve.wgsl", 1);
+  module = shader(r, required[Resolve], required[StageVisuals]);
   if (!module || atomic_load(&r->lifecycle.failed)) { DROP(ShaderModule,module); goto failed; }
   compute.compute.module=module;
   compute.layout = r->resolve_layout;
@@ -1019,7 +991,7 @@ API Renderer *avatar_gpu_create(const char *directory, int textures,
   r->downsample=wgpuDeviceCreateComputePipeline(r->device,&compute);
   compute.compute.entryPoint = S("main");
   DROP(ShaderModule,module);
-  module = shader(r, directory, "skinning.wgsl", 0);
+  module = shader(r, required[Skinning], NULL);
   if (!module || atomic_load(&r->lifecycle.failed)) { DROP(ShaderModule,module); goto failed; }
   compute.layout = NULL;
   compute.compute.module = module;
@@ -1453,6 +1425,7 @@ typedef struct AvatarMaterialDesc {
   int first, count, texture, sphere, sphere_mode, toon, profiled;
   float diffuse[4], pmx[7], surface[8], pbr[8], layers[8], shade[8], anime[16];
 } AvatarMaterialDesc;
+_Static_assert(sizeof(AvatarMaterialDesc) == 264, "Avatar material ABI layout");
 
 API int avatar_gpu_material(Renderer *r, int index, const AvatarMaterialDesc *desc) {
   if (atomic_load(&r->lifecycle.failed)) return 0;

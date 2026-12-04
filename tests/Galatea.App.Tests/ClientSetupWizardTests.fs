@@ -6077,7 +6077,7 @@ let private terminalTests =
                     RedirectStandardError = true
                 )
 
-            start.ArgumentList.Add(typeof<CliInvocation>.Assembly.Location)
+            start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Galatea.App.dll"))
             start.ArgumentList.Add("setup")
             use child = Process.Start start |> Option.ofObj |> Option.get
             use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)

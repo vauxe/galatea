@@ -3,7 +3,6 @@ module internal Galatea.Tests.UnixPty
 open System
 open System.Collections
 open System.IO
-open System.Reflection
 open System.Runtime.InteropServices
 open Galatea.Terminal
 
@@ -14,7 +13,7 @@ let testCommand arguments =
     [
         executable
         if String.Equals(Path.GetFileNameWithoutExtension executable, "dotnet", StringComparison.OrdinalIgnoreCase) then
-            Assembly.GetExecutingAssembly().Location
+            Environment.GetCommandLineArgs().[0]
         yield! arguments
     ]
 

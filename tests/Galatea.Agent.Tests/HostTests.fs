@@ -577,7 +577,7 @@ let private crashRecoveryTest =
                 let start =
                     ProcessStartInfo("dotnet", UseShellExecute = false, RedirectStandardOutput = true)
 
-                start.ArgumentList.Add(typeof<FakeModel>.Assembly.Location)
+                start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Galatea.Agent.Tests.dll"))
                 start.ArgumentList.Add "--crash-host"
                 start.ArgumentList.Add directory
                 use crashHost = new Process(StartInfo = start)

@@ -96,8 +96,6 @@ if
 then
     failwith "Capture output must be absent or empty; previous evidence is never overwritten."
 
-Directory.CreateDirectory(output) |> ignore
-
 let hashFile path =
     use stream = File.OpenRead path in Convert.ToHexString(SHA256.HashData stream)
 
@@ -144,6 +142,37 @@ let png path width height (rgb: byte array) =
     chunk "IDAT" (compressed.ToArray())
     chunk "IEND" Array.empty
 
+let binaryDirectory =
+    let rec includePaths args =
+        seq {
+            match args with
+            | ("-I" | "/I") :: directories :: rest ->
+                yield directories
+                yield! includePaths rest
+            | arg :: rest ->
+                for prefix in [ "-I:"; "/I:"; "--lib:" ] do
+                    if arg.StartsWith(prefix, StringComparison.Ordinal) then
+                        yield arg.Substring(prefix.Length)
+
+                yield! includePaths rest
+            | [] -> ()
+        }
+
+    let paths =
+        Environment.GetCommandLineArgs()
+        |> Array.takeWhile ((<>) fsi.CommandLineArgs[0])
+        |> List.ofArray
+        |> includePaths
+        |> Seq.collect (fun paths -> paths.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        |> Seq.map (Path.GetFullPath >> Path.TrimEndingDirectorySeparator)
+        |> Seq.filter (fun path -> File.Exists(Path.Combine(path, "Galatea.Client.dll")))
+        |> Seq.distinct
+        |> Seq.toList
+
+    match paths with
+    | [ path ] -> path
+    | _ -> failwith "Pass one Galatea.Client output directory to FSI with -I or --lib."
+
 let model = Model.load modelPath
 
 let renderer =
@@ -154,13 +183,13 @@ let renderer =
         ?motionProfile = optional "--motion-profile"
     )
 
-let atlasPath = Path.Combine(NativeLibraries.AssetDirectory, "shaders/glyphs.bin")
+let atlasBytes = AvatarAssets.read "avatar/shaders/glyphs.bin"
 
 let coverageFor =
     match glyphMode with
     | CellDisplay.Chars ->
         let glyphs =
-            GlyphAtlas.read atlasPath
+            GlyphAtlas.readBytes atlasBytes
             |> Array.map (fun g -> uint32 g.Codepoint, g.Coverage)
             |> dict
 
@@ -218,15 +247,24 @@ let sources =
     |> Seq.toArray
 
 let binaryFiles =
+    let extension = if OperatingSystem.IsMacOS() then ".dylib" else ".so"
+
     [|
-        yield Path.Combine(NativeLibraries.Directory, "Galatea.Client.dll")
-        yield Path.Combine(NativeLibraries.Directory, "Galatea.Protocol.dll")
-        yield!
-            Directory.GetFiles(NativeLibraries.AssetDirectory)
-            |> Array.filter (fun p -> [ ".so"; ".dll"; ".dylib" ] |> List.contains (Path.GetExtension p))
-        yield! Directory.GetFiles(Path.Combine(NativeLibraries.AssetDirectory, "shaders"))
+        for name in
+            [
+                "Galatea.Client.dll"
+                "Galatea.Protocol.dll"
+                "libgalatea-avatar-gpu" + extension
+                "libwgpu_native" + extension
+            ] do
+            let path = Path.Combine(binaryDirectory, name)
+            yield path, hashFile path
+        for name in AvatarAssets.gpuNames do
+            let resource = "avatar/shaders/" + name
+            yield resource, Convert.ToHexString(SHA256.HashData(AvatarAssets.read resource))
     |]
-    |> Array.map (fun p -> p, hashFile p)
+
+Directory.CreateDirectory(output) |> ignore
 
 writeJson "manifest.json" (fun w ->
     let files (key: string) (values: (string * string) array) =
@@ -253,7 +291,7 @@ writeJson "manifest.json" (fun w ->
     w.WriteNumber("rows", rows)
     w.WriteNumber("sampleWidth", width)
     w.WriteNumber("sampleHeight", height)
-    w.WriteString("atlasSha256", hashFile atlasPath)
+    w.WriteString("atlasSha256", Convert.ToHexString(SHA256.HashData atlasBytes))
     optionalText "profile" (optional "--profile")
     optionalText "profileSha256" (optional "--profile" |> Option.map hashFile)
     let motion = optional "--motion-profile"

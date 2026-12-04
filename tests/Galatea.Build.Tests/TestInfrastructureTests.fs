@@ -3,7 +3,6 @@ module Galatea.Build.TestInfrastructureTests
 open System
 open System.Diagnostics
 open System.IO
-open System.Reflection
 open System.Threading
 open System.Threading.Tasks
 open System.Xml.Linq
@@ -14,7 +13,7 @@ let private start mode root =
     let info =
         ProcessStartInfo("dotnet", WorkingDirectory = root, UseShellExecute = false)
 
-    for argument in [ Assembly.GetExecutingAssembly().Location; "--test-fixture"; mode; root ] do
+    for argument in [ Environment.GetCommandLineArgs().[0]; "--test-fixture"; mode; root ] do
         info.ArgumentList.Add argument
 
     info
@@ -532,13 +531,48 @@ let tests =
                                 skiptest "Process group cleanup requires Linux with an executable setsid."
                         }
 
+                    testCase "App and Client independently require the target RID studio for AOT" (fun () ->
+                        temporary (fun root ->
+                            let repo = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
+                            let missingRid = "missing-" + Guid.NewGuid().ToString("N")
+
+                            for project, target in
+                                [
+                                    "Galatea.App", "PrepareForBuild"
+                                    "Galatea.Client", "PrepareForBuild"
+                                    "Galatea.App", "PrepareForPublish"
+                                ] do
+                                let info = ProcessStartInfo("dotnet", WorkingDirectory = repo)
+
+                                for arg in
+                                    [
+                                        "msbuild"
+                                        "src/" + project
+                                        "-t:" + target
+                                        "-p:BuildProjectReferences=false"
+                                        "-p:PublishAot=true"
+                                        "-p:RuntimeIdentifier=" + missingRid
+                                    ] do
+                                    info.ArgumentList.Add arg
+
+                                let log = Path.Combine(root, project + ".log")
+
+                                Expect.notEqual
+                                    (TestSuites.runProcess info (TimeSpan.FromSeconds 30.) log)
+                                    0
+                                    "missing AOT input"
+
+                                Expect.stringContains
+                                    (File.ReadAllText log)
+                                    (missingRid + "/studio.bin")
+                                    "target RID prerequisite"))
                     testCase "multiple requested build targets execute each action once" (fun () ->
                         temporary (fun root ->
                             let command = ProcessStartInfo("dotnet", WorkingDirectory = root)
 
                             for argument in
                                 [
-                                    typeof<TestSuites.Suite>.Assembly.Location
+                                    (Path.Combine(AppContext.BaseDirectory, "Build.dll"))
                                     "--target"
                                     "doc-check"
                                     "doc-check"
@@ -558,7 +592,7 @@ let tests =
 
                     testCase "suite runner retains every report and summarizes the failed suites" (fun () ->
                         temporary (fun (root: string) ->
-                            let assembly = Assembly.GetExecutingAssembly().Location
+                            let assembly = Environment.GetCommandLineArgs().[0]
                             let fixtureDirectory = Path.Combine(root, "custom output")
                             Directory.CreateDirectory fixtureDirectory |> ignore
                             let source = Path.GetDirectoryName assembly |> nonNull

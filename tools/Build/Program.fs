@@ -123,6 +123,12 @@ let private targets =
             Action = fun () -> AvatarGlyphs.export repo
         }
         {
+            Name = "sqlite-native"
+            Description = "Build the host static SQLite library"
+            Dependencies = []
+            Action = fun () -> SqliteNative.build repo
+        }
+        {
             Name = "avatar-native"
             Description = "Build the native wgpu avatar renderer"
             Dependencies = []

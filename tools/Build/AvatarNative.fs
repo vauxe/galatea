@@ -65,7 +65,8 @@ let build repo =
     Directory.CreateDirectory dependencies |> ignore
     let archive = Path.Combine(dependencies, name)
     download url expected archive
-    let native = Path.Combine(dependencies, "wgpu-native")
+    let rid = RuntimeInformation.RuntimeIdentifier
+    let native = Path.Combine(dependencies, "wgpu-native", rid)
 
     use zip = ZipFile.OpenRead archive
 
@@ -83,7 +84,7 @@ let build repo =
     zip.ExtractToDirectory(native, true)
 
     do
-        use file = File.Create(Path.Combine(dependencies, "wgpu-artifact.json"))
+        use file = File.Create(Path.Combine(native, "wgpu-artifact.json"))
         use writer = new Utf8JsonWriter(file, JsonWriterOptions(Indented = true))
         writer.WriteStartObject()
         writer.WriteString("version", version)
@@ -103,7 +104,7 @@ let build repo =
         run "install_name_tool" [ "-id"; "@rpath/libwgpu_native.dylib"; library ]
         run "codesign" [ "--force"; "--sign"; "-"; library ]
 
-    let build = Path.Combine(dependencies, "wgpu-build")
+    let build = Path.Combine(dependencies, "wgpu-build", rid)
 
     run
         "cmake"
@@ -117,27 +118,19 @@ let build repo =
         ]
 
     run "cmake" [ "--build"; build; "--config"; "Release"; "--parallel"; "4" ]
-    let output = Path.Combine(dependencies, "gpu")
+    let output = Path.Combine(dependencies, "gpu", rid)
     Directory.CreateDirectory output |> ignore
 
-    let bridges =
-        [
-            for name in [ "galatea-avatar-gpu" + extension; "libgalatea-avatar-gpu" + extension ] do
-                for directory in [ build; Path.Combine(build, "Release") ] do
-                    let path = Path.Combine(directory, name)
+    for name in [ "libgalatea-avatar-gpu" + extension; "libgalatea-avatar-gpu.a" ] do
+        let path =
+            [ build; Path.Combine(build, "Release") ]
+            |> List.map (fun directory -> Path.Combine(directory, name))
+            |> List.find File.Exists
 
-                    if File.Exists path then
-                        yield path
-        ]
+        File.Copy(path, Path.Combine(output, name), true)
 
-    if List.isEmpty bridges then
-        invalidOp "The native build produced no avatar bridge library."
-
-    for path in
-        Seq.append
-            bridges
-            (Directory.EnumerateFiles(Path.Combine(native, "lib"), "*" + extension, SearchOption.AllDirectories)) do
-        File.Copy(path, Path.Combine(output, Path.GetFileName path), true)
+    for name in [ "libwgpu_native" + extension; "libwgpu_native.a" ] do
+        File.Copy(Path.Combine(native, "lib", name), Path.Combine(output, name), true)
 
     File.Copy(Path.Combine(build, "studio.bin"), Path.Combine(output, "studio.bin"), true)
 

@@ -3,8 +3,6 @@ namespace Galatea.App.Common
 open System
 open System.Diagnostics
 open System.IO
-open System.Reflection
-open System.Runtime.Loader
 
 module internal HelperProcess =
     let private isDotnetMuxer (path: string) (assembly: string) =
@@ -33,30 +31,44 @@ module internal HelperProcess =
             else
                 "dotnet", [ assembly ]
 
-    let hostedAppPath (assemblies: Assembly seq) (helperLocation: string) baseDirectory =
-        assemblies
-        |> Seq.tryFind (fun assembly ->
-            not assembly.IsDynamic
-            && assembly.GetName().Name = "Galatea.App"
-            && assembly.Location <> "")
-        |> Option.map _.Location
+    let hostedAppPath (paths: string seq) baseDirectory =
+        let find name =
+            paths |> Seq.tryFind (fun path -> Path.GetFileName path = name)
+
+        find "Galatea.App.dll"
         |> Option.defaultWith (fun () ->
             let directory =
-                if helperLocation = "" then
-                    baseDirectory
-                else
-                    Path.GetDirectoryName helperLocation |> nonNull
+                find "Galatea.Protocol.dll"
+                |> Option.map (fun path -> Path.GetDirectoryName path |> nonNull)
+                |> Option.defaultValue baseDirectory
 
             Path.Combine(directory, "Galatea.App.dll"))
 
     let startInfo arguments =
-        let assembly, isApp =
-            match Assembly.GetEntryAssembly() |> Option.ofObj with
-            | Some entry when entry.GetName().Name = "Galatea.App" -> entry.Location, true
-            | _ ->
-                let helper = Assembly.GetExecutingAssembly()
-                let context = AssemblyLoadContext.GetLoadContext helper |> nonNull
-                hostedAppPath context.Assemblies helper.Location AppContext.BaseDirectory, false
+        let isApp = AppDomain.CurrentDomain.FriendlyName = "Galatea.App"
+
+        let assembly =
+            if isApp then
+                let dll = Path.Combine(AppContext.BaseDirectory, "Galatea.App.dll")
+                if File.Exists dll then dll else ""
+            else
+                let path =
+                    match AppContext.GetData "Galatea.App.Path" with
+                    | :? string as path when Path.IsPathFullyQualified path -> path
+                    | null ->
+                        let paths =
+                            match AppContext.GetData "TRUSTED_PLATFORM_ASSEMBLIES" with
+                            | :? string as paths -> paths.Split(Path.PathSeparator)
+                            | _ -> [||]
+
+                        hostedAppPath paths AppContext.BaseDirectory
+                    | _ -> invalidOp "Galatea.App.Path must be an absolute path to Galatea.App.dll."
+
+                if not (File.Exists path) then
+                    invalidOp
+                        $"Cannot find {path}. Set Galatea.App.Path in AppContext to the absolute Galatea.App.dll path."
+
+                path
 
         let executable, prefix =
             launchTarget (Option.ofObj Environment.ProcessPath) assembly isApp

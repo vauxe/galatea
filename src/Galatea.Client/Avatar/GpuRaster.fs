@@ -2,7 +2,6 @@ namespace Galatea.Avatar
 
 open System
 open System.Buffers
-open System.IO
 open System.Numerics
 open System.Runtime.InteropServices
 open System.Text
@@ -50,7 +49,7 @@ module GpuRaster =
         [<DllImport("galatea-avatar-gpu")>]
         extern void avatar_gpu_destroy(nativeint renderer)
 
-    type private Handle(value: nativeint) =
+    type internal Handle(value: nativeint) =
         inherit SafeHandle(0n, true)
         do base.SetHandle(value)
         override this.IsInvalid = this.handle = 0n
@@ -61,7 +60,20 @@ module GpuRaster =
 
 
     [<Struct; StructLayout(LayoutKind.Sequential)>]
-    type private AvatarMaterialDesc =
+    type internal Float8 =
+        {
+            Low: Vector4
+            High: Vector4
+        }
+
+        static member From(values: float32 array, offset: int) =
+            {
+                Low = Vector4(values.AsSpan(offset, 4))
+                High = Vector4(values.AsSpan(offset + 4, 4))
+            }
+
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type internal AvatarMaterialDesc =
         {
             First: int
             Count: int
@@ -70,33 +82,38 @@ module GpuRaster =
             SphereMode: int
             ToonTexture: int
             Profiled: int
-            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)>]
-            Diffuse: float32 array
-            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 7)>]
-            Pmx: float32 array
-            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
-            Surface: float32 array
-            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
-            Pbr: float32 array
-            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
-            Layers: float32 array
-            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)>]
-            Shade: float32 array
-            [<MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)>]
-            Anime: float32 array
+            Diffuse: Vector4
+            Specular: Vector3
+            Shininess: float32
+            Ambient: Vector3
+            Surface: Float8
+            Pbr: Float8
+            Layers: Float8
+            Shade: Float8
+            AnimeLow: Float8
+            AnimeHigh: Float8
+        }
+
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type private AvatarAsset =
+        {
+            Name: nativeint
+            Data: nativeint
+            Size: unativeint
         }
 
     module private Native =
         [<Literal>]
         let Library = "galatea-avatar-gpu"
 
-        [<DllImport(Library, CharSet = CharSet.Ansi)>]
-        extern nativeint avatar_gpu_create(
-            [<MarshalAs(UnmanagedType.LPUTF8Str)>] string directory,
+        [<DllImport(Library)>]
+        extern nativeint avatar_gpu_create_from_assets(
+            [<In>] AvatarAsset[] assets,
+            int assetCount,
             int textures,
             int materials,
             [<MarshalAs(UnmanagedType.LPUTF8Str)>] string selection,
-            StringBuilder error,
+            [<Out>] byte[] error,
             int capacity
         )
 
@@ -234,31 +251,75 @@ module GpuRaster =
         GC.KeepAlive handle
         text
 
+    let internal decodeError (error: byte array) =
+        let terminator = Array.IndexOf(error, 0uy)
+        let length = if terminator < 0 then error.Length else terminator
+        Encoding.UTF8.GetString(error, 0, length)
+
+    let internal createWithAssets (assets: (string * byte array) array) textureCount materialCount selection =
+        let pins = ResizeArray<GCHandle>(assets.Length * 2)
+
+        let pin (bytes: byte array) =
+            let handle = GCHandle.Alloc(bytes, GCHandleType.Pinned)
+            pins.Add handle
+            handle.AddrOfPinnedObject()
+
+        try
+            let table =
+                assets
+                |> Array.map (fun (name, bytes) ->
+                    {
+                        Name = pin (Encoding.UTF8.GetBytes(name + "\u0000"))
+                        Data = pin bytes
+                        Size = unativeint bytes.Length
+                    })
+
+            let error = Array.zeroCreate<byte> 4096
+
+            let pointer =
+                try
+                    Native.avatar_gpu_create_from_assets (
+                        table,
+                        table.Length,
+                        textureCount,
+                        materialCount,
+                        selection,
+                        error,
+                        error.Length
+                    )
+                with
+                | :? DllNotFoundException as error ->
+                    raise (
+                        InvalidOperationException(
+                            "Avatar GPU libraries are unavailable. Run dotnet run --project tools/Build -- --target avatar-native, then rebuild Galatea.App.",
+                            error
+                        )
+                    )
+                | :? EntryPointNotFoundException as error ->
+                    raise (
+                        InvalidOperationException(
+                            "Avatar GPU library is incompatible. Run dotnet run --project tools/Build -- --target avatar-native, then rebuild Galatea.App.",
+                            error
+                        )
+                    )
+
+            if pointer = 0n then
+                invalidOp ("GPU renderer: " + decodeError error)
+
+            new Handle(pointer)
+        finally
+            for handle in pins do
+                handle.Free()
+
     let private create textureCount materialCount selection =
         GlyphCatalog.validate ()
-        NativeLibraries.initialize ()
-        let error = StringBuilder(4096)
 
-        let pointer =
-            try
-                Native.avatar_gpu_create (
-                    Path.Combine(NativeLibraries.AssetDirectory, "shaders"),
-                    textureCount,
-                    materialCount,
-                    selection,
-                    error,
-                    error.Capacity
-                )
-            with
-            | :? DllNotFoundException
-            | :? EntryPointNotFoundException ->
-                invalidOp
-                    "Avatar GPU libraries are unavailable. Run dotnet run --project tools/Build -- --target avatar-native, then rebuild Galatea.App."
+        let assets =
+            AvatarAssets.gpuNames
+            |> List.map (fun name -> name, AvatarAssets.read ("avatar/shaders/" + name))
+            |> List.toArray
 
-        if pointer = 0n then
-            invalidOp ("GPU renderer: " + error.ToString())
-
-        new Handle(pointer)
+        createWithAssets assets textureCount materialCount selection
 
     let private check (handle: Handle) result =
         if result = 0 then
@@ -389,6 +450,11 @@ module GpuRaster =
 
                     let settings = profile.Materials |> Array.tryFind (fun m -> m.Index = i)
 
+                    let block project offset =
+                        match settings with
+                        | Some value -> Float8.From(project value, offset)
+                        | None -> Unchecked.defaultof<Float8>
+
                     let mutable descriptor =
                         {
                             First = material.First
@@ -398,44 +464,27 @@ module GpuRaster =
                             SphereMode = material.SphereMode
                             ToonTexture = material.ToonTexture
                             Profiled = if settings.IsSome then 1 else 0
-                            Diffuse = [| c.X; c.Y; c.Z; c.W |]
-                            Pmx =
-                                [|
-                                    specular.X
-                                    specular.Y
-                                    specular.Z
-                                    material.Shininess
-                                    ambient.X
-                                    ambient.Y
-                                    ambient.Z
-                                |]
+                            Diffuse = c
+                            Specular = specular
+                            Shininess = material.Shininess
+                            Ambient = ambient
                             Surface =
-                                [|
-                                    if material.DoubleSided then 1.f else 0.f
-                                    settings |> Option.map _.SeeThrough |> Option.defaultValue 0.f
-                                    rawEdgeSize
-                                    edgeAlpha
-                                    edge
-                                    material.EdgeColor.X
-                                    material.EdgeColor.Y
-                                    material.EdgeColor.Z
-                                |]
-                            Pbr =
-                                settings
-                                |> Option.map _.Surface
-                                |> Option.defaultWith (fun () -> Array.zeroCreate 8)
-                            Layers =
-                                settings
-                                |> Option.map _.Layers
-                                |> Option.defaultWith (fun () -> Array.zeroCreate 8)
-                            Shade =
-                                settings
-                                |> Option.map _.Toon
-                                |> Option.defaultWith (fun () -> Array.zeroCreate 8)
-                            Anime =
-                                settings
-                                |> Option.map _.Anime
-                                |> Option.defaultWith (fun () -> Array.zeroCreate 16)
+                                {
+                                    Low =
+                                        Vector4(
+                                            (if material.DoubleSided then 1.f else 0.f),
+                                            settings |> Option.map _.SeeThrough |> Option.defaultValue 0.f,
+                                            rawEdgeSize,
+                                            edgeAlpha
+                                        )
+                                    High =
+                                        Vector4(edge, material.EdgeColor.X, material.EdgeColor.Y, material.EdgeColor.Z)
+                                }
+                            Pbr = block _.Surface 0
+                            Layers = block _.Layers 0
+                            Shade = block _.Toon 0
+                            AnimeLow = block _.Anime 0
+                            AnimeHigh = block _.Anime 8
                         }
 
                     Native.avatar_gpu_material (handle, i, &descriptor) |> check

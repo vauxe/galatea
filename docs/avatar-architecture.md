@@ -77,6 +77,8 @@ The child creates, uses, and disposes each GPU renderer on one dedicated thread.
 
 - **Adapter selection**: Auto tries compatible discrete, integrated, and CPU adapters in that order. Native backends take precedence over GL within each class. Device creation failure advances to the next ranked adapter. WSL uses DXCore to configure Mesa D3D12 only when it finds matching hardware. The native backend can still enumerate Vulkan software adapters.
 
+An external managed host that loads Galatea dynamically can set `AppContext.SetData("Galatea.App.Path", absoluteAppDllPath)` before starting a worker. The App uses its own executable when published as a single file.
+
 - **Timeouts**: 30 seconds for worker startup, 10 seconds per frame. Client cancellation interrupts pipe waits immediately.
 - **Shutdown**: Cancels pending frames, closes the pipe, allows 2 seconds for graceful exit plus 2 seconds after forced process-tree termination, within a 5-second total cleanup wait.
 - **Orphan protection**: A dedicated child pipe reader stays active across native init, rendering, and disposal; losing the client connection terminates the worker without waiting on GPU cleanup.
@@ -85,9 +87,10 @@ The child creates, uses, and disposes each GPU renderer on one dedicated thread.
 Check GPU destruction and native thread-exit destructors on Linux (after building `avatar-native` and Debug App):
 
 ```sh
-cmake -S src/Galatea.App/Avatar/Native -B artifacts/avatar-native/wgpu-build -DGALATEA_AVATAR_CHECKS=ON
-cmake --build artifacts/avatar-native/wgpu-build --target check-lifetime
-timeout 30s artifacts/avatar-native/wgpu-build/check-lifetime "$(dotnet msbuild src/Galatea.App -getProperty:TargetDir)/avatar/shaders"
+rid=$(dotnet msbuild src/Galatea.App -getProperty:NETCoreSdkRuntimeIdentifier)
+cmake -S src/Galatea.App/Avatar/Native -B artifacts/avatar-native/wgpu-build/"$rid" -DWGPU_ROOT="$PWD/artifacts/avatar-native/wgpu-native/$rid" -DGALATEA_AVATAR_CHECKS=ON
+cmake --build artifacts/avatar-native/wgpu-build/"$rid" --target check-lifetime check-glyphs check-studio
+timeout 30s artifacts/avatar-native/wgpu-build/"$rid"/check-lifetime src/Galatea.App/Avatar/Assets/shaders artifacts/avatar-native/gpu/"$rid"/studio.bin
 ```
 
 ## Shading and material profiles
@@ -151,7 +154,11 @@ Before GPU init, the worker converts eligible PMX dynamic rigid bodies and 6DOF 
 
 ## Resources and builds
 
-Managed sources live under `src/Galatea.Client/Avatar/`. Native C and bundled shaders live under `src/Galatea.App/Avatar/Native/` and `src/Galatea.App/Avatar/Assets/shaders/`. Managed builds and tests require neither a GPU nor the native library; when built, native binaries, shaders, `studio.bin`, `glyphs.bin`, and third-party notices copy into `avatar/` beside `Galatea.App`.
+Galatea.Client embeds the six WGSL sources, glyph atlas and third-party licenses under `avatar/shaders/` and `avatar/licenses/`. Build `avatar-native` before building the client to embed the generated `studio.bin`. Managed builds can run without it. GPU initialization requires it, and AOT builds fail during compilation if it is missing.
+
+The client pins the eight named byte buffers during renderer creation. The C bridge validates the table before adapter selection, uploads the shaders and glyphs, and owns a writable copy of the studio data for the first reflection upload. The caller can release the entire table as soon as creation returns.
+
+The native target writes both the bridge and wgpu-native as static archives and shared libraries under `artifacts/avatar-native/gpu/<rid>/`. JIT builds place the two shared libraries beside the executable. The bridge resolves its dependency through `$ORIGIN` on Linux and `@loader_path` on macOS.
 
 ### Budgets and PMX support
 
@@ -181,11 +188,12 @@ To update the curated repertoire, edit `tools/Avatar/curated-font-samples.json`,
 After building `avatar-native` with `-DGALATEA_AVATAR_CHECKS=ON` and building Debug App, run the adapter and shader regressions:
 
 ```sh
+rid=$(dotnet msbuild src/Galatea.App -getProperty:NETCoreSdkRuntimeIdentifier)
 dotnet fsi -I:"$(dotnet msbuild src/Galatea.App -getProperty:TargetDir)" tests/Avatar/check-renderer.fsx
 dotnet fsi -I:"$(dotnet msbuild src/Galatea.App -getProperty:TargetDir)" tests/Avatar/check-stability.fsx
-artifacts/avatar-native/wgpu-build/check-glyphs src/Galatea.App/Avatar/Assets/shaders
-artifacts/avatar-native/wgpu-build/check-lifetime "$(dotnet msbuild src/Galatea.App -getProperty:TargetDir)/avatar/shaders"
-artifacts/avatar-native/wgpu-build/check-studio artifacts/avatar-native/wgpu-build/studio.bin
+artifacts/avatar-native/wgpu-build/"$rid"/check-glyphs src/Galatea.App/Avatar/Assets/shaders artifacts/avatar-native/gpu/"$rid"/studio.bin
+artifacts/avatar-native/wgpu-build/"$rid"/check-lifetime src/Galatea.App/Avatar/Assets/shaders artifacts/avatar-native/gpu/"$rid"/studio.bin
+artifacts/avatar-native/wgpu-build/"$rid"/check-studio artifacts/avatar-native/wgpu-build/"$rid"/studio.bin
 ```
 
 `check-studio` requires no GPU; `check-renderer`, `check-stability`, `check-glyphs`, and `check-lifetime` exercise synthetic geometry, temporal stability, double-precision Oklab fitting, and native thread cleanup on the selected WebGPU adapter. Use `GALATEA_GPU=cpu` to repeat them with a software adapter.

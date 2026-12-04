@@ -610,7 +610,7 @@ let private storageRegressions =
                         created store (settings, None, None, now, Some session) |> ignore
 
                     let start = ProcessStartInfo("dotnet", UseShellExecute = false)
-                    start.ArgumentList.Add(System.Reflection.Assembly.GetExecutingAssembly().Location)
+                    start.ArgumentList.Add(Environment.GetCommandLineArgs().[0])
                     start.ArgumentList.Add "--write-hot-wal"
                     start.ArgumentList.Add directory
                     use writer = new Process(StartInfo = start)

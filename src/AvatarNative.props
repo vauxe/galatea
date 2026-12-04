@@ -1,0 +1,11 @@
+<Project>
+  <PropertyGroup>
+    <AvatarNativeRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</AvatarNativeRid>
+    <AvatarNativeRid Condition="'$(AvatarNativeRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</AvatarNativeRid>
+    <AvatarNativeDir>$(MSBuildThisFileDirectory)../artifacts/avatar-native/gpu/$(AvatarNativeRid)</AvatarNativeDir>
+  </PropertyGroup>
+
+  <Target Name="RequireAvatarStudio" BeforeTargets="PrepareForBuild;PrepareForPublish" Condition="'$(PublishAot)' == 'true' and !Exists('$(AvatarNativeDir)/studio.bin')">
+    <Error Text="Missing $(AvatarNativeDir)/studio.bin. Run dotnet run --project tools/Build -- --target avatar-native before the AOT build." />
+  </Target>
+</Project>

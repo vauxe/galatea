@@ -211,7 +211,7 @@ let internal startApp dataDirectory work arguments =
 
     // Short-lived diagnostic sockets can disappear while another fixture mounts its offline sandbox.
     info.Environment["DOTNET_EnableDiagnostics"] <- "0"
-    info.ArgumentList.Add(typeof<CliInvocation>.Assembly.Location)
+    info.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Galatea.App.dll"))
     arguments |> List.iter info.ArgumentList.Add
     info.Environment["GALATEA_HOME"] <- dataDirectory
     info.Environment["GALATEA_FIXTURE_KEY"] <- "local-fixture"

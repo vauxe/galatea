@@ -2,6 +2,8 @@
  * shader, adapter selection, and bounded readback without a production test API. */
 #include "../../src/Galatea.App/Avatar/Native/wgpu-renderer.c"
 
+#include "check-assets.h"
+
 static const char *probe =
 "\n@compute @workgroup_size(128) fn checkGlyph(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {\n"
 " let word=source[lane].x;\n"
@@ -253,11 +255,12 @@ static int check_stage_visuals(Renderer *r, WGPUBindGroup group, WGPUBuffer opti
     wgpuQueueSubmit(r->queue,1,&command);
     DROP(CommandBuffer,command);DROP(CommandEncoder,encoder);
     Readback *readback=map_readback(r,staging,20);
+    if(!readback) return 0;
     double deadline=monotonic_seconds()+10.;
     int status=0;
     while((status=poll_readback(r,readback))==0 && monotonic_seconds()<deadline) yield_readback();
     if(status!=1) {
-      if(readback) release_readback(readback);
+      release_readback(readback);
       fprintf(stderr,"Stage visual readback failed: %s\n",avatar_gpu_error(r));
       return 0;
     }
@@ -289,14 +292,30 @@ static int check_stage_visuals(Renderer *r, WGPUBindGroup group, WGPUBuffer opti
   return 1;
 }
 int main(int argc,char **argv) {
-  if(argc<2 || argc>3){fprintf(stderr,"Usage: check-glyphs SHADER_DIRECTORY [GPU]\n");return 2;}
+  if(argc<3 || argc>4){fprintf(stderr,"Usage: check-glyphs SHADER_DIRECTORY STUDIO_BIN [GPU]\n");return 2;}
   if(!check_loader()){fprintf(stderr,"Atlas loader checks failed\n");return 1;}
   char error[4096];
-  Renderer *r=avatar_gpu_create(argv[1],0,1,argc==3?argv[2]:NULL,error,sizeof(error));
-  if(!r){fprintf(stderr,"%s\n",error);return 1;}
+  AvatarAsset assets[AVATAR_ASSET_COUNT] = {0};
+  Renderer *r = NULL;
+  unsigned char *bytes = NULL;
+  WGPUBuffer probe_glyphs = NULL, input = NULL, output = NULL, staging = NULL, options = NULL, previous = NULL;
+  WGPUShaderModule module = NULL;
+  WGPUComputePipeline pipeline_check = NULL;
+  WGPUBindGroupLayout layout = NULL, main_layout = NULL;
+  WGPUBindGroup group = NULL, main_group = NULL;
+  Readback *readback = NULL;
+  int result = 1;
+
+  if (!read_assets(assets, argv[1], argv[2])) goto cleanup;
+  r=avatar_gpu_create_from_assets(assets,AVATAR_ASSET_COUNT,0,1,argc==4?argv[3]:NULL,error,sizeof(error));
+  if(!r){fprintf(stderr,"%s\n",error);goto cleanup;}
   printf("GPU: %s\n",avatar_gpu_description(r));
-  size_t size=0;unsigned char *bytes=file_data(r,argv[1],"glyphs.bin",&size);
-  if(!bytes) return 1;
+  const AvatarAsset *required[AVATAR_ASSET_COUNT] = {0};
+  if (!resolve_assets(r, assets, AVATAR_ASSET_COUNT, required)) goto cleanup;
+  size_t size = required[Glyphs]->size;
+  bytes = malloc(size);
+  if(!bytes) goto cleanup;
+  memcpy(bytes, required[Glyphs]->data, size);
   const uint32_t shipped_count=glyph_word(bytes+4);
   uint32_t glyph_count=shipped_count;
   /* Exercise a graded ramp and a uniform-coverage singular system without a host font. */
@@ -311,7 +330,7 @@ int main(int argc,char **argv) {
       for(unsigned p=0;p<128;p++) record[16+p]=g==0 ? (unsigned char)((p%8)*255/7) : 95;
     }
     unsigned char *expanded=realloc(bytes,size+sizeof(custom));
-    if(!expanded) { free(bytes);return 1; }
+    if(!expanded) goto cleanup;
     bytes=expanded;
     memcpy(bytes+size,custom,sizeof(custom));
     size+=sizeof(custom);
@@ -320,33 +339,36 @@ int main(int argc,char **argv) {
   }
   size_t geometry_bytes=0;
   uint32_t *geometry=glyph_atlas_decode(bytes,size,&geometry_bytes);
-  if(!geometry) { fprintf(stderr,"Probe atlas is invalid\n");return 1; }
-  WGPUBuffer probe_glyphs=buffer(r,geometry_bytes,WGPUBufferUsage_Storage|WGPUBufferUsage_CopyDst,geometry);
+  if(!geometry) { fprintf(stderr,"Probe atlas is invalid\n");goto cleanup; }
+  probe_glyphs=buffer(r,geometry_bytes,WGPUBufferUsage_Storage|WGPUBufferUsage_CopyDst,geometry);
   free(geometry);
-  size_t shader_size=0;unsigned char *original=shader_code(r,argv[1],"adaptive.wgsl",1,&shader_size);
-  char *code=malloc(shader_size+strlen(probe)+1);memcpy(code,original,shader_size);strcpy(code+shader_size,probe);free(original);
+  size_t shader_size=0;unsigned char *original=join_shader(r,required[Adaptive],required[StageVisuals],&shader_size);
+  if (!original) goto cleanup;
+  char *code=malloc(shader_size+strlen(probe)+1);
+  if(!code) { free(original);goto cleanup; }
+  memcpy(code,original,shader_size);strcpy(code+shader_size,probe);free(original);
   WGPUShaderSourceWGSL wgsl=WGPU_SHADER_SOURCE_WGSL_INIT;wgsl.code=S(code);
   WGPUShaderModuleDescriptor module_desc=WGPU_SHADER_MODULE_DESCRIPTOR_INIT;module_desc.nextInChain=&wgsl.chain;
-  WGPUShaderModule module=wgpuDeviceCreateShaderModule(r->device,&module_desc);free(code);
+  module=wgpuDeviceCreateShaderModule(r->device,&module_desc);free(code);
   WGPUComputePipelineDescriptor pipeline_desc=WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
   pipeline_desc.compute.module=module;pipeline_desc.compute.entryPoint=S("checkGlyph");
-  WGPUComputePipeline pipeline_check=wgpuDeviceCreateComputePipeline(r->device,&pipeline_desc);
-  if(atomic_load(&r->lifecycle.failed)){fprintf(stderr,"%s\n",avatar_gpu_error(r));return 1;}
+  pipeline_check=wgpuDeviceCreateComputePipeline(r->device,&pipeline_desc);
+  if(atomic_load(&r->lifecycle.failed)){fprintf(stderr,"%s\n",avatar_gpu_error(r));goto cleanup;}
   size_t probe_size=(glyph_count+1)*20;
   size_t out_size=probe_size+20;
-  WGPUBuffer input=buffer(r,128*8,WGPUBufferUsage_Storage|WGPUBufferUsage_CopyDst,NULL);
-  WGPUBuffer output=buffer(r,out_size,WGPUBufferUsage_Storage|WGPUBufferUsage_CopySrc,NULL);
-  WGPUBuffer staging=buffer(r,out_size,WGPUBufferUsage_MapRead|WGPUBufferUsage_CopyDst,NULL);
+  input=buffer(r,128*8,WGPUBufferUsage_Storage|WGPUBufferUsage_CopyDst,NULL);
+  output=buffer(r,out_size,WGPUBufferUsage_Storage|WGPUBufferUsage_CopySrc,NULL);
+  staging=buffer(r,out_size,WGPUBufferUsage_MapRead|WGPUBufferUsage_CopyDst,NULL);
   const uint32_t opts[]={1,1,1,0,0,stage,0xe8f6f5,0};
-  WGPUBuffer options=buffer(r,sizeof(opts),WGPUBufferUsage_Uniform|WGPUBufferUsage_CopyDst,opts);
+  options=buffer(r,sizeof(opts),WGPUBufferUsage_Uniform|WGPUBufferUsage_CopyDst,opts);
   WGPUBindGroupEntry entries[4];
   for(unsigned i=0;i<4;i++)entries[i]=(WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
   entries[0].binding=2;entries[0].buffer=probe_glyphs;entries[0].size=geometry_bytes;
   entries[1].binding=4;entries[1].buffer=output;entries[1].size=probe_size;
   entries[2].binding=6;entries[2].buffer=input;entries[2].size=128*8;
   entries[3].binding=3;entries[3].buffer=options;entries[3].size=sizeof(opts);
-  WGPUBindGroupLayout layout=wgpuComputePipelineGetBindGroupLayout(pipeline_check,0);
-  WGPUBindGroup group=bind(r,layout,entries,4);
+  layout=wgpuComputePipelineGetBindGroupLayout(pipeline_check,0);
+  group=bind(r,layout,entries,4);
   const unsigned char *half_block=find_coverage(bytes,shipped_count,0x258c);
   const unsigned char *sextant=find_coverage(bytes,shipped_count,0x1fb00);
   const unsigned char *diagonal=find_coverage(bytes,shipped_count,0x1fb3c);
@@ -363,8 +385,8 @@ int main(int argc,char **argv) {
     {"sharp diagonal keeps detail",              diagonal,0.22,0.620,0.00,0x1fb3c,0xcacaca,0x1b1b1b},
   };
   const unsigned chars_count=half_block && sextant && diagonal ? sizeof(chars_fixtures)/sizeof(chars_fixtures[0]) : 0;
-  WGPUBuffer previous=buffer(r,128*4,WGPUBufferUsage_Storage,NULL);
-  WGPUBindGroupLayout main_layout=wgpuComputePipelineGetBindGroupLayout(r->adaptive,0);
+  previous=buffer(r,128*4,WGPUBufferUsage_Storage,NULL);
+  main_layout=wgpuComputePipelineGetBindGroupLayout(r->adaptive,0);
   WGPUBindGroupEntry main_entries[5];
   const WGPUBuffer buffers[]={r->glyphs,options,output,previous,input};
   const size_t lengths[]={r->glyph_bytes,sizeof(opts),20,128*4,128*8};
@@ -374,7 +396,7 @@ int main(int argc,char **argv) {
     main_entries[i].buffer=buffers[i];
     main_entries[i].size=lengths[i];
   }
-  WGPUBindGroup main_group=bind(r,main_layout,main_entries,5);
+  main_group=bind(r,main_layout,main_entries,5);
   double maximum_residual_difference=0;
   unsigned seed=0x12345678;
   const unsigned color_fixtures=12;
@@ -435,9 +457,11 @@ int main(int argc,char **argv) {
     }
     WGPUCommandBuffer command=wgpuCommandEncoderFinish(encoder,NULL);wgpuQueueSubmit(r->queue,1,&command);
     DROP(CommandBuffer,command);DROP(CommandEncoder,encoder);
-    Readback *readback=map_readback(r,staging,out_size);double deadline=monotonic_seconds()+10.;
+    readback=map_readback(r,staging,out_size);
+    if(!readback) goto cleanup;
+    double deadline=monotonic_seconds()+10.;
     int state=0;while((state=poll_readback(r,readback))==0 && monotonic_seconds()<deadline)yield_readback();
-    if(state!=1){fprintf(stderr,"Readback failed: %s\n",avatar_gpu_error(r));return 1;}
+    if(state!=1){fprintf(stderr,"Readback failed: %s\n",avatar_gpu_error(r));goto cleanup;}
     const uint32_t *data=wgpuBufferGetConstMappedRange(staging,0,out_size);
     for(uint32_t g=0;g<glyph_count;g++) {
       const unsigned char *record=bytes+GLYPH_ATLAS_HEADER_BYTES+g*144;
@@ -451,7 +475,7 @@ int main(int argc,char **argv) {
       if(!isfinite(reported)||!isfinite(direct)||difference>0.00015||fabs(actual-direct)>0.00006||
          !colors_agree(fg,reference_fg)||!colors_agree(bg,reference_bg)) {
         fprintf(stderr,"Mismatch fixture=%u U+%04X fg=%06x/%06x bg=%06x/%06x score_difference=%g direct_difference=%g\n",
-                fixture,glyph_word(record),fg,reference_fg,bg,reference_bg,difference,fabs(actual-direct));return 1;
+                fixture,glyph_word(record),fg,reference_fg,bg,reference_bg,difference,fabs(actual-direct));goto cleanup;
       }
     }
     const uint32_t *dots=data+glyph_count*5;
@@ -459,7 +483,7 @@ int main(int argc,char **argv) {
                    dots[2]!=stage)) {
       fprintf(stderr,"Braille %s mismatch: mask=%02x/%02x fg=%06x/%06x bg=%06x/%06x\n",
               braille->name,dots[0],braille->mask,dots[1],braille->foreground,dots[2],stage);
-      return 1;
+      goto cleanup;
     }
     const uint32_t *selected=dots+5;
     if(chars && (selected[0]!=chars_fixtures[c].codepoint ||
@@ -469,16 +493,22 @@ int main(int argc,char **argv) {
       fprintf(stderr,"Chars %s mismatch: U+%04X/U+%04X fg=%06x/%06x bg=%06x/%06x\n",
               chars_fixtures[c].name,selected[0],chars_fixtures[c].codepoint,
               selected[1],chars_fixtures[c].foreground,selected[2],chars_fixtures[c].background);
-      return 1;
+      goto cleanup;
     }
-    wgpuBufferUnmap(staging);release_readback(readback);
+    wgpuBufferUnmap(staging);release_readback(readback);readback=NULL;
   }
   printf("PASS: %u GPU fits versus CPU weighted Oklab oracle (%u atlas and %u custom glyphs x %u fixtures); max score error %.8f SSE\n",
          glyph_count*fixtures,shipped_count,glyph_count-shipped_count,fixtures,maximum_residual_difference);
   if(chars_count) printf("PASS: %u Chars selection and dither fixtures\n",chars_count);
   printf("PASS: %u Braille halftone fixtures, including per-dot history\n",braille_count);
-  int stage_visuals_passed=check_stage_visuals(r,main_group,options,input,output,staging);
+  result=check_stage_visuals(r,main_group,options,input,output,staging) ? 0 : 1;
+cleanup:
+  if(readback) { wgpuBufferUnmap(staging);release_readback(readback); }
   DROP(BindGroup,main_group);DROP(BindGroupLayout,main_layout);DROP(Buffer,options);DROP(Buffer,previous);
   DROP(BindGroup,group);DROP(BindGroupLayout,layout);DROP(Buffer,input);DROP(Buffer,output);DROP(Buffer,staging);DROP(Buffer,probe_glyphs);
-  DROP(ComputePipeline,pipeline_check);DROP(ShaderModule,module);free(bytes);avatar_gpu_destroy(r);return stage_visuals_passed ? 0 : 1;
+  DROP(ComputePipeline,pipeline_check);DROP(ShaderModule,module);
+  free(bytes);
+  avatar_gpu_destroy(r);
+  free_assets(assets);
+  return result;
 }
