@@ -88,8 +88,7 @@ let private run argv =
               McpHttpTests.tests
               ClientRenderingTests.tests ])
 
-[<EntryPoint>]
-let main argv =
+let private runAsyncProbes argv =
     // The process entry point owns this synchronous bridge; test bodies await their work.
     match AvatarWorkerTests.tryRun argv |> Async.AwaitTask |> Async.RunSynchronously with
     | Some code -> code
@@ -101,3 +100,9 @@ let main argv =
         with
         | Some code -> code
         | None -> run argv
+
+[<EntryPoint>]
+let main argv =
+    TerminalPtyTests.tryRunPtyExec argv
+    |> Option.orElseWith (fun () -> ToolAdapterTests.tryRunSandboxProbe argv)
+    |> Option.defaultWith (fun () -> runAsyncProbes argv)

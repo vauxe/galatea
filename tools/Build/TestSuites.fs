@@ -107,6 +107,56 @@ let discover repo (projects: string list) =
             reportFailure log
             reraise ())
 
+let internal checkReport requireExecuted (path: string) =
+    let cases = XDocument.Load(path).Descendants(XName.Get "testcase") |> Seq.toArray
+
+    let count name =
+        cases
+        |> Array.sumBy (fun item -> if isNull (item.Element(XName.Get name)) then 0 else 1)
+
+    let skipped = count "skipped"
+    let executed = cases.Length - skipped
+    let failures, errors = count "failure", count "error"
+
+    if
+        cases.Length = 0
+        || (requireExecuted && executed = 0)
+        || failures <> 0
+        || errors <> 0
+    then
+        failwith "empty or failing test report"
+
+    executed, skipped, failures, errors
+
+let terminalDevice repo =
+    let directory = Path.Combine(repo, "artifacts", "test-results")
+    Directory.CreateDirectory directory |> ignore
+
+    let project =
+        Path.Combine(repo, "tests", "Galatea.Terminal.Tests", "Galatea.Terminal.Tests.fsproj")
+
+    let report = Path.Combine(directory, "Galatea.Terminal.Tests-device.xml")
+    let log = Path.ChangeExtension(report, ".log") |> nonNull
+    File.Delete report
+
+    try
+        let code =
+            invoke
+                repo
+                project
+                [ "--filter"; "Galatea.Terminal.terminal device"; "--junit-summary"; report ]
+                (TimeSpan.FromSeconds 60.)
+                log
+
+        if code <> 0 then
+            failwithf "Terminal device tests exited with %d." code
+
+        let executed, _, failures, errors = checkReport true report
+        printfn "Terminal device results: %d executed, %d failures, %d errors" executed failures errors
+    with _ ->
+        reportFailure log
+        reraise ()
+
 let internal maxParallelism processorCount = max 1 (min 4 (processorCount / 2))
 
 let internal runWith invoke repo (projects: (string * Set<string>) list) (kinds: string list) =
@@ -153,24 +203,13 @@ let internal runWith invoke repo (projects: (string * Set<string>) list) (kinds:
                         if code <> 0 then
                             failwithf "exit %d" code
 
-                        let cases = XDocument.Load(report).Descendants(XName.Get "testcase") |> Seq.toArray
-
-                        let has name (item: XElement) =
-                            item.Element(XName.Get name) |> isNull |> not
-
-                        let skipped = cases |> Array.filter (has "skipped") |> Array.length
-
-                        if
-                            cases.Length = 0
-                            || cases |> Array.exists (fun item -> has "failure" item || has "error" item)
-                        then
-                            failwith "empty or failing test report"
+                        let executed, skipped, _, _ = checkReport false report
 
                         lock consoleLock (fun () ->
                             printfn
                                 "%s: %d passed, %d skipped (%.2fs)"
                                 label
-                                (cases.Length - skipped)
+                                executed
                                 skipped
                                 timer.Elapsed.TotalSeconds)
                 with failure ->

@@ -21,6 +21,121 @@ open Galatea.App.Fixtures
 open Galatea.App.Providers
 open Galatea.App.Tools
 open Galatea.Agent
+open Galatea.Tests
+
+module private SandboxProbe =
+    [<DllImport("libc", EntryPoint = "open", SetLastError = true)>]
+    extern int openFile(string path, int flags, uint32 mode)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int socket(int domain, int kind, int protocol)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int socketpair(int domain, int kind, int protocol, [<Out>] int[] descriptors)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern nativeint send(int fd, byte[] buffer, unativeint count, int flags)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern nativeint recv(int fd, [<Out>] byte[] buffer, unativeint count, int flags)
+
+    [<DllImport("libc", EntryPoint = "syscall", SetLastError = true)>]
+    extern nativeint ioUringSetup(nativeint number, uint32 entries, byte[] parameters)
+
+    let private close fd =
+        Galatea.Terminal.Libc.close fd |> ignore
+
+    let private expectDenied operation allowed acquire =
+        let fd = acquire ()
+        let error = Marshal.GetLastPInvokeError()
+
+        if fd >= 0 then
+            close fd
+
+        Expect.equal fd -1 operation
+        Expect.contains allowed error operation
+
+    let run config hostSocket =
+        Expect.isFalse (Path.Exists config) "config is hidden"
+        Expect.isFalse (Path.Exists hostSocket) "host socket is hidden"
+        // Match open(path, "r") and open(path, "w"), including creation and truncation.
+        for flags in [ 0; 0o1 ||| 0o100 ||| 0o1000 ] do
+            expectDenied "open protected config" [ 2; 30; 13 ] (fun () -> openFile (config, flags, 0o666u))
+
+        use externalSocket =
+            new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+
+        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 1.)
+
+        try
+            externalSocket
+                .ConnectAsync(IPEndPoint(IPAddress.Parse "198.51.100.1", 80), timeout.Token)
+                .GetAwaiter()
+                .GetResult()
+
+            failtest "external TCP connection succeeded"
+        with :? SocketException as error ->
+            Expect.equal error.SocketErrorCode SocketError.NetworkUnreachable "external TCP has no route"
+
+        expectDenied "AF_UNIX socket" [ 1 ] (fun () -> socket (1, 1, 0))
+        let pair = Array.zeroCreate<int> 2
+        Expect.equal (socketpair (1, 1, 0, pair)) 0 "AF_UNIX socketpair is allowed"
+        let payload = [| byte 'x' |]
+        let received = Array.zeroCreate<byte> 1
+
+        try
+            Expect.equal
+                (UnixPty.retryInterrupted (fun () -> send (pair[0], payload, 1un, 0)))
+                1n
+                "send over socketpair"
+
+            Expect.equal
+                (UnixPty.retryInterrupted (fun () -> recv (pair[1], received, 1un, 0)))
+                1n
+                "receive over socketpair"
+
+            Expect.equal received payload "socketpair payload"
+        finally
+            close pair[0]
+            close pair[1]
+
+        use listener =
+            new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+
+        use client =
+            new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+
+        listener.Bind(IPEndPoint(IPAddress.Loopback, 0))
+        listener.Listen 1
+        use localTimeout = new CancellationTokenSource(TimeSpan.FromSeconds 1.)
+        client.ConnectAsync(nonNull listener.LocalEndPoint, localTimeout.Token).GetAwaiter().GetResult()
+        use connection = listener.AcceptAsync(localTimeout.Token).GetAwaiter().GetResult()
+        client.SendTimeout <- 1000
+        connection.ReceiveTimeout <- 1000
+        Expect.equal (client.Send payload) 1 "send over loopback"
+        received[0] <- 0uy
+        Expect.equal (connection.Receive received) 1 "receive over loopback"
+        Expect.equal received payload "loopback payload"
+
+        let result = ioUringSetup (425n, 1u, Array.zeroCreate 128)
+        let error = Marshal.GetLastPInvokeError()
+
+        if result >= 0n then
+            close (int result)
+
+        Expect.equal result -1n "io_uring_setup is denied"
+        Expect.equal error 1 "io_uring_setup returns EPERM"
+
+let tryRunSandboxProbe (argv: string array) =
+    match argv with
+    | [| "--sandbox-probe"; config; hostSocket |] ->
+        try
+            SandboxProbe.run config hostSocket
+            Some 0
+        with error ->
+            eprintfn "%O" error
+            Some 1
+    | _ -> None
 
 type private Harness =
     { context: ToolContext
@@ -2088,6 +2203,11 @@ let private shellTests =
 
                       Expect.equal shell.kind ToolKind.Shell "shell is always sandboxed"
 
+                      let probe =
+                          UnixPty.testCommand [ "--sandbox-probe"; config; hostSocket ]
+                          |> List.map quote
+                          |> String.concat " "
+
                       let command =
                           [ "printf inside > inside.txt || exit 1"
                             """printf temp > "$TMPDIR/temp.txt" && test "$(cat "$TMPDIR/temp.txt")" = temp || exit 2"""
@@ -2095,55 +2215,7 @@ let private shellTests =
                             "if mv state moved-state; then exit 4; fi"
                             for path in [ outside; hook ] do
                                 $"if printf changed > %s{quote path}; then exit 3; fi"
-                            $"python3 - %s{quote config} %s{quote hostSocket} <<'PY'\n"
-                            + """import ctypes
-import errno
-import os
-import socket
-import sys
-
-assert not os.path.exists(sys.argv[1])
-assert not os.path.exists(sys.argv[2])
-for operation in (lambda: open(sys.argv[1]), lambda: open(sys.argv[1], "w")):
-    try:
-        operation()
-    except OSError as failure:
-        assert failure.errno in (errno.ENOENT, errno.EROFS, errno.EACCES), failure
-    else:
-        raise AssertionError("the command reached Galatea data")
-
-with socket.socket() as external:
-    external.settimeout(1)
-    assert external.connect_ex(("198.51.100.1", 80)) == errno.ENETUNREACH
-
-try:
-    socket.socket(socket.AF_UNIX)
-except OSError as failure:
-    assert failure.errno == errno.EPERM, failure
-else:
-    raise AssertionError("offline socket(AF_UNIX) succeeded")
-
-left, right = socket.socketpair(socket.AF_UNIX)
-with left, right:
-    left.sendall(b"x")
-    assert right.recv(1) == b"x"
-
-with socket.socket(socket.AF_INET) as listener, socket.socket(socket.AF_INET) as client:
-    listener.settimeout(1)
-    client.settimeout(1)
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    client.connect(listener.getsockname())
-    connection, _ = listener.accept()
-    with connection:
-        client.sendall(b"x")
-        assert connection.recv(1) == b"x"
-
-libc = ctypes.CDLL(None, use_errno=True)
-assert libc.syscall(425, 1, ctypes.byref(ctypes.create_string_buffer(128))) == -1
-assert ctypes.get_errno() == errno.EPERM
-PY"""
-                            "test $? -eq 0" ]
+                            $"DOTNET_EnableDiagnostics=0 DOTNET_CLI_TELEMETRY_OPTOUT=1 {probe}" ]
                           |> String.concat "\n"
 
                       let! outcome =
@@ -2152,7 +2224,7 @@ PY"""
                                   directory = Some alias }
                               (args
                                   {| command = command
-                                     timeout_ms = 5000 |})
+                                     timeout_ms = 10000 |})
                               CancellationToken.None
 
                       let output = returnedText outcome.outcome

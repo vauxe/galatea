@@ -2,29 +2,49 @@ module Galatea.Terminal.TerminalDeviceTests
 
 open System
 open System.Diagnostics
-open System.IO
-open System.Reflection
 open System.Runtime.InteropServices
 open System.Text
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Galatea.Tests
 open Galatea.TestSupport
 
 [<DllImport("libc", EntryPoint = "fcntl", SetLastError = true)>]
 extern int private fcntlGet(int descriptor, int command)
 
+[<DllImport("libc", EntryPoint = "ioctl", SetLastError = true)>]
+extern int private ioctlSetSize(int descriptor, unativeint request, byte[] size)
+
+// Apple ARM64 passes the first variadic argument on the stack after x0–x7.
+[<DllImport("libc", EntryPoint = "ioctl", SetLastError = true)>]
+extern int private ioctlSetSizeAppleArm64(
+    int descriptor,
+    unativeint request,
+    nativeint x2,
+    nativeint x3,
+    nativeint x4,
+    nativeint x5,
+    nativeint x6,
+    nativeint x7,
+    byte[] size
+)
+
 type private InputPipe() =
     let descriptors = Array.zeroCreate<int> 2
     let mutable closed = false
-    do Expect.equal (Libc.pipe descriptors) 0 "create a real Unix input pipe"
+
+    do
+        Expect.equal (Libc.pipe descriptors) 0 "create a real Unix input pipe"
+        UnixPty.setPairCloseOnExec descriptors[0] descriptors[1]
+
     member _.Input = descriptors[0]
 
     member _.Write text =
         let bytes = Encoding.UTF8.GetBytes(text: string)
 
         Expect.equal
-            (Libc.writeBytes (descriptors[1], bytes, unativeint bytes.Length))
+            (UnixPty.retryInterrupted (fun () -> Libc.writeBytes (descriptors[1], bytes, unativeint bytes.Length)))
             (nativeint bytes.Length)
             "write input"
 
@@ -76,84 +96,127 @@ let runPtyProbe () =
         device.Stop()
     }
 
+let private termios fd =
+    let settings = Array.zeroCreate<byte> 256
+    Expect.equal (Libc.tcgetattr (fd, settings)) 0 "read PTY settings"
+    settings
+
+let private canonical (settings: byte array) =
+    if OperatingSystem.IsMacOS() then
+        BitConverter.ToUInt64(settings, 24) &&& 0x100UL <> 0UL
+    else
+        BitConverter.ToUInt32(settings, 12) &&& 0x2u <> 0u
+
+let private maskPendin (settings: byte array) =
+    // Darwin can set PENDIN when returning to canonical mode.
+    if OperatingSystem.IsMacOS() then
+        let flags = BitConverter.ToUInt64(settings, 24) &&& ~~~0x20000000UL
+        BitConverter.GetBytes(flags).CopyTo(settings, 24)
+    else
+        let flags = BitConverter.ToUInt32(settings, 12) &&& ~~~0x4000u
+        BitConverter.GetBytes(flags).CopyTo(settings, 12)
+
+let private resize slave (rows: uint16) columns pixelWidth pixelHeight =
+    let size =
+        [| rows; columns; pixelWidth; pixelHeight |]
+        |> Array.collect BitConverter.GetBytes
+
+    let request = if OperatingSystem.IsMacOS() then 0x80087467un else 0x5414un
+
+    let result =
+        if
+            OperatingSystem.IsMacOS()
+            && RuntimeInformation.ProcessArchitecture = Architecture.Arm64
+        then
+            ioctlSetSizeAppleArm64 (slave, request, 0n, 0n, 0n, 0n, 0n, 0n, size)
+        else
+            ioctlSetSize (slave, request, size)
+
+    Expect.equal result 0 "set PTY window size"
+
+let private waitReady master =
+    let descriptors = [| PollDescriptor(Descriptor = master, Events = 1s) |]
+    let timer = Stopwatch.StartNew()
+
+    let rec poll () =
+        let remaining = 12000L - timer.ElapsedMilliseconds
+
+        if remaining <= 0L then
+            failtest "terminal probe did not become ready"
+
+        let result = Libc.poll (descriptors, int remaining)
+
+        if result < 0 && Marshal.GetLastPInvokeError() = 4 then
+            poll ()
+        else
+            Expect.equal result 1 "terminal probe became ready"
+
+    poll ()
+    let marker = Array.zeroCreate<byte> 1
+    Expect.equal (UnixPty.retryInterrupted (fun () -> Libc.read (master, marker, 1un))) 1n "read terminal probe marker"
+    Expect.equal marker [| byte 'R' |] "expected terminal probe output"
+
+let rec private waitChild pid options =
+    let mutable status = 0
+
+    match UnixPty.waitpid (pid, &status, options) with
+    | -1 when Marshal.GetLastPInvokeError() = 4 -> waitChild pid options
+    | 0 -> None
+    | child when child = pid -> Some status
+    | _ ->
+        let error = Marshal.GetLastPInvokeError()
+        failtestf "waitpid failed (errno %d)" error
+
 let private verifyPty () =
     task {
-        let script =
-            """
-import fcntl
-import os
-import pty
-import select
-import signal
-import struct
-import subprocess
-import sys
-import termios
-
-master, slave = pty.openpty()
-try:
-    original = termios.tcgetattr(slave)
-    assert original[3] & termios.ICANON, "expected a canonical PTY before Start"
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 47, 113, 1234, 5678))
-
-    with subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave) as child:
-        try:
-            assert select.select([master], [], [], 12)[0], "terminal probe did not become ready"
-            assert os.read(master, 1) == b"R", "unexpected terminal probe output"
-            assert not termios.tcgetattr(slave)[3] & termios.ICANON, "Start must enable raw input"
-
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 97, 0, 0))
-            child.send_signal(signal.SIGWINCH)
-            os.write(master, b"x")
-
-            code = child.wait(timeout=10)
-            assert code == 0, f"terminal probe exited with {code}"
-            restored = termios.tcgetattr(slave)
-            # Darwin can set PENDIN when returning to canonical mode.
-            pendin = getattr(termios, "PENDIN", 0)
-            original[3] &= ~pendin
-            restored[3] &= ~pendin
-            assert restored == original, (
-                f"terminal settings were not restored: original={original!r}, restored={restored!r}"
-            )
-        finally:
-            if child.poll() is None:
-                child.kill()
-finally:
-    os.close(slave)
-    os.close(master)
-"""
-
-        let info =
-            ProcessStartInfo("python3", UseShellExecute = false, RedirectStandardError = true)
-
-        let executable =
-            match Environment.ProcessPath with
-            | path when not (String.IsNullOrWhiteSpace path) -> nonNull path
-            | _ -> "dotnet"
-
-        let executableName = Path.GetFileNameWithoutExtension executable
-
-        let probeArguments =
-            [ executable
-              if String.Equals(executableName, "dotnet", StringComparison.OrdinalIgnoreCase) then
-                  Assembly.GetExecutingAssembly().Location
-              "--terminal-device-probe" ]
-
-        for argument in [ "-I"; "-c"; script ] @ probeArguments do
-            info.ArgumentList.Add argument
-
-        use harness = Process.Start info |> nonNull
-        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-        let errors = harness.StandardError.ReadToEndAsync(timeout.Token)
+        let master, slave = UnixPty.openPty ()
 
         try
-            do! harness.WaitForExitAsync timeout.Token
-            let! errors = errors
-            Expect.equal harness.ExitCode 0 ("PTY probe must succeed.\n" + errors)
+            let original = termios slave
+            Expect.isTrue (canonical original) "expected canonical input before Start"
+            resize slave 47us 113us 1234us 5678us
+            let command = UnixPty.testCommand [ "--terminal-device-probe" ]
+
+            let pid =
+                UnixPty.spawn master slave [ 0; 1 ] None false command (UnixPty.environment ())
+
+            let mutable status = None
+
+            try
+                do! Task.Run(fun () -> waitReady master)
+                Expect.isFalse (canonical (termios slave)) "Start must enable raw input"
+                resize slave 35us 97us 0us 0us
+                Expect.equal (UnixPty.kill (pid, 28)) 0 "send SIGWINCH"
+
+                Expect.equal
+                    (UnixPty.retryInterrupted (fun () -> Libc.writeBytes (master, [| byte 'x' |], 1un)))
+                    1n
+                    "send raw input"
+
+                let timer = Stopwatch.StartNew()
+
+                while status.IsNone do
+                    status <- waitChild pid 1 // WNOHANG
+
+                    if status.IsNone then
+                        if timer.Elapsed >= TimeSpan.FromSeconds 10. then
+                            failtest "terminal probe did not exit within 10 seconds"
+
+                        do! Task.Delay 10
+
+                Expect.equal (status.Value &&& 0x7f) 0 "probe exited normally"
+                Expect.equal ((status.Value >>> 8) &&& 0xff) 0 "probe exited successfully"
+                let restored = termios slave
+                maskPendin original
+                maskPendin restored
+                Expect.equal restored original "Stop restored all terminal settings"
+            finally
+                if status.IsNone then
+                    UnixPty.kill (pid, 9) |> ignore
+                    waitChild pid 0 |> ignore
         finally
-            if not harness.HasExited then
-                harness.Kill(true)
+            Libc.close slave |> ignore
+            Libc.close master |> ignore
     }
 
 let tests =

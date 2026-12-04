@@ -193,6 +193,28 @@ let tests =
                             (runTests [| "--filter-test-list"; "unit" |] tree)
                             2
                             "filtering cannot hide focused tests")
+                testCase "only terminal-device reports require an executed case" (fun () ->
+                    temporary (fun root ->
+                        let path = Path.Combine(root, "report.xml")
+
+                        let check requireExecuted cases =
+                            File.WriteAllText(path, $"<testsuite>{cases}</testsuite>")
+                            TestSuites.checkReport requireExecuted path
+
+                        let skipped = "<testcase><skipped/></testcase>"
+                        Expect.throws (fun () -> check true skipped |> ignore) "terminal-device must execute"
+                        Expect.equal (check false skipped) (0, 1, 0, 0) "ordinary suites may skip every case"
+
+                        for requireExecuted in [ true; false ] do
+                            for cases in [ ""; "<testcase><error/></testcase>"; "<testcase><failure/></testcase>" ] do
+                                Expect.throws
+                                    (fun () -> check requireExecuted cases |> ignore)
+                                    "invalid suite cannot pass CI"
+
+                            Expect.equal
+                                (check requireExecuted ("<testcase/>" + skipped))
+                                (1, 1, 0, 0)
+                                "only executed cases count"))
                 testCase "project concurrency scales with processor count and stays bounded" (fun () ->
                     for processorCount, expected in [ 1, 1; 2, 1; 3, 1; 4, 2; 6, 3; 8, 4; 16, 4 ] do
                         Expect.equal

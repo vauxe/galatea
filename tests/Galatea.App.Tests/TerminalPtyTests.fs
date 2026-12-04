@@ -1,7 +1,6 @@
 module Galatea.App.TerminalPtyTests
 
 open System
-open System.Collections
 open System.Collections.Concurrent
 open System.IO
 open System.Runtime.InteropServices
@@ -15,6 +14,7 @@ open Galatea.App.Common
 open Galatea.App.TerminalInteractionTests
 open Galatea.Protocol
 open Galatea.Terminal
+open Galatea.Tests
 open Galatea.Tui
 open Galatea.App.Transport
 
@@ -108,48 +108,14 @@ type private PollDescriptor =
     new(fd) = { fd = fd; events = 1s; returned = 0s }
 
 module private Linux =
+    [<DllImport("libc", EntryPoint = "ioctl", SetLastError = true)>]
+    extern int setControllingTerminal(int fd, nativeint request, nativeint argument)
+
     [<DllImport("libc", SetLastError = true)>]
-    extern int openpty(int& master, int& slave, nativeint name, nativeint termios, nativeint size)
+    extern int execvp(nativeint executable, nativeint argv)
 
     [<DllImport("libc", SetLastError = true)>]
     extern int ioctl(int fd, nativeint request, WindowSize& size)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int posix_spawn_file_actions_init(nativeint actions)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int posix_spawn_file_actions_adddup2(nativeint actions, int source, int target)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int posix_spawn_file_actions_addclose(nativeint actions, int fd)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int posix_spawn_file_actions_addchdir_np(
-        nativeint actions,
-        [<MarshalAs(UnmanagedType.LPUTF8Str)>] string path
-    )
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int posix_spawn_file_actions_destroy(nativeint actions)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int posix_spawnattr_init(nativeint attributes)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int posix_spawnattr_setflags(nativeint attributes, int16 flags)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int posix_spawnattr_destroy(nativeint attributes)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int posix_spawnp(
-        int& pid,
-        nativeint executable,
-        nativeint actions,
-        nativeint attributes,
-        nativeint argv,
-        nativeint environment
-    )
 
     [<DllImport("libc", SetLastError = true)>]
     extern nativeint read(int fd, byte[] buffer, nativeint count)
@@ -163,126 +129,49 @@ module private Linux =
     [<DllImport("libc", SetLastError = true)>]
     extern int close(int fd)
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int kill(int pid, int signal)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int waitpid(int pid, int& status, int options)
-
 let private checkedCall name result =
     if result <> 0 then
         failwithf "%s failed: %d (errno %d)" name result (Marshal.GetLastPInvokeError())
 
-type private CStringVector(values: string list) =
-    let strings = values |> List.map Marshal.StringToCoTaskMemUTF8
-    let vector = Marshal.AllocHGlobal((strings.Length + 1) * IntPtr.Size)
-
-    do
-        strings
-        |> List.iteri (fun index value -> Marshal.WriteIntPtr(vector, index * IntPtr.Size, value))
-
-        Marshal.WriteIntPtr(vector, strings.Length * IntPtr.Size, IntPtr.Zero)
-
-    member _.Pointer = vector
-    member _.First = strings.Head
-
-    interface IDisposable with
-        member _.Dispose() =
-            strings |> List.iter Marshal.FreeCoTaskMem
-            Marshal.FreeHGlobal vector
+let tryRunPtyExec (argv: string array) =
+    match Array.toList argv with
+    | "--pty-exec" :: program :: arguments ->
+        if Linux.setControllingTerminal (0, 0x540En, 0n) <> 0 then
+            let error = Marshal.GetLastPInvokeError()
+            eprintfn "TIOCSCTTY failed (errno %d)" error
+            Some 1
+        else
+            use command = new UnixPty.CStringVector(program :: arguments)
+            Linux.execvp (command.First, command.Pointer) |> ignore
+            let error = Marshal.GetLastPInvokeError()
+            eprintfn "execvp %s failed (errno %d)" program error
+            Some 1
+    | _ -> None
 
 let private startPty assembly arguments repository agentDirectory (environmentOverrides: Map<string, string>) =
-    let mutable master = -1
-    let mutable slave = -1
-    checkedCall "openpty" (Linux.openpty (&master, &slave, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero))
+    let master, slave = UnixPty.openPty ()
 
     try
         let mutable size = WindowSize(24us, 90us)
         checkedCall "TIOCSWINSZ" (Linux.ioctl (slave, 0x5414n, &size))
-        let actions = Marshal.AllocHGlobal 1024
-        let attributes = Marshal.AllocHGlobal 1024
 
-        try
-            checkedCall "posix_spawn_file_actions_init" (Linux.posix_spawn_file_actions_init actions)
+        let environment =
+            UnixPty.environment ()
+            |> Map.add "GALATEA_HOME" agentDirectory
+            |> Map.add "TERM" "xterm-256color"
+            |> Map.foldBack (fun key value inherited -> Map.add key value inherited) environmentOverrides
 
-            try
-                for target in 0..2 do
-                    checkedCall
-                        "posix_spawn_file_actions_adddup2"
-                        (Linux.posix_spawn_file_actions_adddup2 (actions, slave, target))
+        let command =
+            UnixPty.testCommand ("--pty-exec" :: "dotnet" :: assembly :: arguments)
 
-                checkedCall
-                    "posix_spawn_file_actions_addclose master"
-                    (Linux.posix_spawn_file_actions_addclose (actions, master))
+        let pid =
+            UnixPty.spawn master slave [ 0..2 ] (Some repository) true command environment
 
-                checkedCall
-                    "posix_spawn_file_actions_addclose slave"
-                    (Linux.posix_spawn_file_actions_addclose (actions, slave))
-
-                checkedCall
-                    "posix_spawn_file_actions_addchdir_np"
-                    (Linux.posix_spawn_file_actions_addchdir_np (actions, repository))
-
-                checkedCall "posix_spawnattr_init" (Linux.posix_spawnattr_init attributes)
-
-                try
-                    // glibc POSIX_SPAWN_SETSID: give the test client its own session.
-                    checkedCall "posix_spawnattr_setflags" (Linux.posix_spawnattr_setflags (attributes, 0x80s))
-
-                    let environment =
-                        Environment.GetEnvironmentVariables()
-                        |> Seq.cast<DictionaryEntry>
-                        |> Seq.map (fun entry -> string entry.Key, string entry.Value)
-                        |> Map.ofSeq
-                        |> Map.add "GALATEA_HOME" agentDirectory
-                        |> Map.add "TERM" "xterm-256color"
-                        |> fun inherited ->
-                            environmentOverrides
-                            |> Map.fold (fun values key value -> Map.add key value values) inherited
-                        |> Map.toList
-                        |> List.map (fun (key, value) -> key + "=" + value)
-
-                    use arguments =
-                        new CStringVector(
-                            [ "python3"
-                              "-c"
-                              "import fcntl, os, sys, termios\nfcntl.ioctl(0, termios.TIOCSCTTY, 0)\nos.execvp(sys.argv[1], sys.argv[1:])"
-                              "dotnet"
-                              assembly ]
-                            @ arguments
-                        )
-
-                    use variables = new CStringVector(environment)
-                    let mutable pid = 0
-
-                    checkedCall
-                        "posix_spawnp"
-                        (Linux.posix_spawnp (
-                            &pid,
-                            arguments.First,
-                            actions,
-                            attributes,
-                            arguments.Pointer,
-                            variables.Pointer
-                        ))
-
-                    Linux.close slave |> ignore
-                    slave <- -1
-                    pid, master
-                finally
-                    Linux.posix_spawnattr_destroy attributes |> ignore
-            finally
-                Linux.posix_spawn_file_actions_destroy actions |> ignore
-        finally
-            Marshal.FreeHGlobal attributes
-            Marshal.FreeHGlobal actions
+        Linux.close slave |> ignore
+        pid, master
     with _ ->
-        if slave >= 0 then
-            Linux.close slave |> ignore
-
-        if master >= 0 then
-            Linux.close master |> ignore
-
+        Linux.close slave |> ignore
+        Linux.close master |> ignore
         reraise ()
 
 let private startClientWith = startPty typeof<HostConfiguration>.Assembly.Location
@@ -430,7 +319,7 @@ let private run setupOnly () =
             let pollChild () =
                 if exitStatus.IsNone then
                     let mutable status = 0
-                    let found = Linux.waitpid (pid, &status, 1)
+                    let found = UnixPty.waitpid (pid, &status, 1)
 
                     if found = pid then
                         exitStatus <- Some status
@@ -842,7 +731,7 @@ let private run setupOnly () =
                 let mutable resized = WindowSize(18us, 40us)
                 screen.Resize(40, 18)
                 checkedCall "resize PTY" (Linux.ioctl (master, 0x5414n, &resized))
-                checkedCall "SIGWINCH" (Linux.kill (pid, 28))
+                checkedCall "SIGWINCH" (UnixPty.kill (pid, 28))
                 let mutable narrowRows = [||]
 
                 until
@@ -1067,9 +956,9 @@ let private run setupOnly () =
             return Expect.isTrue (outputText().Contains("\u001b[?1049h")) "client enters the full-screen buffer"
         finally
             if pid > 0 && exitStatus.IsNone then
-                Linux.kill (pid, 9) |> ignore
+                UnixPty.kill (pid, 9) |> ignore
                 let mutable status = 0
-                Linux.waitpid (pid, &status, 0) |> ignore
+                UnixPty.waitpid (pid, &status, 0) |> ignore
 
             if master >= 0 then
                 Linux.close master |> ignore
@@ -1169,7 +1058,7 @@ let private runKeyboardWorkflow remoteClipboard () =
 
                 if exitStatus.IsNone then
                     let mutable status = 0
-                    let found = Linux.waitpid (pid, &status, 1)
+                    let found = UnixPty.waitpid (pid, &status, 1)
 
                     if found = pid then
                         exitStatus <- Some status
@@ -2079,9 +1968,9 @@ let private runKeyboardWorkflow remoteClipboard () =
             return Expect.equal exitStatus (Some 0) ("PTY workflow exits cleanly: " + tail ())
         finally
             if pid > 0 && exitStatus.IsNone then
-                Linux.kill (pid, 9) |> ignore
+                UnixPty.kill (pid, 9) |> ignore
                 let mutable status = 0
-                Linux.waitpid (pid, &status, 0) |> ignore
+                UnixPty.waitpid (pid, &status, 0) |> ignore
 
             if master >= 0 then
                 Linux.close master |> ignore
@@ -2406,7 +2295,7 @@ printf 'edited PTY draft' > "$1"
                                         do!
                                             waitForExitCondition "the attached client exits" (fun () ->
                                                 let mutable status = 0
-                                                exited <- Linux.waitpid (pid, &status, 1) = pid
+                                                exited <- UnixPty.waitpid (pid, &status, 1) = pid
 
                                                 if exited then
                                                     Expect.equal status 0 "the terminal exits cleanly"
@@ -2414,9 +2303,9 @@ printf 'edited PTY draft' > "$1"
                                                 exited)
                                     finally
                                         if not exited then
-                                            Linux.kill (pid, 9) |> ignore
+                                            UnixPty.kill (pid, 9) |> ignore
                                             let mutable status = 0
-                                            Linux.waitpid (pid, &status, 0) |> ignore
+                                            UnixPty.waitpid (pid, &status, 0) |> ignore
 
                                         Linux.close master |> ignore
                                 }
@@ -2447,7 +2336,7 @@ printf 'edited PTY draft' > "$1"
                     (fun () ->
                         task {
                             if not host.HasExited then
-                                Linux.kill (host.Id, 15) |> ignore
+                                UnixPty.kill (host.Id, 15) |> ignore
 
                                 try
                                     do! host.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds 5.)
@@ -2659,7 +2548,7 @@ let private runSpatialNavigation groupJourney () =
 
             let mutable status = 0
 
-            if Linux.waitpid (pid, &status, 1) = pid then
+            if UnixPty.waitpid (pid, &status, 1) = pid then
                 exited <- true
                 failtestf "Spatial PTY exited with %d: %A" status (output.ToString())
 
@@ -2779,9 +2668,9 @@ let private runSpatialNavigation groupJourney () =
                 horizon "Spatial root"
         finally
             if not exited then
-                Linux.kill (pid, 9) |> ignore
+                UnixPty.kill (pid, 9) |> ignore
                 let mutable status = 0
-                Linux.waitpid (pid, &status, 0) |> ignore
+                UnixPty.waitpid (pid, &status, 0) |> ignore
 
             Linux.close master |> ignore
             Directory.Delete directory
