@@ -30,13 +30,13 @@ type internal FieldText =
 type internal ProjectionContext =
     {
         instance: string
-        groupOf: SessionId -> GroupId option
-        worktree: string -> WorktreeRecord option
+        group: GroupId option
+        worktree: WorktreeRecord option
         /// What a call acts on, for summaries: a path or command extracted by its tool.
         subject: string -> string -> string option
         toolKind: string -> ToolKind option
         /// The allow rules for a call in the reviewed Session and working directory.
-        suggest: SessionId * string option -> string -> string -> string list option
+        suggest: Session * string option -> string -> string -> string list option
         contextWindow: Session -> int64
     }
 
@@ -406,7 +406,7 @@ module internal BackendProjection =
         then
             None
         else
-            context.suggest (task.session, directory) task.name task.arguments
+            context.suggest (session, directory) task.name task.arguments
 
     let persistableRules context session task directory =
         if (hostCommand task).IsSome then
@@ -481,7 +481,7 @@ module internal BackendProjection =
         | SessionState.WaitingForUser _ -> SessionRunState.Waiting
         | SessionState.Closed -> SessionRunState.Closed
 
-    let private preview firstUserParts =
+    let preview firstUserParts =
         firstUserParts
         |> Option.map (fun parts -> fst (capped 256L ((textOf parts).ReplaceLineEndings " ")))
         |> Option.defaultValue ""
@@ -507,13 +507,22 @@ module internal BackendProjection =
         | WorktreeState.ReclaimPending -> SnapshotWorktreeState.ReclaimPending
         | WorktreeState.Reclaimed -> SnapshotWorktreeState.Reclaimed
 
-    let snapshotSummary context (state: SessionState) stepping (summary: SessionSummaryRecord) : SessionSnapshot =
+    let snapshotSummary
+        instance
+        group
+        worktree
+        window
+        question
+        (state: SessionState)
+        stepping
+        (summary: SessionSummaryRecord)
+        : SessionSnapshot =
         let session = summary.session
 
         {
-            instance = context.instance
+            instance = instance
             session = sessionText session.id
-            group_id = context.groupOf session.id |> Option.map (fun (GroupId id) -> id)
+            group_id = group |> Option.map (fun (GroupId id) -> id)
             selector = session.selector |> Option.defaultValue (sessionText session.id)
             title = session.title
             preview = preview summary.firstUserParts
@@ -532,7 +541,7 @@ module internal BackendProjection =
                             SnapshotAccess.ReadWrite
                     )
                 | Workspace.Worktree(wt, access) ->
-                    match context.worktree wt.id with
+                    match (worktree: WorktreeRecord option) with
                     | None -> WorkspaceSnapshot.Dir(wt.path, SnapshotAccess.ReadOnly)
                     | Some record ->
                         WorkspaceSnapshot.Worktree(
@@ -550,7 +559,7 @@ module internal BackendProjection =
             head = session.head |> Option.map messageText
             state = runState state
             stepping = stepping
-            question = summary.unfinishedTasks |> List.tryPick (question context session)
+            question = question
             todos =
                 summary.todos
                 |> Option.filter (List.isEmpty >> not)
@@ -561,12 +570,21 @@ module internal BackendProjection =
             context =
                 {
                     estimated_tokens = None
-                    window_tokens = context.contextWindow session
+                    window_tokens = window
                 }
         }
 
-    let snapshot context state stepping summary estimatedTokens =
-        let row = snapshotSummary context state stepping summary
+    let snapshot context state stepping (summary: SessionSummaryRecord) estimatedTokens =
+        let row =
+            snapshotSummary
+                context.instance
+                context.group
+                context.worktree
+                (context.contextWindow summary.session)
+                (summary.unfinishedTasks |> List.tryPick (question context summary.session))
+                state
+                stepping
+                summary
 
         { row with
             context =

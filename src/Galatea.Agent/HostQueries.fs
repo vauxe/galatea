@@ -73,72 +73,75 @@ type internal HostQueries(ports: HostQueriesPorts) =
                             wake id)
             }
 
-        runtime.Run(fun () ->
-            let admitted =
-                requireOpen id
-                |> Result.bind (fun current ->
-                    if shutdown.IsCancellationRequested then
-                        Error "The host is stopping."
-                    elif (store.GroupOf id).IsSome then
-                        Error "This Session belongs to a Group; post in the Group instead."
-                    elif budgetSpent current then
-                        Error "The Session budget is spent."
-                    elif
-                        isStepping id
-                        || runtime.Suspended.ContainsKey id
-                        || runtime.StepPublications.ContainsKey id
-                        || runtime.ClientTurns.ContainsKey id
-                        || store.HasQueued id
-                        || not (store.UnfinishedTasks id).IsEmpty
-                    then
-                        Error "Side questions require an idle Session."
-                    else
-                        let path = store.Path id
-
-                        let pendingInput =
-                            match List.tryLast path with
-                            | Some { body = MessageBody.Input _ } -> true
-                            | _ -> false
-
-                        if pendingInput || not (Loop.completeToolHistory path) then
-                            Error "The Session has unfinished main work."
+        runtime.Admit(
+            Task.FromResult(Error "The host is stopping."),
+            fun () ->
+                let admitted =
+                    requireOpen id
+                    |> Result.bind (fun current ->
+                        if shutdown.IsCancellationRequested then
+                            Error "The host is stopping."
+                        elif (store.GroupOf id).IsSome then
+                            Error "This Session belongs to a Group; post in the Group instead."
+                        elif budgetSpent current then
+                            Error "The Session budget is spent."
+                        elif
+                            isStepping id
+                            || runtime.HasSuspendedTurn id
+                            || runtime.HasStepPublication id
+                            || runtime.HasClientTurn id
+                            || store.HasQueued id
+                            || not (store.UnfinishedTasks id).IsEmpty
+                        then
+                            Error "Side questions require an idle Session."
                         else
-                            let view, _, assemble = captureRequest current (catalog.Adapters current)
+                            let path = store.Path id
 
-                            let token =
-                                CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token, cancellation)
+                            let pendingInput =
+                                match List.tryLast path with
+                                | Some { body = MessageBody.Input _ } -> true
+                                | _ -> false
 
-                            token.CancelAfter(TimeSpan.FromSeconds 60.)
-                            runtime.Transition(HostState.tryBegin id) |> ignore
-                            runtime.StepTokens.Add(id, token)
+                            if pendingInput || not (Loop.completeToolHistory path) then
+                                Error "The Session has unfinished main work."
+                            else
+                                let view, _, assemble = captureRequest current (catalog.Adapters current)
 
-                            let worker =
-                                Task.Run<Result<string, string>>(fun () ->
-                                    run current view.ReportedInputAnchor assemble path token)
+                                let token =
+                                    CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token, cancellation)
 
-                            track id worker
-                            Ok worker)
+                                token.CancelAfter(TimeSpan.FromSeconds 60.)
+                                runtime.Transition(HostState.tryBegin id) |> ignore
+                                runtime.AddStepToken(id, token)
 
-            match admitted with
-            | Ok worker -> worker
-            | Error reason -> Task.FromResult(Error reason))
+                                let worker =
+                                    Task.Run<Result<string, string>>(fun () ->
+                                        run current view.ReportedInputAnchor assemble path token)
+
+                                track id worker
+                                Ok worker)
+
+                match admitted with
+                | Ok worker -> worker
+                | Error reason -> Task.FromResult(Error reason)
+        )
 
     /// Summarizes the active path now, as the loop does near the context limit. It occupies the Session
     /// like a step, so Interrupt stops it and input waits for it; a busy Session is refused.
     member _.Compact(id: SessionId, ?focus: string) =
-        runtime.Run(fun () ->
+        runtime.Admit(fun () ->
             match requireOpen id with
             | Error message -> Error message
             | Ok current when budgetSpent current -> Error "The Session budget is spent."
             | Ok _ when
-                runtime.Suspended.ContainsKey id
-                || runtime.StepPublications.ContainsKey id
+                runtime.HasSuspendedTurn id
+                || runtime.HasStepPublication id
                 || not (runtime.Transition(HostState.tryBegin id))
                 ->
                 Error "The Session is busy; interrupt it or wait before compacting."
             | Ok current ->
                 let token = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
-                runtime.StepTokens[id] <- token
+                runtime.SetStepToken id token
 
                 let run () =
                     task {

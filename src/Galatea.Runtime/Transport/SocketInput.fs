@@ -70,9 +70,46 @@ module internal SocketInput =
                 else
                     false)
 
+    type private Publications() =
+        let queue =
+            Channel.CreateBounded<unit -> unit>(
+                BoundedChannelOptions(256, SingleReader = true, AllowSynchronousContinuations = true)
+            )
+
+        let pump =
+            task {
+                let mutable reading = true
+
+                while reading do
+                    let! ready = queue.Reader.WaitToReadAsync()
+                    reading <- ready
+                    let mutable action = Unchecked.defaultof<unit -> unit>
+
+                    while queue.Reader.TryRead(&action) do
+                        action ()
+            }
+
+        member _.Run(action: unit -> 'T) =
+            let reply =
+                TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let run () =
+                try
+                    reply.SetResult(action ())
+                // boundary: Return a publication failure to its submitting request and keep serving other clients.
+                with error ->
+                    reply.SetException error
+
+            queue.Writer.WriteAsync(run).AsTask().GetAwaiter().GetResult()
+            reply.Task.GetAwaiter().GetResult()
+
+        member _.Complete() =
+            queue.Writer.TryComplete() |> ignore
+            pump.GetAwaiter().GetResult()
+
     type private SocketTransport(directory: string, maximumClients: int, ready: unit -> unit, admissions: Admissions) =
         let instance = Guid.NewGuid().ToString("N")
-        let publicationGate = obj ()
+        let publications = Publications()
         let lifecycle = obj ()
 
         let listener =
@@ -80,6 +117,9 @@ module internal SocketInput =
 
         let shutdown = new CancellationTokenSource()
         let clients = Dictionary<ClientOutput, string option * ChannelSubscription>()
+
+        let subscribing =
+            Dictionary<GroupRequest, ChannelSubscription>(HashIdentity.Reference)
 
         let finished =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -100,13 +140,12 @@ module internal SocketInput =
             let channel = NotificationRouting.detailChannel notification
             let line = lazy (NotificationLine.encode notification)
 
-            lock publicationGate (fun () ->
-                for KeyValue(writer, (selectedSession, selectedChannel)) in clients do
-                    if session.IsNone || selectedSession = session then
-                        if channel.IsSome && selectedChannel.Target = channel then
-                            selectedChannel.Publish notification
-                        elif channel.IsNone || NotificationRouting.isGroupDeletion notification then
-                            writer.Send line.Value)
+            for KeyValue(writer, (selectedSession, selectedChannel)) in clients do
+                if session.IsNone || selectedSession = session then
+                    if channel.IsSome && selectedChannel.Target = channel then
+                        selectedChannel.Publish notification
+                    elif channel.IsNone || NotificationRouting.isGroupDeletion notification then
+                        writer.Post line.Value
 
         let serve (handlers: ClientHandlers) (socket: Socket) cancellation =
             task {
@@ -125,7 +164,7 @@ module internal SocketInput =
 
                 let token = connection.Token
 
-                let send = NotificationLine.encode >> writer.Send
+                let send = NotificationLine.encode >> writer.Post
                 let subscription = ChannelSubscription(send, writer.Disconnect)
 
                 let problem code id text =
@@ -149,22 +188,33 @@ module internal SocketInput =
                     task {
                         try
                             match request with
-                            | Request.Group(_, GroupRequest.Subscribe target) ->
-                                lock publicationGate (fun () -> subscription.Start target)
+                            | Request.Group(_, (GroupRequest.Subscribe target as command)) ->
+                                publications.Run(fun () ->
+                                    subscribing.Add(command, subscription)
+                                    subscription.Start target)
                             | _ -> ()
 
-                            let! response = handlers.request request token
+                            let! response =
+                                task {
+                                    try
+                                        return! handlers.request request token
+                                    finally
+                                        match request with
+                                        | Request.Group(_, (GroupRequest.Subscribe _ as command)) ->
+                                            publications.Run(fun () -> subscribing.Remove command |> ignore)
+                                        | _ -> ()
+                                }
 
                             match request, response with
                             | Request.Group(_, GroupRequest.Subscribe _), _ ->
-                                lock publicationGate (fun () -> subscription.Complete response)
+                                publications.Run(fun () -> subscription.Complete response)
                             | _, Notification.Subscribed(_, target) ->
-                                lock publicationGate (fun () ->
+                                publications.Run(fun () ->
                                     let _, channel = clients[writer]
                                     clients[writer] <- target, channel
                                     send response)
                             | _, Notification.Quitting _ ->
-                                publish response
+                                publications.Run(fun () -> publish response)
                                 handlers.stop ()
                             | _ -> send response
                         with
@@ -247,14 +297,14 @@ module internal SocketInput =
 
                 try
                     try
-                        lock publicationGate (fun () ->
+                        publications.Run(fun () ->
                             handlers.snapshots () |> List.iter send
                             clients.Add(writer, (None, subscription)))
 
                         let processing = dispatch ()
                         do! receive ()
                         requests.Writer.TryComplete() |> ignore
-                        // Writer cancellation can occur under its output lock. Cancel model work here.
+                        // Join side requests after the receiver stops accepting input.
                         do! sideQuestionLifetime.CancelAsync()
                         do! processing
                         do! sideQuestions.Complete()
@@ -264,7 +314,7 @@ module internal SocketInput =
                     // boundary: A snapshot or output failure ends this client's stream.
                     | _ -> writer.Disconnect()
                 finally
-                    lock publicationGate (fun () -> clients.Remove writer |> ignore)
+                    publications.Run(fun () -> clients.Remove writer |> ignore)
             }
 
         let accept handlers cancellation =
@@ -422,6 +472,13 @@ module internal SocketInput =
 
                 if started then finished.Task else Task.FromResult())
 
+        interface GroupSnapshotBoundary with
+            member _.Captured command =
+                publications.Run(fun () ->
+                    match subscribing.TryGetValue command with
+                    | true, subscription -> subscription.SnapshotCaptured()
+                    | _ -> ())
+
         interface ClientTransport with
             member _.Instance = instance
             member _.Mode = HostMode.Shared
@@ -430,12 +487,13 @@ module internal SocketInput =
                 let count, _, _ = admissions.Snapshot()
                 count
 
-            member _.ReadPublication read = lock publicationGate read
+            member _.ReadPublication read = publications.Run read
 
             member _.PublishPrepared prepare =
-                lock publicationGate (fun () -> prepare () |> List.iter publish)
+                publications.Run(fun () -> prepare () |> List.iter publish)
 
-            member _.Publish notification = publish notification
+            member _.Publish notification =
+                publications.Run(fun () -> publish notification)
 
             member _.Run(handlers, cancellation) =
                 lock lifecycle (fun () ->
@@ -457,7 +515,8 @@ module internal SocketInput =
                     if not disposed then
                         disposed <- true
                         listener.Dispose()
-                        shutdown.Dispose())
+                        shutdown.Dispose()
+                        publications.Complete())
 
     let createWithAdmissions directory maximumClients ready admissions =
         new SocketTransport(directory, maximumClients, ready, admissions) :> ClientTransport

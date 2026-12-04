@@ -240,56 +240,85 @@ module internal ClientSettings =
                 registration.tokens
                 |> Option.map (fun _ -> DiscoveryIdentity.ChatGpt(registration.clientId, registration.subject)))
 
-    type State(directory: string, startup: HostConfiguration) =
+    type State(directory: string, startup: HostConfiguration, readConfig) =
         let gate = obj ()
         let path = Config.configurationPath directory
         let mutable current = startup
         let mutable loadedMcp = startup.mcp
 
         let mutable generation = 0L
+        let mutable revision = 0L
+        let mutable readEpoch = 0L
+        let mutable currentVersion = None
 
         let mutable catalogs: (ProviderDefinition * DiscoveryIdentity * Map<string, int64>) list =
             []
 
         let lookup definition slug =
-            lock gate (fun () ->
-                catalogs
-                |> List.tryFind (fun (owner, _, _) -> owner = definition)
-                |> Option.bind (fun (_, identity, windows) ->
-                    if Some identity = currentIdentity definition.auth then
-                        windows.TryFind slug
-                    else
-                        catalogs <- catalogs |> List.filter (fun (owner, _, _) -> owner <> definition)
-                        None))
+            let find () =
+                catalogs |> List.tryFind (fun (owner, _, _) -> owner = definition)
 
-        let publish next =
+            match lock gate find with
+            | None -> None
+            | Some _ ->
+                let identity = currentIdentity definition.auth
+
+                lock gate (fun () ->
+                    find ()
+                    |> Option.bind (fun (_, savedIdentity, windows) ->
+                        if Some savedIdentity = identity then
+                            windows.TryFind slug
+                        else
+                            catalogs <- catalogs |> List.filter (fun (owner, _, _) -> owner <> definition)
+                            None))
+
+        let publish version next =
+            readEpoch <- readEpoch + 1L
+
+            if currentVersion <> Some version then
+                currentVersion <- Some version
+                revision <- revision + 1L
+
             if next.document.providers <> current.document.providers then
                 catalogs <- []
                 generation <- generation + 1L
 
             Volatile.Write(&current, next)
 
-        let read () =
-            Config.read directory
-            |> Result.map (fun (configuration, version) ->
-                publish configuration
-                configuration, version)
+        let rec read () =
+            let expected = lock gate (fun () -> readEpoch)
 
-        let replace previous edit =
+            match readConfig directory with
+            | Error reason ->
+                lock gate (fun () -> readEpoch <- readEpoch + 1L)
+                Error reason
+            | Ok(configuration, version) ->
+                let observed =
+                    lock gate (fun () ->
+                        if readEpoch <> expected then
+                            None
+                        else
+                            publish version configuration
+                            Some(configuration, version, revision, loadedMcp))
+
+                match observed with
+                | Some value -> Ok value
+                | None -> read ()
+
+        let replace (saved: HostConfiguration, previous, expected, mounts) edit =
             result {
                 let! next = Config.validate edit
                 let bytes = JsonSerializer.SerializeToUtf8Bytes(edit, fileJson)
                 do! check (bytes.Length <= ClientLimits.maxObjectUtf8Bytes) "Configuration exceeds 1 MiB."
 
                 let preview =
-                    if edit.providers = current.document.providers then
+                    if edit.providers = saved.document.providers then
                         lookup
                     else
                         Config.offlineWindow
 
-                let! view =
-                    snapshot preview directory loadedMcp next (Config.version bytes) None
-                    |> checkReply
+                let version = Config.version bytes
+                let! view = snapshot preview directory mounts next version None |> checkReply
 
                 let temporary =
                     Path.Combine(directory, ".config-" + Guid.NewGuid().ToString("N") + ".tmp")
@@ -314,10 +343,17 @@ module internal ClientSettings =
                     let latest =
                         BoundedIO.readDirectFile ClientLimits.maxObjectUtf8Bytes "configuration" path
 
-                    do! check (Config.version latest = previous) conflict
+                    let matches = Config.version latest = previous
 
-                    File.Move(temporary, path, true)
-                    publish next
+                    do!
+                        lock gate (fun () ->
+                            if not matches || revision <> expected then
+                                readEpoch <- readEpoch + 1L
+                                Error conflict
+                            else
+                                File.Move(temporary, path, true)
+                                publish version next
+                                Ok())
                 finally
                     if File.Exists temporary then
                         File.Delete temporary
@@ -326,14 +362,14 @@ module internal ClientSettings =
             }
 
         let write change =
-            lock gate (fun () ->
-                try
-                    read ()
-                    |> Result.bind (fun (config, version) -> change (config.document, version))
-                with
-                | :? IOException
-                | :? InvalidDataException
-                | :? UnauthorizedAccessException as failure -> Error failure.Message)
+            try
+                read () |> Result.bind change
+            with
+            | :? IOException
+            | :? InvalidDataException
+            | :? UnauthorizedAccessException as failure -> Error failure.Message
+
+        new(directory, startup) = State(directory, startup, Config.read)
 
         member _.LookupWindow = lookup
 
@@ -346,8 +382,10 @@ module internal ClientSettings =
                     |> List.choose (fun model -> model.context_window |> Option.map (fun total -> model.slug, total))
                     |> Map.ofList
 
+                let observed = currentIdentity definition.auth
+
                 lock gate (fun () ->
-                    if revision = generation && currentIdentity definition.auth = Some identity then
+                    if revision = generation && observed = Some identity then
                         let others = catalogs |> List.filter (fun (owner, _, _) -> owner <> definition)
                         catalogs <- (definition, identity, windows) :: List.truncate 31 others)
 
@@ -359,42 +397,45 @@ module internal ClientSettings =
             lock gate (fun () -> loadedMcp <- mounts)
 
         member _.Reload() =
-            lock gate (fun () -> read () |> Result.map fst)
+            read () |> Result.map (fun (saved, _, _, _) -> saved)
 
         member _.Get workdir =
-            lock gate (fun () ->
-                result {
-                    let! saved, previous = read ()
+            result {
+                let! saved, previous, _, mounts = read ()
 
-                    let! project =
-                        workdir
-                        |> traverseOption (fun workdir ->
-                            result {
-                                let! fullPath = HostFilePath.fullPath workdir
-                                let! model = Config.projectModel directory workdir saved
-                                return model |> Option.map (fun configured -> fullPath, configured)
-                            })
+                let! project =
+                    workdir
+                    |> traverseOption (fun workdir ->
+                        result {
+                            let! fullPath = HostFilePath.fullPath workdir
+                            let! model = Config.projectModel directory workdir saved
+                            return model |> Option.map (fun configured -> fullPath, configured)
+                        })
 
-                    return!
-                        snapshot lookup directory loadedMcp saved previous (Option.flatten project)
-                        |> checkReply
-                })
+                return!
+                    snapshot lookup directory mounts saved previous (Option.flatten project)
+                    |> checkReply
+            }
 
         member _.WithReloadNotices(view, notices) =
             withReloadNotices view notices |> checkReply
 
         member _.Update(expectedVersion, sections) =
-            write (fun (saved, previous) ->
+            write (fun ((configuration, previous, _, _) as observed) ->
+                let saved = configuration.document
+
                 result {
                     do! check (expectedVersion = previous) conflict
                     let keys = List.map ConfigurationSection.key sections
                     do! check (not keys.IsEmpty) "No settings sections were supplied."
                     do! check ((Set.ofList keys).Count = keys.Length) "Duplicate settings section."
-                    return! List.fold apply saved sections |> replace previous
+                    return! List.fold apply saved sections |> replace observed
                 })
 
         member _.AllowAlways(added: string list) =
-            write (fun (saved, previous) ->
+            write (fun ((configuration, _, _, _) as observed) ->
+                let saved = configuration.document
+
                 let existing =
                     defaultArg
                         saved.permissions
@@ -414,7 +455,7 @@ module internal ClientSettings =
                     }
 
                 replace
-                    previous
+                    observed
                     { saved with
                         permissions = Some permissions
                     }

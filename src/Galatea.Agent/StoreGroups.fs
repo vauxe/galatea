@@ -106,6 +106,39 @@ module internal GroupStore =
         execute tx "UPDATE groups SET agent_hops=0 WHERE id=@group" [ group id ]
         |> ignore
 
+    type WakeCandidate =
+        {
+            wake: GroupWake
+            reader: Session
+            members: GroupMemberRecord list
+            trees: WorktreeRecord list
+        }
+
+    let private wakeCandidate tx sid =
+        selectWakes tx ("session_id=@session AND " + eligible) [ session sid ] " LIMIT 1"
+        |> List.tryHead
+        |> Option.map (fun wake ->
+            let reader = (StoreSessions.sessionIn tx sid).Value
+
+            let trees =
+                query
+                    tx
+                    (StoreWorktrees.select
+                     + " WHERE state IN ('active','sealed') AND owner_session_id IN (SELECT session_id FROM group_members WHERE group_id=@group) ORDER BY id")
+                    [ group wake.groupId ]
+                    StoreWorktrees.read
+                |> List.filter (fun tree ->
+                    tree.ownerSession = Some sid
+                    || (reader.settings.workspace <> Workspace.None
+                        && not (Workspace.isBlindReview reader.settings.workspace)))
+
+            {
+                wake = wake
+                reader = reader
+                members = members tx wake.groupId
+                trees = trees
+            })
+
     type Store with
         member store.GroupOf(sid) =
             store.ReadTransaction(fun tx -> GroupRows.groupOf tx sid)
@@ -121,31 +154,6 @@ module internal GroupStore =
 
         member store.GetGroup(id: GroupId) : GroupRecord option =
             store.ReadTransaction(fun tx -> get tx id)
-
-        member store.CanReadWorktree sameRepository (reader: Session) =
-            let descendants = lazy (store.Descendants reader.id |> List.map _.id |> Set.ofList)
-
-            let peers =
-                lazy
-                    (store.GroupOf reader.id
-                     |> Option.bind store.GetGroup
-                     |> Option.map (fun group -> group.members |> List.map _.sessionId |> Set.ofList)
-                     |> Option.defaultValue Set.empty)
-
-            let repo = lazy (sameRepository reader)
-
-            fun (tree: WorktreeRecord) ->
-                match tree.ownerSession with
-                | None -> false
-                | Some owner when owner = reader.id -> true
-                | Some _ when
-                    reader.settings.workspace = Workspace.None
-                    || Workspace.isBlindReview reader.settings.workspace
-                    ->
-                    false
-                | Some owner ->
-                    descendants.Value.Contains owner
-                    || (peers.Value.Contains owner && repo.Value tree)
 
         member store.ListGroups() =
             store.ReadTransaction(fun tx ->
@@ -397,32 +405,31 @@ module internal GroupStore =
                 query tx ("SELECT DISTINCT session_id FROM group_wakes w WHERE " + eligible) [] (fun r ->
                     SessionId(r.GetString 0)))
 
-        member internal store.ClaimGroupWake(sid, now, ?canReadWorktree) =
+        member internal store.GroupWakeCandidate(sid) =
+            store.ReadTransaction(fun tx -> wakeCandidate tx sid)
+
+        member internal store.ClaimGroupWake(candidate: WakeCandidate, readable: Set<string>, now) =
+            let sid = candidate.reader.id
+
             store.WriteTransaction(fun tx ->
-                match
-                    selectWakes tx ("session_id=@session AND " + eligible) [ session sid ] " LIMIT 1"
-                    |> List.tryHead
-                with
-                | None -> Ok None
-                | Some wake ->
+                match wakeCandidate tx sid with
+                | Some actual when
+                    actual.wake = candidate.wake
+                    && actual.members = candidate.members
+                    && actual.reader.settings.workspace = candidate.reader.settings.workspace
+                    && not actual.reader.closed
+                    && actual.trees = candidate.trees
+                    ->
+                    let wake = actual.wake
+                    let current = actual.reader
                     let row = (get tx wake.groupId).Value
                     let recipient = row.members |> List.find (fun m -> m.sessionId = sid)
-                    let current = (StoreSessions.sessionIn tx sid).Value
-
-                    let canRead = defaultArg canReadWorktree (store.CanReadWorktree(fun _ _ -> true))
 
                     let trees =
-                        query
-                            tx
-                            (StoreWorktrees.select
-                             + " WHERE state IN ('active','sealed') AND owner_session_id IN (SELECT session_id FROM group_members WHERE group_id=@group)")
-                            [ group row.id ]
-                            StoreWorktrees.read
-                        |> List.filter (canRead current)
+                        actual.trees
+                        |> List.filter (fun tree -> readable.Contains tree.id)
                         |> List.choose (fun tree -> tree.ownerSession |> Option.map (fun owner -> owner, tree.id))
                         |> Map.ofList
-
-                    let tree (m: GroupMemberRecord) = Map.tryFind m.sessionId trees
 
                     let unread = history tx row.id recipient.deliveredSeq 65
 
@@ -434,7 +441,9 @@ module internal GroupStore =
                             unread
 
                     let text, first, through =
-                        HostGroups.timeline row recipient tree wake messages (fun () ->
+                        match HostGroups.timeline row recipient trees wake messages with
+                        | HostGroups.Ready timeline -> timeline
+                        | HostGroups.NeedsTriggerTail finish ->
                             query
                                 tx
                                 ("SELECT "
@@ -445,7 +454,8 @@ module internal GroupStore =
                                     "@after", box recipient.deliveredSeq
                                     "@trigger", box wake.triggerSeq
                                 ]
-                                message)
+                                message
+                            |> finish
 
                     let body =
                         MessageBody.Input(Source.Peer(PeerOrigin.Group row.id), [ Part.Text text ])
@@ -471,7 +481,8 @@ module internal GroupStore =
                         (("@first", box first) :: args)
                     |> ignore
 
-                    Ok(Some({ wake with attachedSeq = Some through }, stored)))
+                    Ok(Some({ wake with attachedSeq = Some through }, stored))
+                | _ -> Ok None)
             |> Result.defaultWith invalidOp
 
         member internal store.GroupWakeHandle(receipt) =

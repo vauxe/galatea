@@ -41,6 +41,7 @@ type internal HostControl(ports: HostControlPorts) =
     let publish event = ports.config.publish event
 
     let deleting = HashSet<SessionId>()
+    let pendingDeletes = HashSet<Task>()
 
     let refreshBinding id (previous: Settings) (next: Settings) =
         if next <> previous then
@@ -66,7 +67,7 @@ type internal HostControl(ports: HostControlPorts) =
             ?budget: int64,
             ?activatedTools: Set<string>
         ) =
-        ports.runtime.Run(fun () ->
+        ports.runtime.Admit(fun () ->
             ports.store.CreateSession(
                 settings,
                 None,
@@ -86,7 +87,7 @@ type internal HostControl(ports: HostControlPorts) =
     /// Rolls back creation while the caller still holds exclusive access to the new Session.
     member _.DiscardNewSession(id: SessionId) =
         let deleted =
-            ports.runtime.Run(fun () ->
+            ports.runtime.RequireAdmission(fun () ->
                 ports.forgetSession id
                 ports.store.DeleteRows id)
 
@@ -101,14 +102,14 @@ type internal HostControl(ports: HostControlPorts) =
             Ok()
 
     member this.Send(id, parts: Part list, ?client: ClientRequest) =
-        ports.runtime.Run(fun () ->
+        ports.runtime.Admit(fun () ->
             this.PrivateSession id
             |> Result.bind (fun () -> ports.requireOpen id)
             |> Result.bind (fun _ ->
                 ports.store.Queue(id, MessageBody.Input(Source.User, parts), now (), ?client = client))
             |> Result.map (fun stored ->
                 if stored.queued then
-                    if not (ports.runtime.ClientTurns.ContainsKey id) then
+                    if not (ports.runtime.HasClientTurn id) then
                         ports.runtime.Update(HostState.resetStopBlocks id)
 
                     ports.wake id
@@ -116,13 +117,13 @@ type internal HostControl(ports: HostControlPorts) =
                 stored))
 
     member this.SendWhenIdle(id, source, parts, client, binding, budget) =
-        ports.runtime.Run(fun () ->
+        ports.runtime.Admit(fun () ->
             let busy =
                 ports.shutdown.IsCancellationRequested
                 || ports.isStepping id
-                || ports.runtime.Suspended.ContainsKey id
-                || ports.runtime.StepPublications.ContainsKey id
-                || ports.runtime.ClientTurns.ContainsKey id
+                || ports.runtime.HasSuspendedTurn id
+                || ports.runtime.HasStepPublication id
+                || ports.runtime.HasClientTurn id
 
             this.PrivateSession id
             |> Result.bind (fun _ ->
@@ -138,7 +139,7 @@ type internal HostControl(ports: HostControlPorts) =
                     match source with
                     | Source.System _ -> ()
                     | Source.User ->
-                        ports.runtime.ClientTurns.Add(
+                        ports.runtime.AddClientTurn(
                             id,
                             {
                                 receipt = stored.message.id
@@ -155,44 +156,27 @@ type internal HostControl(ports: HostControlPorts) =
                 stored))
 
     member this.SendContext(id, source: Source, parts: Part list, ?client: ClientRequest) =
-        ports.runtime.Run(fun () ->
+        ports.runtime.Admit(fun () ->
             this.PrivateSession id
             |> Result.bind (fun () -> ports.requireOpen id)
             |> Result.bind (fun _ -> ports.store.Queue(id, MessageBody.Input(source, parts), now (), ?client = client)))
 
     member _.Interrupt(id: SessionId, receipt: MessageId option) =
-        ports.runtime.Close(fun () ->
-            let pending =
-                ports.runtime.Run(fun () ->
-                    let scope =
-                        match receipt, ports.runtime.ClientTurns.TryGetValue id with
-                        | None, _ -> Some InterruptScope.Session
-                        | Some input, (true, turn) when turn.receipt = input -> Some InterruptScope.Receipt
-                        | Some input, _ ->
-                            match ports.runtime.GroupTurns.TryGetValue id with
-                            | true, { wake = wake } when wake.inputId = input -> Some InterruptScope.Receipt
-                            | _ -> None
+        ports.runtime.AdmitLifecycle(
+            (),
+            fun () ->
+                let pending =
+                    ports.runtime.Run(fun () ->
+                        ports.runtime.BeginInterrupt(id, receipt)
+                        |> Option.map (fun token -> token, ports.interruptSuspended id))
 
-                    scope
-                    |> Option.map (fun scope ->
-                        ports.runtime.RecordInterrupt(id, scope)
-
-                        if scope = InterruptScope.Session then
-                            ports.runtime.Update(HostState.interrupt id)
-
-                        let token =
-                            match ports.runtime.StepTokens.TryGetValue id with
-                            | true, token -> Some token
-                            | _ -> None
-
-                        token, ports.interruptSuspended id))
-
-            match pending with
-            | Some(_, Some stops) ->
-                stops |> List.iter (fun stop -> stop ())
-                ports.wake id
-            | Some(token, None) -> token |> Option.iter ports.cancel
-            | None -> ())
+                match pending with
+                | Some(_, Some stops) ->
+                    stops |> List.iter (fun stop -> stop ())
+                    ports.wake id
+                | Some(token, None) -> token |> Option.iter ports.cancel
+                | None -> ()
+        )
 
     /// Swaps the catalog and returns a drain for work that still owns retired adapters.
     member _.ReplaceToolSnapshot(retired: ToolSpec list, replace: unit -> unit) =
@@ -201,26 +185,29 @@ type internal HostControl(ports: HostControlPorts) =
 
         let draining () =
             ports.runtime.Run(fun () ->
-                [|
-                    for adapters, completion in ports.runtime.ActiveToolSteps.Values do
-                        if adapters |> Map.exists (fun _ adapter -> isRetired adapter.spec) then
-                            yield completion.Task :> Task
+                if ports.runtime.Stopped then
+                    [||]
+                else
+                    [|
+                        for adapters, completion in ports.runtime.ToolStepValues() do
+                            if adapters |> Map.exists (fun _ adapter -> isRetired adapter.spec) then
+                                yield completion.Task :> Task
 
-                    for turn in ports.runtime.Suspended.Values do
-                        if
-                            turn.replies
-                            |> List.exists (function
-                                | _, CallReply.Waiting(_, _, Some adapter) -> isRetired adapter.spec
-                                | _ -> false)
-                        then
-                            yield turn.settled.Task :> Task
+                        for turn in ports.runtime.SuspendedTurnValues() do
+                            if
+                                turn.replies
+                                |> List.exists (function
+                                    | _, CallReply.Waiting(_, _, Some adapter) -> isRetired adapter.spec
+                                    | _ -> false)
+                            then
+                                yield turn.settled.Task :> Task
 
-                    for spec, completion in ports.runtime.ActiveAdapterTasks.Values do
-                        if isRetired spec && not completion.IsCompleted then
-                            yield completion
-                |])
+                        for spec, completion in ports.runtime.AdapterTaskValues() do
+                            if isRetired spec && not completion.IsCompleted then
+                                yield completion
+                    |])
 
-        ports.runtime.Run replace
+        ports.runtime.RequireAdmission replace
 
         task {
             let mutable active = draining ()
@@ -234,18 +221,21 @@ type internal HostControl(ports: HostControlPorts) =
 
     /// Synchronizes selected tools and invalidates the Session's instructions at the next safe point.
     member _.SyncTools(id: SessionId, change: Set<string> -> Set<string>) =
-        ports.runtime.Run(fun () ->
-            if ports.runtime.ActiveToolSteps.ContainsKey id && ports.isOpen id then
-                match ports.runtime.ToolChanges.TryGetValue id with
-                | true, prior -> ports.runtime.ToolChanges[id] <- prior >> change
-                | _ -> ports.runtime.ToolChanges.Add(id, change)
+        ports.runtime.Admit(
+            false,
+            fun () ->
+                if ports.runtime.HasToolStep id && ports.isOpen id then
+                    match ports.runtime.FindToolChange id with
+                    | true, prior -> ports.runtime.SetToolChange id (prior >> change)
+                    | _ -> ports.runtime.AddToolChange(id, change)
 
-                true
-            else
-                ports.syncTools id change)
+                    true
+                else
+                    ports.syncTools id change
+        )
 
     member _.Bind(id: SessionId, change: Settings -> Result<Settings, string>) =
-        ports.runtime.Close(fun () ->
+        ports.runtime.AdmitLifecycle(fun () ->
             ports.runtime.Run(fun () ->
                 ports.requireOpen id
                 |> Result.bind (fun current ->
@@ -256,9 +246,9 @@ type internal HostControl(ports: HostControlPorts) =
 
                         let enteringPlan = modeChanged && next.mode = PermissionMode.Plan
 
-                        if enteringPlan && (ports.isStepping id || ports.runtime.Suspended.ContainsKey id) then
+                        if enteringPlan && (ports.isStepping id || ports.runtime.HasSuspendedTurn id) then
                             Error "Stop the current turn before entering Plan mode."
-                        elif directoryChanged && ports.runtime.Suspended.ContainsKey id then
+                        elif directoryChanged && ports.runtime.HasSuspendedTurn id then
                             Error "Finish the waiting turn before changing the working directory."
                         else
                             ports.store.Bind(id, fun _ -> next)
@@ -266,7 +256,7 @@ type internal HostControl(ports: HostControlPorts) =
 
     member _.Answer(id: TaskId, allow: bool, ?beforeApprove: unit -> Result<unit, string>) =
         let answer =
-            ports.runtime.Close(fun () ->
+            ports.runtime.AdmitLifecycle(fun () ->
                 let prompt =
                     ports.runtime.Run(fun () ->
                         match ports.store.Task id with
@@ -307,7 +297,7 @@ type internal HostControl(ports: HostControlPorts) =
                             let announced =
                                 TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                            ports.runtime.PromptNotifications.Add(id, announced)
+                            ports.runtime.AddPromptNotification(id, announced)
                             task, announced))))
 
         answer
@@ -316,7 +306,7 @@ type internal HostControl(ports: HostControlPorts) =
                 ports.publishTask id
             finally
                 ports.runtime.Run(fun () ->
-                    ports.runtime.PromptNotifications.Remove id |> ignore
+                    ports.runtime.RemovePromptNotification id |> ignore
 
                     try
                         ports.wake task.session
@@ -327,7 +317,7 @@ type internal HostControl(ports: HostControlPorts) =
     member _.Respond(id: TaskId, text: string) =
         let outcome = Outcome.Returned [ Part.Text("The user answered: " + text) ]
 
-        ports.runtime.Run(fun () ->
+        ports.runtime.Admit(fun () ->
             match ports.store.Task id with
             | Some({ state = TaskState.WaitingForAnswer } as task) ->
                 ports.requireOpen task.session
@@ -340,33 +330,40 @@ type internal HostControl(ports: HostControlPorts) =
             ports.publishTask id
             ports.wake task.session)
 
-    member _.StopTask(id: TaskId) = ports.stopTask id
+    member _.StopTask(id: TaskId) =
+        ports.runtime.AdmitLifecycle((), fun () -> ports.stopTask id)
 
     member _.Close(id: SessionId, ?condition: Session -> bool, ?seal) =
-        ports.runtime.Close(fun () ->
-            let seals, notices, groups =
-                ports.runtime.Run(fun () ->
-                    match ports.store.Session id with
-                    | Some current when defaultArg condition (fun _ -> true) current ->
-                        let active = ports.subtree current |> List.filter ports.openOrActive
-                        let closed = active |> List.filter (fun child -> not child.closed) |> List.map _.id
+        ports.runtime.AdmitLifecycle(
+            [],
+            fun () ->
+                let seals, notices, groups =
+                    ports.runtime.Run(fun () ->
+                        match ports.store.Session id with
+                        | Some current when defaultArg condition (fun _ -> true) current ->
+                            let active = ports.subtree current |> List.filter ports.openOrActive
+                            let closed = active |> List.filter (fun child -> not child.closed) |> List.map _.id
 
-                        let notices =
-                            if closed.IsEmpty then
-                                []
-                            else
-                                ports.store.CloseSessions(closed, now ())
+                            let notices =
+                                if closed.IsEmpty then
+                                    []
+                                else
+                                    ports.store.CloseSessions(closed, now ())
 
-                        let seal = defaultArg seal ports.sealStopped
-                        let seals = active |> List.map (fun s -> s.id, seal s.id)
-                        ports.clearClosed closed
-                        seals, notices, closed |> List.choose ports.store.GroupOf |> List.distinct
-                    | _ -> [], [], [])
+                            let seal = defaultArg seal ports.sealStopped
+                            let seals = active |> List.map (fun s -> s.id, seal s.id)
+                            ports.clearClosed closed
+                            seals, notices, closed |> List.choose ports.store.GroupOf |> List.distinct
+                        | _ -> [], [], [])
 
-            notices |> List.iter (Event.GroupMessage >> publish)
-            groups |> List.iter (Event.GroupUpdated >> publish)
-            seals |> List.iter (fst >> ports.stopClosed)
-            seals)
+                notices |> List.iter (Event.GroupMessage >> publish)
+                groups |> List.iter (Event.GroupUpdated >> publish)
+                seals |> List.iter (fst >> ports.stopClosed)
+                seals
+        )
+
+    member _.PendingDeletes() =
+        ports.runtime.Run(fun () -> Seq.toArray pendingDeletes)
 
     member this.Delete
         (
@@ -378,37 +375,44 @@ type internal HostControl(ports: HostControlPorts) =
                     -> Result<SessionId list, DeleteSessionError>
         ) : Task<Result<SessionId list, DeleteSessionError>> =
         let stopping =
-            ports.runtime.Close(fun () ->
-                let target =
-                    ports.runtime.Run(fun () -> ports.store.Session id |> Option.map ports.subtree)
+            ports.runtime.AdmitLifecycle(
+                Error DeleteSessionError.Stopping,
+                fun () ->
+                    let target =
+                        ports.runtime.Run(fun () -> ports.store.Session id |> Option.map ports.subtree)
 
-                match target with
-                | None -> Error DeleteSessionError.NotFound
-                | Some sessions when sessions |> List.exists (fun session -> deleting.Contains session.id) ->
-                    Error DeleteSessionError.Stopping
-                | Some sessions when not force && List.exists ports.openOrActive sessions ->
-                    Error DeleteSessionError.ActiveSubtree
-                | Some sessions ->
-                    ports.worktrees.CheckDeleteBorrowers sessions
-                    |> Result.mapError DeleteSessionError.StorageFailure
-                    |> Result.map (fun () ->
-                        let ids =
-                            if force then
-                                this.Close id |> ignore
-                                // Closing can capture a child created after the initial subtree read.
-                                id :: (ports.store.Descendants id |> List.map _.id)
-                            else
-                                sessions |> List.map _.id
+                    match target with
+                    | None -> Error DeleteSessionError.NotFound
+                    | Some sessions when sessions |> List.exists (fun session -> deleting.Contains session.id) ->
+                        Error DeleteSessionError.Stopping
+                    | Some sessions when not force && List.exists ports.openOrActive sessions ->
+                        Error DeleteSessionError.ActiveSubtree
+                    | Some sessions ->
+                        ports.worktrees.CheckDeleteBorrowers sessions
+                        |> Result.mapError DeleteSessionError.StorageFailure
+                        |> Result.map (fun () ->
+                            let ids =
+                                if force then
+                                    this.Close id |> ignore
+                                    // Closing can capture a child created after the initial subtree read.
+                                    id :: (ports.store.Descendants id |> List.map _.id)
+                                else
+                                    sessions |> List.map _.id
 
-                        for session in ids do
-                            deleting.Add session |> ignore
+                            for session in ids do
+                                deleting.Add session |> ignore
 
-                        ids))
+                            let finished =
+                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            ports.runtime.Run(fun () -> pendingDeletes.Add finished.Task |> ignore)
+                            ids, finished)
+            )
 
         task {
             match stopping with
             | Error refusal -> return Error refusal
-            | Ok ids ->
+            | Ok(ids, finished) ->
                 let pending () = ports.runtime.PendingWorkSnapshot ids
 
                 try
@@ -434,40 +438,46 @@ type internal HostControl(ports: HostControlPorts) =
                             | Some _ -> Ok()
 
                         let finalize action =
-                            ports.runtime.Close(fun () ->
-                                ports.runtime.Run(fun () -> checkIdle () |> Result.map action))
+                            ports.runtime.AdmitLifecycle(
+                                Error DeleteSessionError.Stopping,
+                                fun () -> ports.runtime.Run(fun () -> checkIdle () |> Result.map action)
+                            )
 
-                        match finalize (fun () -> ()) with
+                        match finalize (fun () -> ports.store.OwnedWorktrees ids) with
                         | Error refusal -> return Error refusal
-                        | Ok _ ->
-                            let remove () =
-                                finalize (fun () -> ports.store.OwnedWorktrees ids)
-                                |> Result.bind (fun trees ->
-                                    ports.worktrees.ReclaimForDelete(trees, marked)
-                                    |> Result.mapError DeleteSessionError.StorageFailure)
-                                |> Result.bind (fun reclaimed ->
-                                    ports.store.DeleteDirectories ids
-                                    |> Result.mapError (fun failure ->
-                                        DeleteSessionError.StorageFailure failure.Message)
+                        | Ok trees ->
+                            match! ports.worktrees.ReclaimForDelete(trees, marked) with
+                            | Error reason -> return Error(DeleteSessionError.StorageFailure reason)
+                            | Ok reclaimed ->
+                                let remove () =
+                                    finalize (fun () -> ())
+                                    |> Result.bind (fun () ->
+                                        ports.store.DeleteDirectories ids
+                                        |> Result.mapError (fun failure ->
+                                            DeleteSessionError.StorageFailure failure.Message))
                                     |> Result.bind (fun () ->
                                         finalize (fun () ->
                                             let deleted = ports.store.DeleteRows(id, reclaimed = reclaimed)
                                             ports.clearClosed deleted
-                                            deleted)))
+                                            deleted))
 
-                            return defaultArg finalizeDeletion (fun _ remove -> remove ()) ids remove
+                                return defaultArg finalizeDeletion (fun _ remove -> remove ()) ids remove
                 finally
                     ports.runtime.Close(fun () ->
                         for session in ids do
-                            deleting.Remove session |> ignore)
+                            deleting.Remove session |> ignore
+
+                        ports.runtime.Run(fun () ->
+                            pendingDeletes.Remove finished.Task |> ignore
+                            finished.SetResult()))
         }
 
     member _.Rewind(id: SessionId, head: MessageId option, ?expectedHead: MessageId option) =
-        ports.runtime.Close(fun () ->
+        ports.runtime.AdmitLifecycle(fun () ->
             ports.runtime.Run(fun () ->
                 ports.requireOpen id
                 |> Result.bind (fun session ->
-                    if ports.isStepping id || ports.runtime.Suspended.ContainsKey id then
+                    if ports.isStepping id || ports.runtime.HasSuspendedTurn id then
                         Error "Stop the Session before rewinding it."
                     elif expectedHead |> Option.exists ((<>) session.head) then
                         Error "The active conversation changed. Open rewind again."

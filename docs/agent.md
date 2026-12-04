@@ -57,6 +57,10 @@ Key storage operations and invariants:
 - **Branching and linkage**: Rewind accepts an attached message belonging to the target Session, or an empty head. It updates `last_activity_at` to the new head (or creation time). Fork copies the kept path into a new Session. Child inputs record their initiating turn in `origin_id` (preserved across compaction), and tasks record their issuing assistant turn in `turn_id` plus a `done` flag.
 - **Session files and deletion**: Files live under `<data>/agent/sessions/<id>/` in `tasks/<task>.out`, `results/`, and `files/`. Once the subtree is closed, idle, and locked, the host removes Session directories outside its scheduling lock first (continuing across sibling directories on recoverable I/O errors), then commits descendant-before-ancestor row deletion in one transaction. If any directory cannot be removed, closed rows remain addressable so retrying deletion cleans up remaining files and rows. The affected Session IDs remain reserved until cleanup finishes.
 
+Group wake delivery uses two Store snapshots. The host reads the eligible wake, roster, reader workspace and candidate worktrees, then probes repository and path access with the turn's cancellation token. The write transaction checks those facts again before appending the input and advancing the delivery cursors. A changed candidate leaves the wake available for scheduling again.
+
+Session listings rank and filter Session keys and unfinished task states before fetching page details. The store batches task records, memberships and worktrees for the selected Sessions. If a commit changes the SQLite data version between reads, the host recalculates the page from one read transaction. Cold observation loads missing queued messages in one ordered batch.
+
 ## Host startup and recovery
 
 The host holds `supervisor.lock` from before opening `Store` until shutdown and executes all Sessions in that store, including children. See [Background host](configuration.md#background-host) for process lifetimes.
@@ -278,7 +282,7 @@ The task enters `WaitingForAnswer`, and the Session parks once the other calls f
 | `instructions` | empty | Builds the instruction prefix for a Session from its own frozen `profile`, `rawPrompt`, and `instructions`. |
 | `resolveSpawn`, `resolveBindModel` | inherit parent / keep settings | Resolves optional `provider`, `model`, `effort`, `profile`, and `instructions` overrides for child creation (`agent_spawn`) and idle child model rebinding (`agent_manage(bind_model)`). |
 | `acquireWorktree`, `sealWorktree`, `applyWorktree`, `reclaimWorktree`, `discardWorktree` | unavailable / no-op | App hooks for registering/creating managed Git worktrees, capturing `WorktreeSeal` (`diffSummary` and `clean`) on close, applying a `Sealed` worktree cleanly to a same-repository target working tree, removing checkouts on auto-reclaim / `Host.ReclaimWorktree` / `Host.Delete`, and discarding unclaimed checkouts on failed creation. |
-| `canReadWorktree` | owner / ancestor / same-Group | Authorizes read-only worktree visibility identically across `readonly_worktree` delegation, Group roster annotations, file read grants, and shell sandbox mounts. |
+| `canReadWorktree`, `readableWakeTrees` | owner / ancestor / same-Group | Authorize read-only delegation, file and shell access, and Group roster annotations. The wake probe receives eligible roster worktrees and a cancellation token. |
 | `stop` | no-op | Accepts a completed standalone root turn or returns feedback for another step. |
 | `allowUnsandboxed` | `true` | Supplies the current `permissions.allow_unsandboxed` switch at admission and launch. |
 | `rules` | none | Supplies current permission rules on each decision. |

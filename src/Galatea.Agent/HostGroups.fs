@@ -29,13 +29,16 @@ module internal HostGroups =
             let suffix = $"\n[Full reply in Session %s{sid}, message %s{mid}.]"
             bounded (postLimit - bytes suffix) text + suffix
 
+    type Timeline =
+        | Ready of (string * int64 * int64)
+        | NeedsTriggerTail of (GroupMessageRecord list -> string * int64 * int64)
+
     let timeline
         (group: GroupRecord)
         (recipient: GroupMemberRecord)
-        peerTree
+        peerTrees
         (wake: GroupWake)
         (messages: GroupMessageRecord list)
-        (triggerTail: unit -> GroupMessageRecord list)
         =
         let roster =
             group.members
@@ -43,7 +46,7 @@ module internal HostGroups =
                 let role = if m.isCoordinator then " (coordinator)" else ""
 
                 let tree =
-                    peerTree m
+                    Map.tryFind m.sessionId peerTrees
                     |> Option.map (fun t -> $" (worktree %s{t})")
                     |> Option.defaultValue ""
 
@@ -97,13 +100,14 @@ module internal HostGroups =
         let unreadStart = recipient.deliveredSeq + 1L
 
         match messages, wake.kind with
-        | [], GroupWakeKind.Continue -> header + "\nContinue the conversation.", unreadStart, recipient.deliveredSeq
+        | [], GroupWakeKind.Continue ->
+            Ready(header + "\nContinue the conversation.", unreadStart, recipient.deliveredSeq)
         | _ ->
             let prefix, through =
                 fit [ header ] (bytes header) 0 recipient.deliveredSeq messages
 
             if through >= wake.triggerSeq then
-                prefix, unreadStart, through
+                Ready(prefix, unreadStart, through)
             else
                 let omission first =
                     $"[Unread messages #%d{recipient.deliveredSeq + 1L}..#%d{first - 1L} omitted; use group_read(after=%d{recipient.deliveredSeq}) to inspect.]"
@@ -114,25 +118,25 @@ module internal HostGroups =
                     else
                         ""
 
-                let tail = triggerTail ()
-                let trigger = List.head tail
+                NeedsTriggerTail(fun tail ->
+                    let trigger = List.head tail
 
-                let reserved =
-                    bytes (omission trigger.seq) + bytes (line trigger) + bytes trailing + 2
+                    let reserved =
+                        bytes (omission trigger.seq) + bytes (line trigger) + bytes trailing + 2
 
-                let header = fitHeader reserved
+                    let header = fitHeader reserved
 
-                let rec prepend used first lines remaining =
-                    match remaining with
-                    | m :: rest ->
-                        let entry = line m
-                        let size = used + 1 + bytes entry
+                    let rec prepend used first lines remaining =
+                        match remaining with
+                        | m :: rest ->
+                            let entry = line m
+                            let size = used + 1 + bytes entry
 
-                        if size + bytes (omission m.seq) <= 65536 then
-                            prepend size m.seq (entry :: lines) rest
-                        else
-                            first, lines
-                    | [] -> first, lines
+                            if size + bytes (omission m.seq) <= 65536 then
+                                prepend size m.seq (entry :: lines) rest
+                            else
+                                first, lines
+                        | [] -> first, lines
 
-                let first, lines = prepend (bytes header + 1 + bytes trailing) trigger.seq [] tail
-                String.concat "\n" (header :: omission first :: lines) + trailing, first, trigger.seq
+                    let first, lines = prepend (bytes header + 1 + bytes trailing) trigger.seq [] tail
+                    String.concat "\n" (header :: omission first :: lines) + trailing, first, trigger.seq)

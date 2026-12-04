@@ -374,13 +374,10 @@ module internal Listing =
             |> Option.forall (fun text -> SessionSnapshot.matchesQuery text snapshot))
 
     /// A page of matching Sessions: those needing attention first, then the most recently active.
-    let page (query: SessionsQuery) (rows: SessionRow list) =
+    let select (query: SessionsQuery) key matches rows =
         result {
             let pageSize = defaultArg query.page_size 30
             let culture = CultureInfo.InvariantCulture
-
-            let key row =
-                row.priority, -row.lastActivity, row.snapshot.session
 
             let parseCursor (cursor: string) =
                 match cursor.Split(':', 3) with
@@ -401,77 +398,83 @@ module internal Listing =
 
             let found =
                 rows
-                |> List.filter (fun row -> matches query row && Option.forall (fun cursor -> key row > cursor) after)
+                |> List.filter (fun row -> matches row && Option.forall (fun cursor -> key row > cursor) after)
                 |> List.sortBy key
                 |> List.truncate (pageSize + 1)
 
-            let foundCount = found.Length
-            let count = min pageSize foundCount
-
-            let entries =
-                found
-                |> List.take count
-                |> List.map (fun row ->
-                    {
-                        snapshot = row.snapshot
-                        activity = row.activity
-                        priority = row.priority
-                        last_activity = row.lastActivity
-                    })
-
-            let withCursor count (page: SessionPage) =
-                if count < foundCount then
-                    let last = List.last page.entries
-
-                    { page with
-                        cursor =
-                            Some(
-                                last.priority.ToString(culture)
-                                + ":"
-                                + last.last_activity.ToString(culture)
-                                + ":"
-                                + last.snapshot.session
-                            )
-                    }
-                else
-                    page
-
-            let prefix count : SessionPage =
-                {
-                    entries = List.take count entries
-                    cursor = None
-                }
-
-            let fits (page: SessionPage) =
-                (HostJson.serializeToUtf8Bytes page).Length <= ClientLimits.maxReplyUtf8Bytes
-
-            let page = { entries = entries; cursor = None } |> withCursor count
-
-            if fits page || count <= 1 then
-                return page
-            else
-                // Cursor lengths vary by row, so only the entries alone have a monotonic size.
-                let rec upperBound low high =
-                    if low = high then
-                        low
-                    else
-                        let middle = low + (high - low + 1) / 2
-
-                        if fits (prefix middle) then
-                            upperBound middle high
-                        else
-                            upperBound low (middle - 1)
-
-                let rec fitWithCursor count =
-                    let page = prefix count |> withCursor count
-
-                    if count = 1 || fits page then
-                        page
-                    else
-                        fitWithCursor (count - 1)
-
-                return fitWithCursor (upperBound 1 count)
+            return List.truncate pageSize found, found.Length
         }
+
+    let finish (rows: SessionRow list, foundCount) =
+        let culture = CultureInfo.InvariantCulture
+        let count = rows.Length
+
+        let entries =
+            rows
+            |> List.map (fun row ->
+                {
+                    snapshot = row.snapshot
+                    activity = row.activity
+                    priority = row.priority
+                    last_activity = row.lastActivity
+                })
+
+        let withCursor count (page: SessionPage) =
+            if count < foundCount then
+                let last = List.last page.entries
+
+                { page with
+                    cursor =
+                        Some(
+                            last.priority.ToString(culture)
+                            + ":"
+                            + last.last_activity.ToString(culture)
+                            + ":"
+                            + last.snapshot.session
+                        )
+                }
+            else
+                page
+
+        let prefix count : SessionPage =
+            {
+                entries = List.take count entries
+                cursor = None
+            }
+
+        let fits (page: SessionPage) =
+            (HostJson.serializeToUtf8Bytes page).Length <= ClientLimits.maxReplyUtf8Bytes
+
+        let page = { entries = entries; cursor = None } |> withCursor count
+
+        if fits page || count <= 1 then
+            page
+        else
+            // Cursor lengths vary by row, so only the entries alone have a monotonic size.
+            let rec upperBound low high =
+                if low = high then
+                    low
+                else
+                    let middle = low + (high - low + 1) / 2
+
+                    if fits (prefix middle) then
+                        upperBound middle high
+                    else
+                        upperBound low (middle - 1)
+
+            let rec fitWithCursor count =
+                let page = prefix count |> withCursor count
+
+                if count = 1 || fits page then
+                    page
+                else
+                    fitWithCursor (count - 1)
+
+            fitWithCursor (upperBound 1 count)
+
+    let page query rows =
+        select query (fun row -> row.priority, -row.lastActivity, row.snapshot.session) (matches query) rows
+        |> Result.map finish
 
 module internal Capabilities =
     let page (tools: Map<string, ToolSpec * string>) (selected: Set<string>) (query: CapabilityQuery) =

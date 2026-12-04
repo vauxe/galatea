@@ -1,6 +1,86 @@
 namespace Galatea.Agent
 
+open System.Threading
 open System.Threading.Tasks
+open System.Threading.Channels
+
+/// Both lanes have a single reader. Settlement has its own capacity even at peak admission.
+type internal ScheduleOwner() =
+    let lane size =
+        Channel.CreateBounded<unit -> unit>(BoundedChannelOptions(size, SingleReader = true))
+
+    let settling = new ThreadLocal<bool>()
+    let requests = lane 128
+    let completions = lane 128
+
+    let signal =
+        Channel.CreateBounded<unit>(BoundedChannelOptions(1, SingleReader = true, AllowSynchronousContinuations = true))
+
+    let drain =
+        task {
+            let mutable open_ = true
+
+            while open_ do
+                let! ready = signal.Reader.WaitToReadAsync()
+                open_ <- ready
+                let mutable wake = ()
+
+                while signal.Reader.TryRead(&wake) do
+                    let mutable action = Unchecked.defaultof<unit -> unit>
+                    let mutable more = true
+
+                    while more do
+                        let settling = completions.Reader.TryRead(&action)
+
+                        if settling then
+                            action ()
+
+                        let admitted = requests.Reader.TryRead(&action)
+
+                        if admitted then
+                            action ()
+
+                        more <- settling || admitted
+        }
+
+    let submit (queue: Channel<unit -> unit>) action =
+        let reply =
+            TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let run () =
+            try
+                reply.SetResult(action ())
+            // boundary: A failed scheduling command returns its error to the submitting operation.
+            with error ->
+                reply.SetException error
+
+        queue.Writer.WriteAsync(run).AsTask().GetAwaiter().GetResult()
+        signal.Writer.TryWrite() |> ignore
+        reply.Task.GetAwaiter().GetResult()
+
+    // Settlement callbacks can publish, wake another step and register its worker synchronously.
+    // Keep that whole chain on its own lane without passing priority into the next asynchronous turn.
+    member _.DuringSettlement(action) =
+        let previous = settling.Value
+        settling.Value <- true
+
+        try
+            action ()
+        finally
+            settling.Value <- previous
+
+    member _.ReadOrChange(action) =
+        submit (if settling.Value then completions else requests) action
+
+    member _.Settle(action) = submit completions action
+
+    member _.Complete() =
+        requests.Writer.TryComplete() |> ignore
+        completions.Writer.TryComplete() |> ignore
+        signal.Writer.TryWrite() |> ignore
+        signal.Writer.TryComplete() |> ignore
+        drain.GetAwaiter().GetResult()
+        settling.Dispose()
 
 type internal RootCharges =
     {

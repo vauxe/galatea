@@ -60,9 +60,9 @@ type internal TaskOutput(path: string) =
                 if file.IsValueCreated then
                     file.Value.Dispose())
 
-type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: CancellationToken) =
+type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: CancellationToken, ?owner: ScheduleOwner) =
     // Host callbacks run outside this gate; token removal and scheduling settlement are atomic in HostRuntime.
-    let gate = obj ()
+    let owner = owner |> Option.defaultWith ScheduleOwner
     let slots = new SemaphoreSlim(config.maxTasks)
     let tokens = Dictionary<TaskId, CancellationTokenSource * Task>()
     let mutable leafRunning = 0
@@ -74,10 +74,10 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
     member _.Counts = Volatile.Read(&leafRunning), Volatile.Read(&leafPending)
 
     member _.TryGet(id) =
-        lock gate (fun () -> tokens.TryGetValue id)
+        owner.ReadOrChange(fun () -> tokens.TryGetValue id)
 
     member _.IsActive(id) =
-        lock gate (fun () -> tokens.ContainsKey id)
+        owner.ReadOrChange(fun () -> tokens.ContainsKey id)
 
     member _.Start
         (
@@ -95,7 +95,7 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
         let completion =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-        lock gate (fun () -> tokens.Add(record.id, (cancellation, completion.Task)))
+        owner.ReadOrChange(fun () -> tokens.Add(record.id, (cancellation, completion.Task)))
 
         let execute () =
             task {
@@ -162,7 +162,7 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                         outcome
 
                 let release () =
-                    lock gate (fun () -> tokens.Remove record.id |> ignore)
+                    owner.Settle(fun () -> tokens.Remove record.id |> ignore)
 
                 let settleAndPublish () =
                     let failCompletion (failure: exn) =
@@ -200,7 +200,7 @@ type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: Cancell
                         | Report.Notify outcome -> report outcome
                         | _ -> ()
 
-                settleAndPublish ()
+                owner.DuringSettlement settleAndPublish
             }
 
         completion.Task :> Task, Task.Run(fun () -> execute () :> Task)

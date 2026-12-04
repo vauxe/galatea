@@ -51,10 +51,16 @@ type internal ActiveGroupTurn =
         finalReply: (MessageId * string) option
     }
 
-/// Lock order is lifecycle, scheduling, task runner, Store. Callbacks publish after scheduling is released.
+/// Compound Store and scheduling operations enter the lifecycle boundary before the operation gate.
+/// The channel reader only changes in-memory state and never acquires either gate.
 type internal HostRuntime(onFault: SessionId -> exn -> unit) =
     let gate = obj ()
+    let owner = ScheduleOwner()
+    let groupTurns = Dictionary<SessionId, ActiveGroupTurn>()
+    let preferOrdinary = HashSet<SessionId>()
     let closing = obj ()
+    let mutable stopped = false
+    let mutable sealedAdmission = 0
     let mutable state = HostState.empty
 
     let mutable stepsIdle =
@@ -74,13 +80,52 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
     let clientTurns = Dictionary<SessionId, ClientTurn>()
     let stepPublications = Dictionary<SessionId, TaskCompletionSource<unit>>()
     let work = Dictionary<SessionId, HashSet<Task>>()
+    let mutable budgetRevision = 0L
     let charges = Dictionary<SessionId, RootCharges>()
 
     let chargeSignal () =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-    member _.BudgetChanged(root) =
+    let admit mutex refused action =
+        if Volatile.Read(&sealedAdmission) = 0 then
+            lock mutex (fun () ->
+                if Volatile.Read(&sealedAdmission) = 0 then
+                    action ()
+                else
+                    refused)
+        else
+            refused
+
+    member _.Stopped = lock gate (fun () -> stopped)
+
+    member _.Complete() =
         lock gate (fun () ->
+            owner.Complete()
+            stopped <- true)
+
+    member _.TrySeal() =
+        Interlocked.Exchange(&sealedAdmission, 1) = 0
+
+    member _.Admit(refused, action) = admit gate refused action
+
+    member _.AdmitLifecycle(refused, action) = admit closing refused action
+
+    member _.AdmitLifecycle(action) =
+        admit closing (Error "The host is stopping.") action
+
+    member this.Admit(action) =
+        this.Admit(Error "The host is stopping.", action)
+
+    member this.RequireAdmission(action) =
+        this.Admit(None, fun () -> Some(action ()))
+        |> Option.defaultWith (fun () -> raise (ObjectDisposedException("Host", "The host is stopping.")))
+
+    member _.Owner = owner
+
+    member _.BudgetChanged(root) =
+        owner.Settle(fun () ->
+            budgetRevision <- budgetRevision + 1L
+
             match charges.TryGetValue root with
             | true, entry ->
                 charges[root] <-
@@ -94,11 +139,15 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
     member _.AcquireCharge(store: Store, id, cancellation: CancellationToken) =
         let rec acquire () =
             task {
+                let revision = owner.ReadOrChange(fun () -> budgetRevision)
+                let sessions = store.ChargingSessions id
+
                 let admission =
-                    lock gate (fun () ->
+                    owner.ReadOrChange(fun () ->
                         cancellation.ThrowIfCancellationRequested()
 
-                        match store.ChargingSessions id with
+                        match sessions with
+                        | _ when revision <> budgetRevision -> Ok(Choice2Of2 Task.CompletedTask)
                         | None
                         | Some({ closed = true }, _) -> Error "The Session is closed."
                         | Some(current, root) ->
@@ -106,7 +155,8 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
                                 Error "The Session budget is spent."
                             else
                                 match charges.TryGetValue root.id with
-                                | true, running when root.budget.IsSome -> Ok(Choice2Of2 running.released.Task)
+                                | true, running when root.budget.IsSome ->
+                                    Ok(Choice2Of2(running.released.Task :> Task))
                                 | running, entry ->
                                     charges[root.id] <-
                                         if running then
@@ -120,7 +170,8 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
                                     let release =
                                         { new IDisposable with
                                             member _.Dispose() =
-                                                lock gate (fun () ->
+                                                owner.Settle(fun () ->
+                                                    budgetRevision <- budgetRevision + 1L
                                                     let entry = charges[root.id]
 
                                                     if entry.active = 1 then
@@ -170,7 +221,7 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
 
         let tracked = drained.Task :> Task
 
-        lock gate (fun () ->
+        owner.ReadOrChange(fun () ->
             match work.TryGetValue id with
             | true, tasks -> tasks.Add tracked |> ignore
             | false, _ -> work.Add(id, HashSet([ tracked ])))
@@ -192,14 +243,14 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
                             | None -> cause
 
                         try
-                            onFault id fault
+                            owner.DuringSettlement(fun () -> onFault id fault)
                         // boundary: A broken fault subscriber cannot report its own failure through the same channel.
                         with failure ->
                             Diagnostics.Trace.TraceError(
                                 $"Session fault publication failed: {failure}. Original fault: {fault}"
                             )
                 finally
-                    lock gate (fun () ->
+                    owner.Settle(fun () ->
                         let tasks = work[id]
                         tasks.Remove tracked |> ignore
 
@@ -212,13 +263,13 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
         |> ignore
 
     member _.HasPendingWork(?session: SessionId) =
-        lock gate (fun () ->
+        owner.ReadOrChange(fun () ->
             match session with
             | None -> work.Count > 0
             | Some id -> work.ContainsKey id)
 
     member _.PendingWorkSnapshot(?sessions: SessionId list) =
-        lock gate (fun () ->
+        owner.ReadOrChange(fun () ->
             let groups =
                 match sessions with
                 | None -> work.Values :> seq<_>
@@ -252,11 +303,11 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
 
     member _.Run(action: unit -> 'T) = lock gate action
     member _.Close(action: unit -> 'T) = lock closing action
-    member _.State = state
-    member _.StepsIdle = stepsIdle
+    member _.State = owner.ReadOrChange(fun () -> state)
+    member _.StepsIdle = owner.ReadOrChange(fun () -> stepsIdle)
 
     member _.Transition(change: HostState -> HostState * 'T) =
-        lock gate (fun () ->
+        owner.ReadOrChange(fun () ->
             let next, result = change state
 
             if state.stepping.IsEmpty && not next.stepping.IsEmpty then
@@ -270,19 +321,165 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
     member this.Update(change) =
         this.Transition(fun current -> change current, ())
 
-    member _.Suspended = suspended
-    member _.ActiveToolSteps = activeToolSteps
-    member _.ActiveAdapterTasks = activeAdapterTasks
-    member _.ToolChanges = toolChanges
-    member _.PromptNotifications = promptNotifications
-    member _.StepTokens = stepTokens
-    member val GroupTurns = Dictionary<SessionId, ActiveGroupTurn>()
-    member val PreferOrdinary = HashSet<SessionId>()
-    member _.ClientTurns = clientTurns
-    member _.StepPublications = stepPublications
+    member _.BeginInterrupt(id, receipt) =
+        owner.Settle(fun () ->
+            let scope =
+                match receipt, clientTurns.TryGetValue id, groupTurns.TryGetValue id with
+                | None, _, _ -> Some InterruptScope.Session
+                | Some input, (true, turn), _ when turn.receipt = input -> Some InterruptScope.Receipt
+                | Some input, _, (true, active) when active.wake.inputId = input -> Some InterruptScope.Receipt
+                | _ -> None
 
-    member _.RecordInterrupt(id, scope) =
-        match clientTurns.TryGetValue id with
-        | true, turn when turn.interrupt <> Some InterruptScope.Session ->
-            clientTurns[id] <- { turn with interrupt = Some scope }
-        | _ -> ()
+            scope
+            |> Option.map (fun scope ->
+                match clientTurns.TryGetValue id with
+                | true, turn when turn.interrupt <> Some InterruptScope.Session ->
+                    clientTurns[id] <- { turn with interrupt = Some scope }
+                | _ -> ()
+
+                if scope = InterruptScope.Session then
+                    state <- HostState.interrupt id state
+
+                match stepTokens.TryGetValue id with
+                | true, token -> Some token
+                | _ -> None))
+
+    member _.InterruptSuspended(id) =
+        owner.Settle(fun () ->
+            match suspended.TryGetValue id with
+            | true, turn ->
+                suspended[id] <- { turn with interrupted = true }
+                Some turn.replies
+            | _ -> None)
+
+    member _.FindSuspendedTurn(key) =
+        owner.ReadOrChange(fun () -> suspended.TryGetValue key)
+
+    member _.HasSuspendedTurn(key) =
+        owner.ReadOrChange(fun () -> suspended.ContainsKey key)
+
+    member _.RemoveSuspendedTurn(key) =
+        owner.Settle(fun () -> suspended.Remove key)
+
+    member _.SuspendedTurnValues() =
+        owner.ReadOrChange(fun () -> suspended.Values |> Seq.toArray)
+
+    member _.ClearSuspendedTurns() =
+        owner.Settle(fun () -> suspended.Clear())
+
+    member _.SetSuspendedTurn key value =
+        owner.ReadOrChange(fun () -> suspended[key] <- value)
+
+    member _.SuspendedTurnEntries() =
+        owner.ReadOrChange(fun () -> suspended |> Seq.toArray)
+
+    member _.HasToolStep(key) =
+        owner.ReadOrChange(fun () -> activeToolSteps.ContainsKey key)
+
+    member _.RemoveToolStep(key) =
+        owner.Settle(fun () -> activeToolSteps.Remove key)
+
+    member _.AddToolStep(key, value) =
+        owner.ReadOrChange(fun () -> activeToolSteps.Add(key, value))
+
+    member _.ToolStepValues() =
+        owner.ReadOrChange(fun () -> activeToolSteps.Values |> Seq.toArray)
+
+    member _.RemoveAdapterTask(key) =
+        owner.Settle(fun () -> activeAdapterTasks.Remove key)
+
+    member _.AddAdapterTask(key, value) =
+        owner.ReadOrChange(fun () -> activeAdapterTasks.Add(key, value))
+
+    member _.AdapterTaskValues() =
+        owner.ReadOrChange(fun () -> activeAdapterTasks.Values |> Seq.toArray)
+
+    member _.FindToolChange(key) =
+        owner.ReadOrChange(fun () -> toolChanges.TryGetValue key)
+
+    member _.RemoveToolChange(key) =
+        owner.Settle(fun () -> toolChanges.Remove key)
+
+    member _.AddToolChange(key, value) =
+        owner.ReadOrChange(fun () -> toolChanges.Add(key, value))
+
+    member _.SetToolChange key value =
+        owner.ReadOrChange(fun () -> toolChanges[key] <- value)
+
+    member _.FindPromptNotification(key) =
+        owner.ReadOrChange(fun () -> promptNotifications.TryGetValue key)
+
+    member _.HasPromptNotification(key) =
+        owner.ReadOrChange(fun () -> promptNotifications.ContainsKey key)
+
+    member _.RemovePromptNotification(key) =
+        owner.Settle(fun () -> promptNotifications.Remove key)
+
+    member _.AddPromptNotification(key, value) =
+        owner.ReadOrChange(fun () -> promptNotifications.Add(key, value))
+
+    member _.FindStepToken(key) =
+        owner.ReadOrChange(fun () -> stepTokens.TryGetValue key)
+
+    member _.RemoveStepToken(key) =
+        owner.Settle(fun () -> stepTokens.Remove key)
+
+    member _.AddStepToken(key, value) =
+        owner.ReadOrChange(fun () -> stepTokens.Add(key, value))
+
+    member _.SetStepToken key value =
+        owner.ReadOrChange(fun () -> stepTokens[key] <- value)
+
+    member _.FindClientTurn(key) =
+        owner.ReadOrChange(fun () -> clientTurns.TryGetValue key)
+
+    member _.HasClientTurn(key) =
+        owner.ReadOrChange(fun () -> clientTurns.ContainsKey key)
+
+    member _.RemoveClientTurn(key) =
+        owner.Settle(fun () -> clientTurns.Remove key)
+
+    member _.AddClientTurn(key, value) =
+        owner.ReadOrChange(fun () -> clientTurns.Add(key, value))
+
+    member _.FindStepPublication(key) =
+        owner.ReadOrChange(fun () -> stepPublications.TryGetValue key)
+
+    member _.HasStepPublication(key) =
+        owner.ReadOrChange(fun () -> stepPublications.ContainsKey key)
+
+    member _.RemoveStepPublication(key) =
+        owner.Settle(fun () -> stepPublications.Remove key)
+
+    member _.AddStepPublication(key, value) =
+        owner.Settle(fun () -> stepPublications.Add(key, value))
+
+    member _.StepPublicationValues() =
+        owner.ReadOrChange(fun () -> stepPublications.Values |> Seq.toArray)
+
+    member _.StepPublicationCount() =
+        owner.ReadOrChange(fun () -> stepPublications.Count)
+
+    member _.FindGroupTurn(key) =
+        owner.ReadOrChange(fun () -> groupTurns.TryGetValue key)
+
+    member _.HasGroupTurn(key) =
+        owner.ReadOrChange(fun () -> groupTurns.ContainsKey key)
+
+    member _.RemoveGroupTurn(key) =
+        owner.Settle(fun () -> groupTurns.Remove key)
+
+    member _.SetGroupTurn key value =
+        owner.ReadOrChange(fun () -> groupTurns[key] <- value)
+
+    member _.GroupTurnEntries() =
+        owner.ReadOrChange(fun () -> groupTurns |> Seq.toArray)
+
+    member _.HasOrdinaryPreference(key) =
+        owner.ReadOrChange(fun () -> preferOrdinary.Contains key)
+
+    member _.RemoveOrdinaryPreference(key) =
+        owner.Settle(fun () -> preferOrdinary.Remove key)
+
+    member _.AddOrdinaryPreference(key) =
+        owner.ReadOrChange(fun () -> preferOrdinary.Add key)

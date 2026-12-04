@@ -13,6 +13,28 @@ open StoreMessages
 open StoreTasks
 open StoreRecovery
 
+type internal ReviewMount =
+    {
+        reader: SessionId
+        workspace: Workspace
+        tree: WorktreeRecord
+        readerGroup: GroupId option
+        ownerGroup: GroupId option
+        ownerParent: SessionId option
+    }
+
+type internal SessionListingIndex =
+    {
+        id: SessionId
+        selector: string option
+        title: string option
+        directory: string option
+        firstUser: Part list option
+        lastActivity: int64
+        closed: bool
+        taskStates: (TaskId * TaskState) list
+    }
+
 type internal AttachedObservation =
     {
         head: MessageId option
@@ -288,6 +310,21 @@ type Store
 
             result)
 
+    // A checkout hook can await Git before registering its Creating row. Its logical call owns
+    // one slot until that registration commits or the hook exits without registering.
+    let checkoutSlot = AsyncLocal<bool ref option>()
+    let mutable unregisteredCheckouts = 0
+
+    let releaseSlot (slot: bool ref) =
+        if slot.Value then
+            slot.Value <- false
+            unregisteredCheckouts <- unregisteredCheckouts - 1
+
+    let registerWorktree action =
+        lock writeGate (fun () ->
+            writeResult action
+            |> Result.map (fun () -> checkoutSlot.Value |> Option.iter releaseSlot))
+
     let hasQueuedIn transaction (SessionId id) requiringStep =
         query
             transaction
@@ -346,6 +383,79 @@ type Store
             Error borrowerError
         else
             Ok row
+
+    let reviewMount tx (reader: Session) id =
+        StoreWorktrees.get tx id
+        |> Option.map (fun tree ->
+            {
+                reader = reader.id
+                workspace = reader.settings.workspace
+                tree = tree
+                readerGroup = GroupRows.groupOf tx reader.id
+                ownerGroup = tree.ownerSession |> Option.bind (GroupRows.groupOf tx)
+                ownerParent = tree.ownerSession |> Option.bind (sessionIn tx) |> Option.bind _.parent
+            })
+
+        |> Option.filter (fun mount ->
+            mount.tree.ownerSession = Some reader.id
+            || (reader.settings.workspace <> Workspace.None
+                && not (Workspace.isBlindReview reader.settings.workspace)
+                && (mount.ownerParent = Some reader.id
+                    || (mount.readerGroup.IsSome && mount.readerGroup = mount.ownerGroup))))
+
+    let summaryColumns =
+        $"%s{sessionColumns}, last_activity_at, %s{previewColumn}, "
+        + todoColumn "sessions.head_id"
+
+    let readSummaries tx (rows: ((Session * DateTimeOffset * Part list option * TodoItem list option) * 'a) list) =
+        let tasks =
+            unfinishedTasksBySession tx (rows |> List.map (fun ((session, _, _, _), _) -> session.id))
+
+        rows
+        |> List.map (fun ((session, _, _, _) as row, extra) ->
+            metadata (tasks.TryFind session.id |> Option.defaultValue []) row, extra)
+
+    let listDetails tx predicate parameters =
+        let rows =
+            query
+                tx
+                ("SELECT "
+                 + summaryColumns
+                 + ", (SELECT group_id FROM group_members WHERE session_id=sessions.id) FROM sessions "
+                 + predicate)
+                (("@parts", box inputPartsPath) :: parameters)
+                (fun r -> readSummaryRow r, text r 17 |> Option.map GroupId)
+            |> readSummaries tx
+
+        let ids =
+            rows
+            |> List.choose (fun (row, _) -> Workspace.worktreeRef row.session.settings.workspace |> Option.map _.id)
+            |> List.distinct
+
+        let trees =
+            if ids.IsEmpty then
+                Map.empty
+            else
+                query
+                    tx
+                    (StoreWorktrees.select + " WHERE id IN (SELECT value FROM json_each(@ids))")
+                    [ "@ids", box (Json.write ids) ]
+                    StoreWorktrees.read
+                |> List.map (fun tree -> tree.id, tree)
+                |> Map.ofList
+
+        rows
+        |> List.map (fun (row, group) ->
+            row,
+            group,
+            Workspace.worktreeRef row.session.settings.workspace
+            |> Option.bind (fun wt -> trees.TryFind wt.id))
+
+    let dataVersion tx =
+        query tx "PRAGMA data_version" [] (fun row -> row.GetInt64 0) |> List.exactlyOne
+
+    member internal _.ReviewMount(reader, id) =
+        read (fun tx -> sessionIn tx reader |> Option.bind (fun session -> reviewMount tx session id))
 
     member internal _.ReadTransaction action = read action
 
@@ -411,21 +521,48 @@ type Store
                 [ "@owners", box (Json.write owners) ]
                 StoreWorktrees.read)
 
-    member this.RegisterWorktree(wt, owner, now) =
-        this.WriteTransaction(fun tx -> StoreWorktrees.register tx wt owner now)
+    member internal _.ReserveCheckoutSlot(limit) =
+        lock writeGate (fun () ->
+            match limit with
+            | Some maximum when
+                transact writeGate writeConnection true StoreWorktrees.activeCount
+                + unregisteredCheckouts
+                >= maximum
+                ->
+                Error(StoreWorktrees.activeLimitError maximum)
+            | _ ->
+                let previous = checkoutSlot.Value
+                let slot = ref true
+                checkoutSlot.Value <- Some slot
+                unregisteredCheckouts <- unregisteredCheckouts + 1
+
+                Ok
+                    { new IDisposable with
+                        member _.Dispose() =
+                            checkoutSlot.Value <- previous
+                            lock writeGate (fun () -> releaseSlot slot)
+                    })
+
+    member _.RegisterWorktree(wt, owner, now) =
+        registerWorktree (fun tx -> StoreWorktrees.register tx wt owner now)
 
     member _.ActiveWorktreeCount() = read StoreWorktrees.activeCount
 
-    member this.ReserveWorktree(wt: WorktreeRef, now, ?maxActive: int) =
-        this.WriteTransaction(fun tx ->
+    member _.ReserveWorktree(wt: WorktreeRef, now, ?maxActive: int) =
+        registerWorktree (fun tx ->
             let overlaps (session: Session) =
                 match session.settings.workspace with
                 | Workspace.Dir(path, WorkspaceAccess.ReadWrite) when not session.closed ->
                     StoreWorktrees.overlaps path wt.path
                 | _ -> false
 
+            let otherSlots =
+                unregisteredCheckouts
+                - (if checkoutSlot.Value |> Option.exists _.Value then 1 else 0)
+
             match maxActive with
-            | Some limit when StoreWorktrees.activeCount tx >= limit -> Error(StoreWorktrees.activeLimitError limit)
+            | Some limit when StoreWorktrees.activeCount tx + otherSlots >= limit ->
+                Error(StoreWorktrees.activeLimitError limit)
             | _ when sessionsIn tx |> List.exists overlaps ->
                 Error "A writable directory overlaps the managed worktree."
             | _ -> StoreWorktrees.register tx wt None now)
@@ -719,15 +856,16 @@ type Store
                 Directory.Delete(destination, true)
 
     member internal this.SpawnChildSession
-        (settings, parent, origin, prompt, autoClose, now, context, childId, ?authorizeMount)
+        (settings: Settings, parent, origin, prompt, autoClose, now, context, childId, ?reviewedMount)
         =
 
         this.WithForkTransaction (childId, "The child Session directory already exists.") (fun tx copyFork ->
             let mountAllowed owner =
-                match authorizeMount, settings.workspace with
-                | Some check, Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) ->
-                    StoreWorktrees.get tx wt.id |> Option.exists (check owner)
-                | _ -> true
+                match reviewedMount, settings.workspace with
+                | Some reviewed, Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) ->
+                    wt = reviewed.tree.reference && reviewMount tx owner wt.id = Some reviewed
+                | Some _, _ -> false
+                | None, _ -> true
 
             match sessionIn tx parent with
             | None -> Error "The parent Session does not exist."
@@ -1284,7 +1422,20 @@ type Store
                         | [] -> false
                         | first :: _ -> first.parent = cachedHead))
 
-            let queued = missingQueued |> List.choose (messageByIdIn transaction current.id)
+            let queued =
+                match missingQueued with
+                | [] -> []
+                | ids ->
+                    let (SessionId sid) = current.id
+                    let keys = ids |> List.map (fun (MessageId key) -> key)
+
+                    query
+                        transaction
+                        """SELECT m.id,m.session_id,m.parent_id,m.created_at,m.body
+                           FROM json_each(@ids) AS keys JOIN messages m ON m.id=keys.value
+                           WHERE m.session_id=@session ORDER BY keys.key"""
+                        [ "@ids", box (Json.write keys); "@session", box sid ]
+                        readMessage
 
             if
                 (current.head <> cachedHead && current.head.IsSome && suffix.IsEmpty)
@@ -1321,33 +1472,67 @@ type Store
                     }))
 
     member _.ObserveSummaries(?includeClosed: bool) =
-        read (fun transaction ->
-            let select =
-                $"SELECT %s{sessionColumns}, last_activity_at, %s{previewColumn}, "
-                + todoColumn "sessions.head_id"
-                + " FROM sessions"
+        read (fun tx ->
+            let select = "SELECT " + summaryColumns + " FROM sessions WHERE closed="
 
-            let openSessions = select + " WHERE closed = 0"
-
-            let sessions =
+            let rows =
                 if defaultArg includeClosed true then
-                    openSessions + " UNION ALL " + select + " WHERE closed = 1"
+                    select + "0 UNION ALL " + select + "1"
                 else
-                    openSessions
+                    select + "0"
+
+            query tx (rows + " ORDER BY last_activity_at DESC") [ "@parts", box inputPartsPath ] (fun r ->
+                readSummaryRow r, ())
+            |> readSummaries tx
+            |> List.map fst)
+
+    member internal _.ListingSummaries(includeClosed) =
+        read (fun tx -> listDetails tx (if includeClosed then "" else "WHERE closed=0") [])
+
+    member internal _.ListingIndex(includeClosed, search, directoryFilter) =
+        read (fun tx ->
+            let version = dataVersion tx
+            let workspace = if search || directoryFilter then "settings" else "NULL"
+            let preview = if search then previewColumn else "NULL"
+            let predicate = if includeClosed then "" else " WHERE closed=0"
 
             let rows =
                 query
-                    transaction
-                    (sessions + " ORDER BY last_activity_at DESC;")
-                    [ "@parts", box inputPartsPath ]
-                    readSummaryRow
+                    tx
+                    ("WITH unfinished AS (SELECT session_id,json_group_array(json_array(id,json(state))) AS states FROM tasks WHERE done=0 GROUP BY session_id) "
+                     + $"SELECT sessions.id,selector,title,last_activity_at,closed,%s{workspace},%s{preview},coalesce(states,'[]') "
+                     + "FROM sessions LEFT JOIN unfinished ON unfinished.session_id=sessions.id"
+                     + predicate)
+                    (if search then [ "@parts", box inputPartsPath ] else [])
+                    (fun r ->
+                        {
+                            id = SessionId(r.GetString 0)
+                            selector = text r 1
+                            title = text r 2
+                            lastActivity = r.GetInt64 3
+                            closed = r.GetBoolean 4
+                            directory = text r 5 |> Option.bind (fun json -> (Json.read<Settings> json).directory)
+                            firstUser = text r 6 |> Option.map Json.read<Part list>
+                            taskStates =
+                                Json.read<(string * TaskState) list>(r.GetString 7)
+                                |> List.map (fun (id, state) -> TaskId id, state)
+                        })
 
-            let tasks =
-                unfinishedTasksBySession transaction (rows |> List.map (fun (session, _, _, _) -> session.id))
+            version, rows)
 
-            rows
-            |> List.map (fun ((session, _, _, _) as row) ->
-                metadata (tasks.TryFind session.id |> Option.defaultValue []) row))
+    member internal _.ListingPage(version, ids: SessionId list) =
+        read (fun tx ->
+            if dataVersion tx <> version then
+                None
+            elif ids.IsEmpty then
+                Some []
+            else
+                let keys = ids |> List.map (fun (SessionId id) -> id)
+
+                listDetails tx "WHERE id IN (SELECT value FROM json_each(@ids))" [ "@ids", box (Json.write keys) ]
+                |> List.map (fun ((row, _, _) as details) -> row.session.id, details)
+                |> Map.ofList
+                |> fun rows -> Some(ids |> List.map (fun id -> rows[id])))
 
     member _.HasUnfinishedTasks() : bool =
         read (fun transaction ->

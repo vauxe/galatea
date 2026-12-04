@@ -262,9 +262,14 @@ let private profileServiceTests =
 
                     let reader =
                         Task.Run(fun () ->
-                            service.ChangeSession(fun () ->
-                                entered.Set()
-                                release.Wait(TimeSpan.FromSeconds 5.) |> ignore))
+                            service.ChangeSessions(
+                                [ source.id ],
+                                fun () ->
+                                    entered.Set()
+                                    release.Wait(TimeSpan.FromSeconds 5.) |> ignore
+                                    Ok()
+                            )
+                            |> ok)
 
                     Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 5.)) "a message admission holds shared access"
 
@@ -523,7 +528,7 @@ let private profileServiceTests =
                                             do! release.Task
                                             let service = owner.Value
                                             service.Store.Session context.session |> ignore
-                                            service.ChangeSession(ignore) |> ignore
+                                            service.ChangeSessions([ context.session ], fun () -> Ok()) |> ok
                                             checkedResources <- true
                                             return ToolResult.ofOutcome (Outcome.Returned [])
                                         }
@@ -606,6 +611,73 @@ let private profileServiceTests =
                         do! closing.WaitAsync(TimeSpan.FromSeconds 5.)
                         Expect.isTrue checkedResources "the late worker used live Group storage and session locks"
                     })
+
+            testCaseTask "a newer unchanged configuration observation supersedes a paused read of another version"
+            <| fun () ->
+                withDirectory "settings-aba" (fun root ->
+                    task {
+                        let a = "{}"
+                        let b = """{"permissions":{"mode":"plan"}}"""
+                        let path = Config.configurationPath root
+
+                        let paused =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        use release = new ManualResetEventSlim()
+                        let mutable calls = 0
+
+                        let read directory =
+                            let value = Config.read directory
+
+                            if Interlocked.Increment(&calls) = 2 then
+                                paused.SetResult()
+                                Expect.isTrue (release.Wait(TimeSpan.FromSeconds 5.)) "reader resumed"
+
+                            value
+
+                        let state = ClientSettings.State(root, Config.parse a |> ok, read)
+                        File.WriteAllText(path, a)
+                        let before = state.Reload() |> ok
+                        File.WriteAllText(path, b)
+                        let reader = Task.Run(fun () -> state.Reload() |> ok)
+
+                        try
+                            do! paused.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+                            File.WriteAllText(path, a)
+                            Expect.equal (state.Reload() |> ok).document before.document "disk returned to A"
+                        finally
+                            release.Set()
+
+                        let! result = reader
+                        Expect.equal result.document before.document "stale reader revalidated"
+                        Expect.equal state.Current.document before.document "current remains A"
+                    })
+
+            testCase "side questions refuse a reserved fork target before it receives its history"
+            <| fun () ->
+                withProfileService (fun service _ ->
+                    let source = service.Host.CreateSession(settings service.Directory) |> ok
+                    let target = Selectors.session "copying"
+
+                    service.ChangeSessions(
+                        [ source.id; target ],
+                        fun () ->
+                            service.Host.CreateSession(source.settings, id = target) |> ok |> ignore
+
+                            let answer =
+                                AgentRequests.handle
+                                    service
+                                    (Request.Btw("btw", BackendProjection.sessionText target, "history?"))
+                                    CancellationToken.None
+
+                            Expect.equal
+                                (answer.GetAwaiter().GetResult())
+                                (Error "A conflicting Session or Group edit is in progress.")
+                                "fork lease fences its empty target"
+
+                            Ok()
+                    )
+                    |> ok)
 
             testCase "settings requests after service shutdown return a clean refusal"
             <| fun () ->
@@ -791,7 +863,7 @@ let private callTool request call =
             stop = StopReason.ToolUse
         })
 
-let private withServiceUsing configText (store: Store) root responder body =
+let private withConfiguredService configure configText (store: Store) root responder body =
     task {
         let config = Config.parse configText |> ok
         File.WriteAllText(Path.Combine(root, "config.json"), configText)
@@ -799,10 +871,14 @@ let private withServiceUsing configText (store: Store) root responder body =
         use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
         let! services = factory [] responder root configuration CancellationToken.None
 
-        use service = AgentService.Open(root, configuration, store, transport, ok services)
+        use service =
+            AgentService.Open(root, configuration, store, transport, configure (ok services))
 
         return! body service
     }
+
+let private withServiceUsing configText store root responder body =
+    withConfiguredService id configText store root responder body
 
 let private withService store root responder body =
     withServiceUsing "{}" store root responder body
@@ -1217,6 +1293,120 @@ let private routingTests =
     testList
         "group routing/unit"
         [
+            testCaseTask "socket publication progresses while an evicted writer blocks in cancellation"
+            <| fun () ->
+                withDirectory "socket-eviction" (fun root ->
+                    task {
+                        use transport = SocketInput.create root 2 ignore
+
+                        let entered =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        use release = new ManualResetEventSlim()
+                        use output = new StringWriter()
+
+                        use writer =
+                            new ClientOutput(output, ClientTransports.outputBytes, ignore, CancellationToken.None)
+
+                        use _registration =
+                            writer.Cancellation.Register(fun () ->
+                                entered.TrySetResult() |> ignore
+                                release.Wait(TimeSpan.FromSeconds 5.) |> ignore)
+
+                        let full = String('x', int ClientTransports.outputBytes)
+
+                        let eviction =
+                            Task.Run(fun () -> transport.ReadPublication(fun () -> writer.Post full))
+
+                        try
+                            do! entered.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+
+                            let independent =
+                                Task.Run(fun () -> transport.Publish Notification.ToolCatalogChanged)
+
+                            do! independent.WaitAsync(TimeSpan.FromSeconds 2.)
+                            do! eviction.WaitAsync(TimeSpan.FromSeconds 2.)
+                        finally
+                            release.Set()
+                    })
+
+            testCaseTask "Group rollback continues past a throwing discard and reports the failed tree"
+            <| fun () ->
+                withDirectory "group-rollback" (fun root ->
+                    task {
+                        use store = Store.Open(Config.storeDirectory root)
+
+                        do!
+                            withService store root (fun _ _ _ -> failtest "no model") (fun service ->
+                                task {
+                                    let prepare =
+                                        function
+                                        | GroupMemberSpec.InlineAgent spec ->
+                                            Ok
+                                                {
+                                                    sessionId = SessionId spec.handle
+                                                    handle = spec.handle
+                                                    isCoordinator = false
+                                                    workspace = MemberWorkspace.Checkout(settings root, root)
+                                                    defaultTools = None
+                                                }
+                                        | _ -> failtest "inline member required"
+
+                                    let acquire (SessionId id) _ _ =
+                                        if id = "third" then
+                                            Task.FromResult(Error "checkout failed")
+                                        else
+                                            let wt =
+                                                {
+                                                    id = id
+                                                    repoRoot = root
+                                                    path = Path.Combine(root, id)
+                                                    baseCommit = "base"
+                                                }
+
+                                            store.ReserveWorktree(wt, DateTimeOffset.UtcNow) |> ok
+                                            store.ActivateWorktree(id, DateTimeOffset.UtcNow) |> ok
+                                            Task.FromResult(Ok wt)
+
+                                    let discard (wt: WorktreeRef) =
+                                        if wt.id = "first" then
+                                            raise (IOException "discard fault")
+
+                                        store.MarkUnclaimedWorktreeForReclaim(wt.id, DateTimeOffset.UtcNow) |> ok
+                                        Expect.isTrue (store.RemoveReclaimedWorktree wt.id) "second row removed"
+                                        Task.FromResult(Ok())
+
+                                    let specs =
+                                        [ "first"; "second"; "third" ]
+                                        |> List.map (inlineSpec >> GroupMemberSpec.InlineAgent)
+
+                                    try
+                                        let! _ =
+                                            GroupCommands.request
+                                                service.Host
+                                                (fun _ -> failtest "no commit")
+                                                acquire
+                                                discard
+                                                prepare
+                                                "id"
+                                                (GroupRequest.Create("team", specs))
+                                                CancellationToken.None
+
+                                        failtest "cleanup failure must reach the caller"
+                                    with :? IOException as failure ->
+                                        Expect.stringContains failure.Message "first" "failed tree is identified"
+
+                                        Expect.stringContains
+                                            failure.Message
+                                            "discard fault"
+                                            "original cause is retained"
+
+                                    Expect.isNone
+                                        (store.GetWorktree "second")
+                                        "a throwing discard cannot strand the next checkout"
+                                })
+                    })
+
             testCaseTask "sixteen maximal escaped approvals fit in group subscription and update frames"
             <| fun () ->
                 withDirectory "group-question-budget-" (fun root ->
@@ -1270,11 +1460,15 @@ let private routingTests =
                                             ))
 
                                     let current () =
-                                        service.GroupRequest(
-                                            "subscribe",
-                                            GroupRequest.Subscribe(Some group.group_id),
-                                            (fun _ -> failtest "read only")
-                                        )
+                                        service
+                                            .GroupRequest(
+                                                "subscribe",
+                                                GroupRequest.Subscribe(Some group.group_id),
+                                                (fun _ -> failtest "read only"),
+                                                CancellationToken.None
+                                            )
+                                            .GetAwaiter()
+                                            .GetResult()
                                         |> ok
                                         |> found
 
@@ -1502,6 +1696,116 @@ let private routingTests =
 
         ]
 
+let private subscriptionBoundary =
+    testCaseTask "socket Group subscription cuts old state at capture and retains subsequent edits"
+    <| fun () ->
+        withDirectory "group-cut" (fun root ->
+            task {
+                use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                use transport = SocketInput.create root 1 ready.SetResult
+                use store = Store.Open(Config.storeDirectory root)
+                let configuration = ClientSettings.State(root, Config.parse "{}" |> ok)
+
+                let! services =
+                    factory [] (fun _ _ _ -> failtest "no model") root configuration deadline.Token
+
+                use service = AgentService.Open(root, configuration, store, transport, ok services)
+                let gid = GroupId "group"
+                service.Host.CreateGroup(gid, "initial", []) |> ok |> ignore
+
+                let rename title =
+                    service.Host.EditGroup(
+                        gid,
+                        {
+                            title = Some title
+                            clearCoordinator = false
+                            archived = None
+                            members = []
+                        }
+                    )
+                    |> ok
+                    |> ignore
+
+                let handle request ct =
+                    task {
+                        rename "one"
+                        rename "two"
+                        let! reply = AgentRequests.handle service request ct
+                        rename "three"
+                        return reply
+                    }
+
+                let server =
+                    transport.Run(
+                        {
+                            request = ClientHandlers.respond handle
+                            snapshots =
+                                fun () ->
+                                    [
+                                        Notification.Host
+                                            {
+                                                instance = transport.Instance
+                                                mode = HostMode.Shared
+                                            }
+                                    ]
+                            failed = raise
+                            stop = deadline.Cancel
+                        },
+                        deadline.Token
+                    )
+
+                try
+                    do! ready.Task.WaitAsync(deadline.Token)
+
+                    let! attached =
+                        SocketClientConnection.Attach(root, sharedSocketPath root, deadline.Token)
+
+                    let client = ok attached
+
+                    let! sent =
+                        client.Send(Request.Group("sub", GroupRequest.Subscribe(Some "group")), deadline.Token)
+
+                    sent |> ok
+
+                    let read () =
+                        task {
+                            let! value = client.Read deadline.Token
+                            return value |> Option.get |> ok
+                        }
+
+                    let! greeting = read ()
+
+                    Expect.equal
+                        greeting
+                        (Notification.Host
+                            {
+                                instance = transport.Instance
+                                mode = HostMode.Shared
+                            })
+                        "host handshake"
+
+                    let! snapshot = read ()
+                    let! update = read ()
+
+                    match snapshot, update with
+                    | Notification.Group("sub", GroupReply.Subscribed(Some current)), Notification.GroupUpdated next ->
+                        Expect.equal
+                            (current.title, next.title)
+                            ("two", "three")
+                            "pre-capture updates cannot roll back the snapshot"
+
+                        Expect.equal current.latest_seq next.latest_seq "metadata edits can share a timeline sequence"
+                    | other -> failtestf "Unexpected subscription stream %A" other
+
+                    do! client.Close()
+                finally
+                    deadline.Cancel()
+
+                let! stopped = server
+                Expect.isOk stopped "socket closed"
+            })
+
 let private ordering =
     testCaseTask "parallel and serial posts and Continue share one history"
     <| fun () ->
@@ -1631,6 +1935,328 @@ let private admission =
                         })
             })
 
+let private blockedGit =
+    let shim =
+        """#!/bin/sh
+bin=${0%/*}
+case " $* " in
+  *" read-tree "*) phase=checkout ;;
+  *" --path-format=absolute --git-common-dir "*) phase=probe ;;
+  *) exec "$bin/real-git" "$@" ;;
+esac
+if [ "$phase" = checkout ] && [ -f "$bin/first" ]; then
+    rm "$bin/first"
+    exec "$bin/real-git" "$@"
+fi
+if [ -f "$bin/$phase" ]; then
+    touch "$bin/entered-$phase"
+    while [ -f "$bin/$phase" ]; do sleep 0.02; done
+    if [ -f "$bin/fail" ]; then exit 1; fi
+fi
+exec "$bin/real-git" "$@"
+"""
+
+    testSequenced (
+        testCaseTask "a blocked group checkout and wake probe leave unrelated message admission live"
+        <| fun () ->
+            withDirectory "group-git-admission" (fun temp ->
+                task {
+                    let folder name =
+                        Directory.CreateDirectory(Path.Combine(temp, name)).FullName
+
+                    let repo, data, bin = folder "repo", folder "data", folder "bin"
+                    let git = Galatea.GitFixture.run repo
+                    git [ "init"; "-q" ]
+
+                    git
+                        [
+                            "-c"
+                            "user.name=Fixture"
+                            "-c"
+                            "user.email=test@example.invalid"
+                            "commit"
+                            "--allow-empty"
+                            "-qm"
+                            "base"
+                        ]
+
+                    let prior = Environment.GetEnvironmentVariable("PATH") |> nonNull
+
+                    let real =
+                        prior.Split(Path.PathSeparator)
+                        |> Array.map (fun dir -> Path.Combine(dir, "git"))
+                        |> Array.find File.Exists
+
+                    File.CreateSymbolicLink(Path.Combine(bin, "real-git"), real) |> ignore
+                    let marker name = Path.Combine(bin, name)
+                    File.WriteAllText(marker "git", shim)
+
+                    File.SetUnixFileMode(
+                        marker "git",
+                        UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                    )
+
+                    use store = Store.Open(Config.storeDirectory data)
+
+                    try
+                        Environment.SetEnvironmentVariable("PATH", bin + string Path.PathSeparator + prior)
+
+                        let configure (services: Services) =
+                            let tool: ToolAdapter =
+                                {
+                                    spec =
+                                        {
+                                            name = "added_during_checkout"
+                                            description = "fixture"
+                                            schema = "{}"
+                                        }
+                                    source = ToolSource.Local "fixture"
+                                    kind = ToolKind.Read
+                                    inlineWait = fun _ -> TimeSpan.Zero
+                                    target = fun _ _ -> Ok(Target.Path repo)
+                                    run = fun _ _ _ -> failtest "unused"
+                                }
+
+                            let next = ToolSnapshot.defaults [ tool ]
+
+                            let live: ToolSet =
+                                {
+                                    snapshot = fun () -> next
+                                    getNotices = fun () -> []
+                                    fileTracker = services.fileTracker
+                                    reload =
+                                        fun _ publish _ ->
+                                            task {
+                                                do! publish [] next ignore
+                                                return Ok []
+                                            }
+                                    refreshShell = fun _ _ -> Task.FromResult()
+                                    close = fun () -> Task.CompletedTask
+                                }
+
+                            { services with liveTools = Some live }
+
+                        do!
+                            withConfiguredService
+                                configure
+                                "{}"
+                                store
+                                data
+                                (fun req _ _ -> Task.FromResult(reply req "done"))
+                                (fun service ->
+                                    task {
+                                        let a = service.Host.CreateSession(settings repo) |> ok
+                                        let b = service.Host.CreateSession(settings repo) |> ok
+
+                                        let sendId id (session: Session) =
+                                            AgentRequests.handle
+                                                service
+                                                (Request.Message
+                                                    {
+                                                        id = id
+                                                        target =
+                                                            MessageTarget.Session(
+                                                                BackendProjection.sessionText session.id
+                                                            )
+                                                        text = "ordinary"
+                                                        attachments = []
+                                                        context_only = false
+                                                        require_idle = None
+                                                        idle_overrides = None
+                                                    })
+                                                CancellationToken.None
+
+                                        let send session = sendId (requestId ()) session
+                                        let! committed = sendId "replay" a
+                                        Expect.isOk committed "message accepted before checkout"
+                                        do! drain service
+                                        let prefix = store.Path a.id
+
+                                        let receipt () =
+                                            task {
+                                                match! (send b).WaitAsync(TimeSpan.FromSeconds 3.) with
+                                                | Ok(Notification.Accepted(_, sid, _, _)) ->
+                                                    Expect.equal
+                                                        sid
+                                                        (BackendProjection.sessionText b.id)
+                                                        "B receives its own receipt before Git resumes"
+                                                | other -> failtestf "Expected receipt for B: %A" other
+                                            }
+
+                                        let command =
+                                            GroupRequest.Create(
+                                                "team",
+                                                [
+                                                    sessionSpec a "reader"
+                                                    GroupMemberSpec.InlineAgent
+                                                        { inlineSpec "prepared" with
+                                                            workspace = GroupWorkspace.Worktree
+                                                            workdir = Some repo
+                                                        }
+                                                    GroupMemberSpec.InlineAgent
+                                                        { inlineSpec "writer" with
+                                                            workspace = GroupWorkspace.Worktree
+                                                            workdir = Some repo
+                                                        }
+                                                ]
+                                            )
+
+                                        for cancel in [ false; true ] do
+                                            File.WriteAllText(marker "first", "")
+                                            File.WriteAllText(marker "checkout", "")
+                                            use lifetime = new CancellationTokenSource()
+
+                                            let pending =
+                                                AgentRequests.handle
+                                                    service
+                                                    (Request.Group(requestId (), command))
+                                                    lifetime.Token
+
+                                            try
+                                                do!
+                                                    eventually 5. "Git entered checkout" (fun () ->
+                                                        File.Exists(marker "entered-checkout"))
+
+                                                do! receipt ()
+                                                let! replay = sendId "replay" a
+
+                                                Expect.equal
+                                                    replay
+                                                    committed
+                                                    "checkout preserves the accepted receipt"
+
+                                                let! canceled =
+                                                    AgentRequests.handle
+                                                        service
+                                                        (Request.Control(
+                                                            requestId (),
+                                                            ControlRequest.Cancel(
+                                                                BackendProjection.sessionText a.id,
+                                                                None
+                                                            )
+                                                        ))
+                                                        CancellationToken.None
+
+                                                Expect.isOk canceled "cancel bypasses checkout admission"
+                                                let! refused = send a
+                                                Expect.isError refused "conflicting member admission is refused"
+
+                                                let! conflicting =
+                                                    groupRequest
+                                                        service
+                                                        (requestId ())
+                                                        (GroupRequest.Create("conflict", [ sessionSpec a "reader" ]))
+
+                                                Expect.isError
+                                                    conflicting
+                                                    "another Group cannot reserve A during acquisition"
+
+                                                if cancel then
+                                                    lifetime.Cancel()
+                                                else
+                                                    File.WriteAllText(marker "fail", "")
+                                            finally
+                                                File.Delete(marker "checkout")
+
+                                            if cancel then
+                                                do!
+                                                    throwsTask<OperationCanceledException>
+                                                        (fun () -> task { let! _ = pending in () })
+                                                        "checkout cancellation propagates"
+                                            else
+                                                let! refused = pending
+                                                Expect.isError refused "git failure is reported"
+
+                                            Expect.isEmpty (store.ListWorktrees()) "registration compensated"
+
+                                            Expect.isEmpty
+                                                (Directory.GetFileSystemEntries(WorktreeHost.root data |> ok))
+                                                "checkout removed"
+
+                                            File.Delete(marker "entered-checkout")
+                                            File.Delete(marker "fail")
+
+                                        File.WriteAllText(marker "checkout", "")
+                                        let creating = ask service command
+
+                                        try
+                                            do!
+                                                eventually 5. "checkout paused before tool reload" (fun () ->
+                                                    File.Exists(marker "entered-checkout"))
+
+                                            let! reloaded = service.ReloadSettings CancellationToken.None
+                                            Expect.isOk reloaded "published the new tool set"
+                                        finally
+                                            File.Delete(marker "checkout")
+
+                                        let! saved = creating
+
+                                        for member_ in
+                                            (created saved).members |> List.filter (fun m -> m.handle <> "reader") do
+                                            let tools =
+                                                (store.Session(SessionId member_.session_id)).Value.settings.tools
+
+                                            Expect.contains
+                                                tools
+                                                "added_during_checkout"
+                                                "inline member resolved current defaults"
+
+                                        let gid = (created saved).group_id
+                                        File.WriteAllText(marker "probe", "")
+
+                                        try
+                                            let! _ =
+                                                ask
+                                                    service
+                                                    (GroupRequest.Post(
+                                                        gid,
+                                                        "wake reader",
+                                                        GroupDispatch.Handles([ "reader" ], GroupOrder.Parallel)
+                                                    ))
+
+                                            do!
+                                                eventually 5. "Git entered wake probe" (fun () ->
+                                                    File.Exists(marker "entered-probe"))
+
+                                            do! receipt ()
+                                            let! refused = send a
+                                            Expect.isError refused "private input cannot enter a Group turn"
+
+                                            let! changed =
+                                                ask
+                                                    service
+                                                    (GroupRequest.Edit(
+                                                        gid,
+                                                        { patch with
+                                                            members =
+                                                                [
+                                                                    GroupMemberEdit.SetMuted(
+                                                                        BackendProjection.sessionText a.id,
+                                                                        true
+                                                                    )
+                                                                ]
+                                                        }
+                                                    ))
+
+                                            Expect.isTrue
+                                                ((created changed).members
+                                                 |> List.exists (fun m -> m.handle = "reader" && m.muted))
+                                                "revocation commits while the wake is probing"
+                                        finally
+                                            File.Delete(marker "probe")
+
+                                        do! drain service
+
+                                        Expect.equal
+                                            (store.Path a.id)
+                                            prefix
+                                            "the invalidated wake did not attach its stale input"
+                                    })
+                    finally
+                        Environment.SetEnvironmentVariable("PATH", prior)
+                })
+    )
+
 let tests =
     testList
         "collaboration"
@@ -1640,5 +2266,5 @@ let tests =
             wireTests
             creationTests
             routingTests
-            testList "integration" [ admission; ordering ]
+            testList "integration" [ admission; ordering; subscriptionBoundary; blockedGit ]
         ]

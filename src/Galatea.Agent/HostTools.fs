@@ -52,9 +52,7 @@ type internal ToolCatalog(config: HostConfig, ?activeWorktree: WorktreeRef -> bo
             Workspace.Worktree(wt, WorkspaceAccess.ReadOnly)
         | _ -> workspace
 
-    member private this.Select(settings: Settings, child) =
-        let effective = this.EffectiveWorkspace settings.workspace
-
+    static member Capabilities(settings: Settings, child, effective, allowUnsandboxed) =
         {
             isChild = child
             mode = settings.mode
@@ -63,10 +61,20 @@ type internal ToolCatalog(config: HostConfig, ?activeWorktree: WorktreeRef -> bo
                 (not child
                  && settings.mode <> PermissionMode.Plan
                  && (match effective with
-                     | Workspace.Dir(_, WorkspaceAccess.ReadWrite) -> config.allowUnsandboxed ()
+                     | Workspace.Dir(_, WorkspaceAccess.ReadWrite) -> allowUnsandboxed
                      | _ -> false))
         }
-        |> fun caps -> ToolCatalog.SelectAdapters(config.toolSnapshot (), caps)
+
+    member private this.Select(settings: Settings, child) =
+        let caps =
+            ToolCatalog.Capabilities(
+                settings,
+                child,
+                this.EffectiveWorkspace settings.workspace,
+                config.allowUnsandboxed ()
+            )
+
+        ToolCatalog.SelectAdapters(config.toolSnapshot (), caps)
 
     member this.RootAdapters settings = this.Select(settings, false)
 

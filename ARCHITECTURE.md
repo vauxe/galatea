@@ -69,6 +69,10 @@ Storage holds everything needed to continue a Session: settings, messages, task 
 
 One host serves each application data directory, guarded by an OS file lock that the kernel releases on process exit. On startup, the host recovers flagged Sessions once: running tasks become `Unknown`, waiting or pending tasks become `Cancelled`, and no effect is replayed.
 
+A single channel reader owns live scheduling state across roots and their children. Task and worktree settlements have dedicated bounded queue capacity. Host operations coordinate SQLite changes with scheduling transitions outside the reader. Each SQLite connection retains its own transaction mutex.
+
+Group checkout requests reserve the affected roots and Group while Git runs. Socket registration, snapshot delivery, subscription changes and broadcasts run on one ordered publication loop. Each connection has its own output pump and byte budget.
+
 ## Model
 
 ```text

@@ -123,6 +123,10 @@ let private waitForHistoryReaders (store: Store) queued =
         Expect.isTrue ready $"two SQLite history scans are active with %d{queued} readers queued"
     }
 
+let private claimWake (store: Store) sid =
+    store.GroupWakeCandidate sid
+    |> Option.bind (fun candidate -> store.ClaimGroupWake(candidate, candidate.trees |> Seq.map _.id |> Set.ofSeq, now))
+
 let private storageRegressions =
     [
         testCase "an unversioned foreign database is refused without touching its files"
@@ -439,8 +443,7 @@ let private storageRegressions =
                         false,
                         now,
                         SpawnContext.Fork,
-                        SessionId "child",
-                        authorizeMount = (fun _ _ -> failtest "missing parent was authorized")
+                        SessionId "child"
                     ))
                     "mount with missing parent refused")
 
@@ -1539,12 +1542,12 @@ let private unifiedStoreTests =
                 Expect.isEmpty (store.GroupHistory(id, 0L, 10)) "no partial append"
                 post [ "@B"; "a"; "b" ] |> Result.defaultWith failtest |> ignore
                 Expect.equal (store.ReadyGroupSessions()) [ SessionId "b" ] "caller order and distinct targets"
-                let first, _ = store.ClaimGroupWake(SessionId "b", now).Value
+                let first, _ = (claimWake store (SessionId "b")).Value
 
                 let reply =
                     store.SettleGroupWake(first.inputId, true, None, Some(MessageId "reply", "answer"), now).Value
 
-                let a, _ = store.ClaimGroupWake(SessionId "a", now).Value
+                let a, _ = (claimWake store (SessionId "a")).Value
                 Expect.equal a.triggerSeq reply.seq "serial handoff sees committed reply"
                 store.SettleGroupWake(a.inputId, false, None, None, now) |> ignore
                 Expect.isEmpty (store.GroupPendingWakes id) "settlement drained chain"
@@ -1606,7 +1609,7 @@ let private unifiedStoreTests =
                                      GroupDispatch.NoteOnly)
                     ]
 
-                let claim () = store.ClaimGroupWake(s, now).Value
+                let claim () = (claimWake store (s)).Value
                 let first, firstInput = claim ()
 
                 let text m =
@@ -1651,7 +1654,7 @@ let private unifiedStoreTests =
                     "next claim resumes with first omitted message"
 
                 store.SettleGroupWake(next.inputId, true, None, None, now) |> ignore
-                Expect.isNone (store.ClaimGroupWake(s, now)) "no redundant model turn")
+                Expect.isNone ((claimWake store (s))) "no redundant model turn")
 
         testCase "byte-limited wake delivers its complete trigger and retains trailing wakes"
         <| fun () ->
@@ -1682,7 +1685,7 @@ let private unifiedStoreTests =
                     post ("target" + String('字', 5300)) (GroupDispatch.All GroupOrder.Parallel)
 
                 let later = post "later" (GroupDispatch.All GroupOrder.Parallel)
-                let wake, input = store.ClaimGroupWake(sid, now).Value
+                let wake, input = (claimWake store (sid)).Value
 
                 match input.message.body with
                 | MessageBody.Input(_, [ Part.Text text ]) ->
@@ -1728,10 +1731,10 @@ let private unifiedStoreTests =
                     post now GroupDispatch.NoteOnly "note"
 
                 post now wake "later trigger"
-                let first, _ = store.ClaimGroupWake(sid, now).Value
+                let first, _ = (claimWake store (sid)).Value
                 Expect.equal first.triggerSeq 65L "scheduler selected the later post first"
                 store.SettleGroupWake(first.inputId, true, None, None, now) |> ignore
-                let second, input = store.ClaimGroupWake(sid, now).Value
+                let second, input = (claimWake store (sid)).Value
 
                 match input.message.body with
                 | MessageBody.Input(_, [ Part.Text text ]) ->
@@ -1759,7 +1762,7 @@ let private unifiedStoreTests =
                     |> Result.defaultWith failtest
                     |> ignore
 
-                let wake, _ = store.ClaimGroupWake(s, now).Value
+                let wake, _ = (claimWake store (s)).Value
                 Expect.equal wake.attachedSeq (Some 64L) "64 messages"
                 Expect.hasLength (store.GroupPendingWakes g) 7 "owned row and six newer triggers"
                 let body = String.replicate 5000 "🌙"
@@ -1775,7 +1778,7 @@ let private unifiedStoreTests =
                     (store.SettleGroupWake(wake.inputId, true, None, Some(MessageId "final", body), now))
                     "settlement is idempotent"
 
-                let next, _ = store.ClaimGroupWake(s, now).Value
+                let next, _ = (claimWake store (s)).Value
                 store.SettleGroupWake(next.inputId, true, None, None, now) |> ignore
                 Expect.isEmpty (store.GroupPendingWakes g) "covered wakes coalesced without empty calls")
 
@@ -1799,15 +1802,15 @@ let private unifiedStoreTests =
                     |> fst
 
                 let initial = post "serial" (GroupDispatch.All GroupOrder.Serial)
-                let first, _ = store.ClaimGroupWake(a, now).Value
+                let first, _ = (claimWake store (a)).Value
 
                 post "independent" (GroupDispatch.Handles([ "b" ], GroupOrder.Parallel))
                 |> ignore
 
-                let independent, _ = store.ClaimGroupWake(b, now).Value
+                let independent, _ = (claimWake store (b)).Value
                 store.SettleGroupWake(independent.inputId, true, None, None, now) |> ignore
                 store.SettleGroupWake(first.inputId, true, None, None, now) |> ignore
-                let last, input = store.ClaimGroupWake(b, now).Value
+                let last, input = (claimWake store (b)).Value
                 Expect.equal last.triggerSeq initial.seq "empty reply propagated the existing trigger"
 
                 match input.message.body with
@@ -1858,7 +1861,7 @@ let private unifiedStoreTests =
                 |> ignore
 
                 for m in group.members do
-                    let wake, input = store.ClaimGroupWake(m.sessionId, now).Value
+                    let wake, input = (claimWake store (m.sessionId)).Value
 
                     let text =
                         match input.message.body with

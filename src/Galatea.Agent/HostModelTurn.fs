@@ -42,7 +42,7 @@ module internal HostModelTurn =
 
             let canBlock =
                 ports.runtime.Run(fun () ->
-                    not (ports.runtime.GroupTurns.ContainsKey current.id)
+                    not (ports.runtime.HasGroupTurn current.id)
                     && current.parent.IsNone
                     && ports.isOpen current.id
                     && HostState.stopBlockCount current.id ports.runtime.State < maxStopHookBlocks)
@@ -150,7 +150,7 @@ module internal HostModelTurn =
 
                 let groupDelta text =
                     ports.runtime.Run(fun () ->
-                        match ports.runtime.GroupTurns.TryGetValue current.id with
+                        match ports.runtime.FindGroupTurn current.id with
                         | true,
                           {
                               wake = wake
@@ -223,9 +223,10 @@ module internal HostModelTurn =
 
                             if not more then
                                 ports.runtime.Run(fun () ->
-                                    match ports.runtime.GroupTurns.TryGetValue current.id with
+                                    match ports.runtime.FindGroupTurn current.id with
                                     | true, active ->
-                                        ports.runtime.GroupTurns[current.id] <-
+                                        ports.runtime.SetGroupTurn
+                                            current.id
                                             { active with
                                                 finalReply = Some(assistant.message.id, Loop.textOf turn.parts)
                                             }

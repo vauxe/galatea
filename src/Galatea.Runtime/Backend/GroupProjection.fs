@@ -1,17 +1,25 @@
 namespace Galatea.App.Backend
 
 open System
+open System.Threading
+open System.Threading.Tasks
 open Galatea.Agent
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 open Galatea.Protocol
+
+[<RequireQualifiedAccess>]
+type internal MemberWorkspace =
+    | Prepared of GroupMemberSession
+    | Checkout of Settings * repository: string
 
 type internal PreparedGroupMember =
     {
         sessionId: SessionId
         handle: string
         isCoordinator: bool
-        acquire: unit -> Result<Galatea.Agent.GroupMemberEdit * WorktreeRef option, string>
+        defaultTools: (unit -> Set<string>) option
+        workspace: MemberWorkspace
     }
 
 module internal GroupListing =
@@ -124,9 +132,9 @@ module internal GroupProjection =
                 text = prefix + "\n[…] See the Session for the full question."
             }
 
-    let snapshot (host: Host) (store: Store) question (row: GroupRecord) : GroupSnapshot =
+    let snapshot (row: GroupRecord) (wakes: GroupWake list) facts : GroupSnapshot =
         let pending =
-            host.GroupPendingWakes row.id
+            wakes
             |> List.filter _.attachedSeq.IsNone
             |> List.countBy _.sessionId
             |> Map.ofList
@@ -140,14 +148,7 @@ module internal GroupProjection =
             latest_seq = row.latestSeq
             members =
                 [
-                    for m in row.members do
-                        let workspace =
-                            store.Session m.sessionId
-                            |> Option.map _.settings.workspace
-                            |> Option.defaultValue Workspace.None
-
-                        let active = host.IsGroupTurnActive m.sessionId
-
+                    for (m: GroupMemberRecord), workspace, state, active, question in facts do
                         yield
                             {
                                 session_id = sessionKey m.sessionId
@@ -156,17 +157,20 @@ module internal GroupProjection =
                                 workspace = BackendProjection.groupWorkspace workspace
                                 worktree_id = Workspace.worktreeRef workspace |> Option.map _.id
                                 muted = m.muted
-                                state = host.State m.sessionId |> Option.map BackendProjection.runState
+                                state = state |> Option.map BackendProjection.runState
                                 pending_wakes = defaultArg (pending.TryFind m.sessionId) 0
                                 turn_active = Some active
                                 question =
                                     if active then
-                                        question m.sessionId |> Option.map previewQuestion
+                                        question |> Option.map previewQuestion
                                     else
                                         None
                             }
                 ]
         }
+
+module internal GroupCommands =
+    open GroupProjection
 
     let private coreOrder =
         function
@@ -180,9 +184,74 @@ module internal GroupProjection =
         | GroupDispatch.All order -> Galatea.Agent.GroupDispatch.All(coreOrder order)
         | GroupDispatch.Handles(names, order) -> Galatea.Agent.GroupDispatch.Handles(names, coreOrder order)
 
-    let request (host: Host) snapshot discard prepareMember id command =
+    let request (host: Host) snapshot acquire discard prepareMember id command (ct: CancellationToken) =
         let get group =
             host.GetGroup(GroupId group) |> ofOption "Group is unavailable."
+
+        let acquireMembers planned commit =
+            let acquired = ResizeArray<WorktreeRef>()
+            let mutable committed = false
+
+            let rec acquireAll edits remaining =
+                task {
+                    ct.ThrowIfCancellationRequested()
+
+                    match remaining with
+                    | [] ->
+                        let result = commit (fun () -> List.rev edits |> List.map (fun edit -> edit ()))
+                        committed <- Result.isOk result
+                        return result |> Result.map (snapshot >> GroupReply.Saved)
+                    | m :: rest ->
+                        let add binding () =
+                            let binding =
+                                match binding, m.defaultTools with
+                                | GroupMemberSession.Create(id, settings), Some current ->
+                                    GroupMemberSession.Create(id, { settings with tools = current () })
+                                | _ -> binding
+
+                            Galatea.Agent.GroupMemberEdit.Add(binding, m.handle, m.isCoordinator)
+
+                        match m.workspace with
+                        | MemberWorkspace.Prepared binding -> return! acquireAll (add binding :: edits) rest
+                        | MemberWorkspace.Checkout(settings, path) ->
+                            match! acquire m.sessionId path ct with
+                            | Error reason -> return Error reason
+                            | Ok wt ->
+                                acquired.Add wt
+
+                                let next =
+                                    { settings with
+                                        workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)
+                                    }
+
+                                return! acquireAll (add (GroupMemberSession.Create(m.sessionId, next)) :: edits) rest
+                }
+
+            let rollback () =
+                task {
+                    if not committed then
+                        let failures = ResizeArray<string>()
+
+                        for wt in acquired do
+                            try
+                                match! discard wt with
+                                | Ok() -> ()
+                                | Error reason -> failures.Add(wt.path + ": " + reason)
+                            // boundary: Finish every independent checkout rollback before reporting cleanup failures.
+                            with failure ->
+                                failures.Add(wt.path + ": " + failure.Message)
+
+                        if failures.Count <> 0 then
+                            raise (IO.IOException(String.concat "\n" failures))
+                }
+
+            task {
+                let attempt = acquireAll [] planned
+                // Join even a cancelled checkout before rollback, then propagate its original result.
+                do! (attempt :> Task).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
+                do! rollback ()
+                return! attempt
+            }
 
         let save retained specs commit =
             result {
@@ -205,39 +274,16 @@ module internal GroupProjection =
                          |> (>=) 1)
                         "A Group can have one coordinator."
 
-                let acquired = ResizeArray<WorktreeRef>()
-                let mutable committed = false
-
-                try
-                    let! edits =
-                        planned
-                        |> traverse (fun member_ ->
-                            member_.acquire ()
-                            |> Result.map (fun (edit, tree) ->
-                                Option.iter acquired.Add tree
-                                edit))
-
-                    let! row = commit edits
-                    committed <- true
-                    return GroupReply.Saved(snapshot row)
-                finally
-                    if not committed then
-                        let failures =
-                            [
-                                for wt in acquired do
-                                    match discard wt with
-                                    | Ok() -> ()
-                                    | Error reason -> yield wt.path + ": " + reason
-                            ]
-
-                        if not failures.IsEmpty then
-                            raise (IO.IOException(String.concat "\n" failures))
+                return planned
             }
+            |> function
+                | Error reason -> Task.FromResult(Error reason)
+                | Ok planned -> acquireMembers planned commit
 
         match command with
         | GroupRequest.CreateFromPreset _ -> invalidOp "Resolve the preset before creating a group."
         | GroupRequest.Create(title, specs) ->
-            save [] specs (fun edits -> host.CreateGroup(GroupId(Guid.NewGuid().ToString("N")), title, edits))
+            save [] specs (fun edits -> host.CreatePreparedGroup(GroupId(Guid.NewGuid().ToString("N")), title, edits))
         | GroupRequest.Edit(group, changes) ->
             let edits =
                 changes.members
@@ -246,8 +292,9 @@ module internal GroupProjection =
                     | GroupMemberEdit.SetMuted(id, mute) -> Galatea.Agent.GroupMemberEdit.SetMuted(SessionId id, mute)
                     | GroupMemberEdit.SetCoordinator id -> Galatea.Agent.GroupMemberEdit.SetCoordinator(SessionId id))
 
-            get group
-            |> Result.bind (fun existing ->
+            match get group with
+            | Error reason -> Task.FromResult(Error reason)
+            | Ok existing ->
                 let removed =
                     edits
                     |> List.choose (function
@@ -272,15 +319,16 @@ module internal GroupProjection =
                          | None -> m.isCoordinator && not changes.clear_coordinator))
 
                 save retained changes.additions (fun additions ->
-                    host.EditGroup(
+                    host.EditPreparedGroup(
                         GroupId group,
-                        {
-                            title = changes.title
-                            archived = changes.archived
-                            clearCoordinator = changes.clear_coordinator
-                            members = edits @ additions
-                        }
-                    )))
+                        (fun () ->
+                            {
+                                title = changes.title
+                                archived = changes.archived
+                                clearCoordinator = changes.clear_coordinator
+                                members = edits @ additions ()
+                            })
+                    ))
         | GroupRequest.List cursor ->
             GroupListing.page cursor (fun start inclusive ->
                 host.GroupSummariesFrom(start, inclusive, 128)
@@ -293,18 +341,20 @@ module internal GroupProjection =
                         handles = row.handles
                         updated_at = row.updatedAt.ToUnixTimeMilliseconds()
                     }))
-        | GroupRequest.Subscribe group ->
-            traverseOption (get >> Result.map snapshot) group
-            |> Result.map GroupReply.Subscribed
+            |> Task.FromResult
+        | GroupRequest.Subscribe _ -> invalidOp "Capture subscriptions at the publication boundary."
         | GroupRequest.Delete group ->
             host.DeleteGroup(GroupId group)
             |> Result.map (fun () -> GroupReply.Deleted group)
+            |> Task.FromResult
         | GroupRequest.Post(group, content, dispatch) ->
             host.PostGroupMessage(GroupId group, content, coreDispatch dispatch, postId = id)
             |> Result.map (wireMessage >> GroupReply.Posted)
+            |> Task.FromResult
         | GroupRequest.Continue group ->
             host.ContinueGroup(GroupId group)
             |> Result.map (fun () -> GroupReply.Continued group)
+            |> Task.FromResult
         | GroupRequest.History(group, after) ->
             get group
             |> Result.map (fun _ ->
@@ -326,3 +376,4 @@ module internal GroupProjection =
                             else
                                 None
                     })
+            |> Task.FromResult

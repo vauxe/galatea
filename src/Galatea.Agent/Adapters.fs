@@ -216,6 +216,7 @@ type HostConfig =
         acquireWorktree: SessionId -> string -> CancellationToken -> Task<Result<WorktreeRef, string>>
         /// Apply cleanly into the target directory and return a stat summary. Refusals must leave the target intact.
         applyWorktree: WorktreeRef -> string -> CancellationToken -> Task<Result<string, string>>
+        readableWakeTrees: (Session -> WorktreeRecord list -> CancellationToken -> Task<Set<string>>) option
         canReadWorktree: Session -> WorktreeRecord -> bool
         discardWorktree: WorktreeRef -> Result<unit, string>
         /// Capture the diff after writers stop. Set clean only when the checkout has no changes relative to its base.
@@ -247,7 +248,44 @@ type HostConfig =
     }
 
 module HostConfig =
-    let worktreeReader (store: Store) sameRepository = store.CanReadWorktree sameRepository
+    let internal probeWake config reader trees (ct: CancellationToken) =
+        match config.readableWakeTrees with
+        | Some probe -> probe reader trees ct
+        | None ->
+            let allowed = config.canReadWorktree reader
+
+            trees
+            |> List.choose (fun tree ->
+                ct.ThrowIfCancellationRequested()
+                if allowed tree then Some tree.id else None)
+            |> Set.ofList
+            |> Task.FromResult
+
+    let worktreeReader (store: Store) sameRepository (reader: Session) =
+        let descendants = lazy (store.Descendants reader.id |> List.map _.id |> Set.ofList)
+
+        let peers =
+            lazy
+                (store.GroupOf reader.id
+                 |> Option.bind store.GetGroup
+                 |> Option.map (fun group -> group.members |> List.map _.sessionId |> Set.ofList)
+                 |> Option.defaultValue Set.empty)
+
+        let repo = lazy (sameRepository reader)
+
+        fun (tree: WorktreeRecord) ->
+            match tree.ownerSession with
+            | None -> false
+            | Some owner when owner = reader.id -> true
+            | Some _ when
+                reader.settings.workspace = Workspace.None
+                || Workspace.isBlindReview reader.settings.workspace
+                ->
+                false
+            | Some owner ->
+                descendants.Value.Contains owner
+                || (peers.Value.Contains owner && repo.Value tree)
+
 
     let defaults (store: Store) model tools =
         let snapshot = ToolSnapshot.defaults tools
@@ -269,7 +307,8 @@ module HostConfig =
                         }
             acquireWorktree = fun _ _ _ -> Task.FromResult(Error "Managed worktrees are unavailable.")
             applyWorktree = fun _ _ _ -> Task.FromResult(Error "Applying managed worktrees is unavailable.")
-            canReadWorktree = store.CanReadWorktree(fun _ _ -> true)
+            readableWakeTrees = None
+            canReadWorktree = worktreeReader store (fun _ _ -> true)
             discardWorktree = fun _ -> Ok()
             sealWorktree = fun _ _ -> Task.FromResult(Ok { diffSummary = None; clean = false })
             reclaimWorktree = fun _ _ -> Task.FromResult(Ok())

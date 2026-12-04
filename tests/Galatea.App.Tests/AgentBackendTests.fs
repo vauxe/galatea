@@ -67,13 +67,13 @@ let private session =
 
 let private context: ProjectionContext =
     {
-        groupOf = fun _ -> None
+        group = None
         instance = "instance"
         subject = fun _ arguments -> Some arguments
         toolKind = fun _ -> None
         suggest = fun _ _ _ -> None
         contextWindow = fun _ -> 1000L
-        worktree = fun _ -> None
+        worktree = None
     }
 
 let private turn text calls =
@@ -1338,7 +1338,11 @@ let private projectionTests =
                             [ BackendProjection.messageText first.message.id ]
                             "hidden input is absent"
 
-                        let _, isolated = (store.ClaimGroupWake(root.id, at)).Value
+                        let _, isolated =
+                            ((store.GroupWakeCandidate(root.id)
+                              |> Option.bind (fun candidate ->
+                                  store.ClaimGroupWake(candidate, candidate.trees |> Seq.map _.id |> Set.ofSeq, at))))
+                                .Value
 
                         let incremental =
                             read
@@ -4698,6 +4702,42 @@ let private e2eTests =
                         }))
         ]
 
+let private traceStoreQueries onSql (store: Store) run =
+    let connections =
+        typeof<Store>.GetFields(Reflection.BindingFlags.Instance ||| Reflection.BindingFlags.NonPublic)
+        |> Array.choose (fun field ->
+            match field.GetValue store with
+            | :? Microsoft.Data.Sqlite.SqliteConnection as db -> Some db
+            | _ -> None)
+
+    Expect.isNonEmpty connections "trace the actual Store connections"
+    let mutable count = 0
+    let mutable versions = 0
+
+    let trace =
+        SQLitePCL.strdelegate_trace (fun _ sql ->
+            onSql sql
+
+            if
+                sql.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+                || sql.TrimStart().StartsWith("WITH", StringComparison.OrdinalIgnoreCase)
+            then
+                Threading.Interlocked.Increment(&count) |> ignore
+            elif sql.TrimStart().StartsWith("PRAGMA data_version", StringComparison.OrdinalIgnoreCase) then
+                Threading.Interlocked.Increment(&versions) |> ignore)
+
+    for db in connections do
+        SQLitePCL.raw.sqlite3_trace (db.Handle, trace, null)
+
+    try
+        let result = run ()
+        result, (count, versions)
+    finally
+        for db in connections do
+            SQLitePCL.raw.sqlite3_trace (db.Handle, Unchecked.defaultof<SQLitePCL.strdelegate_trace>, null)
+
+let private countStoreQueries store run = traceStoreQueries ignore store run
+
 let private summaryTests =
     testList
         "session summaries/unit"
@@ -4831,6 +4871,45 @@ let private summaryTests =
                             services
                         )
 
+                    let runtime =
+                        typeof<Host>.GetFields(Reflection.BindingFlags.Instance ||| Reflection.BindingFlags.NonPublic)
+                        |> Array.find (fun field -> field.FieldType = typeof<HostRuntime>)
+                        |> fun field -> nonNull (field.GetValue(service.Host)) :?> HostRuntime
+
+                    let mutable invalidated = false
+
+                    let changeDuringIndex (sql: string) =
+                        if
+                            not invalidated
+                            && sql.StartsWith("WITH unfinished AS", StringComparison.OrdinalIgnoreCase)
+                        then
+                            invalidated <- true
+
+                            store.UpdateSession(running.id, fun s -> { s with title = Some "Running now" })
+                            |> ignore
+
+                            runtime.Transition(HostState.tryBegin running.id) |> ignore
+
+                    try
+                        let query =
+                            { SessionsQuery.empty with
+                                session_id = Some(BackendProjection.sessionText running.id)
+                                state = Some SessionRunState.Running
+                            }
+
+                        let page, _ =
+                            traceStoreQueries changeDuringIndex store (fun () ->
+                                service.SessionPage query |> Result.defaultWith failtest)
+
+                        Expect.isTrue invalidated "a committed write invalidated the captured index"
+                        let selected = page.entries |> List.exactlyOne
+
+                        Expect.isTrue
+                            selected.snapshot.stepping
+                            "fallback uses the new scheduling snapshot to filter and project"
+                    finally
+                        runtime.Transition(HostState.loopEnded running.id) |> ignore
+
                     let askArguments =
                         """{"question":"Authorize this suggestion?","options":["Deny","Approve once"]}"""
 
@@ -4844,6 +4923,172 @@ let private summaryTests =
                         service.PublishSession changed.id
 
                     service.Host.Close closed.id
+
+                    let checkPage count =
+                        let tree: WorktreeRef =
+                            {
+                                id = $"batch-tree-{count}"
+                                repoRoot = directory
+                                path = directory + $"-tree-{count}"
+                                baseCommit = "base"
+                            }
+
+                        store.RegisterWorktree(tree, None, at) |> Result.defaultWith failtest
+                        store.ActivateWorktree(tree.id, at) |> Result.defaultWith failtest
+
+                        let workerSettings =
+                            { settings with
+                                workspace =
+                                    Galatea.Agent.Workspace.Worktree(tree, Galatea.Agent.WorkspaceAccess.ReadWrite)
+                            }
+
+                        let worker =
+                            store.CreateSession(workerSettings, None, Some "batch-worker", at)
+                            |> Result.defaultWith failtest
+
+                        let others =
+                            [
+                                for i in 2..count ->
+                                    store.CreateSession(settings, None, Some $"batch-{i}", at)
+                                    |> Result.defaultWith failtest
+                                    |> _.id
+                            ]
+
+                        let version, _ = store.ListingIndex(false, false, false)
+                        Expect.isSome (store.ListingPage(version, [ worker.id ])) "matching keys can be materialized"
+                        let groupName = $"batch-group-{count}"
+                        let group = GroupId groupName
+
+                        store.CreateGroup(
+                            group,
+                            "Batch",
+                            [
+                                Galatea.Agent.GroupMemberEdit.Add(GroupMemberSession.Existing worker.id, "lead", true)
+                            ],
+                            at
+                        )
+                        |> Result.defaultWith failtest
+                        |> ignore
+
+                        Expect.isNone
+                            (store.ListingPage(version, [ worker.id ]))
+                            "membership change invalidates the ranking snapshot"
+
+                        addTask worker "run" "make" (TaskState.WaitingForPermission(Some tree.path))
+
+                        let list query =
+                            match
+                                (AgentRequests.handle service (Request.Sessions("batch", query)) CancellationToken.None)
+                                    .GetAwaiter()
+                                    .GetResult()
+                            with
+                            | Ok(Notification.Sessions("batch", page)) -> page
+                            | other -> failtestf "Expected Session page, got %A" other
+
+                        try
+                            let query =
+                                { SessionsQuery.empty with
+                                    query = Some "batch-"
+                                    page_size = Some 7
+                                }
+
+                            let page, queries = countStoreQueries store (fun () -> list query)
+                            let first = page.entries.Head.snapshot
+                            Expect.equal first.group_id (Some groupName) "page includes the Group membership"
+
+                            Expect.equal
+                                first.question.Value.kind
+                                QuestionKind.Approval
+                                "pending task projects as an approval"
+
+                            Expect.equal
+                                first.workspace
+                                (WorkspaceSnapshot.Worktree(
+                                    tree.path,
+                                    tree.id,
+                                    tree.repoRoot,
+                                    tree.baseCommit,
+                                    SnapshotWorktreeState.Active,
+                                    None,
+                                    SnapshotAccess.ReadWrite
+                                ))
+                                "page includes the managed worktree identity and state"
+
+                            let expected =
+                                BackendProjection.sessionText worker.id
+                                :: (others |> List.map BackendProjection.sessionText |> List.sort)
+
+                            Expect.equal
+                                (page.entries |> List.map _.snapshot.session)
+                                (List.take 7 expected)
+                                "stable first page"
+
+                            let next = list { query with cursor = page.cursor }
+
+                            let filtered =
+                                list
+                                    { query with
+                                        directory = Some tree.path
+                                        attention_only = true
+                                    }
+
+                            Expect.equal
+                                (filtered.entries |> List.map _.snapshot)
+                                [ first ]
+                                "workspace and waiting filters agree with the page"
+
+                            Expect.equal
+                                (next.entries |> List.map _.snapshot.session)
+                                (expected |> List.skip 7 |> List.take 7)
+                                "stable continuation"
+
+                            queries
+                        finally
+                            store.DeleteGroup(group, at) |> Result.defaultWith failtest
+
+                            for id in worker.id :: others do
+                                store.DeleteRows id |> ignore
+
+                    let thirty = checkPage 30
+                    let threeHundred = checkPage 300
+                    Expect.equal threeHundred thirty "listing query count is independent of the Session count"
+
+                    Expect.equal
+                        threeHundred
+                        (4, 2)
+                        "one key batch and three detail queries for sessions, tasks and worktrees"
+
+                    let observed =
+                        store.CreateSession(settings, None, Some "observation", at)
+                        |> Result.defaultWith failtest
+
+                    let counts =
+                        [
+                            for n in [ 0; 1; 32 ] do
+                                let before = store.ReadSessionObservation(observed.id, None) |> Option.get
+
+                                for _ in (before.queuedIds.Length + 1) .. n do
+                                    queue observed 3. "queued"
+
+                                let observation = store.ReadSessionObservation(observed.id, None) |> Option.get
+                                let requested = List.rev observation.queuedIds
+
+                                let messages, count =
+                                    countStoreQueries store (fun () ->
+                                        store.ReadObservationMessages(observation, None, None, requested)
+                                        |> Option.get)
+
+                                Expect.equal
+                                    (List.map (fun (message: Galatea.Agent.Message) -> message.id) messages.queued)
+                                    requested
+                                    "the batch reconstructs the caller's order"
+
+                                yield count
+                        ]
+
+                    Expect.equal counts [ (0, 0); (1, 0); (1, 0) ] "one query for each nonempty batch"
+
+                    store.DeleteRows observed.id |> ignore
 
                     let rows = service.Snapshots()
 
@@ -6064,12 +6309,15 @@ let private asyncDeletionTests =
                             let! admitted =
                                 Task
                                     .Run(fun () ->
-                                        service.ChangeSession(fun () ->
-                                            service.Host.SendContext(
-                                                unrelated.id,
-                                                Source.System "user-shell",
-                                                [ Part.Text "unrelated input" ]
-                                            )))
+                                        service.ChangeSessions(
+                                            [ unrelated.id ],
+                                            fun () ->
+                                                service.Host.SendContext(
+                                                    unrelated.id,
+                                                    Source.System "user-shell",
+                                                    [ Part.Text "unrelated input" ]
+                                                )
+                                        ))
                                     .WaitAsync(TimeSpan.FromSeconds 2.)
 
                             Expect.isOk admitted "another Session can take the shared lock and accept input"

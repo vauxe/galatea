@@ -87,25 +87,26 @@ module internal HostBuiltIns =
     let private mount (ports: HostBuiltInsPorts) (current: Session) childId request cancellation =
         task {
             match request with
-            | SpawnWorkspace.None -> return Ok Workspace.None
+            | SpawnWorkspace.None -> return Ok(Workspace.None, None)
             | SpawnWorkspace.ReadOnly ->
                 match current.settings.workspace with
-                | Workspace.Worktree(wt, _) -> return Ok(Workspace.Worktree(wt, WorkspaceAccess.ReadOnly))
-                | other -> return Ok(Workspace.readOnlyDirectory (Workspace.directory other))
+                | Workspace.Worktree(wt, _) -> return Ok(Workspace.Worktree(wt, WorkspaceAccess.ReadOnly), None)
+                | other -> return Ok(Workspace.readOnlyDirectory (Workspace.directory other), None)
             | SpawnWorkspace.ReadOnlyWorktree id ->
                 return
-                    ports.store.GetWorktree id
-                    |> Option.filter (ports.config.canReadWorktree current)
-                    |> Workspace.reviewMount "The requested worktree is unavailable."
+                    match ports.store.ReviewMount(current.id, id) with
+                    | Some reviewed when
+                        reviewed.workspace = current.settings.workspace
+                        && ports.config.canReadWorktree current reviewed.tree
+                        ->
+                        Workspace.reviewMount "The requested worktree is unavailable." (Some reviewed.tree)
+                        |> Result.map (fun workspace -> workspace, Some reviewed)
+                    | _ -> Error "The requested worktree is unavailable."
             | SpawnWorkspace.Worktree ->
                 match writableParent ports current, current.settings.directory with
                 | Ok(), Some path ->
-                    match ports.worktrees.TryReserveSlot ports.config.maxActiveWorktrees with
-                    | Error reason -> return Error reason
-                    | Ok slot ->
-                        use _slot = slot
-                        let! acquired = ports.config.acquireWorktree childId path cancellation
-                        return Result.map (fun wt -> Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)) acquired
+                    let! acquired = ports.worktrees.Acquire(childId, path, cancellation)
+                    return Result.map (fun wt -> Workspace.Worktree(wt, WorkspaceAccess.ReadWrite), None) acquired
                 | Error reason, _ -> return Error reason
                 | _, None -> return Error "The parent has no repository workspace."
         }
@@ -118,6 +119,7 @@ module internal HostBuiltIns =
         (request: SpawnRequest)
         (resolved: Settings)
         workspace
+        reviewed
         =
         let writable = request.workspace = SpawnWorkspace.Worktree
 
@@ -166,10 +168,7 @@ module internal HostBuiltIns =
                     ports.config.clock (),
                     request.context,
                     childId,
-                    ?authorizeMount =
-                        (match request.workspace with
-                         | SpawnWorkspace.ReadOnlyWorktree _ -> Some ports.config.canReadWorktree
-                         | _ -> None)
+                    ?reviewedMount = reviewed
                 )
                 |> Result.map (fun child ->
                     ports.wake child.id
@@ -180,7 +179,7 @@ module internal HostBuiltIns =
 
     let private yieldPrivateTurn (ports: HostBuiltInsPorts) id yieldTurn =
         ports.runtime.Run(fun () ->
-            if not (ports.runtime.ClientTurns.ContainsKey id) then
+            if not (ports.runtime.HasClientTurn id) then
                 yieldTurn ())
 
     let private runAgent
@@ -208,7 +207,7 @@ module internal HostBuiltIns =
             | Error reason -> return failed reason
             | Ok(request, _) when
                 request.wait
-                && ports.runtime.Run(fun () -> ports.runtime.GroupTurns.ContainsKey current.id)
+                && ports.runtime.Run(fun () -> ports.runtime.HasGroupTurn current.id)
                 ->
                 return failed groupWaitError
             | Ok(request, resolved) when
@@ -222,7 +221,7 @@ module internal HostBuiltIns =
 
                 match mounted with
                 | Error reason -> return failed reason
-                | Ok workspace ->
+                | Ok(workspace, reviewed) ->
                     let start () =
                         ports.runtime.Run(fun () ->
                             if cancellation.IsCancellationRequested then
@@ -231,7 +230,7 @@ module internal HostBuiltIns =
                                 match ports.store.Session current.id with
                                 | None -> Error "The Session is closed."
                                 | Some parent ->
-                                    spawnChildSession ports parent origin childId request resolved workspace)
+                                    spawnChildSession ports parent origin childId request resolved workspace reviewed)
 
                     let discard () =
                         match Workspace.ownedWorktree workspace with
@@ -287,7 +286,7 @@ module internal HostBuiltIns =
                     cancellation.ThrowIfCancellationRequested()
 
                     match ports.store.Session target with
-                    | _ when wait && ports.runtime.GroupTurns.ContainsKey current.id -> Outcome.Failed groupWaitError
+                    | _ when wait && ports.runtime.HasGroupTurn current.id -> Outcome.Failed groupWaitError
                     | Some child when
                         child.parent = Some current.id
                         && Workspace.isWritable child.settings.workspace
@@ -507,7 +506,7 @@ module internal HostBuiltIns =
             ports.isOpen current.id
             && ports.onBranch current.id origin
             && not token.IsCancellationRequested
-            && (match ports.runtime.GroupTurns.TryGetValue current.id with
+            && (match ports.runtime.FindGroupTurn current.id with
                 | true, { wake = wake } -> ports.store.OwnsGroupWake wake.inputId
                 | _ -> true)
 
@@ -541,7 +540,7 @@ module internal HostBuiltIns =
                                     ?maxAutoHops = ports.config.maxGroupAutoHops
                                 )
                                 |> Result.map (fun ((post, _) as result) ->
-                                    match ports.runtime.GroupTurns.TryGetValue current.id with
+                                    match ports.runtime.FindGroupTurn current.id with
                                     | true, active when active.wake.groupId = group ->
                                         let waitRequested =
                                             (wait)
@@ -555,7 +554,7 @@ module internal HostBuiltIns =
                                             else
                                                 GroupTurnPost.Published post.seq
 
-                                        ports.runtime.GroupTurns[current.id] <- { active with post = state }
+                                        ports.runtime.SetGroupTurn current.id { active with post = state }
                                     | _ -> ()
 
                                     result))

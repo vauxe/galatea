@@ -168,12 +168,16 @@ module internal WorktreeHost =
     let private git directory arguments ct =
         runGit directory false None None arguments ct
 
+    let gitCommonDir directory ct =
+        task {
+            let! result =
+                git directory [ "rev-parse"; "--path-format=absolute"; "--git-common-dir" ] ct
+
+            return result |> Result.bind HostFilePath.resolveRealPath |> Result.toOption
+        }
+
     let tryGitCommonDir directory =
-        (git directory [ "rev-parse"; "--path-format=absolute"; "--git-common-dir" ] CancellationToken.None)
-            .GetAwaiter()
-            .GetResult()
-        |> Result.bind HostFilePath.resolveRealPath
-        |> Result.toOption
+        (gitCommonDir directory CancellationToken.None).GetAwaiter().GetResult()
 
     let private filterOverrides directory ct =
         task {
@@ -376,24 +380,33 @@ module internal WorktreeHost =
                     | Ok wt ->
                         let mutable activated = false
 
-                        try
-                            match!
-                                filteredGit repo [ "worktree"; "add"; "--no-checkout"; "--detach"; wt.path; commit ] ct
-                            with
+                        let rollback () =
+                            task {
+                                if not activated then
+                                    let! removed = removeCheckout data wt CancellationToken.None
+
+                                    removed
+                                    |> Result.bind (fun () -> forget store wt.id)
+                                    |> Result.defaultWith (fun reason -> raise (IOException reason))
+                            }
+
+                        use _checkout =
+                            { new IAsyncDisposable with
+                                member _.DisposeAsync() = ValueTask(rollback ())
+                            }
+
+                        match!
+                            filteredGit repo [ "worktree"; "add"; "--no-checkout"; "--detach"; wt.path; commit ] ct
+                        with
+                        | Error reason -> return Error reason
+                        | Ok _ ->
+                            // Conditional Git configuration can differ inside the newly registered checkout.
+                            match! filteredGit wt.path [ "read-tree"; "--reset"; "-u"; "HEAD" ] ct with
                             | Error reason -> return Error reason
                             | Ok _ ->
-                                // Conditional Git configuration can differ inside the newly registered checkout.
-                                match! filteredGit wt.path [ "read-tree"; "--reset"; "-u"; "HEAD" ] ct with
-                                | Error reason -> return Error reason
-                                | Ok _ ->
-                                    let result = store.ActivateWorktree(wt.id, DateTimeOffset.UtcNow)
-                                    activated <- Result.isOk result
-                                    return Result.map (fun () -> wt) result
-                        finally
-                            if not activated then
-                                (removeCheckout data wt CancellationToken.None).GetAwaiter().GetResult()
-                                |> Result.bind (fun () -> forget store wt.id)
-                                |> Result.defaultWith (fun reason -> raise (IOException reason))
+                                let result = store.ActivateWorktree(wt.id, DateTimeOffset.UtcNow)
+                                activated <- Result.isOk result
+                                return Result.map (fun () -> wt) result
         }
 
     let private checkoutStatus path ignored ct =
@@ -807,25 +820,37 @@ module internal WorktreeHost =
         | Ok root when not (HostFilePath.within root wt.path) -> Task.FromResult(Ok())
         | Ok _ -> removeCheckout data wt ct
 
-    let discardUnclaimed data (store: Store) (wt: WorktreeRef) =
-        result {
-            do! store.MarkUnclaimedWorktreeForReclaim(wt.id, DateTimeOffset.UtcNow)
-            let! path = ownedPath data wt
+    let discardUnclaimedAsync data (store: Store) (wt: WorktreeRef) =
+        task {
+            match
+                store.MarkUnclaimedWorktreeForReclaim(wt.id, DateTimeOffset.UtcNow)
+                |> Result.bind (fun () -> ownedPath data wt)
+            with
+            | Error reason -> return Error reason
+            | Ok path ->
+                let! clean =
+                    if Directory.Exists path then
+                        filteredGit
+                            path
+                            [ "status"; "--porcelain"; "--untracked-files=normal"; "--ignored=matching" ]
+                            CancellationToken.None
+                    else
+                        Task.FromResult(Ok "")
 
-            if Directory.Exists path then
-                let! changes =
-                    (filteredGit
-                        path
-                        [ "status"; "--porcelain"; "--untracked-files=normal"; "--ignored=matching" ]
-                        CancellationToken.None)
-                        .GetAwaiter()
-                        .GetResult()
+                match clean with
+                | Error reason -> return Error reason
+                | Ok changes when changes <> "" -> return Error("Preserved modified unclaimed worktree: " + path)
+                | Ok _ ->
+                    let! removed = removeCheckout data wt CancellationToken.None
 
-                do! check (changes = "") ("Preserved modified unclaimed worktree: " + path)
-
-            do! (removeCheckout data wt CancellationToken.None).GetAwaiter().GetResult()
-            do! check (store.RemoveReclaimedWorktree wt.id) "Worktree registration changed during cleanup."
+                    return
+                        removed
+                        |> Result.bind (fun () ->
+                            check (store.RemoveReclaimedWorktree wt.id) "Worktree registration changed during cleanup.")
         }
+
+    let discardUnclaimed data store wt =
+        (discardUnclaimedAsync data store wt).GetAwaiter().GetResult()
 
     let private reconcileCreating store worktreeId (path: string) =
         let inspect () =

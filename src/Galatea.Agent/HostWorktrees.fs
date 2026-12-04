@@ -17,10 +17,10 @@ type private WorktreeOperation =
         | Apply task -> task :> Task
 
 /// Per-worktree admission covers the durable transition and the physical hook together.
-type internal HostWorktrees(store: Store, config: HostConfig) =
-    let gate = obj ()
+type internal HostWorktrees(store: Store, config: HostConfig, ?owner: ScheduleOwner) =
+    let owner = owner |> Option.defaultWith ScheduleOwner
 
-    let mutable acquiring = 0
+    let acquiring = HashSet<TaskCompletionSource<unit>>()
     let active = Dictionary<string, WorktreeOperation>()
 
     let borrowedForDelete = "Cannot delete while an open Session borrows this worktree."
@@ -45,7 +45,7 @@ type internal HostWorktrees(store: Store, config: HostConfig) =
                                 return Error error.Message
                         }
 
-                    lock gate (fun () ->
+                    owner.Settle(fun () ->
                         active.Remove id |> ignore
                         completed.SetResult result)
                 })
@@ -67,68 +67,93 @@ type internal HostWorktrees(store: Store, config: HostConfig) =
         }
 
     let reclaim id (beginReclaim: unit -> Result<WorktreeRecord, string>) verify onRefused onCompleted ct =
-        lock gate (fun () ->
-            if active.ContainsKey id then
-                onRefused ()
-                Task.FromResult(Error busy)
-            else
-                // Reserve the database state before a concurrent close can seal an active writer.
+        let run () =
+            task {
                 match beginReclaim () with
                 | Error reason ->
                     onRefused ()
-                    Task.FromResult(Error reason)
-                | Ok row when row.state = WorktreeState.Reclaimed -> Task.FromResult(Ok row)
+                    return Error reason
+                | Ok row when row.state = WorktreeState.Reclaimed -> return Ok row
                 | Ok row ->
-                    start id Reclaim (fun () ->
-                        task {
-                            let! allowed =
-                                match verify with
-                                | Some check -> check row ct
-                                | None -> Task.FromResult(Ok())
+                    let! allowed =
+                        match verify with
+                        | Some check -> check row ct
+                        | None -> Task.FromResult(Ok())
 
-                            match allowed with
-                            | Error reason ->
-                                let restored =
-                                    if row.state = WorktreeState.Sealed then
-                                        store.RestoreSealedWorktree(id, config.clock ())
-                                    else
-                                        Ok()
+                    match allowed with
+                    | Error reason ->
+                        let restored =
+                            if row.state = WorktreeState.Sealed then
+                                store.RestoreSealedWorktree(id, config.clock ())
+                            else
+                                Ok()
 
-                                return
-                                    restored
-                                    |> Result.bind (fun () ->
-                                        onRefused ()
-                                        Error reason)
-                            | Ok() ->
-                                let! result = remove row.reference ct
-                                result |> Result.iter onCompleted
-                                return result
-                        }))
+                        return
+                            restored
+                            |> Result.bind (fun () ->
+                                onRefused ()
+                                Error reason)
+                    | Ok() ->
+                        let! result = remove row.reference ct
 
-    member _.TryReserveSlot(maxActive: int option) =
-        lock gate (fun () ->
-            match maxActive with
-            | Some limit when store.ActiveWorktreeCount() + acquiring >= limit ->
-                Error(StoreWorktrees.activeLimitError limit)
-            | _ ->
-                acquiring <- acquiring + 1
+                        result
+                        |> Result.iter (fun row -> owner.DuringSettlement(fun () -> onCompleted row))
 
-                Ok
-                    { new IDisposable with
-                        member _.Dispose() =
-                            lock gate (fun () -> acquiring <- acquiring - 1)
-                    })
+                        return result
+            }
 
-    member _.HasPending() = lock gate (fun () -> active.Count > 0)
+        let admitted =
+            owner.ReadOrChange(fun () ->
+                if active.ContainsKey id then
+                    None
+                else
+                    Some(start id Reclaim run))
+
+        match admitted with
+        | Some work -> work
+        | None ->
+            onRefused ()
+            Task.FromResult(Error busy)
+
+    member _.Acquire(session, directory, ct: CancellationToken) =
+        task {
+            ct.ThrowIfCancellationRequested()
+
+            let settled =
+                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            owner.ReadOrChange(fun () -> acquiring.Add settled |> ignore)
+
+            try
+                match store.ReserveCheckoutSlot config.maxActiveWorktrees with
+                | Error reason -> return Error reason
+                | Ok slot ->
+                    use _slot = slot
+                    do! Task.Yield()
+                    ct.ThrowIfCancellationRequested()
+                    return! config.acquireWorktree session directory ct
+            finally
+                owner.Settle(fun () ->
+                    acquiring.Remove settled |> ignore
+                    settled.SetResult())
+        }
+
+    member _.BusyIds = owner.ReadOrChange(fun () -> active.Keys |> Set.ofSeq)
+
+    member _.HasPending() =
+        owner.ReadOrChange(fun () -> active.Count > 0 || acquiring.Count > 0)
 
     member _.Pending() =
-        lock gate (fun () -> active.Values |> Seq.map _.Pending |> Seq.toArray)
+        owner.ReadOrChange(fun () ->
+            [|
+                for work in active.Values -> work.Pending
+                for slot in acquiring -> slot.Task :> Task
+            |])
 
     member _.CanWrite(wt: WorktreeRef) =
-        lock gate (fun () ->
-            not (active.ContainsKey wt.id)
-            && (store.GetWorktree wt.id
-                |> Option.exists (fun row -> row.state = WorktreeState.Active)))
+        owner.ReadOrChange(fun () -> not (active.ContainsKey wt.id))
+        && (store.GetWorktree wt.id
+            |> Option.exists (fun record -> record.state = WorktreeState.Active))
 
     member _.Seal(wt: WorktreeRef, pending: Task array) =
         let capture () =
@@ -159,45 +184,49 @@ type internal HostWorktrees(store: Store, config: HostConfig) =
                 | _ -> return Error "The owned worktree is unavailable for sealing."
             }
 
-        lock gate (fun () ->
+        owner.ReadOrChange(fun () ->
             match active.TryGetValue wt.id with
             | true, Seal existing -> existing
             | true, _ -> Task.FromResult(Error busy)
             | _ -> start wt.id Seal capture)
 
     member _.Apply(id, targetDir, reclaim, ct, ?onReclaimed) =
-        lock gate (fun () ->
+        let run () =
+            task {
+                match store.WorktreeForApply(id, reclaim) with
+                | Error reason -> return Error reason
+                | Ok row ->
+                    match! config.applyWorktree row.reference targetDir ct with
+                    | Error reason -> return Error reason
+                    | Ok stat when not reclaim -> return Ok(refreshed id, stat)
+                    | Ok stat ->
+                        let! reclaimed =
+                            task {
+                                try
+                                    match store.BeginWorktreeReclaim(id, config.clock ()) with
+                                    | Error reason -> return Error reason
+                                    | Ok _ -> return! remove row.reference ct
+                                // boundary: Preserve the committed apply outcome if reclaim fails or is cancelled.
+                                with error ->
+                                    return Error error.Message
+                            }
+
+                        return
+                            reclaimed
+                            |> Result.mapError (fun reason ->
+                                $"Changes were applied to %s{targetDir}, but reclaiming the worktree failed: %s{reason}")
+                            |> Result.map (fun updated ->
+                                onReclaimed
+                                |> Option.iter (fun notify -> owner.DuringSettlement(fun () -> notify updated))
+
+                                updated, stat)
+            }
+
+        owner.ReadOrChange(fun () ->
             if active.ContainsKey id then
                 Task.FromResult(Error busy)
             else
-                match store.WorktreeForApply(id, reclaim) with
-                | Error reason -> Task.FromResult(Error reason)
-                | Ok row ->
-                    start id Apply (fun () ->
-                        task {
-                            match! config.applyWorktree row.reference targetDir ct with
-                            | Error reason -> return Error reason
-                            | Ok stat when not reclaim -> return Ok(refreshed id, stat)
-                            | Ok stat ->
-                                let! reclaimed =
-                                    task {
-                                        try
-                                            match store.BeginWorktreeReclaim(id, config.clock ()) with
-                                            | Error reason -> return Error reason
-                                            | Ok _ -> return! remove row.reference ct
-                                        // boundary: Preserve the committed apply outcome if reclaim fails or is cancelled.
-                                        with error ->
-                                            return Error error.Message
-                                    }
-
-                                return
-                                    reclaimed
-                                    |> Result.mapError (fun reason ->
-                                        $"Changes were applied to %s{targetDir}, but reclaiming the worktree failed: %s{reason}")
-                                    |> Result.map (fun updated ->
-                                        onReclaimed |> Option.iter (fun notify -> notify updated)
-                                        updated, stat)
-                        }))
+                start id Apply run)
 
     member _.Reclaim(id, ct, ?verify, ?onRefused, ?onCompleted) =
         reclaim
@@ -220,18 +249,19 @@ type internal HostWorktrees(store: Store, config: HostConfig) =
         if borrowed then Error borrowedForDelete else Ok()
 
     member _.ReclaimForDelete(trees: WorktreeRecord list, excludeSessions) =
-        let removeTree (tree: WorktreeRecord) =
-            let beginReclaim () =
-                match store.GetWorktree tree.id with
-                | Some row when row.state = WorktreeState.Reclaimed -> Ok row
-                | _ -> store.BeginWorktreeReclaim(tree.id, config.clock (), excludeSessions, borrowedForDelete)
+        let rec remove ids remaining =
+            task {
+                match remaining with
+                | [] -> return Ok ids
+                | (tree: WorktreeRecord) :: rest ->
+                    let beginReclaim () =
+                        match store.GetWorktree tree.id with
+                        | Some row when row.state = WorktreeState.Reclaimed -> Ok row
+                        | _ -> store.BeginWorktreeReclaim(tree.id, config.clock (), excludeSessions, borrowedForDelete)
 
-            let work = reclaim tree.id beginReclaim None ignore ignore CancellationToken.None
-            work.GetAwaiter().GetResult() |> Result.map _.id
+                    match! reclaim tree.id beginReclaim None ignore ignore CancellationToken.None with
+                    | Error reason -> return Error reason
+                    | Ok row -> return! remove (row.id :: ids) rest
+            }
 
-        trees
-        |> List.fold
-            (fun ids tree ->
-                ids
-                |> Result.bind (fun ids -> removeTree tree |> Result.map (fun id -> id :: ids)))
-            (Ok [])
+        remove [] trees

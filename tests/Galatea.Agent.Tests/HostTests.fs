@@ -7408,6 +7408,54 @@ let private worktreeReclamationTests =
                 Expect.equal (List.ofSeq applied) (List.replicate 3 (wt.id, "/work")) "applied to caller's directory"
             }
 
+        testCaseTask "a creating row replaces its in-memory worktree slot while checkout is paused"
+        <| fun () ->
+            task {
+                let entered, release = signal (), signal ()
+
+                use f =
+                    fixtureWithStore (fun store c ->
+                        { c with
+                            maxActiveWorktrees = Some 2
+                            acquireWorktree =
+                                fun (SessionId id) dir ct ->
+                                    task {
+                                        let wt =
+                                            {
+                                                id = id
+                                                repoRoot = dir
+                                                path = "/trees/" + id
+                                                baseCommit = "base"
+                                            }
+
+                                        store.ReserveWorktree(wt, c.clock ()) |> Result.defaultWith failtest
+
+                                        if id = "first" then
+                                            entered.SetResult()
+                                            do! release.Task.WaitAsync(ct)
+
+                                        return store.ActivateWorktree(id, c.clock ()) |> Result.map (fun () -> wt)
+                                    }
+                        })
+
+                let acquire id =
+                    f.host.AcquireWorktree (SessionId id) "/repo" CancellationToken.None
+
+                let first = acquire "first"
+
+                try
+                    do! entered.Task.WaitAsync within
+                    let! second = acquire "second"
+                    Expect.isOk second "one more physical checkout fits"
+                    let! third = acquire "third"
+                    Expect.isError third "two distinct active or creating rows exhaust capacity"
+                finally
+                    release.TrySetResult() |> ignore
+
+                let! resumed = first
+                Expect.isOk resumed "first checkout activates"
+            }
+
         testCaseTask "host admission limits concurrent spawns through an uncapped custom reservation hook"
         <| fun () ->
             task {
@@ -8578,6 +8626,48 @@ let private groupTests =
         GroupDispatch.Handles([ name ], GroupOrder.Parallel)
 
     [
+        testCaseTask "failed wake probing parks its pending wake until another explicit post"
+        <| fun () ->
+            task {
+                let mutable probes = 0
+                let mutable broken = true
+
+                let probe _ _ _ =
+                    Interlocked.Increment(&probes) |> ignore
+
+                    if broken then
+                        raise (IOException "wake probe failed")
+
+                    Task.FromResult Set.empty
+
+                use f =
+                    fixture (fun c ->
+                        { c with
+                            readableWakeTrees = Some probe
+                        })
+
+                create f [ "lead", true ] |> ignore
+                post f "first" (one "lead") |> ignore
+                let! parked = f.host.WhenIdle(TimeSpan.FromSeconds 2.)
+                Expect.isTrue parked "the failed step releases its worker"
+                Expect.equal probes 1 "the ready wake is not automatically queued again"
+
+                let notices =
+                    f.Bodies(sid "lead")
+                    |> List.choose (function
+                        | MessageBody.Notice msg -> Some msg
+                        | _ -> None)
+
+                Expect.hasLength notices 1 "one diagnostic for one failure"
+                Expect.stringContains notices.Head "wake probe failed" "probe diagnostic"
+                Expect.isNonEmpty (f.host.GroupPendingWakes id) "the wake remains recoverable"
+                broken <- false
+                f.model.Reply(fun _ -> turn "recovered" [])
+                post f "retry" (one "lead") |> ignore
+                do! settle f
+                Expect.isEmpty (f.host.GroupPendingWakes id) "explicit post resumes delivery"
+            }
+
         testCaseTask "bounded agent relay preserves posts and resets on human posts and Continue"
         <| fun () ->
             task {
@@ -9266,7 +9356,13 @@ let private groupTests =
                     |> ignore
 
                 enqueue (serial [ "a"; "b" ])
-                f.store.ClaimGroupWake(sid "a", f.config.clock ()) |> Option.get |> ignore
+
+                (f.store.GroupWakeCandidate(sid "a")
+                 |> Option.bind (fun candidate ->
+                     f.store.ClaimGroupWake(candidate, candidate.trees |> Seq.map _.id |> Set.ofSeq, f.config.clock ())))
+                |> Option.get
+                |> ignore
+
                 enqueue (one "c")
                 f.model.Reply(fun _ -> turn "recovered" [])
                 use recovered = new Host(f.store, f.config)
@@ -9707,6 +9803,125 @@ let tests =
                                      | Event.Retry _ -> true
                                      | _ -> false))
                                 "no early retry scheduled"
+                        }
+
+                    testCaseTask
+                        "turn settlement can publish and query scheduling state with all 128 admission slots occupied"
+                    <| fun () ->
+                        task {
+                            let mutable inspect = ignore
+                            let checkedPublication = signal ()
+
+                            use f =
+                                fixture (fun c ->
+                                    let publish event =
+                                        c.publish event
+
+                                        match event with
+                                        | Event.SessionChanged _ -> inspect ()
+                                        | _ -> ()
+
+                                    { c with publish = publish })
+
+                            let session = createdIn f (settings PermissionMode.Ask)
+                            let flags = Reflection.BindingFlags.Instance ||| Reflection.BindingFlags.NonPublic
+
+                            let runtime =
+                                typeof<Host>.GetFields(flags)
+                                |> Array.find (fun f -> f.FieldType = typeof<HostRuntime>)
+                                |> fun field -> nonNull (field.GetValue(f.host)) :?> HostRuntime
+
+                            let lane =
+                                let field = nonNull (typeof<ScheduleOwner>.GetField("requests", flags))
+
+                                nonNull (field.GetValue(runtime.Owner))
+                                :?> System.Threading.Channels.Channel<unit -> unit>
+
+                            inspect <-
+                                fun () ->
+                                    if not checkedPublication.Task.IsCompleted then
+                                        for _ in 1..128 do
+                                            Expect.isTrue
+                                                (lane.Writer.TryWrite ignore)
+                                                "fill ordinary admission without waking its reader"
+
+                                        Expect.isFalse (lane.Writer.TryWrite ignore) "ordinary lane is full"
+
+                                        Expect.isFalse
+                                            (f.host.IsStepping session.id)
+                                            "publication observes the released step"
+
+                                        checkedPublication.SetResult()
+
+                            f.model.Reply(fun _ -> turn "side reply" [])
+                            let result = f.host.SideQuestion(session.id, "question", CancellationToken.None)
+
+                            try
+                                do! checkedPublication.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+                            finally
+                                runtime.Owner.Settle ignore
+
+                            let! answer = result.WaitAsync within
+                            Expect.isOk answer "the entire step and its tracked worker settle"
+                            do! settle f
+                        }
+
+                    testCaseTask "shutdown seals admission before a blocked cancellation callback and after disposal"
+                    <| fun () ->
+                        task {
+                            use f = fixture id
+                            let s = createdIn f (settings PermissionMode.Ask)
+                            let g = GroupId "sealed"
+                            f.host.CreateGroup(g, "before", []) |> Result.defaultWith failtest |> ignore
+                            let ready, canceling = signal (), signal ()
+                            use release = new ManualResetEventSlim()
+
+                            f.model.ReplyAsync(fun _ ct ->
+                                task {
+                                    use _registration =
+                                        ct.Register(fun () ->
+                                            canceling.TrySetResult() |> ignore
+                                            release.Wait(within) |> ignore)
+
+                                    ready.SetResult()
+
+                                    do! canceling.Task
+                                    ct.ThrowIfCancellationRequested()
+
+                                    return turn "unreachable" []
+                                })
+
+                            send f s.id "start"
+                            do! ready.Task.WaitAsync within
+                            let shutdown = Task.Run(fun () -> (f.host :> IDisposable).Dispose())
+
+                            let rejected () =
+                                let receipt = { id = "late"; digest = "digest" }
+                                Expect.isError (f.host.Send(s.id, [ Part.Text "late" ], receipt)) "no queue admission"
+
+                                Expect.isError
+                                    (f.host.SendContext(s.id, Source.System "test", [ Part.Text "late" ]))
+                                    "no context write"
+
+                                Expect.isError (f.host.CreateSession(settings PermissionMode.Ask)) "no new roots"
+                                Expect.isError (f.host.PostGroupMessage(g, "late", GroupDispatch.NoteOnly)) "no post"
+
+                                Expect.throwsT<ObjectDisposedException>
+                                    (fun () -> f.host.SetBudget(s.id, Some 1L))
+                                    "late budget change is rejected"
+
+                                Expect.isNone (f.store.Session s.id).Value.budget "no budget write"
+                                Expect.isNone (f.store.Received(s.id, receipt.id)) "no orphan client receipt"
+                                Expect.isFalse (f.store.HasQueued s.id) "no orphan queued input"
+
+                            try
+                                do! canceling.Task.WaitAsync within
+                                rejected ()
+                            finally
+                                release.Set()
+
+                            do! shutdown.WaitAsync within
+                            rejected ()
                         }
 
                     testCase "host disposal is idempotent"

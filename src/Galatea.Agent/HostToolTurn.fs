@@ -195,7 +195,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
         let requested = notice.IsNone && Volatile.Read(&requested.contents) <> 0
 
         let groupYield =
-            match runtime.GroupTurns.TryGetValue session with
+            match runtime.FindGroupTurn session with
             | true,
               ({
                    post = GroupTurnPost.WaitRequested seq
@@ -214,7 +214,8 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
 
         groupYield
         |> Option.iter (fun (active, _) ->
-            runtime.GroupTurns[session] <-
+            runtime.SetGroupTurn
+                session
                 { active with
                     post = GroupTurnPost.Settled
                 })
@@ -386,7 +387,8 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                                         | _, CallReply.Waiting _ -> true
                                         | _ -> false)
                                 then
-                                    runtime.Suspended[id] <-
+                                    runtime.SetSuspendedTurn
+                                        id
                                         {
                                             replies = ordered
                                             yieldRequested = yieldRequested
@@ -426,11 +428,11 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
     let resumeTurn (current: Session) =
         let ready, messages, completed =
             runtime.Run(fun () ->
-                match runtime.Suspended.TryGetValue current.id with
+                match runtime.FindSuspendedTurn current.id with
                 | false, _ -> true, [], []
                 | true, turn when turn.settled.Task.IsCompleted ->
                     // The worker could not persist its outcome. Startup recovery owns the unfinished rows.
-                    runtime.Suspended.Remove current.id |> ignore
+                    runtime.RemoveSuspendedTurn current.id |> ignore
                     false, [], []
                 | true, turn ->
                     let tasks =
@@ -443,7 +445,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                     if
                         tasks
                         |> List.exists (fun (task, _, _) ->
-                            taskRunner.IsActive task.id || runtime.PromptNotifications.ContainsKey task.id)
+                            taskRunner.IsActive task.id || runtime.HasPromptNotification task.id)
                     then
                         false, [], []
                     else
@@ -514,7 +516,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                                 try
                                     appendReplies current.id replies notice turn.yieldRequested
                                 finally
-                                    runtime.Suspended.Remove current.id |> ignore
+                                    runtime.RemoveSuspendedTurn current.id |> ignore
                                     turn.settled.SetResult()
 
                             if turn.interrupted then

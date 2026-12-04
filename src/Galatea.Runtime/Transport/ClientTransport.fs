@@ -51,14 +51,35 @@ type internal SideQuestionRequests() =
     let mutable closed = false
 
     member _.TryStart(start: unit -> Task<unit>) =
-        lock gate (fun () ->
-            active.RemoveAll(_.IsCompleted) |> ignore
+        let completion =
+            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-            if closed || active.Count >= 8 then
-                false
-            else
-                active.Add(start ())
-                true)
+        let admitted =
+            lock gate (fun () ->
+                active.RemoveAll(_.IsCompleted) |> ignore
+
+                if closed || active.Count >= 8 then
+                    false
+                else
+                    active.Add completion.Task
+                    true)
+
+        if admitted then
+            try
+                let running = start ()
+
+                running.ContinueWith(
+                    (fun (finished: Task<unit>) -> completion.SetFromTask finished),
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default
+                )
+                |> ignore
+            with error ->
+                completion.TrySetException error |> ignore
+                reraise ()
+
+        admitted
 
     member _.Complete() =
         lock gate (fun () ->
@@ -146,27 +167,57 @@ type internal ClientOutput
     let stop = CancellationTokenSource.CreateLinkedTokenSource cancellation
     let mutable queued = 0L
     let mutable ended = false
-    let mutable closed = false
+    let mutable cleanup: Task option = None
 
-    let disconnect () =
-        lock gate (fun () ->
-            if not closed then
-                closed <- true
-                ended <- true
-                queue.Writer.TryComplete() |> ignore
-                stop.Cancel()
-                close ())
+    let endQueue () =
+        ended <- true
+        queue.Writer.TryComplete() |> ignore
 
-    let enqueue (text: string) =
+    let disconnect background =
+        let pending, first =
+            lock gate (fun () ->
+                match cleanup with
+                | Some pending -> pending, false
+                | None ->
+                    endQueue ()
+
+                    let pending =
+                        new Task(fun () ->
+                            try
+                                stop.Cancel()
+                            finally
+                                close ())
+
+                    cleanup <- Some pending
+                    pending, true)
+
+        if first then
+            if background then
+                pending.Start(TaskScheduler.Default)
+            else
+                pending.RunSynchronously(TaskScheduler.Default)
+
+        pending
+
+    let enqueue background (text: string) =
         let bytes = int64 (Encoding.UTF8.GetByteCount text) + 1L
 
-        lock gate (fun () ->
-            if not ended then
-                if bytes > maximumBytes - queued then
-                    disconnect ()
+        let overflow =
+            lock gate (fun () ->
+                if ended then
+                    false
+                elif bytes > maximumBytes - queued then
+                    endQueue ()
+                    true
                 else
                     queued <- queued + bytes
-                    queue.Writer.TryWrite(text, bytes) |> ignore)
+                    queue.Writer.TryWrite(text, bytes) |> ignore
+                    false)
+
+        if overflow then
+            disconnect background
+        else
+            Task.CompletedTask
 
     let pump =
         task {
@@ -202,16 +253,20 @@ type internal ClientOutput
             | :? IOException
             | :? System.Net.Sockets.SocketException
             | :? ObjectDisposedException
-            | :? TimeoutException -> disconnect ()
+            | :? TimeoutException -> disconnect true |> ignore
         }
 
     member _.Cancellation = stop.Token
 
     /// Queues one line from `NotificationLine.encode`.
-    member _.Send(line: string) = enqueue line
+    member _.Send(line: string) =
+        (enqueue false line).GetAwaiter().GetResult()
+
+    /// Publication ends admission immediately. The connection owner joins teardown.
+    member _.Post(line: string) = enqueue true line |> ignore
 
 
-    member _.Disconnect() = disconnect ()
+    member _.Disconnect() = disconnect true |> ignore
 
     member _.Complete() =
         task {
@@ -222,14 +277,28 @@ type internal ClientOutput
             try
                 do! pump.WaitAsync(TimeSpan.FromSeconds 10.)
             with :? TimeoutException ->
-                disconnect ()
+                do! disconnect true
                 do! pump
         }
 
     interface IDisposable with
         member _.Dispose() =
-            disconnect ()
-            stop.Dispose()
+            try
+                (disconnect false).GetAwaiter().GetResult()
+            finally
+                stop.Dispose()
+
+    interface IAsyncDisposable with
+        member _.DisposeAsync() =
+            ValueTask(
+                task {
+                    try
+                        do! disconnect true
+                        do! pump
+                    finally
+                        stop.Dispose()
+                }
+            )
 
 module internal ClientTransports =
     let outputBytes = 8L * 1024L * 1024L
@@ -238,6 +307,7 @@ module internal ClientTransports =
 type internal ChannelSubscription(send: Notification -> unit, close: unit -> unit) =
     let pending = ResizeArray<Notification>()
     let mutable target: string option = None
+    let mutable captured = 0
     let mutable capturing = false
     let mutable bytes = 0L
 
@@ -245,6 +315,7 @@ type internal ChannelSubscription(send: Notification -> unit, close: unit -> uni
 
     member _.Start channel =
         target <- channel
+        captured <- 0
         capturing <- true
         pending.Clear()
         bytes <- 0L
@@ -265,6 +336,8 @@ type internal ChannelSubscription(send: Notification -> unit, close: unit -> uni
         else
             send notification
 
+    member _.SnapshotCaptured() = captured <- pending.Count
+
     member _.Complete response =
         target <-
             match response with
@@ -275,9 +348,15 @@ type internal ChannelSubscription(send: Notification -> unit, close: unit -> uni
         capturing <- false
         send response
 
-        for notification in pending do
-            if NotificationRouting.detailChannel notification = target then
-                send notification
+        for i in 0 .. pending.Count - 1 do
+            match pending[i] with
+            | Notification.GroupUpdated _ when i < captured -> ()
+            | notification when NotificationRouting.detailChannel notification = target -> send notification
+            | _ -> ()
 
         pending.Clear()
         bytes <- 0L
+
+/// The backend orders this marker with Group event preparation. A decoded request belongs to one connection.
+type internal GroupSnapshotBoundary =
+    abstract Captured: GroupRequest -> unit

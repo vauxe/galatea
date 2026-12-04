@@ -95,21 +95,19 @@ module internal AgentRequests =
                         |> Option.defaultValue config.permissions.mode
                 }
 
-            return settings, (profile |> Option.bind _.display_name)
+            return settings, (profile |> Option.bind _.display_name), whitelist.IsNone
         }
 
     let private prepareMember (service: AgentService) spec =
         let key () = Guid.NewGuid().ToString("N")
 
-        let prepare id handle coordinator acquire =
+        let prepare id handle coordinator defaultTools workspace =
             {
                 sessionId = id
                 handle = handle
                 isCoordinator = coordinator
-                acquire =
-                    fun () ->
-                        acquire ()
-                        |> Result.map (fun (session, wt) -> GroupMemberEdit.Add(session, handle, coordinator), wt)
+                workspace = workspace
+                defaultTools = defaultTools
             }
 
         result {
@@ -123,7 +121,13 @@ module internal AgentRequests =
                 let! handle =
                     CollaborationChecks.handle "$.handle" (defaultArg requested (service.PrimaryHandle session))
 
-                return prepare session.id handle memberRole (fun () -> Ok(GroupMemberSession.Existing session.id, None))
+                return
+                    prepare
+                        session.id
+                        handle
+                        memberRole
+                        None
+                        (MemberWorkspace.Prepared(GroupMemberSession.Existing session.id))
             | GroupMemberSpec.InlineAgent spec ->
                 let setup =
                     { SessionSetup.empty with
@@ -139,24 +143,27 @@ module internal AgentRequests =
                         reasoning_effort = spec.reasoning_effort
                     }
 
-                let! settings, _ = prepareSession service setup
+                let! settings, _, usesDefaults = prepareSession service setup
                 let id = SessionId(key ())
 
-                let acquire () =
-                    let create workspace worktree =
-                        GroupMemberSession.Create(id, { settings with workspace = workspace }), worktree
+                let prepared workspace =
+                    Ok(MemberWorkspace.Prepared(GroupMemberSession.Create(id, { settings with workspace = workspace })))
 
+                let! workspace =
                     match spec.workspace, settings.directory with
-                    | GroupWorkspace.None, _ -> Ok(create Workspace.None None)
-                    | GroupWorkspace.DirRo, Some path -> Ok(create (Workspace.Dir(path, WorkspaceAccess.ReadOnly)) None)
-                    | GroupWorkspace.DirRw, Some path ->
-                        Ok(create (Workspace.Dir(path, WorkspaceAccess.ReadWrite)) None)
-                    | GroupWorkspace.Worktree, Some path ->
-                        (service.AcquireWorktree id path CancellationToken.None).GetAwaiter().GetResult()
-                        |> Result.map (fun wt -> create (Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)) (Some wt))
+                    | GroupWorkspace.None, _ -> prepared Workspace.None
+                    | GroupWorkspace.DirRo, Some path -> prepared (Workspace.Dir(path, WorkspaceAccess.ReadOnly))
+                    | GroupWorkspace.DirRw, Some path -> prepared (Workspace.Dir(path, WorkspaceAccess.ReadWrite))
+                    | GroupWorkspace.Worktree, Some path -> Ok(MemberWorkspace.Checkout(settings, path))
                     | _ -> Error "This member requires a directory."
 
-                return prepare id spec.handle spec.is_coordinator acquire
+                let defaults =
+                    if usesDefaults then
+                        Some(fun () -> service.RootToolNames)
+                    else
+                        None
+
+                return prepare id spec.handle spec.is_coordinator defaults workspace
         }
 
     /// Hash length-prefixed fields with distinct tags for options and target cases.
@@ -338,7 +345,7 @@ module internal AgentRequests =
                     | None when request.idle_overrides.IsSome -> Error "Idle overrides require an existing Session."
                     | None ->
                         prepareSession service setup
-                        |> Result.map (fun (settings, title) ->
+                        |> Result.map (fun (settings, title, _) ->
                             let create () =
                                 let create, _ =
                                     service.PrepareRootSession(
@@ -428,14 +435,28 @@ module internal AgentRequests =
 
         let digest = requestDigest request
 
-        match
-            namedSession service request
-            |> Option.bind (fun id -> service.Store.Received(id, request.id) |> Option.map (fun found -> id, found))
-        with
-        | Some(id, (stored, recorded)) when recorded = Some digest ->
-            Ok(accepted request.id id (BackendProjection.messageText stored.message.id) stored.sequence)
-        | Some _ -> Error "This request ID was already used for different content."
-        | None -> admit service request { id = request.id; digest = digest }
+        let replay () =
+            match
+                namedSession service request
+                |> Option.bind (fun id -> service.Store.Received(id, request.id) |> Option.map (fun found -> id, found))
+            with
+            | Some(id, (stored, recorded)) when recorded = Some digest ->
+                Some(Ok(accepted request.id id (BackendProjection.messageText stored.message.id) stored.sequence))
+            | Some _ -> Some(Error "This request ID was already used for different content.")
+            | None -> None
+
+        let target =
+            match request.target with
+            | MessageTarget.Session id -> service.SubscriptionTarget id
+            | MessageTarget.Selector(name, _) -> Selectors.session name
+
+        service.ChangeSessions(
+            [ target ],
+            (fun () ->
+                replay ()
+                |> Option.defaultWith (fun () -> admit service request { id = request.id; digest = digest })),
+            duringCheckout = (fun refusal -> replay () |> Option.defaultValue (Error refusal))
+        )
 
     /// Copies the kept messages and stored files of a Session into a new root Session.
     let private fork (service: AgentService) (source: Session) selector (kept: Galatea.Agent.Message list) =
@@ -482,9 +503,8 @@ module internal AgentRequests =
             return created
         }
 
-    let private control (service: AgentService) id (request: ControlRequest) =
+    let private control (service: AgentService) id named action =
         result {
-            let! named, action = Controls.decide request
             let! session = service.Resolve named
             let agent = service.Host
 
@@ -552,12 +572,12 @@ module internal AgentRequests =
         }
 
     let private sessions (service: AgentService) id (query: SessionsQuery) =
-        let rows =
+        let page =
             match query.session_id with
-            | Some id -> service.ObserveSession(SessionId id) |> Option.toList
-            | None -> service.Snapshots(includeClosed = query.include_ended)
+            | Some id -> service.ObserveSession(SessionId id) |> Option.toList |> Listing.page query
+            | None -> service.SessionPage query
 
-        match Listing.page query rows with
+        match page with
         | Ok page -> Notification.Sessions(id, page)
         | Error reason ->
             Notification.Problem
@@ -717,7 +737,7 @@ module internal AgentRequests =
         }
 
     /// Storage and filesystem work stays off the client loop.
-    let handle (service: AgentService) request (cancellation: CancellationToken) =
+    let private dispatch (service: AgentService) request (cancellation: CancellationToken) =
         let runSync (run: unit -> Result<Notification, string>) =
             Task.Run(
                 (fun () ->
@@ -737,22 +757,35 @@ module internal AgentRequests =
                 })
 
         match request with
-        | Request.Message request ->
-            runSync (fun () -> service.ChangeSession((fun () -> message service request), exclusive = true))
-        | Request.Answer(id, session, question, reply) ->
-            runSync (fun () -> service.ChangeSession(fun () -> answer service id session question reply))
-        | Request.Control(id, (ControlRequest.Close _ | ControlRequest.Rewind _ | ControlRequest.Fork _ as request)) ->
-            runSync (fun () -> service.ChangeSession((fun () -> control service id request), exclusive = true))
+        | Request.Message request -> runSync (fun () -> message service request)
+        | Request.Answer(id, session, question, reply) -> runSync (fun () -> answer service id session question reply)
         | Request.Control(id, request) ->
-            runSync (fun () -> service.ChangeSession(fun () -> control service id request))
-        | Request.Rename(id, request) -> runSync (fun () -> service.ChangeSession(fun () -> rename service id request))
-        | Request.Sessions(id, query) ->
-            runSync (fun () -> service.ChangeSession(fun () -> sessions service id query) |> Ok)
+            runSync (fun () ->
+                Controls.decide request
+                |> Result.bind (fun (source, action) ->
+                    let keys =
+                        [
+                            yield service.SubscriptionTarget source
+                            match action with
+                            | ControlAction.Fork(selector, _) -> yield Selectors.session selector
+                            | _ -> ()
+                        ]
+
+                    let run () = control service id source action
+
+                    match action with
+                    | ControlAction.Stop _ -> service.ChangeSessions(keys, run, duringCheckout = fun _ -> run ())
+                    | _ -> service.ChangeSessions(keys, run)))
+        | Request.Rename(id, request) ->
+            runSync (fun () ->
+                service.ChangeSessions(
+                    [ service.SubscriptionTarget request.session_id ],
+                    fun () -> rename service id request
+                ))
+        | Request.Sessions(id, query) -> runSync (fun () -> Ok(sessions service id query))
         | Request.Subscribe(id, target) ->
             runSync (fun () ->
-                service.ChangeSession(fun () ->
-                    Notification.Subscribed(id, target |> Option.map (service.SubscriptionTarget >> text)))
-                |> Ok)
+                Ok(Notification.Subscribed(id, target |> Option.map (service.SubscriptionTarget >> text))))
         | Request.Worktree(id, request) ->
             runAsync (fun () ->
                 task {
@@ -768,31 +801,31 @@ module internal AgentRequests =
                 service.ProfileRequest request
                 |> Result.map (fun reply -> Notification.Profile(id, reply)))
         | Request.Group(id, request) ->
-            runSync (fun () ->
-                service.GroupRequest(id, request, prepareMember service)
-                |> Result.map (fun reply -> Notification.Group(id, reply)))
+            runAsync (fun () ->
+                task {
+                    let! reply = service.GroupRequest(id, request, prepareMember service, cancellation)
+                    return reply |> Result.map (fun result -> Notification.Group(id, result))
+                })
         | Request.HostStatus id ->
             runSync (fun () ->
-                service.ChangeSession(fun () -> service.HostStatus cancellation)
+                service.HostStatus cancellation
                 |> Result.map (fun status -> Notification.HostStatus(id, status)))
-        | Request.ReadHistory(id, request) ->
-            runSync (fun () -> service.ChangeSession(fun () -> history service id request))
+        | Request.ReadHistory(id, request) -> runSync (fun () -> history service id request)
         | Request.Settings(id, SettingsRequest.Capabilities query) ->
             runSync (fun () ->
-                service.ChangeSession(fun () ->
-                    match query.session_id with
-                    | Some target ->
-                        service.Resolve target
-                        |> Result.bind (fun session ->
-                            Capabilities.page
-                                (service.ToolCatalog session)
-                                session.settings.tools
-                                { query with
-                                    session_id = Some(text session.id)
-                                })
-                    | None ->
-                        service.DraftToolCatalog query.profile
-                        |> Result.bind (fun (catalog, selected) -> Capabilities.page catalog selected query))
+                match query.session_id with
+                | Some target ->
+                    service.Resolve target
+                    |> Result.bind (fun session ->
+                        Capabilities.page
+                            (service.ToolCatalog session)
+                            session.settings.tools
+                            { query with
+                                session_id = Some(text session.id)
+                            })
+                | None ->
+                    service.DraftToolCatalog query.profile
+                    |> Result.bind (fun (catalog, selected) -> Capabilities.page catalog selected query)
                 |> Result.map (fun page -> Notification.Capabilities(id, page)))
         | Request.Settings(id, SettingsRequest.Get workdir) ->
             runSync (fun () ->
@@ -823,6 +856,9 @@ module internal AgentRequests =
         | Request.QuitAgent id ->
             cancellation.ThrowIfCancellationRequested()
             Task.FromResult(Ok(Notification.Quitting id))
+
+    let handle (service: AgentService) request cancellation =
+        service.UseRequest(cancellation, dispatch service request)
 
     let snapshots (service: AgentService) mode () =
         [

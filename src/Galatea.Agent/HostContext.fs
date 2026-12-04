@@ -152,7 +152,7 @@ type internal HostContext(store: Store, config: HostConfig, runtime: HostRuntime
             store.PreviewInputs id
             |> Option.map (fun (current, queued) ->
                 let adapters = catalog.Adapters current
-                current, queued, runtime.Suspended.ContainsKey id, adapters, captureRequest current adapters))
+                current, queued, runtime.HasSuspendedTurn id, adapters, captureRequest current adapters))
         |> Option.bind (fun (current, queued, suspendedTurn, adapters, (view, frozen, assemble)) ->
             let path, audit = store.PreviewHistory current
 
