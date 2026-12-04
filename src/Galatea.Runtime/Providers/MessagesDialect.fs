@@ -102,7 +102,7 @@ module internal MessagesDialect =
                         [
                             "type", text "base64"
                             "media_type", text mediaType
-                            "data", text (Convert.ToBase64String data)
+                            "data", RequestImage.node "" data
                         ]
                 ]
 

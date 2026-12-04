@@ -1,5 +1,6 @@
 module Galatea.App.ClientThemeTests
 
+open System.Collections.Immutable
 open System
 open System.IO
 open System.Text.Json
@@ -1891,15 +1892,13 @@ let tests =
                     }
 
                 let page =
-                    {
-                        entries =
-                            [
-                                session "root" None
-                                session "first" (Some "root")
-                                session "second" (Some "root")
-                            ]
-                        cursor = None
-                    }
+                    SessionPage.create
+                        [
+                            session "root" None
+                            session "first" (Some "root")
+                            session "second" (Some "root")
+                        ]
+                        None
 
                 let hub =
                     { HubModel.Empty with
@@ -1948,8 +1947,8 @@ let tests =
 
                 let spec =
                     {
-                        Items = [ "Sessions"; "first"; "second" ]
-                        ValueColumns = []
+                        Items = [ "Sessions"; "first"; "second" ] |> ImmutableArray.CreateRange
+                        ValueColumns = ImmutableArray.Empty
                         StyledRanges = Map.empty
                         SectionHeaders = Set.singleton 0
                         Dividers = Set.empty

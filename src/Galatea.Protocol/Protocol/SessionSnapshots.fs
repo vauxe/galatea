@@ -239,8 +239,24 @@ type SessionListEntry =
         last_activity: int64
     }
 
-type SessionPage =
-    {
-        entries: SessionListEntry list
-        cursor: string option
-    }
+/// The sending host can carry the compact JSON entries used to fit the page to the wire budget.
+[<Sealed>]
+type SessionPage internal (entries: SessionListEntry list, cursor: string option, encoded: ReadOnlyMemory<byte> option)
+    =
+    member _.entries = entries
+    member _.cursor = cursor
+    member internal _.EncodedEntries = encoded
+    static member create entries cursor = SessionPage(entries, cursor, None)
+
+    override _.Equals other =
+        match other with
+        | :? SessionPage as page -> entries = page.entries && cursor = page.cursor
+        | _ -> false
+
+    override _.GetHashCode() = hash (entries, cursor)
+
+    interface IComparable with
+        member _.CompareTo other =
+            match other with
+            | :? SessionPage as page -> compare (entries, cursor) (page.entries, page.cursor)
+            | _ -> invalidArg (nameof other) "Expected a Session page."

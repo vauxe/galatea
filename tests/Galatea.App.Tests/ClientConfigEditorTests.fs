@@ -127,7 +127,7 @@ let private formTests =
                     let spec = list state
 
                     let index =
-                        spec.Items |> List.findIndex (fun row -> row.StartsWith "Reasoning effort")
+                        spec.Items |> Seq.findIndex (fun row -> row.StartsWith "Reasoning effort")
 
                     spec.ValueColumns[index] |> Option.get |> snd
 
@@ -242,7 +242,7 @@ let private formTests =
                                 Some(0, ListValueTone.Styled(TerminalTheme.reasoningEffortStyle palette effort)))
 
                         Expect.equal
-                            (spec.Items, spec.ValueColumns)
+                            (Seq.toList spec.Items, Seq.toList spec.ValueColumns)
                             (tiers, expectedColumns)
                             "every choice styles its full label"
 
@@ -382,7 +382,7 @@ let private formTests =
                 let _, tree = frame 120 48 dispatch current
 
                 match (find pickerKey tree).Element.Node with
-                | ListBox list -> list.OnFocus(list.Items |> List.findIndex ((=) "Custom model…"))
+                | ListBox list -> list.OnFocus(list.Items |> Seq.findIndex ((=) "Custom model…"))
                 | _ -> failtest "Expected the model list"
 
                 let key = PanelWidgets.buttonKey current.panel.Value "reasoning"

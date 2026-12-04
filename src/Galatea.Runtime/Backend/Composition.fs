@@ -38,7 +38,7 @@ type internal ServiceFactory = string -> ClientSettings.State -> CancellationTok
 module internal Composition =
     /// Reads a file stored under a Session directory, for attachments and images in model requests.
     let private sessionFiles directory (SessionId session) (FileRef file) =
-        File.ReadAllBytes(Path.Combine(Config.storeDirectory directory, "sessions", session, file))
+        File.OpenRead(Path.Combine(Config.storeDirectory directory, "sessions", session, file)) :> Stream
 
     let private imageExtension mediaType =
         match mediaType with
@@ -66,7 +66,7 @@ module internal Composition =
             [ Part.Text(describeImage path image); Part.Image(saved, image.mediaType) ])
 
     let readFile tracker =
-        FileTools.read tracker BackendContent.maximumImageBytes (fun bytes -> ContentMedia.detect bytes None) readImage
+        FileTools.read tracker BackendContent.maximumImageBytes ContentMedia.detect readImage
 
     let private unconfigured _ : ModelAdapter =
         {

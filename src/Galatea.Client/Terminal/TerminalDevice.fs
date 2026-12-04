@@ -1,7 +1,6 @@
 namespace Galatea.Terminal
 
 open System
-open System.Buffers
 open System.Collections.Concurrent
 open System.IO
 open System.Runtime.InteropServices
@@ -334,6 +333,48 @@ type UnixTerminalDevice() =
                     stopping <- false
                     Monitor.PulseAll gate)
 
+    let writeOutput (output: TerminalOutput, cancellation: CancellationToken) =
+        if writer < 0 then
+            invalidOp "Terminal output is not started."
+
+        if output.Length > 0 then
+            output.WithUtf8(fun rented byteLen ->
+                let pinned = GCHandle.Alloc(rented, GCHandleType.Pinned)
+                let descriptors = [| PollDescriptor(Descriptor = writer, Events = 4s) |]
+                let mutable offset = 0
+
+                try
+                    while offset < byteLen do
+                        cancellation.ThrowIfCancellationRequested()
+
+                        let written =
+                            Libc.write (
+                                writer,
+                                pinned.AddrOfPinnedObject() + nativeint offset,
+                                unativeint (min 32768 (byteLen - offset))
+                            )
+
+                        if written > 0n then
+                            offset <- offset + int written
+                        else
+                            let error = Marshal.GetLastPInvokeError()
+
+                            if written < 0n && error = 4 then
+                                ()
+                            elif written < 0n && (error = 11 || error = 35) then
+                                descriptors[0].Returned <- 0s
+                                let ready = Libc.poll (descriptors, 25)
+
+                                if ready < 0 && Marshal.GetLastPInvokeError() <> 4 then
+                                    raise (IOException "Cannot wait for terminal output.")
+                            else
+                                raise (IOException $"Cannot write to the terminal (errno %d{error}).")
+                finally
+                    pinned.Free())
+
+    interface ITerminalOutputDevice with
+        member _.WriteOutput(output, cancellation) = writeOutput (output, cancellation)
+
     /// Whether standard input and output are both terminals.
     static member Available = Libc.isatty 0 = 1 && Libc.isatty 1 = 1
 
@@ -413,50 +454,8 @@ type UnixTerminalDevice() =
                 | Some active -> active.Read cancellation
                 | None -> invalidOp "Terminal input is not started.")
 
-        member _.Write(text: string, cancellation) =
-            if writer < 0 then
-                invalidOp "Terminal output is not started."
-
-            if text.Length > 0 then
-                let maxBytes = Encoding.UTF8.GetMaxByteCount text.Length
-                let rented = ArrayPool<byte>.Shared.Rent maxBytes
-
-                try
-                    let byteLen = Encoding.UTF8.GetBytes(text.AsSpan(), rented.AsSpan())
-                    let pinned = GCHandle.Alloc(rented, GCHandleType.Pinned)
-                    let descriptors = [| PollDescriptor(Descriptor = writer, Events = 4s) |]
-                    let mutable offset = 0
-
-                    try
-                        while offset < byteLen do
-                            cancellation.ThrowIfCancellationRequested()
-
-                            let written =
-                                Libc.write (
-                                    writer,
-                                    pinned.AddrOfPinnedObject() + nativeint offset,
-                                    unativeint (min 32768 (byteLen - offset))
-                                )
-
-                            if written > 0n then
-                                offset <- offset + int written
-                            else
-                                let error = Marshal.GetLastPInvokeError()
-
-                                if written < 0n && error = 4 then
-                                    ()
-                                elif written < 0n && (error = 11 || error = 35) then
-                                    descriptors[0].Returned <- 0s
-                                    let ready = Libc.poll (descriptors, 25)
-
-                                    if ready < 0 && Marshal.GetLastPInvokeError() <> 4 then
-                                        raise (IOException "Cannot wait for terminal output.")
-                                else
-                                    raise (IOException $"Cannot write to the terminal (errno %d{error}).")
-                    finally
-                        pinned.Free()
-                finally
-                    ArrayPool<byte>.Shared.Return rented
+        member _.Write(text, cancellation) =
+            writeOutput (TerminalOutput.Text text, cancellation)
 
         [<CLIEvent>]
         member _.Resized = resized.Publish

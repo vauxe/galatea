@@ -441,8 +441,7 @@ module internal Blocks =
         |> String.concat "\n"
 
     let dataUrl mediaType (data: byte array) =
-        let encoded = Convert.ToBase64String data
-        $"data:%s{mediaType};base64,%s{encoded}"
+        RequestImage.node $"data:%s{mediaType};base64," data
 
     /// Blocks of an input-like message: user input, summary, or notice.
     let ofInput images session body =
@@ -497,7 +496,7 @@ module internal Blocks =
             | MessageBody.Assistant _
             | MessageBody.Summary _
             | MessageBody.Notice _ -> [])
-        |> List.distinct
+        |> List.countBy id
 
 /// Tool calls accepted from one turn. Lists are kept newest first.
 type internal Calls =

@@ -402,6 +402,116 @@ let private existingTests =
                     Expect.isTrue (obj.ReferenceEquals(previous, toolHeader)) "adding a neighbor reuses the header"
 
 
+                testCase "streaming the last entry matches fresh rows, selection and scroll anchors at every frame"
+                <| fun () ->
+                    let random = System.Random 4601
+
+                    let history =
+                        [
+                            { entry "question" "Which line changed?\nPlease show me." with
+                                kind = UserMessage
+                            }
+                            { entry "output" "one\ntwo\nthree\nfour\nfive" with
+                                kind = Tool
+                                summary = TranscriptSummary.plain "Read file"
+                                expanded = false
+                            }
+                            entry "answer" "Earlier **answer**.\n\nSecond paragraph."
+                        ]
+
+                    let source = "Start here.\n\n```fs\nlet x = 42\n// 中文\n```\n\nLast **paragraph** 👩‍💻."
+
+                    let describe (row: TranscriptRow) =
+                        row.entryId,
+                        row.kind,
+                        row.text,
+                        row.style,
+                        row.cells,
+                        row.sourceStart,
+                        row.sourceEnd,
+                        row.hardBreakAfter,
+                        row.horizontal,
+                        row.TableSubRow
+
+                    for kind in [ AssistantMessage; Reasoning; Shell ] do
+                        let width, height = random.Next(8, 22), random.Next(2, 6)
+
+                        let mutable tail =
+                            { entry "tail" "Start" with
+                                kind = kind
+                                state = ItemState.Streaming
+                                complete = false
+                            }
+
+                        let mutable view = state width height (history @ [ tail ])
+                        view <- select view (position "tail" 0) (position "tail" 5)
+
+                        view <-
+                            match kind with
+                            | Reasoning -> view.JumpToLatest()
+                            | Shell -> view.ScrollToEntry "tail"
+                            | _ -> view.ScrollToEntry "answer"
+
+                        let mutable full = view
+
+                        while tail.text.Length < source.Length do
+                            let cut = min source.Length (tail.text.Length + random.Next(1, 5))
+
+                            let length =
+                                if System.Char.IsHighSurrogate(source[cut - 1]) then
+                                    cut + 1
+                                else
+                                    cut
+
+                            tail <-
+                                { tail with
+                                    text = source.Substring(0, length)
+                                    expanded = random.Next(2) = 0
+                                }
+
+                            let entries = history @ [ tail ]
+                            let previous = view.Rows
+                            view <- view.SetEntries entries
+                            // An unpresented prefix edit forces full layout while preserving the reader's anchor.
+                            let changedPrefix = { history.Head with expanded = false } :: entries.Tail
+                            full <- full.SetEntries(changedPrefix).SetEntries(entries)
+                            let actual, expected = view.Rows, (state width height entries).Rows
+
+                            Expect.equal actual.Length expected.Length "total height"
+
+                            Array.iter2
+                                (fun a b -> Expect.equal (describe a) (describe b) "rendered row")
+                                actual
+                                expected
+
+                            for i in 0 .. actual.Length - 1 do
+                                if actual[i].entryId <> tail.id then
+                                    Expect.isTrue
+                                        (obj.ReferenceEquals(actual[i], previous[i]))
+                                        "prefix including spacers is retained"
+
+                            Expect.equal (view.ScrollState()) (full.ScrollState()) "viewport row and source anchor"
+                            Expect.equal view.Cursor full.Cursor "cursor source offset"
+                            Expect.equal view.SelectionRegionRanges full.SelectionRegionRanges "selection offsets"
+                            Expect.equal view.SelectedText full.SelectedText "frozen selection"
+
+                        let reordered = List.rev history
+                        let changed = view.SetEntries(reordered @ [ tail ])
+                        let final = reordered @ [ { tail with complete = true } ]
+                        let coalesced = changed.SetEntries final
+
+                        Expect.equal
+                            (coalesced.Rows |> Array.map describe)
+                            ((state width height final).Rows |> Array.map describe)
+                            "unpresented history changes invalidate the retained prefix"
+
+                        let resized = view.Layout(width + 1, height)
+
+                        Expect.equal
+                            (resized.Rows |> Array.map describe)
+                            ((state (width + 1) height view.Entries).Rows |> Array.map describe)
+                            "width changes invalidate the retained prefix"
+
                 testCase "table prefix survives appended links while source mapping matches a fresh parse"
                 <| fun _ ->
                     let prefix =

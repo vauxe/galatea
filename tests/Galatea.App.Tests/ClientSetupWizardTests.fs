@@ -1466,7 +1466,8 @@ let private unitTests =
 
             match (ClientPanelScreenTestFixture.find "setup:providers" tree).Element.Node with
             | ListBox list ->
-                let labels = list.Items |> List.map (fun row -> row.Split("  ") |> Array.head)
+                let labels =
+                    list.Items |> Seq.map (fun row -> row.Split("  ") |> Array.head) |> Seq.toList
 
                 Expect.equal
                     labels
@@ -2147,8 +2148,8 @@ let private unitTests =
                     List.map2
                         (fun (row: string) split ->
                             let index, tone = Option.get split in row[.. index - 1].TrimEnd(), row[index..], tone)
-                        spec.Items
-                        spec.ValueColumns
+                        (Seq.toList spec.Items)
+                        (Seq.toList spec.ValueColumns)
 
                 Expect.equal
                     columns

@@ -1583,15 +1583,7 @@ let private existingTests =
 
                     let browsing, _ =
                         receive
-                            (ServerFrame.Reply(
-                                HostReply.Sessions(
-                                    id,
-                                    {
-                                        entries = [ listed root ]
-                                        cursor = None
-                                    }
-                                )
-                            ))
+                            (ServerFrame.Reply(HostReply.Sessions(id, SessionPage.create [ listed root ] None)))
                             opened
 
                     let confirming, _ = detail (DetailAction.ConfirmSessionDelete "root") browsing
@@ -1662,10 +1654,7 @@ let private existingTests =
                             (ServerFrame.Reply(
                                 HostReply.Sessions(
                                     id,
-                                    {
-                                        entries = List.map listed [ root; child; survivor ]
-                                        cursor = None
-                                    }
+                                    SessionPage.create (List.map listed [ root; child; survivor ]) None
                                 )
                             ))
                             loading

@@ -401,7 +401,7 @@ type internal AvatarView
                         let useGraphics =
                             displayed
                             |> Option.exists (fun frame ->
-                                frame.GraphicsPayload.IsSome
+                                frame.HasGraphics
                                 && (match avatar.mode, frame.GraphicsFormat with
                                     | AvatarRenderMode.Graphics, GraphicsFormat.KittyPng
                                     | AvatarRenderMode.Sixel, GraphicsFormat.SixelDcs -> true

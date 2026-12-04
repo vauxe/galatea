@@ -326,13 +326,13 @@ let tests =
 
                             use writer =
                                 new TerminalWriter(fun (text, token) ->
-                                    if text = "blocked" then
+                                    if text.AsText() = "blocked" then
                                         entered.Set()
                                         token.WaitHandle.WaitOne() |> ignore
                                         token.ThrowIfCancellationRequested())
 
                             try
-                                let pending = writer.WriteAsync("blocked", cancellation.Token)
+                                let pending = writer.WriteTextAsync("blocked", cancellation.Token)
 
                                 let! awaited3 =
                                     Galatea.TestSupport.TestWait.ForSignal(entered.WaitHandle, TimeSpan.FromSeconds 2.)
@@ -340,7 +340,7 @@ let tests =
                                 Expect.isTrue (awaited3) "transport owns the first write"
 
                                 Expect.throwsT<InvalidOperationException>
-                                    (fun () -> writer.WriteAsync("second", CancellationToken.None) |> ignore)
+                                    (fun () -> writer.WriteTextAsync("second", CancellationToken.None) |> ignore)
                                     "active transport counts toward admission"
 
                                 cancellation.Cancel()
@@ -350,7 +350,7 @@ let tests =
                                         (fun () -> task { return! finish pending })
                                         "cancelled write ends")
 
-                                do! (writer.WriteAsync("recovery", CancellationToken.None) |> finish)
+                                do! (writer.WriteTextAsync("recovery", CancellationToken.None) |> finish)
                             finally
                                 cancellation.Cancel()
                         }
@@ -408,7 +408,7 @@ let tests =
                                 let repaint = prepare "repaint layout"
 
                                 Expect.isGreaterThan
-                                    repaint.Text.Length
+                                    repaint.Output.Length
                                     0
                                     "old completion cannot cancel a repaint request"
 
@@ -418,7 +418,7 @@ let tests =
                                 let! awaited6 = completed presentation
                                 awaited6 |> ignore
                                 let unchanged = prepare "new hit metadata"
-                                Expect.equal unchanged.Text "" "diff uses the last successful frame"
+                                Expect.equal unchanged.Output.Length 0 "diff uses the last successful frame"
 
                                 Expect.isSome
                                     (presentation.SubmitFrame(writer, unchanged, CancellationToken.None, ignore))
@@ -516,7 +516,11 @@ let tests =
                                     "transport failure propagates")
 
                             Expect.equal presentation.Displayed (Some "first") "failed metadata never commits"
-                            Expect.equal (prepare "first").Text "" "failed frame never changes the diff baseline"
+
+                            Expect.equal
+                                (prepare "first").Output.Length
+                                0
+                                "failed frame never changes the diff baseline"
                         }
                 ]
         ]

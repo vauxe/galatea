@@ -2868,7 +2868,7 @@ let private existingTests =
                             ClientTransition.update
                                 0L
                                 (ClientEvent.Received(
-                                    ServerFrame.Reply(HostReply.Sessions(query, { entries = []; cursor = None }))
+                                    ServerFrame.Reply(HostReply.Sessions(query, (SessionPage.create [] None)))
                                 ))
                                 loading
 

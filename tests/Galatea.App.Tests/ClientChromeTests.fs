@@ -1,5 +1,6 @@
 module Galatea.App.ClientChromeTests
 
+open System.Collections.Immutable
 open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
@@ -1238,12 +1239,12 @@ module private Presentation =
                     let list =
                         Ui.listBox
                             {
-                                Items = [ "Section"; "Choice" ]
+                                Items = [ "Section"; "Choice" ] |> ImmutableArray.CreateRange
                                 SectionHeaders = set[0]
                                 Dividers = Set.empty
                                 ActivateOnClick = true
                                 StyledRanges = Map.empty
-                                ValueColumns = []
+                                ValueColumns = ImmutableArray.Empty
                                 ActiveWhenUnfocused = false
                                 ViewKey = None
                                 Selected = 1

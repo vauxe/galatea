@@ -1,6 +1,7 @@
 namespace Galatea.Terminal
 
 open System
+open System.Buffers
 open System.Globalization
 open System.Text
 
@@ -196,6 +197,84 @@ module ColorPalette =
 
         byte best
 
+module private KittyChunks =
+    [<Literal>]
+    let Size = 2048
+
+    let last = "\u001b\\\u001b_Gq=2,m=0;"
+
+    let iter length write =
+        let mutable offset = 0
+
+        while offset < length do
+            let count = min Size (length - offset)
+
+            let header =
+                if offset = 0 then ""
+                elif offset + count < length then "\u001b\\\u001b_Gq=2,m=1;"
+                else last
+
+            write header offset count
+            offset <- offset + count
+
+/// A prepared frame retains its raster bytes separately from the surrounding terminal text.
+[<RequireQualifiedAccess>]
+type internal TerminalOutput =
+    | Text of string
+    | Raster of prefix: string * format: GraphicsFormat * payload: byte array * suffix: string
+
+    static member private RasterLength(format, payload: byte array) =
+        let continuations =
+            if format = GraphicsFormat.KittyPng && payload.Length > 0 then
+                (payload.Length - 1) / KittyChunks.Size
+            else
+                0
+
+        payload.Length + continuations * KittyChunks.last.Length
+
+    member this.Length =
+        match this with
+        | TerminalOutput.Text text -> text.Length
+        | TerminalOutput.Raster(prefix, format, payload, suffix) ->
+            prefix.Length + TerminalOutput.RasterLength(format, payload) + suffix.Length
+
+    /// The synchronous consumer may use the rented bytes until its call returns.
+    member this.WithUtf8(consume: byte array -> int -> 'a) =
+        let prefix, rasterLength, suffix =
+            match this with
+            | TerminalOutput.Text text -> text, 0, ""
+            | TerminalOutput.Raster(prefix, format, payload, suffix) ->
+                prefix, TerminalOutput.RasterLength(format, payload), suffix
+
+        let capacity =
+            Encoding.UTF8.GetMaxByteCount(prefix.Length + suffix.Length) + rasterLength
+
+        let buffer = ArrayPool<byte>.Shared.Rent capacity
+
+        try
+            let mutable offset = Encoding.UTF8.GetBytes(prefix.AsSpan(), buffer.AsSpan())
+
+            match this with
+            | TerminalOutput.Text _ -> ()
+            | TerminalOutput.Raster(_, GraphicsFormat.SixelDcs, payload, _) ->
+                payload.AsSpan().CopyTo(buffer.AsSpan(offset))
+                offset <- offset + payload.Length
+            | TerminalOutput.Raster(_, GraphicsFormat.KittyPng, payload, _) ->
+                KittyChunks.iter payload.Length (fun (header: string) source count ->
+                    offset <- offset + Encoding.UTF8.GetBytes(header.AsSpan(), buffer.AsSpan(offset))
+                    payload.AsSpan(source, count).CopyTo(buffer.AsSpan(offset))
+                    offset <- offset + count)
+
+            offset <- offset + Encoding.UTF8.GetBytes(suffix.AsSpan(), buffer.AsSpan(offset))
+            consume buffer offset
+        finally
+            ArrayPool<byte>.Shared.Return buffer
+
+    member this.AsText() =
+        match this with
+        | TerminalOutput.Text text -> text
+        | TerminalOutput.Raster _ -> this.WithUtf8(fun buffer length -> Encoding.UTF8.GetString(buffer, 0, length))
+
 /// Writes frames as terminal output, sending only the cells that changed.
 module FrameOutput =
     let private sharedBuilder =
@@ -384,19 +463,19 @@ module FrameOutput =
         else
             StringInfo.GetNextTextElementLength(previous + text, 0) > previous.Length
 
-    let inline private coveredBy (placement: GraphicsPlacement voption) x y =
+    let inline private coveredBy (placement: GraphicsPlacement<GraphicsPayload> voption) x y =
         match placement with
         | ValueSome g -> x >= g.Column && x < g.Column + g.Columns && y >= g.Row && y < g.Row + g.Rows
         | ValueNone -> false
 
     /// Output that turns the screen showing `previous` into `next`. Without a
     /// previous frame of the same size, the whole screen is cleared and drawn.
-    /// Returns an empty string when nothing visible changed.
+    /// Empty text means nothing visible changed.
     let internal renderFrom
         (options: OutputOptions)
         (previous: Frame voption)
         (previousCursorColor: Color)
-        (staleGraphics: GraphicsPlacement voption)
+        (staleGraphics: GraphicsPlacement<GraphicsPayload> voption)
         (next: Frame)
         =
         let cells = next.Cells
@@ -414,10 +493,10 @@ module FrameOutput =
 
         let previousGraphics =
             match previous with
-            | ValueSome frame -> frame.Cells.Graphics
+            | ValueSome frame -> frame.Cells.Raster
             | ValueNone -> staleGraphics
 
-        let activeGraphics = cells.Graphics
+        let activeGraphics = cells.Raster
 
         let sixel placement =
             placement
@@ -434,6 +513,12 @@ module FrameOutput =
 
         let hasBefore = before.IsSome
         let output = acquireBuilder ()
+        let mutable raster = ValueNone
+
+        let splitRaster format payload =
+            raster <- ValueSome(struct (finishBuilder output, format, payload))
+            output.Clear() |> ignore
+
         let mutable hasBody = false
         let mutable syncOpen = false
 
@@ -481,7 +566,7 @@ module FrameOutput =
                     repaint)
 
         if graphicsNeedsUpdate || sixelNeedsUpdate then
-            let deleteKitty (old: GraphicsPlacement) =
+            let deleteKitty (old: GraphicsPlacement<GraphicsPayload>) =
                 if old.Format = GraphicsFormat.KittyPng then
                     startBody ()
 
@@ -496,7 +581,7 @@ module FrameOutput =
 
             // Large Sixel/Kitty streams are emitted outside DEC mode 2026 so terminal
             // synchronized-update buffers never overflow or time out mid-sequence.
-            let placeGraphics (next: GraphicsPlacement) =
+            let placeGraphics (next: GraphicsPlacement<GraphicsPayload>) =
                 if syncOpen then
                     output.Append(escape).Append("[?2026l") |> ignore
                     syncOpen <- false
@@ -507,32 +592,33 @@ module FrameOutput =
                 match next.Format with
                 | GraphicsFormat.KittyPng ->
                     appendMove output next.Column next.Row
-                    let payload = next.Payload
-                    let mutable offset = 0
 
-                    while offset < payload.Length do
-                        let chunkLen = min 2048 (payload.Length - offset)
-                        let more = if offset + chunkLen < payload.Length then 1 else 0
+                    let length =
+                        match next.Payload with
+                        | Ascii bytes -> bytes.Length
+                        | OtherText text -> text.Length
 
-                        if offset = 0 then
-                            output
-                                .Append(escape)
-                                .Append("_Ga=T,f=100,i=")
-                                .Append(invariant next.Id)
-                                .Append(",p=1,c=")
-                                .Append(invariant next.Columns)
-                                .Append(",r=")
-                                .Append(invariant next.Rows)
-                                .Append(",z=-1,C=1,q=2,m=")
-                                .Append(invariant more)
-                                .Append(';')
-                            |> ignore
-                        else
-                            output.Append(escape).Append("_Gq=2,m=").Append(invariant more).Append(';')
-                            |> ignore
+                    if length > 0 then
+                        output
+                            .Append(escape)
+                            .Append("_Ga=T,f=100,i=")
+                            .Append(invariant next.Id)
+                            .Append(",p=1,c=")
+                            .Append(invariant next.Columns)
+                            .Append(",r=")
+                            .Append(invariant next.Rows)
+                            .Append(",z=-1,C=1,q=2,m=")
+                            .Append(if length > KittyChunks.Size then "1;" else "0;")
+                        |> ignore
 
-                        output.Append(payload, offset, chunkLen).Append(escape).Append('\\') |> ignore
-                        offset <- offset + chunkLen
+                        match next.Payload with
+                        | Ascii bytes -> splitRaster next.Format bytes
+                        | OtherText text ->
+                            // Preserve UTF-16 chunk boundaries of the public string placement API.
+                            KittyChunks.iter text.Length (fun (header: string) offset count ->
+                                output.Append(header).Append(text, offset, count) |> ignore)
+
+                        output.Append(escape).Append('\\') |> ignore
                 | GraphicsFormat.SixelDcs ->
                     let touchesBottom = next.Row + next.Rows >= height
 
@@ -540,7 +626,10 @@ module FrameOutput =
                         output.Append(escape).Append("[?8452h") |> ignore
 
                     appendMove output next.Column next.Row
-                    output.Append(next.Payload) |> ignore
+
+                    match next.Payload with
+                    | Ascii bytes -> splitRaster next.Format bytes
+                    | OtherText text -> output.Append(text) |> ignore
 
                     if touchesBottom then
                         output.Append(escape).Append("[?8452l") |> ignore
@@ -647,9 +736,7 @@ module FrameOutput =
             | Default, Rgb _ -> output.Append("\u001b]112\u001b\\") |> ignore
             | _ -> ()
 
-        if not hasBody && hasBefore && previousCursor = next.Cursor then
-            finishBuilder output
-        elif not hasBody then
+        if not hasBody && (not hasBefore || previousCursor <> next.Cursor) then
             if options.SynchronizedOutput then
                 output.Append(escape).Append("[?2026h") |> ignore
 
@@ -660,8 +747,7 @@ module FrameOutput =
             if options.SynchronizedOutput then
                 output.Append(escape).Append("[?2026l") |> ignore
 
-            finishBuilder output
-        else
+        elif hasBody then
             if link <> "" then
                 appendLink output ""
 
@@ -674,10 +760,14 @@ module FrameOutput =
             if syncOpen then
                 output.Append(escape).Append("[?2026l") |> ignore
 
-            finishBuilder output
+        let suffix = finishBuilder output
+
+        match raster with
+        | ValueSome(struct (prefix, format, payload)) -> TerminalOutput.Raster(prefix, format, payload, suffix)
+        | ValueNone -> TerminalOutput.Text suffix
 
     let render (options: OutputOptions) (previous: Frame voption) (next: Frame) =
         let color =
             previous |> ValueOption.map _.CursorColor |> ValueOption.defaultValue Default
 
-        renderFrom options previous color ValueNone next
+        (renderFrom options previous color ValueNone next).AsText()

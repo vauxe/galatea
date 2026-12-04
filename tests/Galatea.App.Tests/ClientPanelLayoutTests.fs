@@ -303,7 +303,7 @@ let private existingTests =
 
                     let row =
                         match list.Element.Node with
-                        | ListBox spec -> spec.Items |> List.findIndex (fun label -> label.Contains "▸")
+                        | ListBox spec -> spec.Items |> Seq.findIndex (fun label -> label.Contains "▸")
                         | _ -> failtest "Expected a workspace list"
 
                     clickAt (list.Bounds.X + 2) (list.Bounds.Y + row) tree browser |> ignore

@@ -590,6 +590,58 @@ let tests =
                                 && Context.applyMicrocompact selected path = expected
                         )
 
+                    testCase "named cutoff spans newer small copies and uses the issuer before a pinned seam"
+                    <| fun () ->
+                        let ids = [ "prefix"; "candidate"; "small"; "newest" ]
+
+                        let issuing =
+                            match assistant 0L "" with
+                            | MessageBody.Assistant turn ->
+                                let calls =
+                                    ids
+                                    |> List.map (fun id ->
+                                        {
+                                            id = id
+                                            name = "guide"
+                                            arguments = ""
+                                        })
+
+                                MessageBody.Assistant { turn with calls = calls }
+                            | _ -> failtest "expected a turn"
+
+                        let pinned =
+                            {
+                                cutoff = MessageId "prefix"
+                                cleared = Set.singleton (MessageId "older")
+                            }
+
+                        for size, expected in [ 8_192, "newest"; 8_193, "candidate" ] do
+                            let path =
+                                [
+                                    yield message "turn" None issuing
+                                    for id, length in List.zip ids [ 8_000; size; 2; 2 ] do
+                                        yield message id None (result id (String('x', length)))
+                                    for i in 1 .. Context.microcompactKeepRecent do
+                                        yield message (string i) None (user "tail")
+                                ]
+
+                            let retained (call: ToolCall) = Some call.name
+                            let plan = Context.selectMicrocompaction retained (Some pinned) path |> Option.get
+
+                            Expect.equal
+                                plan.cleared
+                                (Set.add (MessageId "candidate") pinned.cleared)
+                                "exact cleared IDs"
+
+                            Expect.equal
+                                plan.cutoff
+                                (MessageId expected)
+                                "only retainable results require their newest copy"
+
+                            Expect.isNone
+                                (Context.selectMicrocompaction retained (Some plan) path)
+                                "unchanged pinned path"
+
                     testCase "no plan and started calls leave their original messages intact"
                     <| fun () ->
                         let started =

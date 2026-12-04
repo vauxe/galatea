@@ -5,7 +5,6 @@ open System.Collections.Generic
 open System.IO
 open System.Net.Sockets
 open System.Runtime.InteropServices
-open System.Text
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
@@ -116,10 +115,12 @@ module internal SocketInput =
             new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
 
         let shutdown = new CancellationTokenSource()
-        let clients = Dictionary<ClientOutput, string option * ChannelSubscription>()
+
+        let clients =
+            Dictionary<ClientOutput, string option * ChannelSubscription<NotificationLine>>()
 
         let subscribing =
-            Dictionary<GroupRequest, ChannelSubscription>(HashIdentity.Reference)
+            Dictionary<GroupRequest, ChannelSubscription<NotificationLine>>(HashIdentity.Reference)
 
         let finished =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -143,15 +144,14 @@ module internal SocketInput =
             for KeyValue(writer, (selectedSession, selectedChannel)) in clients do
                 if session.IsNone || selectedSession = session then
                     if channel.IsSome && selectedChannel.Target = channel then
-                        selectedChannel.Publish notification
+                        selectedChannel.Publish(notification, line.Value)
                     elif channel.IsNone || NotificationRouting.isGroupDeletion notification then
                         writer.Post line.Value
 
         let serve (handlers: ClientHandlers) (socket: Socket) cancellation =
             task {
                 use stream = new NetworkStream(socket, ownsSocket = true)
-                use output = new StreamWriter(stream, UTF8Encoding(false), 4096, leaveOpen = true)
-                output.NewLine <- "\n"
+                use output = new BufferedStream(stream, 4096)
 
                 use writer =
                     new ClientOutput(output, ClientTransports.outputBytes, socket.Dispose, CancellationToken.None)
@@ -165,7 +165,9 @@ module internal SocketInput =
                 let token = connection.Token
 
                 let send = NotificationLine.encode >> writer.Post
-                let subscription = ChannelSubscription(send, writer.Disconnect)
+
+                let subscription =
+                    ChannelSubscription(writer.Post, _.sourceBytes, writer.Disconnect)
 
                 let problem code id text =
                     send (
@@ -206,7 +208,8 @@ module internal SocketInput =
 
                             match request, response with
                             | Request.Group(_, GroupRequest.Subscribe _), _ ->
-                                publications.Run(fun () -> subscription.Complete response)
+                                publications.Run(fun () ->
+                                    subscription.Complete(response, NotificationLine.encode response))
                             | _, ServerFrame.Reply(HostReply.Subscribed(_, target)) ->
                                 publications.Run(fun () ->
                                     let _, channel = clients[writer]
@@ -378,12 +381,11 @@ module internal SocketInput =
                             text = "The shared host has too many clients."
                         }
                     |> NotificationLine.encode
-                    |> fun line -> Utf8.encode (line + "\n")
 
                 let rejectCapacity (socket: Socket) =
                     try
                         socket.Blocking <- false
-                        socket.Send(reject, SocketFlags.None) |> ignore
+                        socket.Send(reject.bytes.Span, SocketFlags.None) |> ignore
                     with :? SocketException ->
                         ()
 

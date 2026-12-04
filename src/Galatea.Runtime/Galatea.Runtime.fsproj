@@ -11,6 +11,7 @@
     <Compile Include="Providers/ChatGptCredentials.fs" />
     <Compile Include="Providers/ChatGptAuth.fs" />
     <Compile Include="Providers/ChatGptLogin.fs" />
+    <Compile Include="Providers/RequestContent.fs" />
     <Compile Include="Providers/ProviderWire.fs" />
     <Compile Include="Providers/ResponsesDialect.fs" />
     <Compile Include="Providers/MessagesDialect.fs" />

@@ -3,7 +3,7 @@ namespace Galatea.App.Transport
 
 open System
 open System.IO
-open System.Text
+open Galatea.App.Common
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
@@ -136,32 +136,44 @@ module internal NotificationRouting =
         | ServerFrame.Event(HostEvent.GroupDeleted _) -> true
         | _ -> false
 
+type internal NotificationLine =
+    {
+        bytes: ReadOnlyMemory<byte>
+        /// Snapshot handoff charges the original event, including the delimiter, even for a size refusal.
+        sourceBytes: int64
+    }
+
 module internal NotificationLine =
-    /// Encodes a notification once for every receiver. An object over the client
-    /// line limit becomes a problem that keeps its request correlation.
     let encode notification =
-        let text = Protocol.encode notification
+        let json = JsonCodec.encodeToMemory FrameCodec.server notification
 
-        if Encoding.UTF8.GetByteCount text <= ClientLimits.maxObjectUtf8Bytes then
-            text
-        else
-            let id = Response.requestId notification
+        let payload =
+            if json.Length <= ClientLimits.maxObjectUtf8Bytes then
+                json
+            else
+                JsonCodec.encodeToMemory
+                    FrameCodec.server
+                    (ServerFrame.Problem
+                        {
+                            owner = ProblemOwner.ofRequest (Response.requestId notification)
+                            code = ProblemCode.TooLarge
+                            text = "ServerFrame exceeds the client line limit; narrow or page the query."
+                        })
 
-            Protocol.encode (
-                ServerFrame.Problem
-                    {
-                        owner = ProblemOwner.ofRequest id
-                        code = ProblemCode.TooLarge
-                        text = "ServerFrame exceeds the client line limit; narrow or page the query."
-                    }
-            )
+        let bytes = GC.AllocateUninitializedArray<byte>(payload.Length + 1)
+        payload.Span.CopyTo(bytes)
+        bytes[payload.Length] <- 10uy
+
+        {
+            bytes = ReadOnlyMemory bytes
+            sourceBytes = int64 json.Length + 1L
+        }
 
 // Only this writer touches the connection's output. Producers never wait for
 // a client; a full queue closes that connection.
-type internal ClientOutput
-    (output: TextWriter, maximumBytes: int64, close: unit -> unit, cancellation: CancellationToken) =
+type internal ClientOutput(output: Stream, maximumBytes: int64, close: unit -> unit, cancellation: CancellationToken) =
     let queue =
-        Channel.CreateUnbounded<string * int64>(UnboundedChannelOptions(SingleReader = true))
+        Channel.CreateUnbounded<NotificationLine>(UnboundedChannelOptions(SingleReader = true))
 
     let gate = obj ()
     let stop = CancellationTokenSource.CreateLinkedTokenSource cancellation
@@ -199,8 +211,8 @@ type internal ClientOutput
 
         pending
 
-    let enqueue background (text: string) =
-        let bytes = int64 (Encoding.UTF8.GetByteCount text) + 1L
+    let enqueue background (line: NotificationLine) =
+        let bytes = int64 line.bytes.Length
 
         let overflow =
             lock gate (fun () ->
@@ -211,7 +223,7 @@ type internal ClientOutput
                     true
                 else
                     queued <- queued + bytes
-                    queue.Writer.TryWrite(text, bytes) |> ignore
+                    queue.Writer.TryWrite(line) |> ignore
                     false)
 
         if overflow then
@@ -230,21 +242,19 @@ type internal ClientOutput
                     if not available then
                         reading <- false
                     else
-                        let mutable item = Unchecked.defaultof<string * int64>
+                        let mutable item = Unchecked.defaultof<NotificationLine>
 
                         let mutable count = 0
                         let mutable bytes = 0L
                         let timeout = TimeSpan.FromSeconds 10.
 
                         while count < 32 && queue.Reader.TryRead(&item) do
-                            let text, size = item
-                            let write = output.WriteLineAsync(text.AsMemory(), stop.Token)
+                            let write = output.WriteAsync(item.bytes, stop.Token)
 
-                            if not write.IsCompletedSuccessfully then
-                                do! write.WaitAsync(timeout, stop.Token)
+                            do! write.AsTask().WaitAsync(timeout, stop.Token)
 
                             count <- count + 1
-                            bytes <- bytes + size
+                            bytes <- bytes + int64 item.bytes.Length
 
                         do! output.FlushAsync(stop.Token).WaitAsync(timeout, stop.Token)
                         lock gate (fun () -> queued <- queued - bytes)
@@ -259,11 +269,11 @@ type internal ClientOutput
     member _.Cancellation = stop.Token
 
     /// Queues one line from `NotificationLine.encode`.
-    member _.Send(line: string) =
+    member _.Send(line: NotificationLine) =
         (enqueue false line).GetAwaiter().GetResult()
 
     /// Publication ends admission immediately. The connection owner joins teardown.
-    member _.Post(line: string) = enqueue true line |> ignore
+    member _.Post(line: NotificationLine) = enqueue true line |> ignore
 
 
     member _.Disconnect() = disconnect true |> ignore
@@ -304,8 +314,8 @@ module internal ClientTransports =
     let outputBytes = 8L * 1024L * 1024L
 
 // The transport's publication gate owns registration and the bounded snapshot handoff.
-type internal ChannelSubscription(send: ServerFrame -> unit, close: unit -> unit) =
-    let pending = ResizeArray<ServerFrame>()
+type internal ChannelSubscription<'Frame>(send: 'Frame -> unit, size: 'Frame -> int64, close: unit -> unit) =
+    let pending = ResizeArray<struct ('Frame * string option * bool)>()
     let mutable target: string option = None
     let mutable captured = 0
     let mutable capturing = false
@@ -320,9 +330,9 @@ type internal ChannelSubscription(send: ServerFrame -> unit, close: unit -> unit
         pending.Clear()
         bytes <- 0L
 
-    member _.Publish notification =
+    member _.Publish(notification, frame) =
         if capturing then
-            let size = int64 (Encoding.UTF8.GetByteCount(Protocol.encode notification)) + 1L
+            let size = size frame
 
             if size > ClientTransports.outputBytes - bytes then
                 pending.Clear()
@@ -332,13 +342,19 @@ type internal ChannelSubscription(send: ServerFrame -> unit, close: unit -> unit
                 close ()
             else
                 bytes <- bytes + size
-                pending.Add notification
+
+                let update =
+                    match notification with
+                    | ServerFrame.Event(HostEvent.GroupUpdated _) -> true
+                    | _ -> false
+
+                pending.Add(struct (frame, NotificationRouting.detailChannel notification, update))
         else
-            send notification
+            send frame
 
     member _.SnapshotCaptured() = captured <- pending.Count
 
-    member _.Complete response =
+    member _.Complete(response, frame) =
         target <-
             match response with
             | ServerFrame.Reply(HostReply.Group(_, GroupReply.Subscribed snapshot)) ->
@@ -346,13 +362,13 @@ type internal ChannelSubscription(send: ServerFrame -> unit, close: unit -> unit
             | _ -> None
 
         capturing <- false
-        send response
+        send frame
 
         for i in 0 .. pending.Count - 1 do
-            match pending[i] with
-            | ServerFrame.Event(HostEvent.GroupUpdated _) when i < captured -> ()
-            | notification when NotificationRouting.detailChannel notification = target -> send notification
-            | _ -> ()
+            let struct (event, channel, update) = pending[i]
+
+            if channel = target && not (update && i < captured) then
+                send event
 
         pending.Clear()
         bytes <- 0L

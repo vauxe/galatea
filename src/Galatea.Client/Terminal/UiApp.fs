@@ -750,8 +750,7 @@ type UiApp
         focus.Node
         |> Option.bind (fun node ->
             match node.Element.Node with
-            | ListBox spec ->
-                List.tryItem (focus.Interaction.View.ListIndex(focus.Interaction.FocusedKey, spec)) spec.Items
+            | ListBox spec -> spec.TryItem(focus.Interaction.View.ListIndex(focus.Interaction.FocusedKey, spec))
             | _ -> None)
 
     /// On the loop or before startup, focus an element by key now; missing keys fall back after the next frame.

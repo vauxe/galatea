@@ -113,19 +113,42 @@ module internal Credentials =
         }
 
 module internal ImageFiles =
-    /// Reads each image the request may present once. An unreadable file becomes a note when rendered.
-    let load (files: SessionId -> FileRef -> byte array) (request: ModelRequest) : Images =
-        Blocks.references request
-        |> List.map (fun (session, file) ->
-            let loaded =
-                try
-                    Ok(files session file)
-                with
-                | :? IOException
-                | :? UnauthorizedAccessException as error -> Error error.Message
+    /// One snapshot per file; repeated occurrences still consume their full wire share.
+    let load maximum present (files: SessionId -> FileRef -> Stream) (request: ModelRequest) =
+        let rec read remaining images references =
+            match references with
+            | [] -> Ok images
+            | ((session, file) as key, copies) :: rest ->
+                let loaded =
+                    try
+                        use input = files session file
+                        let length = input.Length
 
-            (session, file), loaded)
-        |> Map.ofList
+                        if present && length > remaining / int64 copies then
+                            Error(
+                                Fault.create
+                                    ProviderErrorKind.ContextLimit
+                                    $"Request images exceed the {maximum}-byte limit."
+                            )
+                        elif present then
+                            let bytes = Array.zeroCreate<byte>(int length)
+                            input.ReadExactly bytes
+
+                            if input.ReadByte() <> -1 then
+                                raise (IOException "Image file changed while reading.")
+
+                            Ok(Ok bytes, length * int64 copies)
+                        else
+                            Ok(Ok Array.empty, 0L)
+                    with
+                    | :? IOException
+                    | :? UnauthorizedAccessException as error -> Ok(Error error.Message, 0L)
+
+                match loaded with
+                | Error failure -> Error failure
+                | Ok(value, used) -> read (remaining - used) (Map.add key value images) rest
+
+        read maximum Map.empty (Blocks.references request)
 
 /// Shares each account binding across Sessions that use the same registration file.
 type internal RegistrationSources
@@ -283,7 +306,7 @@ module ProviderScope =
         suppressThinking
         transport
         (configuration: ProviderConfiguration)
-        (files: SessionId -> FileRef -> byte array)
+        (files: SessionId -> FileRef -> Stream)
         (sources: RegistrationSources)
         =
         let apiKey scope reference (key: string) =
@@ -388,13 +411,24 @@ module ProviderScope =
                                 suppressThinking = suppressThinking
                             }
 
-                        let images = ImageFiles.load files request
-
                         let render =
-                            match dialect with
-                            | ProviderDialect.Responses -> ResponsesDialect.render model images request |> Ok
-                            | ProviderDialect.Messages -> MessagesDialect.render model images request
-                            | ProviderDialect.Chat -> ChatDialect.render model images request |> Ok
+                            let present =
+                                ModelCapabilities.imageDetail configuration model.model |> Option.isSome
+
+                            ImageFiles.load ContentMedia.maximumAttachmentBytes present files request
+                            |> Result.bind (fun images ->
+                                let body =
+                                    match dialect with
+                                    | ProviderDialect.Responses -> ResponsesDialect.render model images request |> Ok
+                                    | ProviderDialect.Messages -> MessagesDialect.render model images request
+                                    | ProviderDialect.Chat -> ChatDialect.render model images request |> Ok
+
+                                body
+                                |> Result.map (fun json ->
+                                    {
+                                        json = json
+                                        hasImages = present && not images.IsEmpty
+                                    }))
 
                         match render with
                         | Error failure -> return Error(Fault.toProviderError false failure)
@@ -441,4 +475,7 @@ module ProviderScope =
         createWithTransport ProviderHttpStream.read configuration files (RegistrationSources createSource)
 
     let create configuration files =
-        createWithSource configuration files ChatGptAuth.createSource
+        let openFile session file =
+            new MemoryStream((files session file: byte array), false) :> Stream
+
+        createWithSource configuration openFile ChatGptAuth.createSource

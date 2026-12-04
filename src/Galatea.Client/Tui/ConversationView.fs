@@ -200,7 +200,7 @@ module ConversationView =
         let cursorPosition = state.Cursor
 
         let ranges = state.SelectionRegionRanges
-        let hasBackdrop = painter.Buffer.HasBackdrop || painter.Buffer.Graphics.IsSome
+        let hasBackdrop = painter.Buffer.HasBackdrop || painter.Buffer.HasGraphics
         let canvas = TerminalTheme.canvasStyle palette painter
 
         if not hasBackdrop && palette.Background <> Default then

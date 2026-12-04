@@ -2,6 +2,7 @@ namespace Galatea.Terminal
 
 open System
 open System.Collections.Generic
+open System.Collections.Immutable
 
 /// A rectangle of cells.
 [<Struct>]
@@ -332,8 +333,8 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
                 buffer.Fill(max x visible.X, y, min (x + glyph.Width) visible.Right - max x visible.X, 1, style)
 
     /// Attach a pixel graphics placement when the target cell rectangle is completely unclipped.
-    member _.PlaceGraphics
-        (id: int, column: int, row: int, columns: int, rows: int, payload: string, ?format: GraphicsFormat)
+    member internal _.PlaceGraphics
+        (id: int, column: int, row: int, columns: int, rows: int, payload: GraphicsPayload, ?format: GraphicsFormat)
         =
         let target =
             {
@@ -347,10 +348,10 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
             columns > 0
             && rows > 0
             && id > 0
-            && not (String.IsNullOrEmpty payload)
+            && not payload.IsEmpty
             && target.Intersect visible = target
         then
-            buffer.Graphics <-
+            buffer.Raster <-
                 ValueSome
                     {
                         Id = id
@@ -361,6 +362,12 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
                         Rows = rows
                         Payload = payload
                     }
+
+    member this.PlaceGraphics
+        (id: int, column: int, row: int, columns: int, rows: int, payload: string, ?format: GraphicsFormat)
+        =
+        if not (String.IsNullOrEmpty payload) then
+            this.PlaceGraphics(id, column, row, columns, rows, GraphicsPayload.FromText payload, ?format = format)
 
     /// A painter for a region inside this one, in this painter's coordinates.
     member _.Region(column: int, row: int, columns: int, rows: int) =
@@ -401,13 +408,13 @@ type ListRangeStyle =
 /// movement through `OnFocus`.
 type ListSpec =
     {
-        Items: string list
+        Items: ImmutableArray<string>
         /// Rows used as section headings are skipped by selection and activation.
         SectionHeaders: Set<int>
         Dividers: Set<int>
         ActivateOnClick: bool
         /// Optional `(valueStartIndex, tone)` per item for coloring a suffix, or the whole label at index zero.
-        ValueColumns: (int * ListValueTone) option list
+        ValueColumns: ImmutableArray<(int * ListValueTone) option>
         /// Sorted, non-overlapping style runs in UTF-16 offsets of each item label.
         StyledRanges: Map<int, (int * int * ListRangeStyle) list>
         /// Draw the active selection marker even while focus is elsewhere.
@@ -421,6 +428,12 @@ type ListSpec =
     }
 
     member this.StateKey(key) = this.ViewKey |> Option.defaultValue key
+
+    member internal this.TryItem index =
+        if index >= 0 && index < this.Items.Length then
+            Some this.Items[index]
+        else
+            None
 
     member this.IsSelectable index =
         index >= 0

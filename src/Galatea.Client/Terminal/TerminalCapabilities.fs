@@ -23,6 +23,10 @@ type ITerminalDevice =
     [<CLIEvent>]
     abstract Resized: IEvent<unit>
 
+/// Native terminals consume composed UTF-8 output without materializing its raster as text.
+type internal ITerminalOutputDevice =
+    abstract WriteOutput: TerminalOutput * CancellationToken -> unit
+
 /// A device that describes its own environment, such as a test terminal,
 /// instead of the process environment variables.
 type ITerminalEnvironment =
@@ -395,7 +399,7 @@ module TerminalCapabilities =
         task {
             let mutable finishRequested = false
 
-            let! _ = writer.WriteAsync(probeQueries, cancellation)
+            let! _ = writer.WriteTextAsync(probeQueries, cancellation)
             let mutable found = TerminalCapabilities.Unknown
             let deadline = Stopwatch.GetTimestamp()
             let mutable answered = false

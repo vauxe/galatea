@@ -468,7 +468,7 @@ let tests =
                     }
 
                 let page entries =
-                    ServerFrame.Reply(HostReply.Sessions("i", { entries = entries; cursor = None }))
+                    ServerFrame.Reply(HostReply.Sessions("i", SessionPage.create entries None))
 
                 Expect.isTrue (Response.matches list (page [])) "target absent"
                 Expect.isTrue (Response.matches list (page [ entry "session" ])) "exact row"

@@ -1,5 +1,6 @@
 module Galatea.App.ClientRenderingTests
 
+open System.Collections.Immutable
 open System
 open System.Threading
 open Galatea.App.TerminalInteractionTests
@@ -284,9 +285,11 @@ let tests =
                                 let list =
                                     Ui.listBox
                                         {
-                                            Items = [ tier; tier ]
+                                            Items = [ tier; tier ] |> ImmutableArray.CreateRange
                                             StyledRanges = Map.empty
-                                            ValueColumns = List.replicate 2 (Some(0, ListValueTone.Styled style))
+                                            ValueColumns =
+                                                List.replicate 2 (Some(0, ListValueTone.Styled style))
+                                                |> ImmutableArray.CreateRange
                                             SectionHeaders = Set.empty
                                             Dividers = Set.empty
                                             ActivateOnClick = true

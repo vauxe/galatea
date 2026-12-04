@@ -66,6 +66,7 @@ module internal InProcessTransport =
         let groupSubscription =
             ChannelSubscription(
                 publish,
+                (fun frame -> (NotificationLine.encode frame).sourceBytes),
                 fun () ->
                     closeNotifications ()
                     stop.Cancel()
@@ -82,7 +83,7 @@ module internal InProcessTransport =
 
                 lock gate (fun () ->
                     match request, result with
-                    | Request.Group(_, GroupRequest.Subscribe _), _ -> groupSubscription.Complete result
+                    | Request.Group(_, GroupRequest.Subscribe _), _ -> groupSubscription.Complete(result, result)
                     | _, ServerFrame.Reply(HostReply.Accepted(_, _, session, _, _)) ->
                         admitted.Add session |> ignore
                         publish result
@@ -198,7 +199,7 @@ module internal InProcessTransport =
                 lock gate (fun () ->
                     if session.IsNone || subscribed = session then
                         if group.IsSome && groupSubscription.Target = group then
-                            groupSubscription.Publish notification
+                            groupSubscription.Publish(notification, notification)
                         elif group.IsNone || NotificationRouting.isGroupDeletion notification then
                             publish notification)
 

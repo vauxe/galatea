@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open System.Collections.Immutable
 open Galatea.App.Common
 open Galatea.Avatar
 open Galatea.Terminal
@@ -137,12 +138,12 @@ module internal SetupWizardView =
 
         Ui.listBox
             {
-                Items = items
+                Items = items |> ImmutableArray.CreateRange
                 SectionHeaders = headers
                 Dividers = Set.empty
                 ActivateOnClick = false
                 StyledRanges = Map.empty
-                ValueColumns = columns
+                ValueColumns = columns |> ImmutableArray.CreateRange
                 ActiveWhenUnfocused = true
                 ViewKey = None
                 Selected =

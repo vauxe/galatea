@@ -1,5 +1,6 @@
 module Galatea.Terminal.UiAppTests
 
+open System.Collections.Immutable
 open System
 open System.Diagnostics
 open System.Threading
@@ -116,9 +117,9 @@ let private view (sample: Sample) () =
                 Ui.button "OK" (fun () -> sample.Activated.Add "ok") |> Ui.key "ok"
                 Ui.listBox
                     {
-                        Items = [ "first"; "second"; "third" ]
+                        Items = [ "first"; "second"; "third" ] |> ImmutableArray.CreateRange
                         StyledRanges = Map.empty
-                        ValueColumns = []
+                        ValueColumns = ImmutableArray.Empty
                         SectionHeaders = Set.empty
                         Dividers = Set.empty
                         ActivateOnClick = true
@@ -537,12 +538,12 @@ let private selectionTests =
                         [
                             Ui.listBox
                                 {
-                                    Items = [ "identical row" ]
+                                    Items = [ "identical row" ] |> ImmutableArray.CreateRange
                                     SectionHeaders = Set.empty
                                     Dividers = Set.empty
                                     ActivateOnClick = true
                                     StyledRanges = Map.empty
-                                    ValueColumns = []
+                                    ValueColumns = ImmutableArray.Empty
                                     ActiveWhenUnfocused = false
                                     ViewKey = None
                                     Selected = 0
@@ -4228,9 +4229,9 @@ let tests =
                                             Ui.text "New row"
                                         Ui.listBox
                                             {
-                                                Items = [ "kind"; "model" ]
+                                                Items = [ "kind"; "model" ] |> ImmutableArray.CreateRange
                                                 StyledRanges = Map.empty
-                                                ValueColumns = []
+                                                ValueColumns = ImmutableArray.Empty
                                                 SectionHeaders = Set.empty
                                                 Dividers = Set.empty
                                                 ActivateOnClick = true
@@ -4299,9 +4300,9 @@ let tests =
                             let view () =
                                 Ui.listBox
                                     {
-                                        Items = items
+                                        Items = items |> ImmutableArray.CreateRange
                                         StyledRanges = Map.empty
-                                        ValueColumns = []
+                                        ValueColumns = ImmutableArray.Empty
                                         SectionHeaders = Set.empty
                                         Dividers = Set.empty
                                         ActivateOnClick = false
@@ -4356,9 +4357,9 @@ let tests =
                     <| fun () ->
                         let spec =
                             {
-                                Items = [ "A"; "B" ]
+                                Items = [ "A"; "B" ] |> ImmutableArray.CreateRange
                                 StyledRanges = Map.empty
-                                ValueColumns = []
+                                ValueColumns = ImmutableArray.Empty
                                 SectionHeaders = Set.empty
                                 Dividers = Set.empty
                                 ActivateOnClick = true
@@ -4380,7 +4381,7 @@ let tests =
 
                         let reordered =
                             { spec with
-                                Items = [ "B"; "A" ]
+                                Items = [ "B"; "A" ] |> ImmutableArray.CreateRange
                                 Selected = 0
                             }
 

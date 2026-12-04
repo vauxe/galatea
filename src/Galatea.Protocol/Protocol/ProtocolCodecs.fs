@@ -1656,8 +1656,13 @@ let sessionListEntry: J.Codec<SessionListEntry> =
     |> J.named "SessionListEntry"
 
 let sessionPage: J.Codec<SessionPage> =
-    J.record (fun entries cursor -> { entries = entries; cursor = cursor })
-    |> J.req "entries" (J.list sessionListEntry) (fun (x: SessionPage) -> x.entries)
+    let entries =
+        J.list sessionListEntry
+        |> J.imap (fun rows -> rows, None) fst
+        |> J.withCompactBytes snd
+
+    J.record (fun (rows, encoded) cursor -> SessionPage(rows, cursor, encoded))
+    |> J.req "entries" entries (fun (x: SessionPage) -> x.entries, x.EncodedEntries)
     |> J.opt "cursor" J.string _.cursor
     |> J.objectCodec
     |> J.named "SessionPage"

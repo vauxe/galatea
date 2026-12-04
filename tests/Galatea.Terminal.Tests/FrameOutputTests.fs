@@ -305,6 +305,99 @@ let tests =
                         let again = frame (written 10 2 [ 0, 0, "same", Style.Default ]) ValueNone
                         Expect.equal (FrameOutput.render full (ValueSome first) again) "" "idle output is empty"
 
+                    testCase "graphics writes match the original terminal bytes across Kitty chunks and Sixel repaints"
+                    <| fun () ->
+                        let options =
+                            { OutputOptions.Conservative with
+                                SynchronizedOutput = true
+                            }
+
+                        let reset = "\u001b[?2026h\u001b[?25l\u001b[0m\u001b[2J\u001b[?2026l"
+
+                        let overlay =
+                            "\u001b[?2026h\u001b[2;3H\u001b[0m界\u001b[0m\u001b[2;3H\u001b[?25h\u001b[?2026l"
+
+                        let placement = "\u001b[2;2H\u001b_Ga=T,f=100,i=42,p=1,c=6,r=2,z=-1,C=1,q=2,m="
+                        let st = "\u001b\\"
+
+                        let make format row text (payload: string) =
+                            let cells = written 8 3 [ 2, 1, text, Style.Default ]
+
+                            let rect =
+                                {
+                                    X = 1
+                                    Y = row
+                                    Width = 6
+                                    Height = 2
+                                }
+
+                            let painter = Painter(cells, rect, rect)
+
+                            if System.Text.Ascii.IsValid(payload.AsSpan()) then
+                                let bytes = System.Buffers.ArrayPool<byte>.Shared.Rent payload.Length
+
+                                let image =
+                                    use source = new Galatea.Avatar.CellFrame(6, 2, graphicsFormat = format)
+                                    let length = System.Text.Encoding.ASCII.GetBytes(payload.AsSpan(), bytes.AsSpan())
+                                    source.SetGraphicsUtf8(bytes, length)
+                                    let snapshot = Galatea.Avatar.TerminalFrame.Image source
+                                    bytes.AsSpan(0, length).Fill(0uy)
+                                    snapshot
+
+                                image.Draw(painter, enableGraphics = true)
+                            else
+                                painter.PlaceGraphics(42, 0, 0, 6, 2, payload, format)
+
+                            frame cells (ValueSome(struct (2, 1)))
+
+                        let check previous next (expected: string) =
+                            let output = FrameOutput.renderFrom options previous Default ValueNone next
+                            let bytes = output.WithUtf8(fun buffer size -> buffer.AsSpan(0, size).ToArray())
+                            Expect.sequenceEqual bytes (System.Text.Encoding.UTF8.GetBytes expected) "every wire byte"
+                            Expect.equal output.Length expected.Length "committed output character count"
+                            Expect.equal (FrameOutput.render options previous next) expected "string output"
+
+                        let chunk = String('A', 2048)
+                        let middle = st + "\u001b_Gq=2,m=1;"
+                        let last = st + "\u001b_Gq=2,m=0;"
+                        let splitPair = String('a', 2047) + "🙂"
+                        let kitty = make GraphicsFormat.KittyPng 1 "界"
+
+                        for payload, commands in
+                            [
+                                "A", "0;A"
+                                chunk, "0;" + chunk
+                                chunk + "b", "1;" + chunk + last + "b"
+                                chunk + chunk, "1;" + chunk + last + chunk
+                                chunk + chunk + "c", "1;" + chunk + middle + chunk + last + "c"
+                                splitPair, "1;" + splitPair.Substring(0, 2048) + last + splitPair.Substring(2048)
+                            ] do
+                            check ValueNone (kitty payload) (reset + placement + commands + st + overlay)
+                            check (ValueSome(kitty payload)) (kitty payload) ""
+
+                        let dcs = "\u001bP0;1;0q\"1;1;4;2#0!4B" + st
+
+                        let sixel row text =
+                            make GraphicsFormat.SixelDcs row text dcs
+
+                        let bottom = "\u001b[?8452h\u001b[2;2H" + dcs + "\u001b[?8452l"
+                        check ValueNone (sixel 0 "界") (reset + "\u001b[1;2H" + dcs + overlay)
+                        check ValueNone (sixel 1 "界") (reset + bottom + overlay)
+
+                        check
+                            (ValueSome(kitty chunk))
+                            (sixel 1 "界")
+                            ("\u001b[?2026h\u001b[?25l\u001b_Ga=d,d=i,i=42,q=2"
+                             + st
+                             + "\u001b[?2026l"
+                             + bottom
+                             + overlay)
+
+                        check
+                            (ValueSome(sixel 1 "界"))
+                            (sixel 1 "")
+                            ("\u001b[?25l" + bottom + "\u001b[0m\u001b[2;3H\u001b[?25h")
+
                     testCase "Kitty output keeps text above the raster and clears removed overlay cells"
                     <| fun () ->
                         let kitty text =

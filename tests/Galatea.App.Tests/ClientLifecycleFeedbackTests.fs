@@ -494,7 +494,7 @@ let tests =
 
                 let loaded =
                     receive
-                        (ServerFrame.Reply(HostReply.Sessions(requestId effects, { entries = entries; cursor = None })))
+                        (ServerFrame.Reply(HostReply.Sessions(requestId effects, (SessionPage.create entries None))))
                         loading
 
                 match loaded.panel.Value.state with
@@ -548,7 +548,7 @@ let tests =
                         | _ -> None)
 
                 let loaded =
-                    receive (ServerFrame.Reply(HostReply.Sessions(id, { entries = []; cursor = None }))) online
+                    receive (ServerFrame.Reply(HostReply.Sessions(id, (SessionPage.create [] None)))) online
 
                 match loaded.panel.Value.state with
                 | PanelPage.GroupEditor(GroupDetail.Edit local) ->

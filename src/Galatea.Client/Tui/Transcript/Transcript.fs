@@ -2,6 +2,7 @@ namespace Galatea.Tui
 
 open System
 open System.Collections.Generic
+open System.Collections.Immutable
 open System.Globalization
 open Galatea.Terminal
 open Markdig.Syntax
@@ -59,14 +60,18 @@ type private CachedTranscriptEntry =
         rows: TranscriptRow list
     }
 
+type private TranscriptLayoutChange =
+    | Unchanged
+    | LastEntry of TranscriptEntry
+    | AllEntries
+
 /// Immutable reading snapshot. Layout rows and their cache are derived values.
 type private TranscriptSnapshot =
     {
         entries: TranscriptEntry list
         entryIndex: Map<string, TranscriptEntry>
         entryOrder: Map<string, int>
-        rowIndex: IReadOnlyDictionary<string, struct (int * int)>
-        cache: IReadOnlyDictionary<string, CachedTranscriptEntry>
+        cache: ImmutableDictionary<string, struct (int * int * CachedTranscriptEntry)>
         rows: TranscriptRow array
         width: int
         height: int
@@ -78,7 +83,7 @@ type private TranscriptSnapshot =
         keyboardSelecting: bool
         dragPoint: struct (int * int) option
         horizontal: int
-        layoutDirty: bool
+        layoutChange: TranscriptLayoutChange
     }
 
 module private TranscriptSnapshot =
@@ -87,8 +92,7 @@ module private TranscriptSnapshot =
             entries = []
             entryIndex = Map.empty
             entryOrder = Map.empty
-            rowIndex = Dictionary<string, struct (int * int)>()
-            cache = Dictionary<string, CachedTranscriptEntry>()
+            cache = ImmutableDictionary.Empty
             rows = [||]
             width = 80
             height = 20
@@ -100,7 +104,7 @@ module private TranscriptSnapshot =
             keyboardSelecting = false
             dragPoint = None
             horizontal = 0
-            layoutDirty = true
+            layoutChange = AllEntries
         }
 
     let findEntry snapshot id = snapshot.entryIndex.TryFind id
@@ -123,14 +127,14 @@ module private TranscriptSnapshot =
                 }
 
     let entryRows snapshot id =
-        match snapshot.rowIndex.TryGetValue id with
-        | true, struct (first, count) -> ArraySegment(snapshot.rows, first, count)
+        match snapshot.cache.TryGetValue id with
+        | true, struct (first, count, _) -> ArraySegment(snapshot.rows, first, count)
         | _ -> ArraySegment.Empty
 
     let findRow snapshot (position: TranscriptPosition) =
-        match snapshot.rowIndex.TryGetValue position.EntryId with
+        match snapshot.cache.TryGetValue position.EntryId with
         | false, _ -> None
-        | true, struct (first, count) ->
+        | true, struct (first, count, _) ->
             let mutable found = None
             let mutable header = None
             let mutable tableGap = None
@@ -233,27 +237,31 @@ module private TranscriptSnapshot =
             else Some(rows.Offset + rows.Count - 1)
 
     let relayout snapshot =
-        if not snapshot.layoutDirty then
+        if snapshot.layoutChange = Unchanged then
             snapshot
         else
             let width = snapshot.width
-            let cache = Dictionary<string, CachedTranscriptEntry>(snapshot.entries.Length)
 
             let oldAnchor =
                 snapshot.anchor |> Option.orElseWith (fun () -> rowAnchor snapshot snapshot.top)
 
-            let ordered = snapshot.entries |> List.toArray
+            let prefix, changed, retained =
+                match snapshot.layoutChange with
+                | LastEntry entry ->
+                    let struct (first, _, _) = snapshot.cache[entry.id]
+                    first, [ entry ], snapshot.cache.Remove(entry.id)
+                | _ -> 0, snapshot.entries, ImmutableDictionary.Empty
 
-            let rows = ResizeArray<TranscriptRow>(snapshot.rows.Length)
-            let rowIndex = Dictionary<string, struct (int * int)>(ordered.Length)
+            let rows = ResizeArray<TranscriptRow>()
+            let cache = retained.ToBuilder()
 
-            for index = 0 to ordered.Length - 1 do
-                let entry = ordered[index]
+            for entry in changed do
+                let found, struct (_, _, old) = snapshot.cache.TryGetValue entry.id
 
                 let cached =
-                    match snapshot.cache.TryGetValue entry.id with
-                    | true, old when old.entry = entry && old.width = width -> old
-                    | found, old ->
+                    if found && old.entry = entry && old.width = width then
+                        old
+                    else
                         let prepared =
                             if found && old.entry.kind = entry.kind && old.entry.text = entry.text then
                                 old.prepared
@@ -279,27 +287,32 @@ module private TranscriptSnapshot =
                             rows = rendered
                         }
 
-                cache.Add(entry.id, cached)
+                let start = prefix + rows.Count
 
                 match cached.rows with
                 | [] -> ()
                 | first :: _ ->
-                    let start = rows.Count
-
-                    if rows.Count > 0 then
+                    if start > 0 then
                         rows.Add(first.Spacer())
 
                     rows.AddRange cached.rows
-                    rowIndex.Add(entry.id, struct (start, rows.Count - start))
 
-            let rows = rows.ToArray()
+                cache.Add(entry.id, struct (start, prefix + rows.Count - start, cached))
+
+            let rows =
+                if prefix = 0 then
+                    rows.ToArray()
+                else
+                    let combined = Array.zeroCreate (prefix + rows.Count)
+                    Array.Copy(snapshot.rows, combined, prefix)
+                    rows.CopyTo(combined, prefix)
+                    combined
 
             let laidOut =
                 { snapshot with
                     rows = rows
-                    rowIndex = rowIndex
-                    cache = cache
-                    layoutDirty = false
+                    cache = cache.ToImmutable()
+                    layoutChange = Unchanged
                 }
 
             let last = latestTop rows snapshot.height
@@ -674,27 +687,41 @@ module private TranscriptSnapshot =
         }
         |> keepCursorInHorizontalView
 
+    let rec private changedEntries (before: TranscriptEntry list) (after: TranscriptEntry list) =
+        match before, after with
+        | _ when obj.ReferenceEquals(before, after) -> Unchanged
+        | old :: rest, entry :: next when obj.ReferenceEquals(old, entry) || old = entry -> changedEntries rest next
+        | [ old ], [ entry ] when old.id = entry.id -> LastEntry entry
+        | _ -> AllEntries
+
     let setEntries (next: TranscriptEntry list) snapshot =
-        if next = snapshot.entries then
-            snapshot
-        else
-            let sameOrder =
-                List.length next = List.length snapshot.entries
-                && List.forall2
-                    (fun (before: TranscriptEntry) (after: TranscriptEntry) -> before.id = after.id)
-                    snapshot.entries
-                    next
+        match changedEntries snapshot.entries next with
+        | Unchanged -> snapshot
+        | change ->
+            let entries, order =
+                match change with
+                | LastEntry entry -> snapshot.entryIndex.Add(entry.id, entry), snapshot.entryOrder
+                | _ ->
+                    let order =
+                        if
+                            List.compareWith (fun a b -> String.CompareOrdinal(a.id, b.id)) snapshot.entries next = 0
+                        then
+                            snapshot.entryOrder
+                        else
+                            next |> List.mapi (fun index entry -> entry.id, index) |> Map.ofList
+
+                    (next |> List.map (fun entry -> entry.id, entry) |> Map.ofList), order
 
             let updated =
                 { snapshot with
                     entries = next
-                    entryIndex = next |> List.map (fun entry -> entry.id, entry) |> Map.ofList
-                    entryOrder =
-                        if sameOrder then
-                            snapshot.entryOrder
+                    entryIndex = entries
+                    entryOrder = order
+                    layoutChange =
+                        if snapshot.layoutChange = AllEntries then
+                            AllEntries
                         else
-                            next |> List.mapi (fun index entry -> entry.id, index) |> Map.ofList
-                    layoutDirty = true
+                            change
                 }
 
             let lookup = findEntry updated
@@ -717,11 +744,11 @@ module private TranscriptSnapshot =
             { snapshot with
                 width = columns
                 height = lines
-                layoutDirty = snapshot.layoutDirty || widthChanged
+                layoutChange = if widthChanged then AllEntries else snapshot.layoutChange
             }
 
         let positioned =
-            if heightChanged && not sized.layoutDirty then
+            if heightChanged && sized.layoutChange = Unchanged then
                 let last = latestTop sized.rows lines
 
                 let top =
@@ -1597,7 +1624,7 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
         let current = this.Current
 
         if
-            not current.layoutDirty
+            current.layoutChange = Unchanged
             && current.width = max 1 columns
             && current.height = max 1 lines
         then

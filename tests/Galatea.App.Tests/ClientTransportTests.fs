@@ -7,6 +7,7 @@ open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open System.Threading.Tasks.Sources
 open Expecto
 open Galatea.App.Common
 open Galatea.Protocol
@@ -169,7 +170,7 @@ let tests =
                                 )
 
                             let line = NotificationLine.encode note
-                            let bytes = Encoding.UTF8.GetBytes(line + "\n")
+                            let bytes = line.bytes.ToArray()
                             Expect.isLessThan bytes.Length 1_048_576 "framed byte count"
                             use stream = new MemoryStream(bytes)
                             let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
@@ -879,13 +880,7 @@ let tests =
                         for value in
                             [
                                 ServerFrame.Reply(
-                                    HostReply.Sessions(
-                                        "query-id",
-                                        {
-                                            entries = [ entry ]
-                                            cursor = Some "next"
-                                        }
-                                    )
+                                    HostReply.Sessions("query-id", SessionPage.create [ entry ] (Some "next"))
                                 )
                                 ServerFrame.Event(
                                     HostEvent.Session
@@ -918,7 +913,7 @@ let tests =
                             }
 
                         let page entries =
-                            (TestJson.text ({ entries = entries; cursor = None }: SessionPage))
+                            TestJson.text (SessionPage.create entries None)
 
                         let missing field =
                             let root = System.Text.Json.Nodes.JsonNode.Parse(page [ entry ]) |> nonNull
@@ -1021,10 +1016,71 @@ let tests =
                             (ClientProtocol.decode 4096 """{"kind":"ready","id":"old","items":[]}""")
                             "readiness uses a read-only query"
 
+                    testCase "NDJSON accepts exactly one MiB of escaped JSON and charges its LF separately"
+                    <| fun () ->
+                        let frame padding =
+                            ServerFrame.Reply(HostReply.Btw("limit", "s", "猫\n" + String('x', padding)))
+
+                        let overhead = (NotificationLine.encode (frame 0)).bytes.Length - 1
+                        let exact = frame (ClientLimits.maxObjectUtf8Bytes - overhead)
+                        let line = NotificationLine.encode exact
+
+                        Expect.equal
+                            line.bytes.Length
+                            (ClientLimits.maxObjectUtf8Bytes + 1)
+                            "LF follows a full-size object"
+
+                        Expect.equal
+                            (Encoding.UTF8.GetString(line.bytes.Span))
+                            (Protocol.encode exact + "\n")
+                            "identical JSON and one LF"
+
+                        let large =
+                            NotificationLine.encode (frame (ClientLimits.maxObjectUtf8Bytes - overhead + 1))
+
+                        Expect.equal
+                            large.sourceBytes
+                            (int64 line.bytes.Length + 1L)
+                            "source size survives the correlated refusal"
+
+                        match
+                            ClientProtocol.decode
+                                ClientLimits.maxObjectUtf8Bytes
+                                (Encoding.UTF8.GetString(large.bytes.Span))
+                        with
+                        | Ok(ServerFrame.Problem problem) ->
+                            Expect.equal
+                                (problem.id, problem.code)
+                                (Some "limit", ProblemCode.TooLarge)
+                                "correlated size refusal"
+                        | other -> failtestf "expected a size refusal, got %O" other
+
+                    testCase "Group snapshot handoff charges the source size of a bounded refusal"
+                    <| fun () ->
+                        let mutable disconnected = false
+
+                        let subscription =
+                            ChannelSubscription(ignore, _.sourceBytes, fun () -> disconnected <- true)
+
+                        let event =
+                            ServerFrame.Event(
+                                HostEvent.GroupDelta("g", "s", "agent", String('x', ClientLimits.maxObjectUtf8Bytes))
+                            )
+
+                        let frame = NotificationLine.encode event
+                        subscription.Start(Some "g")
+
+                        for _ in 1L .. ClientTransports.outputBytes / frame.sourceBytes do
+                            subscription.Publish(event, frame)
+
+                        Expect.isFalse disconnected "the handoff admits all original frames within its budget"
+                        subscription.Publish(event, frame)
+                        Expect.isTrue disconnected "an extra event evicts the stalled subscriber"
+
                     testCaseTask "an oversized query returns a correlated problem within the client line limit"
                     <| fun () ->
                         task {
-                            use output = new StringWriter()
+                            use output = new MemoryStream()
                             use writer = new ClientOutput(output, 2_000_000L, ignore, CancellationToken.None)
                             let payload = String.replicate 1_100_000 "x"
 
@@ -1035,7 +1091,7 @@ let tests =
                             )
 
                             do! writer.Complete()
-                            let line = output.ToString().Trim()
+                            let line = Encoding.UTF8.GetString(output.ToArray()).Trim()
 
                             Expect.isLessThan
                                 (Encoding.UTF8.GetByteCount line)
@@ -1048,6 +1104,35 @@ let tests =
                             | other -> failtestf "expected a correlated output-size problem: %O" other
                         }
 
+                    testCaseTask "the output pump consumes each synchronously completed write"
+                    <| fun () ->
+                        task {
+                            let mutable consumed = 0
+
+                            let result =
+                                { new IValueTaskSource with
+                                    member _.GetStatus _ = ValueTaskSourceStatus.Succeeded
+                                    member _.GetResult _ = consumed <- consumed + 1
+                                    member _.OnCompleted(_, _, _, _) = failtest "write already completed"
+                                }
+
+                            use output =
+                                { new MemoryStream() with
+                                    override _.WriteAsync(_: ReadOnlyMemory<byte>, _: CancellationToken) =
+                                        ValueTask(result, 0s)
+                                }
+
+                            use writer = new ClientOutput(output, 4096L, ignore, CancellationToken.None)
+
+                            let line =
+                                NotificationLine.encode (ServerFrame.Reply(HostReply.Btw("id", "s", "text")))
+
+                            writer.Send line
+                            writer.Send line
+                            do! writer.Complete()
+                            Expect.equal consumed 2 "release each pooled stream write exactly once"
+                        }
+
                     testCaseTask "a blocked writer cannot hold execution producers or grow its output queue"
                     <| fun () ->
                         task {
@@ -1058,12 +1143,10 @@ let tests =
                                 TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                             use output =
-                                { new TextWriter() with
-                                    member _.Encoding = Encoding.UTF8
-
-                                    member _.WriteLineAsync(_: ReadOnlyMemory<char>, cancellation: CancellationToken) =
+                                { new MemoryStream() with
+                                    override _.WriteAsync(_: ReadOnlyMemory<byte>, cancellation: CancellationToken) =
                                         entered.TrySetResult() |> ignore
-                                        blocked.Task.WaitAsync(cancellation)
+                                        ValueTask(blocked.Task.WaitAsync(cancellation))
                                 }
 
                             let mutable closed = 0

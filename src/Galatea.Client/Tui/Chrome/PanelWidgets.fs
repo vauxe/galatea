@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open System.Collections.Immutable
 open Galatea.App.Common
 open System
 open System.Collections.Generic
@@ -268,28 +269,32 @@ module internal PanelWidgets =
             (TerminalTheme.inputWell frame.palette editorElement)
 
     let listWithStyles key height selected select ranges columns (rows: (string * string * (unit -> unit)) list) =
-        let ids, labels, activate = List.unzip3 rows
+        let keys = rows |> List.map (fun (id, _, _) -> Some id)
+        let rows = Array.ofList rows
 
         let selected =
             selected
-            |> Option.bind (fun id -> List.tryFindIndex ((=) id) ids)
+            |> Option.bind (fun selected -> rows |> Array.tryFindIndex (fun (id, _, _) -> id = selected))
             |> Option.defaultValue 0
 
         Ui.listBox
             {
-                Items = List.map safeDisplay labels
+                Items =
+                    rows
+                    |> Seq.map (fun (_, label, _) -> safeDisplay label)
+                    |> ImmutableArray.CreateRange
                 StyledRanges = ranges
-                ValueColumns = columns
+                ValueColumns = columns |> ImmutableArray.CreateRange
                 SectionHeaders = Set.empty
                 Dividers = Set.empty
                 ActivateOnClick = true
                 ActiveWhenUnfocused = false
                 ViewKey = Some key
                 Selected = selected
-                OnFocus = fun index -> List.tryItem index ids |> Option.iter select
-                OnActivate = fun index -> List.tryItem index activate |> Option.iter (fun action -> action ())
+                OnFocus = fun index -> Array.tryItem index rows |> Option.iter (fun (id, _, _) -> select id)
+                OnActivate = fun index -> Array.tryItem index rows |> Option.iter (fun (_, _, action) -> action ())
             }
-        |> Ui.pointerRows (List.map Some ids)
+        |> Ui.pointerRows keys
         |> Ui.key key
         |> Ui.bind TerminalKeys.configureControl
         |> Ui.fixedHeight (max 1 (min height rows.Length))
@@ -369,9 +374,9 @@ module internal PanelWidgets =
             let widget =
                 Ui.listBox
                     {
-                        Items = displayItems
+                        Items = displayItems |> ImmutableArray.CreateRange
                         StyledRanges = Map.empty
-                        ValueColumns = valueColumns
+                        ValueColumns = valueColumns |> ImmutableArray.CreateRange
                         SectionHeaders = headers
                         Dividers = dividers
                         ActivateOnClick = true

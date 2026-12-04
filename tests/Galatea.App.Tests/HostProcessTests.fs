@@ -793,32 +793,30 @@ let private scriptedPrintListing (listed: SessionDetail) (snapshot: SessionDetai
                         ServerFrame.Reply(
                             HostReply.Sessions(
                                 id,
-                                {
-                                    entries =
-                                        [
-                                            let entry =
-                                                {
-                                                    snapshot = SessionSummary.ofDetail listed
-                                                    activity = "idle"
-                                                    priority = 2L
-                                                    last_activity = 1L
+                                SessionPage.create
+                                    [
+                                        let entry =
+                                            {
+                                                snapshot = SessionSummary.ofDetail listed
+                                                activity = "idle"
+                                                priority = 2L
+                                                last_activity = 1L
+                                            }
+
+                                        yield entry
+
+                                        if query.session_id.IsNone then
+                                            yield
+                                                { entry with
+                                                    snapshot =
+                                                        { entry.snapshot with
+                                                            session = "newer"
+                                                            group_id = Some "group"
+                                                        }
+                                                    last_activity = 2L
                                                 }
-
-                                            yield entry
-
-                                            if query.session_id.IsNone then
-                                                yield
-                                                    { entry with
-                                                        snapshot =
-                                                            { entry.snapshot with
-                                                                session = "newer"
-                                                                group_id = Some "group"
-                                                            }
-                                                        last_activity = 2L
-                                                    }
-                                        ]
-                                    cursor = None
-                                }
+                                    ]
+                                    None
                             )
                         )
                     )

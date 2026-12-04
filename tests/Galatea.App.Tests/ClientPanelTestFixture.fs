@@ -319,18 +319,16 @@ let sessions () =
                 page =
                     Some(
                         "",
-                        {
-                            entries =
-                                [ root; child ]
-                                |> List.map (fun snapshot ->
-                                    {
-                                        snapshot = snapshot |> SessionSummary.ofDetail
-                                        activity = ""
-                                        priority = 2L
-                                        last_activity = 1L
-                                    })
-                            cursor = Some "older"
-                        }
+                        SessionPage.create
+                            ([ root; child ]
+                             |> List.map (fun snapshot ->
+                                 {
+                                     snapshot = snapshot |> SessionSummary.ofDetail
+                                     activity = ""
+                                     priority = 2L
+                                     last_activity = 1L
+                                 }))
+                            (Some "older")
                     )
             }
 

@@ -70,23 +70,35 @@ module JsonCodec =
     let private documentOptions = JsonDocumentOptions(MaxDepth = maxDepth)
     let compact = JsonWriterOptions(MaxDepth = maxDepth)
 
+    let internal withCompactBytes prepared inner =
+        let write (writer: Utf8JsonWriter) value =
+            match prepared value with
+            | Some(bytes: ReadOnlyMemory<byte>) when writer.Options = compact ->
+                writer.WriteRawValue(bytes.Span, skipInputValidation = true)
+            | _ -> inner.write writer value
+
+        { inner with write = write }
+
     let indented =
         JsonWriterOptions(MaxDepth = maxDepth, Indented = true, NewLine = "\n")
 
-    let private buffer options write =
+    let internal writeMemory options write =
         let bytes = ArrayBufferWriter<byte>()
         use writer = new Utf8JsonWriter(bytes, options)
         write writer
         writer.Flush()
         bytes.WrittenMemory
 
-    let writeBytes options write = (buffer options write).ToArray()
+    let writeBytes options write = (writeMemory options write).ToArray()
 
     let writeString options write =
-        Encoding.UTF8.GetString((buffer options write).Span)
+        Encoding.UTF8.GetString((writeMemory options write).Span)
 
     let writeElement write =
-        JsonElement.Parse((buffer compact write).Span, documentOptions)
+        JsonElement.Parse((writeMemory compact write).Span, documentOptions)
+
+    let internal encodeToMemory codec value =
+        writeMemory compact (fun w -> encode codec w value)
 
     let encodeToBytes codec value =
         writeBytes compact (fun w -> encode codec w value)

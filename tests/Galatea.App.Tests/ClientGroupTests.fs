@@ -2961,13 +2961,7 @@ let private interactions =
                                     do!
                                         second.Notify(
                                             ServerFrame.Reply(
-                                                HostReply.Sessions(
-                                                    id,
-                                                    {
-                                                        entries = [ unrelated ]
-                                                        cursor = None
-                                                    }
-                                                )
+                                                HostReply.Sessions(id, SessionPage.create [ unrelated ] None)
                                             ),
                                             token
                                         )
@@ -3492,20 +3486,18 @@ let private existingTests =
 
 let private workspaceAndCockpit =
     let sessionPage cursor ids : SessionPage =
-        {
-            entries =
-                [
-                    for id in ids do
-                        yield
-                            {
-                                snapshot = session id |> SessionSummary.ofDetail
-                                activity = "idle"
-                                priority = 2L
-                                last_activity = 0L
-                            }
-                ]
-            cursor = cursor
-        }
+        SessionPage.create
+            [
+                for id in ids do
+                    yield
+                        {
+                            snapshot = session id |> SessionSummary.ofDetail
+                            activity = "idle"
+                            priority = 2L
+                            last_activity = 0L
+                        }
+            ]
+            cursor
 
     let sessionRequest effects =
         sends effects

@@ -2322,7 +2322,7 @@ let tests =
                                         send
                                             writer
                                             (ServerFrame.Reply(
-                                                HostReply.Sessions(id, { entries = [ entry ]; cursor = None })
+                                                HostReply.Sessions(id, SessionPage.create [ entry ] None)
                                             ))
                                             cancellation
                                 | other -> failtestf "Expected Sessions query, got %O" other

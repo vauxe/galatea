@@ -80,7 +80,7 @@ let private fixtureScope = String('a', 64)
 let private resolved kind model =
     RequestModel.resolve (configuration kind "http://provider.invalid") (settings model) fixtureScope
 
-let private noFiles (_: SessionId) (_: FileRef) : byte array = failwith "no files in this fixture"
+let private noFiles (_: SessionId) (_: FileRef) : 'a = failwith "no files in this fixture"
 
 let private parse (value: string) = JsonNode.Parse value |> nonNull
 
@@ -861,6 +861,165 @@ let private renderingTests =
                         (at "messages.2.reasoning_content" body)
                         "absent and empty native reasoning are omitted"
 
+            testCase "Image budget charges every occurrence and checks length before reading"
+            <| fun () ->
+                let first, repeated = FileRef "first", FileRef "repeated"
+                let missing = FileRef "missing"
+                let image file = Part.Image(file, "image/png")
+
+                let history =
+                    request
+                        "fixture-model"
+                        [
+                            MessageBody.Input(Source.User, [ image missing; image first; image repeated ])
+                            MessageBody.Result("call", TaskReply.Finished(Outcome.Returned [ image repeated ]))
+                        ]
+
+                let opened = ResizeArray<FileRef>()
+                let mutable bytesRead = 0
+
+                let files _ file =
+                    opened.Add file
+
+                    if file = missing then
+                        raise (FileNotFoundException "fixture missing")
+
+                    { new MemoryStream([| 1uy; 2uy; 3uy |]) with
+                        override this.Read(buffer: Span<byte>) =
+                            let count = base.Read buffer
+                            bytesRead <- bytesRead + count
+                            count
+                    }
+                    :> Stream
+
+                let exact = ImageFiles.load 9L true files history |> decoded
+                Expect.sequenceEqual opened [ missing; first; repeated ] "read every distinct file once"
+                Expect.equal exact[session, repeated] (Ok [| 1uy; 2uy; 3uy |]) "exact limit preserves the snapshot"
+                Expect.equal exact[session, missing] (Error "fixture missing") "unreadable image retains its note"
+                bytesRead <- 0
+
+                match ImageFiles.load 8L true files history with
+                | Ok _ -> failtest "Repeated image exceeded the request budget."
+                | Error fault ->
+                    Expect.equal fault.kind ProviderErrorKind.ContextLimit "the host can compact"
+                    Expect.isFalse fault.submitted "refused locally"
+                    Expect.equal bytesRead 3 "the file whose copies overflow was never read"
+
+                bytesRead <- 0
+                ImageFiles.load 0L false files history |> decoded |> ignore
+                Expect.equal bytesRead 0 "omitted images consume no read or wire budget"
+
+            testCaseTask "Each dialect streams intact multi-chunk image fields and text with a known length"
+            <| fun () ->
+                task {
+                    let name = "fixture-model"
+                    let longText = String('x', 4095) + "🙂\"\n" + String('界', 6000)
+                    let first, second = FileRef "first", FileRef "second"
+                    let data = Array.init 41003 (fun i -> byte (i % 256))
+
+                    let images =
+                        Map.ofList [ (session, first), Ok data; (session, second), Ok [| 251uy; 255uy |] ]
+
+                    let history =
+                        request
+                            name
+                            [
+                                MessageBody.Input(
+                                    Source.User,
+                                    [
+                                        Part.Text longText
+                                        Part.Image(first, "image/png")
+                                        Part.Image(second, "image/jpeg")
+                                    ]
+                                )
+                            ]
+
+                    for kind, render, firstPath, secondPath, dataUrl in
+                        [
+                            ProviderKind.OpenAi,
+                            ResponsesDialect.render,
+                            "input.1.content.1.image_url",
+                            "input.1.content.2.image_url",
+                            true
+                            ProviderKind.ChatGpt,
+                            ResponsesDialect.render,
+                            "input.2.content.1.image_url",
+                            "input.2.content.2.image_url",
+                            true
+                            ProviderKind.OpenAiCompat,
+                            ChatDialect.render,
+                            "messages.1.content.1.image_url.url",
+                            "messages.1.content.2.image_url.url",
+                            true
+                            ProviderKind.Anthropic,
+                            renderMessages,
+                            "messages.0.content.1.source.data",
+                            "messages.0.content.2.source.data",
+                            false
+                        ] do
+                        let body = render (resolved kind name) images history
+                        use content = new RequestContent(body)
+                        let declared = content.Headers.ContentLength
+                        let mutable largest = 0
+
+                        use output =
+                            { new MemoryStream() with
+                                override this.WriteAsync(buffer: ReadOnlyMemory<byte>, ct) =
+                                    largest <- max largest buffer.Length
+                                    base.WriteAsync(buffer, ct)
+                            }
+
+                        do! content.CopyToAsync output
+                        let bytes = output.ToArray()
+                        Expect.equal declared (Nullable(int64 bytes.Length)) "exact Content-Length"
+                        Expect.isLessThan largest 65536 "bounded writes"
+                        let actual = JsonNode.Parse(ReadOnlySpan bytes) |> nonNull
+
+                        let expected prefix data =
+                            (if dataUrl then prefix else "") + Convert.ToBase64String(data: byte[])
+
+                        Expect.equal (str (at firstPath actual)) (expected "data:image/png;base64," data) kind.key
+
+                        Expect.equal
+                            (str (at secondPath actual))
+                            (expected "data:image/jpeg;base64," [| 251uy; 255uy |])
+                            kind.key
+
+                        Expect.isTrue
+                            (JsonNode.DeepEquals(actual, parseRendered body))
+                            "text, tools, and all sibling fields"
+
+                        output.SetLength 0L
+                        do! content.CopyToAsync output
+                        Expect.sequenceEqual (output.ToArray()) bytes "transport can replay the same snapshot"
+                }
+
+            testCaseTask "Streaming preserves long strings in opaque native replay items"
+            <| fun () ->
+                task {
+                    let model = resolved ProviderKind.OpenAi "fixture-model"
+                    let cipher = String('q', 4095) + "🙂" + String('a', 8192)
+
+                    let turn =
+                        ResponsesDialect.decode model "" (element (responsesTurn.Replace("cipher", cipher)))
+                        |> decoded
+
+                    let body = ResponsesDialect.render model noImages (continuation model.model turn)
+                    use content = new RequestContent(body)
+                    let! bytes = content.ReadAsByteArrayAsync()
+                    let actual = JsonNode.Parse(ReadOnlySpan bytes) |> nonNull
+                    Expect.isTrue (JsonNode.DeepEquals(actual, parseRendered body)) "complete native history"
+
+                    let replay =
+                        (nonNull actual["input"]).AsArray()
+                        |> Seq.find (fun item ->
+                            at "type" (nonNull item)
+                            |> Option.ofObj
+                            |> Option.exists (fun kind -> str kind = "reasoning"))
+
+                    Expect.equal (str (at "encrypted_content" (nonNull replay))) cipher "opaque replay data"
+                }
+
             testCase "Images load from Session files and follow Chat tool results in one user message"
             <| fun () ->
                 let model = resolved ProviderKind.OpenAiCompat "fixture-model"
@@ -868,7 +1027,7 @@ let private renderingTests =
 
                 let files (owner: SessionId) (FileRef file) =
                     requested <- (owner, file) :: requested
-                    [| 1uy; 2uy; 3uy |]
+                    new MemoryStream([| 1uy; 2uy; 3uy |]) :> Stream
 
                 let turn =
                     { emptyTurn "fixture-model" with
@@ -896,7 +1055,11 @@ let private renderingTests =
                         ]
 
                 let body =
-                    ChatDialect.render model (ImageFiles.load files images) images |> parseRendered
+                    ChatDialect.render
+                        model
+                        (ImageFiles.load ContentMedia.maximumAttachmentBytes true files images |> decoded)
+                        images
+                    |> parseRendered
 
                 let messages = (nonNull body["messages"]).AsArray()
                 Expect.equal requested [ session, "img.png" ] "the image is read from its Session"
@@ -2742,6 +2905,41 @@ let private deadlineTests =
     testList
         "provider deadlines"
         [
+            testCaseTask "Oversized repeated images refuse the turn before transport"
+            <| fun () ->
+                withKey (fun key ->
+                    task {
+                        let history =
+                            request
+                                "fixture-model"
+                                [
+                                    MessageBody.Input(
+                                        Source.User,
+                                        List.replicate 2 (Part.Image(FileRef "large", "image/png"))
+                                    )
+                                ]
+
+                        let files _ _ =
+                            { new MemoryStream() with
+                                override _.Length = ContentMedia.maximumAttachmentBytes / 2L + 1L
+                                override _.Read(_: Span<byte>) = failtest "Over-budget file was read."
+                            }
+                            :> Stream
+
+                        let adapter =
+                            ProviderScope.createWithTransport
+                                (fun _ _ _ _ _ _ -> failtest "Over-budget request reached transport.")
+                                (apiKeyConfiguration ProviderKind.OpenAi "https://provider.invalid" key)
+                                files
+                                (RegistrationSources ChatGptAuth.createSource)
+                                history.settings
+
+                        let! result = adapter.stream history (fun _ _ -> ()) CancellationToken.None
+                        let error = failed result
+                        Expect.equal error.kind ProviderErrorKind.ContextLimit "host can compact"
+                        Expect.isFalse error.started "never sent"
+                    })
+
             testCaseTask "stalling response headers are unavailable before the request starts"
             <| fun () ->
                 withKey (fun key ->
@@ -3494,7 +3692,7 @@ let private scopeTests =
                     task {
                         let mutable sent = ""
 
-                        let transport _ _ _ (body: JsonObject) (event: JsonElement -> Next) _ =
+                        let transport _ _ _ { json = body } (event: JsonElement -> Next) _ =
                             sent <- body.ToJsonString()
 
                             let raw =
@@ -3620,7 +3818,7 @@ let private persistentScopeTests =
 
                         let sent = ResizeArray<_>()
 
-                        let transport _ _ headers (body: JsonObject) onEvent _ =
+                        let transport _ _ headers { json = body } onEvent _ =
                             sent.Add(headers, body.ToJsonString())
 
                             match onEvent (element responsesTurn) with
@@ -3741,7 +3939,7 @@ let private persistentScopeTests =
 
                                         let mutable submitted = ""
 
-                                        let transport _ _ _ (body: JsonObject) onEvent _ =
+                                        let transport _ _ _ { json = body } onEvent _ =
                                             submitted <- body.ToJsonString()
 
                                             match onEvent (element raw) with
@@ -4206,7 +4404,7 @@ let private boundaryRegressionTests =
                             let model = RequestModel.resolve config configured fixtureScope
                             let history = ChatDialect.decode model (element chatTurn) |> decoded
 
-                            let transport _ _ _ (body: JsonObject) onEvent _ =
+                            let transport _ _ _ { json = body } onEvent _ =
                                 Expect.isFalse
                                     (body.ToJsonString().Contains "marker-thought")
                                     "credential failure renders neutral history"
@@ -4302,7 +4500,7 @@ let private boundaryRegressionTests =
 
                             let mutable bodies = []
 
-                            let transport _ _ _ (body: JsonObject) onEvent _ =
+                            let transport _ _ _ { json = body } onEvent _ =
                                 bodies <- body :: bodies
                                 onEvent (element chatTurn) |> ignore
                                 Task.FromResult(Ok())
@@ -4367,7 +4565,10 @@ let private boundaryRegressionTests =
                                 model
                                 "http://provider.invalid"
                                 []
-                                (JsonObject())
+                                {
+                                    json = JsonObject()
+                                    hasImages = false
+                                }
                                 (fun _ -> failtest "Malformed JSON reached the consumer")
                                 CancellationToken.None
 

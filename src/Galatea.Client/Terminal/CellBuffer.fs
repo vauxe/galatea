@@ -62,7 +62,7 @@ type GraphicsFormat =
 
 /// Optional pixel graphics placement anchored to an unclipped cell rectangle.
 [<Struct>]
-type GraphicsPlacement =
+type GraphicsPlacement<'Payload> =
     {
         Id: int
         Format: GraphicsFormat
@@ -70,8 +70,61 @@ type GraphicsPlacement =
         Row: int
         Columns: int
         Rows: int
-        Payload: string
+        Payload: 'Payload
     }
+
+    member internal this.MapPayload(map) =
+        {
+            Id = this.Id
+            Format = this.Format
+            Column = this.Column
+            Row = this.Row
+            Columns = this.Columns
+            Rows = this.Rows
+            Payload = map this.Payload
+        }
+
+type GraphicsPlacement = GraphicsPlacement<string>
+
+/// Snapshots own their validated worker bytes. The public text API also accepts arbitrary UTF-16.
+[<CustomEquality; NoComparison>]
+type internal GraphicsPayload =
+    | Ascii of byte array
+    | OtherText of string
+
+    static member FromText(text: string) =
+        if not (obj.ReferenceEquals(text, null)) && Text.Ascii.IsValid(text.AsSpan()) then
+            Ascii(Text.Encoding.ASCII.GetBytes text)
+        else
+            OtherText text
+
+    member this.IsEmpty =
+        match this with
+        | Ascii bytes -> bytes.Length = 0
+        | OtherText text -> String.IsNullOrEmpty text
+
+    override this.ToString() =
+        match this with
+        | Ascii bytes -> Text.Encoding.ASCII.GetString bytes
+        | OtherText text -> text
+
+    override this.Equals(other) =
+        match other with
+        | :? GraphicsPayload as payload ->
+            obj.ReferenceEquals(this, payload)
+            || (match this, payload with
+                | Ascii a, Ascii b -> a.AsSpan().SequenceEqual b
+                | OtherText a, OtherText b -> a = b
+                | _ -> false)
+        | _ -> false
+
+    override this.GetHashCode() =
+        match this with
+        | Ascii bytes ->
+            let mutable hash = HashCode()
+            hash.AddBytes(bytes)
+            hash.ToHashCode()
+        | OtherText text -> hash text
 
 [<Struct>]
 type GraphicsScrim =
@@ -98,7 +151,7 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
     let scrims = ResizeArray<GraphicsScrim>()
     let mutable backdrop: Cell array = Array.empty
     let mutable hasBackdrop = false
-    let mutable graphics: GraphicsPlacement voption = ValueNone
+    let mutable graphics: GraphicsPlacement<GraphicsPayload> voption = ValueNone
 
     let index x y = y * width + x
 
@@ -219,6 +272,15 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
     member internal _.RawCells = cells
 
     member _.Graphics
+        with get () = graphics |> ValueOption.map (fun placement -> placement.MapPayload(string))
+        and set (value: GraphicsPlacement voption) =
+            graphics <-
+                value
+                |> ValueOption.map (fun placement -> placement.MapPayload(GraphicsPayload.FromText))
+
+    member internal _.HasGraphics = graphics.IsSome
+
+    member internal _.Raster
         with get () = graphics
         and set value = graphics <- value
 

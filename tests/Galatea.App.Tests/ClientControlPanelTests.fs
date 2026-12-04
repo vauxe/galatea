@@ -1565,10 +1565,9 @@ let private existingTests =
                                                         page =
                                                             Some(
                                                                 "",
-                                                                {
-                                                                    entries = [ QueryResponseFixtures.entry row ]
-                                                                    cursor = None
-                                                                }
+                                                                SessionPage.create
+                                                                    [ QueryResponseFixtures.entry row ]
+                                                                    None
                                                             )
                                                     }
                                         }

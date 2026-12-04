@@ -28,7 +28,7 @@ module internal BackendContent =
     let private inlineChars = 30_000
     let private strict = UTF8Encoding(false, true)
 
-    let decode (bytes: byte array) =
+    let private decode (bytes: byte array) =
         try
             Some(strict.GetString bytes)
         with :? DecoderFallbackException ->
@@ -109,8 +109,6 @@ module internal BackendContent =
 
 /// File I/O for attachments and stored Session content.
 module internal BackendFiles =
-    let private maximumAttachmentBytes = 64L * 1024L * 1024L
-
     /// Reads explicit local attachment paths. They come only from local clients and never widen file authority.
     let read workdir (paths: string list) =
         result {
@@ -136,7 +134,7 @@ module internal BackendFiles =
                     return
                         {
                             name = Path.GetFileName path
-                            media = ContentMedia.detect bytes (BackendContent.decode bytes)
+                            media = ContentMedia.detect bytes
                             bytes = bytes
                         }
                 }
@@ -149,7 +147,7 @@ module internal BackendFiles =
                         |> Result.bind (fun (read, remaining) ->
                             readOne remaining supplied
                             |> Result.map (fun content -> read @ [ content ], remaining - content.bytes.LongLength)))
-                    (Ok([], maximumAttachmentBytes))
+                    (Ok([], ContentMedia.maximumAttachmentBytes))
 
             return contents
         }

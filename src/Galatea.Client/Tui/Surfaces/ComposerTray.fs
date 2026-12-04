@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open System.Collections.Immutable
 open System
 open Galatea.Protocol
 open Galatea.Terminal
@@ -658,12 +659,12 @@ module ComposerTray =
         let content =
             Ui.listBox
                 {
-                    Items = labels
+                    Items = labels |> ImmutableArray.CreateRange
                     SectionHeaders = Set.empty
                     Dividers = Set.empty
                     ActivateOnClick = false
                     StyledRanges = Map.empty
-                    ValueColumns = []
+                    ValueColumns = ImmutableArray.Empty
                     ActiveWhenUnfocused = false
                     ViewKey = None
                     Selected = selected
@@ -771,15 +772,16 @@ module ComposerTray =
             yield
                 (Ui.listBox
                     {
-                        Items = List.map fst rows
+                        Items = Seq.map fst rows |> ImmutableArray.CreateRange
                         StyledRanges = Map.empty
                         ValueColumns =
                             rows
-                            |> List.map (fun (label, token) ->
+                            |> Seq.map (fun (label, token) ->
                                 if Some label = token then
                                     Some(0, ListValueTone.Styled(TerminalTheme.foreground palette.EditedFile))
                                 else
                                     None)
+                            |> ImmutableArray.CreateRange
                         SectionHeaders =
                             rows
                             |> List.indexed

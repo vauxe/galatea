@@ -55,7 +55,7 @@ module internal CommandResults =
                                         if
                                             slash
                                             && active
-                                            && not (painter.Buffer.HasBackdrop || painter.Buffer.Graphics.IsSome)
+                                            && not (painter.Buffer.HasBackdrop || painter.Buffer.HasGraphics)
                                         then
                                             palette.SlashCommandBackground
                                         else

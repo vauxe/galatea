@@ -10,6 +10,8 @@ type Arranged =
         Bounds: Rect
         /// The visible part of the bounds, after scrolling and clipping.
         Clip: Rect
+        /// Styled label rows and the source spaces skipped at each soft break.
+        WrappedRows: (Span list * int voption) list
         Children: Arranged list
     }
 
@@ -73,9 +75,12 @@ type UiViewState =
         elif spec.IsSelectable index then
             index
         else
-            [ 0 .. spec.Items.Length - 1 ]
-            |> List.tryFind spec.IsSelectable
-            |> Option.defaultValue index
+            let mutable first = 0
+
+            while first < spec.Items.Length && not (spec.IsSelectable first) do
+                first <- first + 1
+
+            if first < spec.Items.Length then first else index
 
     member internal this.ListTop(key: string, spec: ListSpec, height: int) =
         let count = spec.Items.Length
@@ -343,22 +348,22 @@ module internal UiLayout =
         if current.Count > 0 || rows.Count = 0 then
             finish ()
 
-        List.ofSeq rows
-
-    let wrapLine (line: Span list) columns =
-        wrapRows line columns |> List.map (fun struct (spans, _, _) -> spans)
+        rows
 
     let wrappedLines lines columns =
-        lines
-        |> List.collect (fun line ->
-            let rec breaks =
-                function
-                | struct (spans, _, ending) :: ((struct (_, start, _) :: _) as rest) ->
-                    (spans, ValueSome(max 0 (start - ending))) :: breaks rest
-                | [ struct (spans, _, _) ] -> [ spans, ValueNone ]
-                | [] -> []
+        [
+            for line in lines do
+                let rows = wrapRows line columns
 
-            breaks (wrapRows line columns))
+                for index = 0 to rows.Count - 1 do
+                    let struct (spans, _, ending) = rows[index]
+
+                    if index + 1 < rows.Count then
+                        let struct (_, start, _) = rows[index + 1]
+                        yield spans, ValueSome(max 0 (start - ending))
+                    else
+                        yield spans, ValueNone
+        ]
 
     let rec naturalWidth (element: Element) =
         match element.Width with
@@ -384,7 +389,7 @@ module internal UiLayout =
             | ListBox spec ->
                 2
                 + (spec.Items
-                   |> List.fold (fun widest item -> max widest (TextWidth.measure item)) 0)
+                   |> Seq.fold (fun widest item -> max widest (TextWidth.measure item)) 0)
             | Edit(spec, _) -> TextWidth.measure spec.Prompt + 1
 
     /// Sizes along an axis: fixed and content sizes first, then shares of the
@@ -432,25 +437,25 @@ module internal UiLayout =
             left <- left - size
             size)
 
-    let rec heightFor (element: Element) (width: int) =
+    let rec private measureHeight wrap (element: Element) (width: int) =
         match element.Height with
         | Size.Fixed cells -> cells
         | _ ->
             match element.Node with
             | Empty -> 0
-            | Label(lines, Wrap) -> lines |> List.sumBy (fun line -> (wrapLine line width).Length)
+            | Label(lines, Wrap) -> wrap lines width |> List.length
             | Label(lines, _) -> lines.Length
             | Stack(Vertical, children) ->
                 children
                 |> List.sumBy (fun child ->
                     match child.Height with
                     | Size.Fixed cells -> cells
-                    | _ -> heightFor child width)
+                    | _ -> measureHeight wrap child width)
             | Stack(Horizontal, children) ->
                 let widths =
                     distribute width (children |> List.map (fun child -> child.Width, (fun () -> naturalWidth child)))
 
-                List.map2 heightFor children widths |> List.fold max 0
+                List.map2 (measureHeight wrap) children widths |> List.fold max 0
             | Flow children ->
                 let mutable rows = 0
                 let mutable used = 0
@@ -465,18 +470,18 @@ module internal UiLayout =
                         rowHeight <- 0
 
                     used <- used + (if used > 0 then 1 else 0) + childWidth
-                    rowHeight <- max rowHeight (heightFor child childWidth)
+                    rowHeight <- max rowHeight (measureHeight wrap child childWidth)
 
                 rows + rowHeight
             | Layers layers ->
                 layers
-                |> List.fold (fun tallest layer -> max tallest (heightFor layer.Content width)) 0
-            | Padded(left, right, top, bottom, child) -> top + bottom + heightFor child (width - left - right)
-            | Bordered(_, child) -> 2 + heightFor child (width - 2)
+                |> List.fold (fun tallest layer -> max tallest (measureHeight wrap layer.Content width)) 0
+            | Padded(left, right, top, bottom, child) -> top + bottom + measureHeight wrap child (width - left - right)
+            | Bordered(_, child) -> 2 + measureHeight wrap child (width - 2)
             | Painted(_, child)
             | FrostedScrim(_, _, child)
             | Scroll child
-            | Placed(_, _, child) -> heightFor child width
+            | Placed(_, _, child) -> measureHeight wrap child width
             | Canvas spec -> spec.Measure width
             | Button _ -> 1
             | ListBox spec -> max 1 spec.Items.Length
@@ -487,6 +492,9 @@ module internal UiLayout =
                     (EditorLayout.geometryFor spec.Editor.Text columns spec.Wrap masked).Rows.Length
 
                 max 1 (min spec.MaximumRows (max spec.MinimumRows count))
+
+    let heightFor element width =
+        measureHeight wrappedLines element width
 
     let rec translate dy (arranged: Arranged) =
         { arranged with
@@ -525,12 +533,26 @@ module internal UiLayout =
 
     /// Lay out an element in bounds. `focused` keeps a focused element inside
     /// a scrolling area visible.
-    let rec arrange (state: UiViewState) (focused: string) (element: Element) (bounds: Rect) (clip: Rect) =
+    let rec private arrangeWith
+        wrap
+        (state: UiViewState)
+        (focused: string)
+        (element: Element)
+        (bounds: Rect)
+        (clip: Rect)
+        =
+        let arrange = arrangeWith wrap
+        let heightFor = measureHeight wrap
+
         let node children =
             {
                 Element = element
                 Bounds = bounds
                 Clip = bounds.Intersect clip
+                WrappedRows =
+                    match element.Node with
+                    | Label(lines, Wrap) -> wrap lines bounds.Width
+                    | _ -> []
                 Children = children
             }
 
@@ -702,6 +724,32 @@ module internal UiLayout =
 
             [ translate -offset content |> clipTo inner ] |> node
         | _ -> node []
+
+    let arrange state focused element bounds clip =
+        // Layout can measure a label several times through enclosing stacks or scrolls.
+        // Only the arranged rows survive this pass, including their soft-break metadata.
+        let widths =
+            Dictionary<int, Dictionary<Span list list, (Span list * int voption) list>>()
+
+        let wrap lines columns =
+            let width = max 1 columns
+
+            let labels =
+                match widths.TryGetValue width with
+                | true, labels -> labels
+                | _ ->
+                    let labels = Dictionary<_, _>(HashIdentity.Reference)
+                    widths.Add(width, labels)
+                    labels
+
+            match labels.TryGetValue lines with
+            | true, rows -> rows
+            | _ ->
+                let rows = wrappedLines lines width
+                labels.Add(lines, rows)
+                rows
+
+        arrangeWith wrap state focused element bounds clip
 
     /// Every focusable element in tree order.
     let focusables (arranged: Arranged) (region: string) =

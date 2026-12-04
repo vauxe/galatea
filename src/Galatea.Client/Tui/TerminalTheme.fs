@@ -872,7 +872,7 @@ module TerminalTheme =
 
     let canvasStyle (palette: TerminalPalette) (painter: Painter) =
         let background =
-            if painter.Buffer.HasBackdrop || painter.Buffer.Graphics.IsSome then
+            if painter.Buffer.HasBackdrop || painter.Buffer.HasGraphics then
                 Default
             else
                 palette.Background

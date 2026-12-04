@@ -18,7 +18,7 @@ module internal ChatDialect =
             node
                 [
                     "type", text "image_url"
-                    "image_url", node [ "url", text (Blocks.dataUrl mediaType data); "detail", text detail ]
+                    "image_url", node [ "url", Blocks.dataUrl mediaType data; "detail", text detail ]
                 ]
 
     let private userMessage (model: RequestModel) blocks : JsonNode =

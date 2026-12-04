@@ -5456,6 +5456,29 @@ let private configTests =
                         [ "custom" ]
                         "unknown project model offers only its configured effort")
 
+            testCase "attachment reads classify signatures and preserve strict UTF-8 text"
+            <| fun () ->
+                Fixtures.withDirectorySync "attachment-content" (fun directory ->
+                    let plan name (bytes: byte array) =
+                        File.WriteAllBytes(Path.Combine(directory, name), bytes)
+                        BackendFiles.read (Some directory) [ name ] |> Result.bind BackendContent.plan
+
+                    let text = "界🚀\r\nend"
+
+                    match plan "notes.png" (System.Text.Encoding.UTF8.GetBytes text) with
+                    | Ok [ AttachmentPlan.Text(_, decoded) ] ->
+                        Expect.equal decoded text "exact text despite extension"
+                    | other -> failtestf "expected text, got %O" other
+
+                    Expect.equal
+                        (plan "bad.txt" [| 0xC3uy; 0x28uy |])
+                        (Error "Attachment bad.txt is neither text nor an image.")
+                        "malformed UTF-8 retains the refusal"
+
+                    match plan "preview.txt" (ImageFixture.singlePixelGif ()) with
+                    | Ok [ AttachmentPlan.Image prepared ] -> Expect.equal prepared.media "image/png" "signature wins"
+                    | other -> failtestf "expected image, got %O" other)
+
             testCase "attachment plans validate, bound and normalize images"
             <| fun () ->
                 let image bytes =
@@ -8027,7 +8050,9 @@ let private batchStorageTests =
                             )
 
                         match initial with
-                        | ServerFrame.Reply(HostReply.Sessions(_, { entries = [ entry ] })) ->
+                        | ServerFrame.Reply(HostReply.Sessions(_, page)) ->
+                            let entry = List.exactlyOne page.entries
+
                             Expect.equal
                                 entry.snapshot.state
                                 SessionRunState.Idle

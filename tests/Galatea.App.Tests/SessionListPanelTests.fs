@@ -75,7 +75,7 @@ let private snapshot id state =
             }
     }
 
-let private panelResponse entries : SessionPage = { entries = entries; cursor = None }
+let private panelResponse entries = SessionPage.create entries None
 
 let private withSessionPanel entries check =
     task {
@@ -473,7 +473,7 @@ let private existingTests =
                         "selectors are hidden"
 
                     let page =
-                        HubModel.accept SessionsQuery.empty { entries = entries; cursor = None } HubModel.Empty
+                        HubModel.accept SessionsQuery.empty (SessionPage.create entries None) HubModel.Empty
 
                     let previous = entries.Head
 
@@ -519,7 +519,7 @@ let private existingTests =
                     Expect.stringStarts expanded[3].label " ╰─ Inspect" "child label shows nesting"
 
                     let page =
-                        HubModel.accept SessionsQuery.empty { entries = loaded; cursor = None } HubModel.Empty
+                        HubModel.accept SessionsQuery.empty (SessionPage.create loaded None) HubModel.Empty
 
                     let child = loaded[1]
 
@@ -736,6 +736,17 @@ let private existingTests =
                             |> Result.defaultWith failtest
 
                         Expect.isNonEmpty page.entries "every cursor makes progress"
+                        let ordinary = SessionPage.create page.entries page.cursor
+
+                        let reply p =
+                            ServerFrame.Reply(HostReply.Sessions("req", p))
+
+                        Expect.equal
+                            (Protocol.encode (reply page))
+                            (Protocol.encode (reply ordinary))
+                            "prepared entries use the canonical JSON"
+
+                        Expect.equal page ordinary "wire preparation preserves page equality"
 
                         Expect.isLessThanOrEqual
                             (TestJson.bytes page).Length
@@ -744,7 +755,7 @@ let private existingTests =
 
                         use document =
                             JsonDocument.Parse(
-                                NotificationLine.encode (ServerFrame.Reply(HostReply.Sessions("req", page)))
+                                (NotificationLine.encode (ServerFrame.Reply(HostReply.Sessions("req", page)))).bytes
                             )
 
                         Expect.equal (TestJson.operation document.RootElement) "session.list" "wire reply kind"
@@ -775,10 +786,7 @@ let private existingTests =
                     let next = (read first.cursor).entries.Head
 
                     let larger =
-                        {
-                            entries = first.entries @ [ next ]
-                            cursor = Some $"2:1:{next.snapshot.session}"
-                        }
+                        SessionPage.create (first.entries @ [ next ]) (Some $"2:1:{next.snapshot.session}")
 
                     Expect.isGreaterThan
                         (TestJson.bytes larger).Length
@@ -794,10 +802,7 @@ let private existingTests =
 
                     let firstId = opened.panel.Value.request.Value
 
-                    let first =
-                        { panelResponse [ item "one" None "One" "Idle" 2 1L ] with
-                            cursor = Some "next"
-                        }
+                    let first = SessionPage.create [ item "one" None "One" "Idle" 2 1L ] (Some "next")
 
                     let loaded, _ =
                         (ClientTransition.update 0L)
@@ -1338,18 +1343,16 @@ module private PanelInteraction =
                                     page =
                                         Some(
                                             "",
-                                            {
-                                                entries =
-                                                    [
-                                                        {
-                                                            snapshot = root |> SessionSummary.ofDetail
-                                                            activity = ""
-                                                            priority = 2L
-                                                            last_activity = 0L
-                                                        }
-                                                    ]
-                                                cursor = None
-                                            }
+                                            SessionPage.create
+                                                [
+                                                    {
+                                                        snapshot = root |> SessionSummary.ofDetail
+                                                        activity = ""
+                                                        priority = 2L
+                                                        last_activity = 0L
+                                                    }
+                                                ]
+                                                None
                                         )
                                 }
 

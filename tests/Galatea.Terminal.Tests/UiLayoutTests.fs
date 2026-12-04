@@ -1,5 +1,6 @@
 module Galatea.Terminal.UiLayoutTests
 
+open System.Collections.Immutable
 open System.Collections.Generic
 open Expecto
 open Galatea.Terminal
@@ -31,8 +32,11 @@ let private render theme width height focused element =
             buffer.RowText y
     ]
 
+let private wrapLine line columns =
+    UiLayout.wrappedLines [ line ] columns |> List.map fst
+
 let private wrappedRows text columns =
-    UiLayout.wrapLine [ Ui.span text Style.Default ] columns
+    wrapLine [ Ui.span text Style.Default ] columns
     |> List.map (fun spans -> spans |> List.map _.Text |> String.concat "")
 
 let private firstRow theme width height focused element =
@@ -88,9 +92,9 @@ let tests =
                         let list =
                             Ui.listBox
                                 {
-                                    Items = [ "› … literal" ]
+                                    Items = [ "› … literal" ] |> ImmutableArray.CreateRange
                                     StyledRanges = Map.empty
-                                    ValueColumns = []
+                                    ValueColumns = ImmutableArray.Empty
                                     SectionHeaders = Set.empty
                                     Dividers = Set.empty
                                     ActivateOnClick = true
@@ -114,10 +118,11 @@ let tests =
                         let list =
                             Ui.listBox
                                 {
-                                    Items = [ "first"; "second" ]
+                                    Items = [ "first"; "second" ] |> ImmutableArray.CreateRange
                                     StyledRanges = Map.empty
                                     ValueColumns =
                                         [ Some(0, ListValueTone.Styled custom); Some(0, ListValueTone.Styled custom) ]
+                                        |> ImmutableArray.CreateRange
                                     SectionHeaders = Set.empty
                                     Dividers = Set.empty
                                     ActivateOnClick = true
@@ -178,9 +183,9 @@ let tests =
                     <| fun () ->
                         let spec page =
                             {
-                                Items = [ for index in 0..19 -> string index ]
+                                Items = [ for index in 0..19 -> string index ] |> ImmutableArray.CreateRange
                                 StyledRanges = Map.empty
-                                ValueColumns = []
+                                ValueColumns = ImmutableArray.Empty
                                 SectionHeaders = Set.empty
                                 Dividers = Set.empty
                                 ActivateOnClick = true
@@ -252,9 +257,9 @@ let tests =
                     <| fun () ->
                         let spec =
                             {
-                                Items = [ "Session"; "Model"; ""; "Global"; "Provider" ]
+                                Items = [ "Session"; "Model"; ""; "Global"; "Provider" ] |> ImmutableArray.CreateRange
                                 StyledRanges = Map.empty
-                                ValueColumns = []
+                                ValueColumns = ImmutableArray.Empty
                                 SectionHeaders = set [ 0; 3 ]
                                 Dividers = set [ 2 ]
                                 ActivateOnClick = true
@@ -303,6 +308,96 @@ let tests =
                              |> Style.withAttributes (theme.Muted.Attributes ||| TextAttributes.Bold))
                             "headings stay muted and bold"
 
+                    testCase "a deep list viewport preserves every cell including sparse suffix styles"
+                    <| fun () ->
+                        let last = 4095
+                        let suffix = Style.foreground (Indexed 3uy)
+                        let accent = Style.foreground (Indexed 5uy)
+                        let theme = { Theme.Plain with Accent = accent }
+
+                        let items =
+                            seq {
+                                for _ in 0 .. last - 5 do
+                                    yield "hidden"
+
+                                yield! [ ""; "Section"; "x é"; "中!"; "last" ]
+                            }
+                            |> ImmutableArray.CreateRange
+
+                        let columns =
+                            seq {
+                                for _ in 0 .. last - 3 do
+                                    yield None
+
+                                yield Some(2, ListValueTone.Styled suffix)
+                            }
+                            |> ImmutableArray.CreateRange
+
+                        let list =
+                            Ui.listBox
+                                {
+                                    Items = items
+                                    ValueColumns = columns
+                                    StyledRanges = Map.ofList [ last - 1, [ 1, 1, ListRangeStyle.Styled accent ] ]
+                                    SectionHeaders = Set.singleton (last - 3)
+                                    Dividers = Set.singleton (last - 4)
+                                    ActivateOnClick = true
+                                    ActiveWhenUnfocused = false
+                                    ViewKey = None
+                                    Selected = last
+                                    OnFocus = ignore
+                                    OnActivate = ignore
+                                }
+                            |> Ui.key "list"
+
+                        let expected = CellBuffer(12, 5)
+
+                        let write x y text style =
+                            expected.Write(x, y, text, style) |> ignore
+
+                        expected.Write(0, 0, String.replicate 12 "─", theme.Border, noSelect = true)
+                        |> ignore
+
+                        write 0 1 "  Section" theme.SectionHeader
+                        write 0 2 "  " theme.SecondaryAccent
+                        write 2 2 "x " theme.Text
+                        write 4 2 "é" suffix
+                        write 0 3 "  " theme.SecondaryAccent
+                        write 2 3 "中" theme.Text
+                        write 4 3 "!" accent
+                        write 0 4 "❯ " theme.SecondaryAccent
+                        write 2 4 "last" theme.ListSelected
+
+                        let actual = draw theme 12 5 "list" list
+                        Expect.equal actual.RawCells expected.RawCells "every glyph, style and selection flag"
+
+                    testCase "one wrapped source keeps each arranged width and the spaces skipped at a soft break"
+                    <| fun () ->
+                        let leading = Style.foreground (Indexed 5uy)
+
+                        let label =
+                            Ui.spans
+                                Wrap
+                                [
+                                    [ Ui.decoration "e" leading; Ui.span "́  中文" Style.Default ]
+                                    []
+                                    [ Ui.span "X" Style.Default ]
+                                ]
+
+                        let pair = Ui.horizontal [ label |> Ui.fixedWidth 2; label |> Ui.fixedWidth 7 ]
+                        let frame = Ui.vertical [ pair ]
+                        let actual = draw Theme.Plain 9 5 "" frame
+
+                        for y, row in List.indexed [ "é é  中文"; "中       "; "文X      "; "         "; "X        " ] do
+                            Expect.equal (actual.RowText y) row "independent widths and hard blank line"
+
+                        for x in [ 0; 2 ] do
+                            Expect.equal actual[x, 0].Style leading "leading span owns the combined character"
+                            Expect.isTrue actual[x, 0].NoSelect "decoration follows the complete grapheme"
+
+                        Expect.equal actual[0, 0].SoftWrap (ValueSome(struct (0, 2))) "two spaces elided at wrap"
+                        Expect.equal actual[2, 0].SoftWrap ValueNone "the wider label has no soft break"
+
                     testCase "scrolling up reveals headings before the selection and stops at a divider"
                     <| fun () ->
                         let spec =
@@ -320,8 +415,9 @@ let tests =
                                         "Font"
                                         "Layout"
                                     ]
+                                    |> ImmutableArray.CreateRange
                                 StyledRanges = Map.empty
-                                ValueColumns = []
+                                ValueColumns = ImmutableArray.Empty
                                 SectionHeaders = set [ 0; 3; 4 ]
                                 Dividers = set [ 2 ]
                                 ActivateOnClick = true
@@ -425,7 +521,7 @@ let tests =
                         Expect.equal (wrappedRows "a👨‍👩‍👧b" 2) [ "a"; "👨‍👩‍👧"; "b" ] "joined emoji remains whole"
 
                         let styled =
-                            UiLayout.wrapLine
+                            wrapLine
                                 [
                                     Ui.span "a" Style.Default
                                     Ui.span "e" Style.Default

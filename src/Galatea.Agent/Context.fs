@@ -237,66 +237,75 @@ module Context =
         | MessageBody.Summary text
         | MessageBody.Notice text -> int64 text.Length
 
-    let private isOversizedResult body =
-        match body with
-        | MessageBody.Result(_, TaskReply.Finished _) -> bodyChars body > int64 microcompactThresholdChars
-        | _ -> false
-
-    // Only the issuing turn can identify its result. Later calls may reuse the same ID.
-    let private namedResults retainedResult (path: Message list) =
-        let mutable calls = Map.empty
-
-        [
-            for message in path do
-                match message.body with
-                | MessageBody.Assistant turn ->
-                    calls <- turn.calls |> List.map (fun call -> call.id, call) |> Map.ofList
-                    yield message, None
-                | MessageBody.Result(id, TaskReply.Finished(Outcome.Returned _)) ->
-                    yield message, calls.TryFind id |> Option.bind retainedResult
-                | _ -> yield message, None
-        ]
-
     let internal selectMicrocompaction retainedResult (previous: Microcompaction option) (path: Message list) =
-        let eligible = List.truncate (max 0 (path.Length - microcompactKeepRecent)) path
+        let messages = List.toArray path
+        let eligible = messages.Length - microcompactKeepRecent
 
         let pinned =
             previous
-            |> Option.bind (fun plan -> path |> List.tryFindIndex (fun message -> message.id = plan.cutoff))
+            |> Option.bind (fun plan -> messages |> Array.tryFindIndex (fun message -> message.id = plan.cutoff))
             |> Option.defaultValue -1
-
-        let mutable latestResults = Map.empty
-        let mutable last = pinned
 
         let mutable cleared =
             previous |> Option.map _.cleared |> Option.defaultValue Set.empty
 
-        for index, (message, retained) in namedResults retainedResult eligible |> List.indexed |> List.rev do
-            if index > pinned then
-                let newer =
-                    retained
-                    |> Option.bind (fun name ->
-                        match latestResults |> Map.tryFind name with
-                        | Some newer -> Some newer
-                        | None ->
+        let mutable last = pinned
+        let mutable latestResults = Map.empty
+
+        let rec issuingTurn index =
+            if index < 0 then
+                -1, Map.empty
+            else
+                match messages[index].body with
+                | MessageBody.Assistant turn ->
+                    index,
+                    ((Map.empty, turn.calls)
+                     ||> List.fold (fun byId call -> Map.add call.id call byId))
+                | _ -> issuingTurn (index - 1)
+
+        let mutable issuer = eligible, Map.empty
+
+        for index in eligible - 1 .. -1 .. pinned + 1 do
+            let message = messages[index]
+
+            match message.body with
+            | MessageBody.Result(callId, TaskReply.Finished outcome) ->
+                let size = bodyChars message.body
+
+                let name =
+                    match outcome with
+                    | Outcome.Returned _ ->
+                        // Later turns may reuse a call ID. Both cursors move backwards so each
+                        // issuing turn's lookup is built at most once, even for multi-call turns.
+                        if fst issuer >= index then
+                            issuer <- issuingTurn (index - 1)
+
+                        Map.tryFind callId (snd issuer) |> Option.bind retainedResult
+                    | _ -> None
+
+                let required =
+                    match name with
+                    | None -> index
+                    | Some name ->
+                        let newer = Map.tryFind name latestResults
+
+                        if newer.IsNone then
                             latestResults <- Map.add name index latestResults
-                            None)
 
-                if isOversizedResult message.body then
-                    let required =
-                        if retained.IsNone || bodyChars message.body > 8_192L then
-                            Some index
+                        if size > 8_192L then
+                            index
                         else
-                            newer
+                            Option.defaultValue -1 newer
 
-                    for required in Option.toList required do
-                        last <- max last required
-                        cleared <- Set.add message.id cleared
+                if size > int64 microcompactThresholdChars && required >= 0 then
+                    cleared <- Set.add message.id cleared
+                    last <- max last required
+            | _ -> ()
 
         if last > pinned then
             Some
                 {
-                    cutoff = eligible[last].id
+                    cutoff = messages[last].id
                     cleared = cleared
                 }
         else

@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open System.Collections.Immutable
 open System
 open System.Collections.Generic
 open Galatea.Terminal
@@ -455,7 +456,7 @@ module internal Hub =
             yield
                 Ui.listBox
                     {
-                        Items = rows |> List.map (snd >> safeDisplay)
+                        Items = rows |> Seq.map (snd >> safeDisplay) |> ImmutableArray.CreateRange
                         StyledRanges =
                             rows
                             |> List.indexed
@@ -481,7 +482,7 @@ module internal Hub =
                                     if parts.IsEmpty then None else Some(index, parts)
                                 | _ -> None)
                             |> Map.ofList
-                        ValueColumns = []
+                        ValueColumns = ImmutableArray.Empty
                         SectionHeaders = headings
                         Dividers = Set.empty
                         ActivateOnClick = canAct

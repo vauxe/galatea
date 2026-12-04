@@ -40,7 +40,9 @@ let tests =
                         let spec = list state
 
                         let labels =
-                            spec.Items |> List.map (fun row -> row.Split("  ", StringSplitOptions.None)[0])
+                            spec.Items
+                            |> Seq.map (fun row -> row.Split("  ", StringSplitOptions.None)[0])
+                            |> Seq.toList
 
                         Expect.equal
                             labels
@@ -386,7 +388,7 @@ let tests =
                             if not loaded then
                                 Expect.isFalse (budget.Contains "No limit") "unknown budget is never unlimited"
                                 let spec = list state
-                                let index = spec.Items |> List.findIndex (fun row -> row.Contains "Token budget")
+                                let index = spec.Items |> Seq.findIndex (fun row -> row.Contains "Token budget")
 
                                 Expect.equal
                                     (spec.ValueColumns[index] |> Option.map snd)

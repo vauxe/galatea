@@ -569,8 +569,8 @@ let private activateRow label (state: ClientSnapshot) =
 
     let index =
         spec.Items
-        |> List.indexed
-        |> List.find (fun (index, row) ->
+        |> Seq.indexed
+        |> Seq.find (fun (index, row) ->
             not (spec.SectionHeaders.Contains index)
             && row.StartsWith(label + " ", StringComparison.Ordinal))
         |> fst
@@ -773,7 +773,7 @@ let private unitTests =
                         renderedList snapshot (fun action -> selected <- act action selected |> fst)
 
                     spec.Items
-                    |> List.findIndex (fun row -> row.StartsWith(label + " ", StringComparison.Ordinal))
+                    |> Seq.findIndex (fun row -> row.StartsWith(label + " ", StringComparison.Ordinal))
                     |> spec.OnFocus
 
                     selected
@@ -829,7 +829,7 @@ let private unitTests =
                     let spec = renderedList (filter "Companion" snapshot) ignore
 
                     let display =
-                        spec.Items |> List.findIndex (fun row -> row.StartsWith("Companion display  "))
+                        spec.Items |> Seq.findIndex (fun row -> row.StartsWith("Companion display  "))
 
                     let colorIndex = display + 1
                     let displayColumn, _ = spec.ValueColumns[display] |> Option.get
@@ -961,7 +961,7 @@ let private unitTests =
                         "Companion color", "‹ mono ›"
                         "Companion emotes", "‹ off ›"
                     ] do
-                    let index = spec.Items |> List.findIndex (fun row -> row.StartsWith(label + "  "))
+                    let index = spec.Items |> Seq.findIndex (fun row -> row.StartsWith(label + "  "))
                     let column, tone = spec.ValueColumns[index] |> Option.get
                     Expect.equal (spec.Items[index].Substring column) value label
                     Expect.equal tone ListValueTone.SecondaryAccent "restored row is editable"
@@ -1214,12 +1214,13 @@ let private unitTests =
                     tryRenderedList (filter query state) ignore
                     |> Option.map (fun spec ->
                         spec.Items
-                        |> List.indexed
-                        |> List.choose (fun (index, row) ->
+                        |> Seq.indexed
+                        |> Seq.choose (fun (index, row) ->
                             if spec.SectionHeaders.Contains index then
                                 None
                             else
-                                Some row))
+                                Some row)
+                        |> Seq.toList)
                     |> Option.defaultValue []
 
                 let contains (part: string) (items: string list) =
@@ -2075,6 +2076,7 @@ let private unitTests =
 
                 match
                     NotificationLine.encode (ServerFrame.Reply(HostReply.Settings("large-settings", snapshot)))
+                    |> fun line -> System.Text.Encoding.UTF8.GetString(line.bytes.Span)
                     |> ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes
                     |> ok
                 with
@@ -2441,7 +2443,7 @@ module private PanelInteraction =
 
                         let indexOf (label: string) =
                             spec.Items
-                            |> List.findIndex (fun row -> row.TrimStart().StartsWith(label, StringComparison.Ordinal))
+                            |> Seq.findIndex (fun row -> row.TrimStart().StartsWith(label, StringComparison.Ordinal))
 
                         let index = indexOf "Reasoning effort"
                         let row = spec.Items[index]

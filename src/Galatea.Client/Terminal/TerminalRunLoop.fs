@@ -148,8 +148,14 @@ type internal TerminalRunLoop<'Layout>
             modes.QueryColors <- false
             modes.QueryCellPixels <- false
             modes.EnableColorUpdates <- false
-            use writer = new TerminalWriter(device.Write)
-            let write text = writer.WriteAsync(text, stop.Token)
+
+            let writeOutput =
+                match device with
+                | :? ITerminalOutputDevice as native -> native.WriteOutput
+                | _ -> fun (output: TerminalOutput, token) -> device.Write(output.AsText(), token)
+
+            use writer = new TerminalWriter(writeOutput)
+            let write text = writer.WriteTextAsync(text, stop.Token)
             let outputReady () = inbox.Signal UiSignal.OutputReady
 
             let draw () =
@@ -158,7 +164,7 @@ type internal TerminalRunLoop<'Layout>
                 presentation.SubmitFrame(writer, frame, stop.Token, outputReady)
                 |> Option.iter callbacks.FrameCompleted
 
-                frame.Text <> ""
+                frame.Output.Length > 0
 
             let mutable failure: ExceptionDispatchInfo option = None
 
@@ -499,7 +505,7 @@ type internal TerminalRunLoop<'Layout>
                                 presentation.ManagedCursorColor
 
                         try
-                            writer.WriteAsync(restore, cleanup.Token).GetAwaiter().GetResult() |> ignore
+                            writer.WriteTextAsync(restore, cleanup.Token).GetAwaiter().GetResult() |> ignore
                         // boundary: Best-effort terminal mode restore; the device may already be gone.
                         with _ ->
                             ()

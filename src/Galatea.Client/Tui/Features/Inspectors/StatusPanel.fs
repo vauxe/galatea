@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open System.Collections.Immutable
 open System.Globalization
 open Galatea.App.Common
 open Galatea.Protocol
@@ -326,9 +327,9 @@ module internal StatusPanel =
 
         Ui.listBox
             {
-                Items = labels
+                Items = labels |> ImmutableArray.CreateRange
                 StyledRanges = Map.empty
-                ValueColumns = columns
+                ValueColumns = columns |> ImmutableArray.CreateRange
                 SectionHeaders = Set.empty
                 Dividers = Set.empty
                 ActivateOnClick = true

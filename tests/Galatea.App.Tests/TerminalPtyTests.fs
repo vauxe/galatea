@@ -1730,27 +1730,25 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let sessionsBody =
                 TestJson.text (
-                    {
-                        entries =
-                            [
-                                {
-                                    snapshot =
-                                        { SessionSummary.ofDetail snapshot with
-                                            title = Some "Root analysis"
-                                        }
-                                    activity = "Idle"
-                                    priority = 2L
-                                    last_activity = 2L
-                                }
-                                {
-                                    snapshot = child |> SessionSummary.ofDetail
-                                    activity = "Idle"
-                                    priority = 2L
-                                    last_activity = 3L
-                                }
-                            ]
-                        cursor = None
-                    }
+                    SessionPage.create
+                        [
+                            {
+                                snapshot =
+                                    { SessionSummary.ofDetail snapshot with
+                                        title = Some "Root analysis"
+                                    }
+                                activity = "Idle"
+                                priority = 2L
+                                last_activity = 2L
+                            }
+                            {
+                                snapshot = child |> SessionSummary.ofDetail
+                                activity = "Idle"
+                                priority = 2L
+                                last_activity = 3L
+                            }
+                        ]
+                        None
                     : SessionPage
                 )
 
@@ -2825,20 +2823,18 @@ let tryRunSpatialChild (argv: string array) =
                 do! peer.Notify(ServerFrame.Event(HostEvent.Session session), token)
 
             let page =
-                {
-                    entries =
-                        [
-                            for snapshot in sessions do
-                                yield
-                                    {
-                                        snapshot = snapshot |> SessionSummary.ofDetail
-                                        activity = ""
-                                        priority = 2L
-                                        last_activity = 0L
-                                    }
-                        ]
-                    cursor = None
-                }
+                SessionPage.create
+                    [
+                        for snapshot in sessions do
+                            yield
+                                {
+                                    snapshot = snapshot |> SessionSummary.ofDetail
+                                    activity = ""
+                                    priority = 2L
+                                    last_activity = 0L
+                                }
+                    ]
+                    None
 
             let reply () =
                 task {

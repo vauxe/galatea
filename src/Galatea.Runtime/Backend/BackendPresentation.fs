@@ -1,6 +1,8 @@
 namespace Galatea.App.Backend
 
 open System
+open System.Buffers
+open System.Text.Json
 open System.Globalization
 open System.Security.Cryptography
 open System.Text
@@ -425,84 +427,82 @@ module internal Listing =
 
     let finish (rows: SessionRow list, foundCount) =
         let culture = CultureInfo.InvariantCulture
-        let count = rows.Length
 
-        let entries =
-            rows
-            |> List.map (fun row ->
-                {
-                    snapshot = SessionSummary.ofDetail row.snapshot
-                    activity = UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes) row.activity
-                    priority = row.priority
-                    last_activity = row.lastActivity
-                })
-
-        let withCursor count (page: SessionPage) =
+        let cursor count (last: SessionListEntry) =
             if count < foundCount then
-                let last = List.last page.entries
-
-                { page with
-                    cursor =
-                        Some(
-                            last.priority.ToString(culture)
-                            + ":"
-                            + last.last_activity.ToString(culture)
-                            + ":"
-                            + last.snapshot.session
-                        )
-                }
+                Some(
+                    last.priority.ToString(culture)
+                    + ":"
+                    + last.last_activity.ToString(culture)
+                    + ":"
+                    + last.snapshot.session
+                )
             else
-                page
+                None
 
-        let prefix count : SessionPage =
-            {
-                entries = List.take count entries
-                cursor = None
-            }
+        let envelope cursor =
+            (JsonCodec.encodeToMemory ProtocolCodecs.sessionPage (SessionPage.create [] cursor)).Length
 
-        let fits (page: SessionPage) =
-            (JsonCodec.encodeToBytes ProtocolCodecs.sessionPage page).Length
-            <= ClientLimits.maxReplyUtf8Bytes
+        let emptySize = envelope None
+        let buffer = ArrayBufferWriter<byte>()
+        use writer = new Utf8JsonWriter(buffer, JsonCodec.compact)
+        writer.WriteStartArray()
+        let candidates = ResizeArray<SessionListEntry * int>()
 
-        let page = { entries = entries; cursor = None } |> withCursor count
-
-        if fits page then
-            page
-        else
-            // Cursor lengths vary by row, so only the entries alone have a monotonic size.
-            let rec upperBound low high =
-                if low = high then
-                    low
-                else
-                    let middle = low + (high - low + 1) / 2
-
-                    if fits (prefix middle) then
-                        upperBound middle high
-                    else
-                        upperBound low (middle - 1)
-
-            let rec fitWithCursor count =
-                let page = prefix count |> withCursor count
-
-                if fits page then
-                    page
-                elif count = 1 then
-                    // An abbreviated path must never become a checkout action target.
-                    { page with
-                        entries =
-                            page.entries
-                            |> List.map (fun entry ->
-                                { entry with
-                                    snapshot =
-                                        { entry.snapshot with
-                                            workspace = WorkspaceSnapshot.None
-                                        }
-                                })
+        let rec measure rows =
+            match rows with
+            | [] -> ()
+            | row :: rest ->
+                let entry =
+                    {
+                        snapshot = SessionSummary.ofDetail row.snapshot
+                        activity = UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes) row.activity
+                        priority = row.priority
+                        last_activity = row.lastActivity
                     }
-                else
-                    fitWithCursor (count - 1)
 
-            fitWithCursor (upperBound 1 count)
+                JsonCodec.encode ProtocolCodecs.sessionListEntry writer entry
+                writer.Flush()
+                let length = buffer.WrittenCount
+                candidates.Add(entry, length)
+
+                // The empty page already includes both array brackets.
+                if length - 1 <= ClientLimits.maxReplyUtf8Bytes - emptySize then
+                    measure rest
+
+        measure rows
+
+        let rec fit count =
+            let last, length = candidates[count - 1]
+            let after = cursor count last
+            let overhead = if after.IsSome then envelope after else emptySize
+
+            if length - 1 <= ClientLimits.maxReplyUtf8Bytes - overhead then
+                let bytes = GC.AllocateUninitializedArray<byte>(length + 1)
+                buffer.WrittenSpan.Slice(0, length).CopyTo(bytes)
+                bytes[length] <- byte ']'
+                let entries = [ for i in 0 .. count - 1 -> fst candidates[i] ]
+                SessionPage(entries, after, Some(ReadOnlyMemory bytes))
+            elif count > 1 then
+                // The cursor can shrink or grow independently of the prefix of entries.
+                fit (count - 1)
+            else
+                // An abbreviated path must never become a checkout action target.
+                SessionPage.create
+                    [
+                        { last with
+                            snapshot =
+                                { last.snapshot with
+                                    workspace = WorkspaceSnapshot.None
+                                }
+                        }
+                    ]
+                    after
+
+        if candidates.Count = 0 then
+            SessionPage.create [] None
+        else
+            fit candidates.Count
 
     let page query rows =
         select query (fun row -> row.priority, -row.lastActivity, row.snapshot.session) (matches query) rows

@@ -47,7 +47,7 @@ module internal ResponsesDialect =
                     node
                         [
                             "type", text "input_image"
-                            "image_url", text (Blocks.dataUrl mediaType data)
+                            "image_url", Blocks.dataUrl mediaType data
                             "detail", text detail
                         ])
             |> array

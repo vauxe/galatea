@@ -4,6 +4,8 @@ open System
 open System.Text
 
 module internal ContentMedia =
+    let maximumAttachmentBytes = 64L * 1024L * 1024L
+
     let image (bytes: byte[]) =
         let starts (prefix: byte[]) =
             bytes.AsSpan().StartsWith(prefix.AsSpan())
@@ -26,9 +28,5 @@ module internal ContentMedia =
         else
             None
 
-    /// Image bytes are identified by signature; other bytes are text when the caller decoded text from them.
-    let detect bytes (text: string option) =
-        match image bytes, text with
-        | Some media, _ -> media
-        | None, Some _ -> "text/plain; charset=utf-8"
-        | None, None -> "application/octet-stream"
+    let detect bytes =
+        image bytes |> Option.defaultValue "application/octet-stream"

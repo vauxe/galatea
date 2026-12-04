@@ -2,6 +2,7 @@ namespace Galatea.Agent
 
 open System
 open System.Collections.Generic
+open System.Diagnostics
 open System.Threading
 open System.Threading.Tasks
 
@@ -38,7 +39,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
         origin
         (call: ToolCall)
         tool
-        hasNextBatch
+        finalBatchStart
         deferMutation
         remember
         yieldTurn
@@ -93,7 +94,7 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                     then
                         invalidOp "The tool returned an invalid inline wait."
 
-                    if wait <> TimeSpan.Zero && hasNextBatch then
+                    if wait <> TimeSpan.Zero && Option.isNone finalBatchStart then
                         Timeout.InfiniteTimeSpan
                     else
                         wait
@@ -154,12 +155,18 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                 | TaskState.Pending when background ->
                     return CallReply.Answered(TaskReply.Started(record.id, record.output))
                 | _ ->
+                    let remaining =
+                        match finalBatchStart with
+                        | Some start when adapter.IsSome && inlineWait <> Timeout.InfiniteTimeSpan ->
+                            max TimeSpan.Zero (inlineWait - Stopwatch.GetElapsedTime start)
+                        | _ -> inlineWait
+
                     let! answer =
                         HostTools.reply
                             (HostState.waitEnded >> runtime.Transition)
                             record
                             completed
-                            inlineWait
+                            remaining
                             cancellation
 
                     return CallReply.Answered answer
@@ -294,19 +301,16 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
             changed |> List.iter publishTask
             messages |> List.iter (Event.MessageAppended >> publish)
 
-        let answer (stopAdmission: CancellationTokenSource) current hasNextBatch (index, (call: ToolCall, tool)) =
+        let mutable waitingMutation = false
+        let mutable admissionError: (int * exn) option = None
+
+        let answer (stopAdmission: CancellationTokenSource) current finalBatchStart (index, (call: ToolCall, tool)) =
             task {
                 try
                     if stopAdmission.IsCancellationRequested then
-                        return Ok(index, CallReply.Answered(TaskReply.Finished Outcome.Cancelled))
+                        replies[index] <- Some(CallReply.Answered(TaskReply.Finished Outcome.Cancelled))
                     else
-                        let deferMutation =
-                            HostTools.isOrderedMutation call.name
-                            && (replies
-                                |> Array.take index
-                                |> Array.exists (function
-                                    | Some(CallReply.Waiting(record, _, _)) -> HostTools.isOrderedMutation record.name
-                                    | _ -> false))
+                        let ordered = HostTools.isOrderedMutation call.name
 
                         let! reply =
                             answerCall
@@ -315,30 +319,25 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                                 origin
                                 call
                                 tool
-                                hasNextBatch
-                                deferMutation
+                                finalBatchStart
+                                (ordered && waitingMutation)
                                 (fun id -> admitted[index] <- Some id)
                                 (requestYield yieldRequested)
                                 stopAdmission.Token
 
-                        return Ok(index, reply)
+                        replies[index] <- Some reply
+
+                        match reply with
+                        | CallReply.Waiting _ when ordered -> waitingMutation <- true
+                        | _ -> ()
                 // boundary: Keep successful sibling replies when another tool fails admission.
                 with failure ->
+                    lock replies (fun () ->
+                        if admissionError |> Option.forall (fun (first, _) -> index < first) then
+                            admissionError <- Some(index, failure))
+
                     stopAdmission.Cancel()
-                    return Error failure
             }
-
-        let collect (answers: Result<int * CallReply, exn> seq) =
-            for result in answers do
-                match result with
-                | Ok(index, reply) -> replies[index] <- Some reply
-                | Error _ -> ()
-
-            answers
-            |> Seq.tryPick (function
-                | Error failure -> Some failure
-                | Ok _ -> None)
-            |> Option.iter (Runtime.ExceptionServices.ExceptionDispatchInfo.Throw)
 
         task {
             use stopAdmission = CancellationTokenSource.CreateLinkedTokenSource cancellation
@@ -359,15 +358,68 @@ type internal HostToolTurn(ports: HostToolTurnPorts) =
                 let last = batches.Length - 1
 
                 for index, (batch, concurrent) in batches do
-                    let answer = answer stopAdmission current (index < last)
+                    let finalBatchStart =
+                        if index = last then
+                            Some(Stopwatch.GetTimestamp())
+                        else
+                            None
+
+                    let answer = answer stopAdmission current finalBatchStart
 
                     if concurrent then
-                        let! answers = batch |> List.map answer |> Task.WhenAll
-                        collect answers
+                        let isLeaf (_, (call: ToolCall, _)) = HostTools.usesLeafSlot call.name
+                        let mutable slots = max 1 config.maxTasks
+                        let mutable suffix = batch
+
+                        let started =
+                            [
+                                for item in batch do
+                                    let leaf = isLeaf item
+
+                                    if slots > 0 then
+                                        suffix <- suffix.Tail
+
+                                        if leaf then
+                                            slots <- slots - 1
+
+                                        yield leaf, answer item
+                                    elif not leaf then
+                                        yield false, answer item
+                            ]
+
+                        // Controls can stop a running leaf or start children. Admit them even when every
+                        // leaf waiter is occupied, then refill each waiter from the original batch.
+                        use remaining = (suffix |> Seq.filter isLeaf).GetEnumerator()
+
+                        let take () =
+                            lock remaining (fun () ->
+                                if remaining.MoveNext() then
+                                    Some remaining.Current
+                                else
+                                    None)
+
+                        let drain (first: Task<unit>) =
+                            task {
+                                do! first
+                                let mutable item = take ()
+
+                                while item.IsSome do
+                                    do! answer item.Value
+                                    item <- take ()
+                            }
+
+                        do!
+                            started
+                            |> Seq.map (fun (leaf, first) ->
+                                (if leaf && not suffix.IsEmpty then drain first else first) :> Task)
+                            |> Task.WhenAll
                     else
-                        for call in batch do
-                            let! reply = answer call
-                            collect [ reply ]
+                        for item in batch do
+                            do! answer item
+
+                    match admissionError with
+                    | Some(_, error) -> Runtime.ExceptionServices.ExceptionDispatchInfo.Throw error
+                    | None -> ()
 
                 let messages, changed, yielded =
                     runtime.Close(fun () ->

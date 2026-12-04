@@ -81,10 +81,7 @@ module HubModel =
         let page =
             model.page
             |> Option.map (fun (key, page) ->
-                key,
-                { page with
-                    entries = page.entries |> List.map (fun row -> current row model)
-                })
+                key, SessionPage.create (page.entries |> List.map (fun row -> current row model)) page.cursor)
 
         { model with
             page = page
@@ -142,7 +139,7 @@ module HubModel =
             updates = retainParents entries browser.updates
             focusedRow = focusedRow
             expandedSessions = expanded
-            page = Some(defaultArg query.query "", { page with entries = entries })
+            page = Some(defaultArg query.query "", SessionPage.create entries page.cursor)
         }
 
     let needsRefresh (entry: SessionListEntry) model =
@@ -183,9 +180,9 @@ module HubModel =
                 model.page
                 |> Option.map (fun (query, page) ->
                     query,
-                    { page with
-                        entries = List.filter (fun entry -> keep entry.snapshot.session) page.entries
-                    })
+                    SessionPage.create
+                        (List.filter (fun entry -> keep entry.snapshot.session) page.entries)
+                        page.cursor)
             updates = model.updates |> Map.filter (fun key _ -> keep key)
             expandedSessions = Set.difference model.expandedSessions ids
             confirmation =

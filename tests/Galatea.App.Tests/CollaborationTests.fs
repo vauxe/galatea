@@ -1152,15 +1152,12 @@ let private drain (service: AgentService) =
 
 let private expectWirePage reply =
     let notification = ServerFrame.Reply(HostReply.Group("page", reply))
-    let line = NotificationLine.encode notification
+    let line = (NotificationLine.encode notification).bytes
 
-    Expect.isLessThanOrEqual
-        (Encoding.UTF8.GetByteCount line)
-        ClientLimits.maxReplyUtf8Bytes
-        "the entire reply fits the byte budget"
+    Expect.isLessThanOrEqual (line.Length - 1) ClientLimits.maxReplyUtf8Bytes "the entire reply fits the byte budget"
 
     Expect.isTrue
-        (ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes line = Ok notification)
+        (ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes (Encoding.UTF8.GetString(line.Span)) = Ok notification)
         "the transport returns the page itself"
 
 let private wireTests =
@@ -1569,17 +1566,16 @@ let private routingTests =
                             TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                         use release = new ManualResetEventSlim()
-                        use output = new StringWriter()
+                        use output = new MemoryStream()
 
-                        use writer =
-                            new ClientOutput(output, ClientTransports.outputBytes, ignore, CancellationToken.None)
+                        use writer = new ClientOutput(output, 1L, ignore, CancellationToken.None)
 
                         use _registration =
                             writer.Cancellation.Register(fun () ->
                                 entered.TrySetResult() |> ignore
                                 release.Wait(TimeSpan.FromSeconds 5.) |> ignore)
 
-                        let full = String('x', int ClientTransports.outputBytes)
+                        let full = NotificationLine.encode (ServerFrame.Event HostEvent.ToolCatalogChanged)
 
                         let eviction =
                             Task.Run(fun () -> transport.ReadPublication(fun () -> writer.Post full))
@@ -1792,15 +1788,17 @@ let private routingTests =
                                             )
                                             ServerFrame.Event(HostEvent.GroupUpdated projected)
                                         ] do
-                                        let encoded = NotificationLine.encode notification
+                                        let encoded = (NotificationLine.encode notification).bytes
 
                                         Expect.isLessThan
-                                            (Encoding.UTF8.GetByteCount encoded)
+                                            (encoded.Length - 1)
                                             (ClientLimits.maxObjectUtf8Bytes / 2)
                                             "sixteen previews leave ample space under the line limit"
 
                                         Expect.equal
-                                            (ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes encoded)
+                                            (ClientProtocol.decode
+                                                ClientLimits.maxObjectUtf8Bytes
+                                                (Encoding.UTF8.GetString(encoded.Span)))
                                             (Ok notification)
                                             "the wire carries the original notification"
                                 })

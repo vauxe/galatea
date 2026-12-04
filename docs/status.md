@@ -14,6 +14,7 @@ Protocol v2 changes the shared-host connection and stream-JSON format. Clients a
 - Sessions are never deleted automatically; remove a subtree explicitly with `galatea delete <session> [--force]` or `delete_session`.
 - The background host inherits its launch environment (including provider credentials), and a Session waiting for user input keeps the host alive indefinitely.
 - Real-model compaction handoff quality and cost are not yet qualified.
+- Concurrent tool batches bound in-flight leaf admissions per turn. Across turns, each queued background task retains its pending record and a waiter until a host execution slot opens or the task is cancelled. The host has no separate backlog limit.
 
 ## Tools and providers
 

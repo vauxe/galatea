@@ -104,6 +104,8 @@ The `chatgpt` provider implements [Sign in with ChatGPT (SIWC)](https://develope
 
 Every tool call on the active path has a paired result with matching call ID before the next request. Summaries and notices render as user input.
 
+Image-capable requests accept up to 64 MiB of image file bytes across the conversation. Each occurrence counts, including repeated tool-result images. An oversized request returns a context-limit error before transmission. Unreadable files retain their diagnostic text.
+
 ## Response limits
 
 Each SSE event is capped at 4,194,304 UTF-16 code units. Total response bodies are capped at 4 MiB plus 512 UTF-8 bytes per configured output token (`RequestModel.bounds`). Exceeding either bound fails the request cleanly while keeping prior conversation state intact.

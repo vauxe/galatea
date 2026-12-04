@@ -177,8 +177,7 @@ type TestFrame internal (timing: UiFrameTiming, layout: PresentedLayout, screen:
         focusedNode ()
         |> Option.bind (fun node ->
             match node.Element.Node with
-            | ListBox spec when not spec.Items.IsEmpty ->
-                List.tryItem (layout.View.ListIndex(layout.FocusedKey, spec)) spec.Items
+            | ListBox spec when not spec.Items.IsEmpty -> spec.TryItem(layout.View.ListIndex(layout.FocusedKey, spec))
             | _ -> None)
 
     member private _.Element(key: string) =
@@ -981,12 +980,11 @@ let private editorSocketBurstTest =
                 socket.SendBufferSize <- 8192
                 use stream = new NetworkStream(socket)
                 use reader = new StreamReader(stream, leaveOpen = true)
-                use writer = new StreamWriter(stream, UTF8Encoding(false), leaveOpen = true)
 
                 use host =
-                    new ClientOutput(writer, ClientTransports.outputBytes, socket.Dispose, token)
+                    new ClientOutput(stream, ClientTransports.outputBytes, socket.Dispose, token)
 
-                let notify = Protocol.encode >> host.Send
+                let notify = NotificationLine.encode >> host.Send
 
                 let initial = QueryResponseFixtures.snapshot "main"
 

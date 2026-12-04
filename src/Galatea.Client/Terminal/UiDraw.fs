@@ -125,7 +125,7 @@ module internal UiDraw =
 
             match mode with
             | Wrap ->
-                UiLayout.wrappedLines lines painter.Width
+                arranged.WrappedRows
                 |> List.iteri (fun y (line, softWrap) -> writeRow y softWrap line)
             | Ellipsis ->
                 lines
@@ -293,7 +293,11 @@ module internal UiDraw =
 
                     let itemText = spec.Items[index]
 
-                    let valueSplit = spec.ValueColumns |> List.tryItem index |> Option.flatten
+                    let valueSplit =
+                        if index < spec.ValueColumns.Length then
+                            spec.ValueColumns[index]
+                        else
+                            None
 
                     match valueSplit with
                     | Some(valStart, tone) when valStart >= 0 && valStart < itemText.Length ->

@@ -109,22 +109,20 @@ let tests =
                     testCase "Attention responses cannot replace the covered Sessions result or cursor"
                     <| fun () ->
                         let page names cursor : SessionPage =
-                            {
-                                entries =
-                                    names
-                                    |> List.map (fun name ->
-                                        {
-                                            snapshot =
-                                                { SessionSummary.ofDetail (QueryResponseFixtures.snapshot name) with
-                                                    title = Some name
-                                                    state = SessionRunState.Waiting
-                                                }
-                                            activity = "Waiting for you"
-                                            priority = 0L
-                                            last_activity = 0L
-                                        })
-                                cursor = cursor
-                            }
+                            SessionPage.create
+                                (names
+                                 |> List.map (fun name ->
+                                     {
+                                         snapshot =
+                                             { SessionSummary.ofDetail (QueryResponseFixtures.snapshot name) with
+                                                 title = Some name
+                                                 state = SessionRunState.Waiting
+                                             }
+                                         activity = "Waiting for you"
+                                         priority = 0L
+                                         last_activity = 0L
+                                     }))
+                                cursor
 
                         let receive id data state =
                             transition (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(id, data)))) state
@@ -191,11 +189,11 @@ let tests =
                                 |> Option.get
 
                             Expect.isTrue
-                                (list.Items |> List.exists (fun row -> row.Contains "original"))
+                                (list.Items |> Seq.exists (fun row -> row.Contains "original"))
                                 "render the original Session"
 
                             Expect.isFalse
-                                (list.Items |> List.exists (fun row -> row.Contains "attention-session"))
+                                (list.Items |> Seq.exists (fun row -> row.Contains "attention-session"))
                                 "covered browser excludes the attention query"
 
                     testCase "search results without provenance remain visible without inventing a jump target"
@@ -324,7 +322,7 @@ let tests =
                                           { SessionsQuery.empty with
                                               query = Some "original"
                                           }
-                                          { entries = []; cursor = Some "next" })
+                                          (SessionPage.create [] (Some "next")))
                                       panel with
                                     request = None
                                 })
@@ -372,7 +370,7 @@ let tests =
 
                                 match node.Element.Node with
                                 | ListBox spec ->
-                                    let index = spec.Items |> List.findIndex ((=) "More sessions…")
+                                    let index = spec.Items |> Seq.findIndex ((=) "More sessions…")
                                     fun () -> spec.OnActivate index
                                 | _ -> failtest "Expected the workspace list"
 
@@ -977,7 +975,7 @@ let tests =
                                     ServerFrame.Reply(
                                         HostReply.Sessions(
                                             opened.panel.Value.request.Value,
-                                            { entries = []; cursor = Some "30" }
+                                            (SessionPage.create [] (Some "30"))
                                         )
                                     )
                                 ))

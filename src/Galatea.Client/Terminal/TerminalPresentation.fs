@@ -22,7 +22,7 @@ type internal PreparedTerminalFrame<'Layout> =
         Generation: int64
         EffectiveCursorColor: Color
         BaselineVersion: int64
-        Text: string
+        Output: TerminalOutput
         StartedAt: int64
         ComposedAt: int64
     }
@@ -66,12 +66,12 @@ type internal TerminalPresentation<'Layout>() =
             StartedAt = frame.StartedAt
             ComposedAt = frame.ComposedAt
             WrittenAt = writtenAt
-            OutputCharacters = frame.Text.Length
+            OutputCharacters = frame.Output.Length
         }
 
-    let submit (writer: TerminalWriter) text output cancellation notify =
+    let submit (writer: TerminalWriter) bytes output cancellation notify =
         requireIdle ()
-        let pending = writer.WriteAsync(text, cancellation)
+        let pending = writer.WriteAsync(bytes, cancellation)
 
         writing <-
             Some
@@ -134,10 +134,10 @@ type internal TerminalPresentation<'Layout>() =
         let baseline, staleGraphics =
             match displayed with
             | Some(version, oldFrame, _) when version = generation -> ValueSome oldFrame, ValueNone
-            | Some(_, oldFrame, _) -> ValueNone, oldFrame.Cells.Graphics
+            | Some(_, oldFrame, _) -> ValueNone, oldFrame.Cells.Raster
             | None -> ValueNone, ValueNone
 
-        let text = FrameOutput.renderFrom options baseline cursorColor staleGraphics frame
+        let output = FrameOutput.renderFrom options baseline cursorColor staleGraphics frame
 
         {
             Frame = frame
@@ -149,7 +149,7 @@ type internal TerminalPresentation<'Layout>() =
                 | _, Indexed _ -> cursorColor
                 | _, color -> color
             BaselineVersion = baselineVersion
-            Text = text
+            Output = output
             StartedAt = startedAt
             ComposedAt = Stopwatch.GetTimestamp()
         }
@@ -160,7 +160,7 @@ type internal TerminalPresentation<'Layout>() =
         if frame.BaselineVersion <> baselineVersion then
             invalidOp "Prepared terminal frame has a stale diff baseline."
 
-        if frame.Text = "" then
+        if frame.Output.Length = 0 then
             Some(commit frame (Stopwatch.GetTimestamp()))
         else
             // A partial set may reach the terminal. A reset releases ownership only after its write succeeds.
@@ -168,19 +168,19 @@ type internal TerminalPresentation<'Layout>() =
             | Rgb _ -> restoreCursor <- true
             | _ -> ()
 
-            submit writer frame.Text (Frame frame) cancellation notify
+            submit writer frame.Output (Frame frame) cancellation notify
             None
 
     member _.SubmitControl(writer, text, cancellation, notify) =
-        submit writer text Control cancellation notify
+        submit writer (TerminalOutput.Text text) Control cancellation notify
 
     member this.SubmitClipboard(writer, text, cancellation, settle, notify, repaint) =
         let recover () =
             this.Reset()
-            submit writer "\u0018\u001b\\" Control cancellation notify
+            submit writer (TerminalOutput.Text "\u0018\u001b\\") Control cancellation notify
             repaint ()
 
-        submit writer text (Clipboard(settle, recover)) cancellation notify
+        submit writer (TerminalOutput.Text text) (Clipboard(settle, recover)) cancellation notify
 
     member _.Poll() =
         match writing with

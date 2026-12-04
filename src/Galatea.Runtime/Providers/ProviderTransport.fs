@@ -29,6 +29,8 @@ module internal TransportFailure =
             Some(Fault.create ProviderErrorKind.Unavailable ("Provider transport failed: " + error.Message))
         | _ -> None
 
+type internal ProviderBody = { json: JsonObject; hasImages: bool }
+
 /// HTTP streaming for every dialect. Each SSE payload is parsed once and passed to the consumer.
 module internal ProviderHttpStream =
     let responseHeadersTimeout = TimeSpan.FromSeconds 120.
@@ -56,12 +58,17 @@ module internal ProviderHttpStream =
         (model: RequestModel)
         (url: string)
         (headers: (string * string) list)
-        (body: JsonObject)
+        (body: ProviderBody)
         cancellation
         =
         task {
-            let content =
-                new ByteArrayContent(JsonCodec.writeBytes JsonCodec.compact (fun w -> body.WriteTo w))
+            let content: HttpContent =
+                if body.hasImages then
+                    new RequestContent(body.json)
+                else
+                    new ReadOnlyMemoryContent(
+                        JsonCodec.writeMemory JsonCodec.compact (fun writer -> body.json.WriteTo writer)
+                    )
 
             content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
             use request = new HttpRequestMessage(HttpMethod.Post, url, Content = content)
@@ -114,7 +121,7 @@ module internal ProviderHttpStream =
         (model: RequestModel)
         (url: string)
         (headers: (string * string) list)
-        (body: JsonObject)
+        (body: ProviderBody)
         (onEvent: JsonElement -> Next)
         (cancellation: CancellationToken)
         : Task<Result<unit, Fault>> =

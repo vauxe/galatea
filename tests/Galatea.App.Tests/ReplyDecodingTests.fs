@@ -82,18 +82,16 @@ let private roundTrips =
         ServerFrame.Reply(
             HostReply.Sessions(
                 "list",
-                {
-                    entries =
-                        [
-                            {
-                                snapshot = snapshot |> SessionSummary.ofDetail
-                                activity = "Idle"
-                                priority = 2L
-                                last_activity = 3L
-                            }
-                        ]
-                    cursor = Some "next"
-                }
+                SessionPage.create
+                    [
+                        {
+                            snapshot = snapshot |> SessionSummary.ofDetail
+                            activity = "Idle"
+                            priority = 2L
+                            last_activity = 3L
+                        }
+                    ]
+                    (Some "next")
             )
         )
         ServerFrame.Reply(HostReply.Renamed("rename", "s"))

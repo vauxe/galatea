@@ -570,17 +570,11 @@ module internal HostTools =
         }
 
     /// Waits for completion, the inline deadline, or an interrupt, then answers the call exactly once.
-    let reply
-        waitEnded
-        (record: TaskRecord)
-        (completed: Task)
-        (inlineWait: TimeSpan)
-        (cancellation: CancellationToken)
-        =
+    let reply waitEnded (record: TaskRecord) (completed: Task) (remaining: TimeSpan) (cancellation: CancellationToken) =
         task {
-            if not completed.IsCompleted then
+            if not completed.IsCompleted && remaining <> TimeSpan.Zero then
                 use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
-                let! _ = Task.WhenAny(completed, Task.Delay(inlineWait, deadline.Token))
+                let! _ = Task.WhenAny(completed, Task.Delay(remaining, deadline.Token))
                 deadline.Cancel()
 
             if completed.IsFaulted then
