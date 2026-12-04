@@ -804,6 +804,7 @@ module internal TranscriptMarkdown =
                    yield
                        { space with
                            text = "│"
+                           role = CellRole.TableSeparator
                            copyText = if subRow = 0 then "\t" else ""
                            sourceStart = separator
                            sourceEnd = if separator < 0 then -1 else separator + 1 }
@@ -946,6 +947,8 @@ module internal TranscriptMarkdown =
         let markup = inlineMap source parsed
         let lines = splitLines source |> List.toArray
         let styles = Array.create lines.Length Prose
+        let quoteDepth = Array.zeroCreate lines.Length
+        let markers = Array.zeroCreate<struct (int * int)> lines.Length
         let code = Array.create lines.Length false
         let skipped = Array.create lines.Length false
         let tokens: TokenKind array option array = Array.create lines.Length None
@@ -1122,6 +1125,7 @@ module internal TranscriptMarkdown =
                     |> Option.defaultValue Quote
 
                 for index = first to last do
+                    quoteDepth[index] <- quoteDepth[index] + 1
                     styles[index] <- bodyStyle
 
                     let line, offset, _ = lines[index]
@@ -1163,6 +1167,12 @@ module internal TranscriptMarkdown =
                     skipped[first + 1] <- false
                     styles[first + 1] <- TableDivider
                     tableDividers[first + 1] <- widths
+            | :? ListItemBlock as item ->
+                let first = lineAt item.Span.Start
+                let line, offset, _ = lines[first]
+                let start = item.Span.Start - offset
+                markers[first] <- struct (item.Span.Start, offset + CodeHighlight.listMarkerEnd line start)
+                push item
             | :? LinkReferenceDefinitionGroup as definitions ->
                 for child in definitions do
                     let first, last = lineRange child
@@ -1229,6 +1239,7 @@ module internal TranscriptMarkdown =
 
                 let line =
                     { cells = cells
+                      quoteDepth = quoteDepth[index]
                       breakAfter = not isPresentation && hardBreak
                       horizontal = code[index] || style = Table || style = TableHeader || style = TableDivider
                       style = style
@@ -1303,7 +1314,18 @@ module internal TranscriptMarkdown =
                         else
                             cell)
                     |> emitPhysical
-                | _ -> emitPhysical (lineCells line offset markup)
+                | _ ->
+                    let cells = lineCells line offset markup
+                    let struct (start, finish) = markers[index]
+
+                    if finish > start then
+                        for i in 0 .. cells.Length - 1 do
+                            if cells[i].sourceStart >= start && cells[i].sourceStart < finish then
+                                cells[i] <-
+                                    { cells[i] with
+                                        role = CellRole.ListMarker }
+
+                    emitPhysical cells
 
         lines |> Array.iteri render
 
@@ -1314,7 +1336,8 @@ module internal TranscriptMarkdown =
             let tail =
                 splitLines entry.text
                 |> List.map (fun (line, start, hardBreak) ->
-                    { cells = clusters line start
+                    { quoteDepth = 0
+                      cells = clusters line start
                       breakAfter = hardBreak
                       horizontal = false
                       style = Prose

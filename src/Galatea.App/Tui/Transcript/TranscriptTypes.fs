@@ -198,7 +198,9 @@ type CellRole =
     | UserBeam
     | DetailRail
     | DetailSuccess
-    | QuoteRail
+    | TableSeparator
+    | ListMarker
+    | QuoteRail of depth: int
     | Disclosure
     | CompactionEmblem
 
@@ -252,7 +254,8 @@ type internal TableSubRow =
       breaks: (int * int) list }
 
 type internal TranscriptLine =
-    { cells: TranscriptCell array
+    { quoteDepth: int
+      cells: TranscriptCell array
       breakAfter: bool
       horizontal: bool
       style: TranscriptStyle
@@ -328,13 +331,11 @@ type TranscriptRow
                 ?tableSubRow = tableSubRow
             )
 
-    member _.FirstToken =
-        cells |> Array.tryFind (fun cell -> cell.sourceStart >= 0) |> Option.map _.token
+    member internal _.FirstSourceCell =
+        cells |> Array.tryFind (fun cell -> cell.sourceStart >= 0)
 
-    member _.FirstSource =
-        cells
-        |> Array.tryFind (fun cell -> cell.sourceStart >= 0)
-        |> Option.map _.sourceStart
+    member this.FirstToken = this.FirstSourceCell |> Option.map _.token
+    member this.FirstSource = this.FirstSourceCell |> Option.map _.sourceStart
 
     member internal _.FirstVisibleCell(left) =
         lowerBound (fun index -> columns[index] < left)

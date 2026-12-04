@@ -96,7 +96,7 @@ module internal SetupWizardRunner =
 
             companion.RequestGallery(List.ofSeq frames @ List.ofSeq alternates)
 
-        screen
+        screen |> TerminalTheme.canvas false palette
 
     let failure effect reason =
         match effect with
@@ -273,10 +273,16 @@ module internal SetupWizardRunner =
                 preferenceWriter.Enqueue((fun () -> services.saveCompanion baseline options), deliver)
                 |> track
 
-    let runWith attach (device: ITerminalDevice) services preferences cancellation =
+    let runWith attach (device: ITerminalDevice) services preferencesPath preferences cancellation =
         task {
             use lifetime =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
+
+            let themes =
+                VsCodeTheme.directory preferencesPath
+                |> VsCodeTheme.discover
+                |> fst
+                |> VsCodeTheme.catalog
 
             let initial, effects = SetupWizard.start false preferences None
             let mutable wizard = initial
@@ -305,7 +311,7 @@ module internal SetupWizardRunner =
                     pointerScope = (fun () -> SetupWizard.pointerScope wizard),
                     themeFor =
                         (fun capabilities ->
-                            palette <- TerminalTheme.createForCapabilities capabilities
+                            palette <- TerminalTheme.resolveWith themes preferences.theme capabilities
                             companion.ConfigureTerminal capabilities
                             TerminalTheme.theme palette)
                 )
@@ -392,5 +398,5 @@ module internal SetupWizardRunner =
             return result
         }
 
-    let run device services preferences cancellation =
-        runWith ignore device services preferences cancellation
+    let run device services preferencesPath preferences cancellation =
+        runWith ignore device services preferencesPath preferences cancellation

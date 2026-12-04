@@ -209,36 +209,25 @@ module internal TranscriptLayout =
 
                 rendered.Add(item.WithPrefix indent)
             else
-                let quotePrefix =
-                    vocalMeasure >= 6
-                    && (match style with
-                        | Quote
-                        | AlertHeader _
-                        | AlertBody _ -> true
-                        | _ -> false)
-
-                let lineWidth =
-                    if quotePrefix then
-                        max 1 (vocalMeasure - 2)
+                let railCount =
+                    if vocalMeasure < 6 then
+                        0
                     else
-                        vocalMeasure
+                        min line.quoteDepth ((vocalMeasure - 2) / 2)
+
+                let lineWidth = vocalMeasure - 2 * railCount
 
                 let quoteRail =
-                    if quotePrefix then
-                        Some(
-                            decoration "▎ "
-                            |> Array.map (fun cell -> { cell with role = CellRole.QuoteRail })
-                        )
-                    else
-                        None
+                    [| for depth in 0 .. railCount - 1 do
+                           for cell in decoration "▎ " do
+                               yield
+                                   { cell with
+                                       role = CellRole.QuoteRail depth } |]
 
                 let emitSlice content breakAfter sStart sFinish =
                     let item = row entry content breakAfter false style sStart sFinish
 
-                    let item =
-                        match quoteRail with
-                        | Some rail -> item.WithPrefix rail
-                        | None -> item
+                    let item = if railCount > 0 then item.WithPrefix quoteRail else item
 
                     item.WithPrefix indent
 
@@ -440,7 +429,8 @@ module internal TranscriptLayout =
                      else
                          continuation)
                     entry
-                    [| { cells = decoration "Full text could not be loaded. Press Enter on this message to retry."
+                    [| { quoteDepth = 0
+                         cells = decoration "Full text could not be loaded. Press Enter on this message to retry."
                          breakAfter = true
                          horizontal = false
                          style = ReadFailure

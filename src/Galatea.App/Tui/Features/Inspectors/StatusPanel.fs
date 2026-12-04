@@ -318,6 +318,7 @@ module internal StatusPanel =
 
         Ui.listBox
             { Items = labels
+              StyledRanges = Map.empty
               ValueColumns = columns
               SectionHeaders = Set.empty
               Dividers = Set.empty

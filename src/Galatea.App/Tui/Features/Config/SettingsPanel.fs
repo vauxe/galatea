@@ -32,6 +32,7 @@ module internal SettingsPanel =
         | FormField.Avatar AvatarSettingField.Model -> "Choose a PMX model or clear it to turn off the avatar."
         | FormField.Avatar AvatarSettingField.Display -> "Choose how your terminal draws the avatar."
         | FormField.Avatar AvatarSettingField.Color -> "Choose full color or theme monochrome."
+        | FormField.Theme -> "Choose the interface palette and canvas."
         | FormField.Notifications -> "Notify when a background session finishes or needs input."
         | FormField.SettingsRow SettingsRowId.SessionProfile ->
             if hasSession then
@@ -119,7 +120,7 @@ module internal SettingsPanel =
         let defaultChoice = RowMode.Choice PanelTone.SecondaryAccent
 
         let choice field label mode =
-            row field label (mode |> SettingChoices.label) defaultChoice
+            row field label (mode |> SettingChoices.label state.customThemes) defaultChoice
 
         let choiceRow field label =
             match SettingsActions.settingChoices field state with
@@ -309,7 +310,8 @@ module internal SettingsPanel =
 
             collection SettingsRowId.Hooks SettingsCollection.Hooks (string<int> hooks) ]
           "Client",
-          [ row FormField.BackdropDim "Backdrop dim" (sprintf "%d%%" (ClientState.backdropDim state)) defaultChoice
+          [ choiceRow FormField.Theme "Theme"
+            row FormField.BackdropDim "Backdrop dim" (sprintf "%d%%" (ClientState.backdropDim state)) defaultChoice
             let model = FormField.Avatar AvatarSettingField.Model
 
             row

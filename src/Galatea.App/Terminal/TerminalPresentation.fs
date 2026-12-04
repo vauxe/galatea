@@ -17,6 +17,7 @@ type internal PreparedTerminalFrame<'Layout> =
     { Frame: Frame
       Layout: 'Layout
       Generation: int64
+      EffectiveCursorColor: Color
       BaselineVersion: int64
       Text: string
       StartedAt: int64
@@ -34,6 +35,8 @@ type private PresentationWrite<'Layout> =
 /// UI-owned output state. Transport completion and displayed metadata stay paired.
 type internal TerminalPresentation<'Layout>() =
     let mutable generation = 0L
+    let mutable cursorColor = Default
+    let mutable restoreCursor = false
     let mutable baselineVersion = 0L
     let mutable displayed: (int64 * Frame * 'Layout) option = None
     let first = CellBuffer(0, 0)
@@ -44,7 +47,12 @@ type internal TerminalPresentation<'Layout>() =
         if writing.IsSome then
             invalidOp "Terminal presentation already has a write in flight."
 
+    let cursorWritten color =
+        cursorColor <- color
+        restoreCursor <- color <> Default
+
     let commit frame writtenAt =
+        cursorWritten frame.EffectiveCursorColor
         baselineVersion <- baselineVersion + 1L
         displayed <- Some(frame.Generation, frame.Frame, frame.Layout)
 
@@ -93,6 +101,10 @@ type internal TerminalPresentation<'Layout>() =
         displayed
         |> Option.exists (fun (_, frame, _) -> snapshot.Matches(frame.Cells, anchor, endpoint))
 
+    member _.ManagedCursorColor = restoreCursor
+
+    member _.CursorRestored() = cursorWritten Default
+
     member _.Reset() = generation <- generation + 1L
 
     member _.NextBuffer(width, height) =
@@ -115,11 +127,16 @@ type internal TerminalPresentation<'Layout>() =
             | Some(_, oldFrame, _) -> ValueNone, oldFrame.Cells.Graphics
             | None -> ValueNone, ValueNone
 
-        let text = FrameOutput.renderFrom options baseline staleGraphics frame
+        let text = FrameOutput.renderFrom options baseline cursorColor staleGraphics frame
 
         { Frame = frame
           Layout = layout
           Generation = generation
+          EffectiveCursorColor =
+            match options.ColorDepth, frame.CursorColor with
+            | Palette16, _
+            | _, Indexed _ -> cursorColor
+            | _, color -> color
           BaselineVersion = baselineVersion
           Text = text
           StartedAt = startedAt
@@ -134,6 +151,11 @@ type internal TerminalPresentation<'Layout>() =
         if frame.Text = "" then
             Some(commit frame (Stopwatch.GetTimestamp()))
         else
+            // A partial set may reach the terminal. A reset releases ownership only after its write succeeds.
+            match frame.EffectiveCursorColor with
+            | Rgb _ -> restoreCursor <- true
+            | _ -> ()
+
             submit writer frame.Text (Frame frame) cancellation notify
             None
 
@@ -177,6 +199,10 @@ type internal TerminalPresentation<'Layout>() =
             | _ ->
                 try
                     operation.Completion.GetAwaiter().GetResult() |> ignore
+
+                    match operation.Output with
+                    | Frame frame -> cursorWritten frame.EffectiveCursorColor
+                    | _ -> ()
                 // boundary: Shutdown joins abandoned output before attempting terminal mode restoration.
                 with _ ->
                     ())

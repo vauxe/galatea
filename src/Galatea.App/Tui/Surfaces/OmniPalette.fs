@@ -20,7 +20,7 @@ module internal CommandResults =
               Focusable = false
               Draw =
                 fun painter ->
-                    painter.FillAll Style.Default
+                    painter.FillAll(TerminalTheme.canvasStyle palette painter)
 
                     for y in 0 .. rows - 1 do
                         let index = first + y
@@ -33,7 +33,17 @@ module internal CommandResults =
                             let active = index = selected
 
                             let textStyle =
-                                TerminalTheme.foreground palette.Foreground
+                                TerminalTheme.foreground (if slash then palette.SlashCommand else palette.Foreground)
+                                |> Style.withBackground (
+                                    if
+                                        slash
+                                        && active
+                                        && not (painter.Buffer.HasBackdrop || painter.Buffer.Graphics.IsSome)
+                                    then
+                                        palette.SlashCommandBackground
+                                    else
+                                        Default
+                                )
                                 |> Style.withAttributes (if active then TextAttributes.Bold else TextAttributes.None)
 
                             painter.Write(
@@ -44,22 +54,41 @@ module internal CommandResults =
                             )
                             |> ignore
 
-                            let name = (if slash then "/" else "") + choice.name
+                            let writeMatches x width (prefix: string) fuzzy value (style: Style) =
+                                let text = prefix + value
+                                let label = ClientChrome.abbreviate (max 0 width) text
+                                let visible = if label = text then label.Length else label.Length - 1
 
-                            painter.Write(2, y, ClientChrome.abbreviate (max 0 (nameWidth - 2)) name, textStyle)
-                            |> ignore
+                                let ranges =
+                                    CommandCompletion.matchRanges fuzzy completion value
+                                    |> List.choose (fun (start, length) ->
+                                        let start = start + prefix.Length
+
+                                        if start >= visible then
+                                            None
+                                        else
+                                            Some(
+                                                start,
+                                                min length (visible - start),
+                                                { style with
+                                                    Foreground = palette.MatchHighlight }
+                                            ))
+
+                                painter.Write(x, y, label, style, ranges = ranges) |> ignore
+
+                            writeMatches 2 (nameWidth - 2) (if slash then "/" else "") true choice.name textStyle
 
                             let badge = if slash then "" else CommandRegistry.category choice.action
                             let badgeWidth = if badge = "" then 0 else TextWidth.measure badge + 2
                             let description = defaultArg choice.disabledReason choice.description
 
-                            painter.Write(
-                                nameWidth + 2,
-                                y,
-                                ClientChrome.abbreviate (max 0 (width - nameWidth - 2 - badgeWidth)) description,
-                                TerminalTheme.foreground palette.Muted
-                            )
-                            |> ignore
+                            writeMatches
+                                (nameWidth + 2)
+                                (width - nameWidth - 2 - badgeWidth)
+                                ""
+                                false
+                                description
+                                (TerminalTheme.foreground palette.Muted)
 
                             if badge <> "" then
                                 painter.Write(

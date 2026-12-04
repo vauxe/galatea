@@ -157,22 +157,14 @@ module internal BoundedIO =
         let flags = nonBlock ||| closeOnExec ||| (if refuseFinalLink then noFollow else 0)
         NativeFile.openFile (path, flags) |> checkDescriptor |> seekableStream
 
-    let openDirectNoFollowPath (path: string) =
-        if
-            not (Path.IsPathFullyQualified path)
-            || path.Contains '\u0000'
-            || Path.EndsInDirectorySeparator path
-            || Path.GetFullPath path <> path
-        then
-            invalidArg (nameof path) "Expected a normalized absolute file path."
-
+    let private openDirectBelow directoryPath (parts: string array) =
         let nonBlock, noFollow, directory, closeOnExec = unixFlags ()
         // Ancestors only need search permission. Linux O_PATH and Darwin O_SEARCH supply a dirfd for openat.
         let search = if OperatingSystem.IsMacOS() then 0x40000000 else 0x200000
         let parentFlags = search ||| directory ||| closeOnExec
-        let parts = path.Substring(1).Split('/')
 
-        let mutable parent = NativeFile.openFile ("/", parentFlags) |> checkDescriptor
+        let mutable parent =
+            NativeFile.openFile (directoryPath, parentFlags) |> checkDescriptor
 
         try
             for index in 0 .. parts.Length - 2 do
@@ -199,6 +191,26 @@ module internal BoundedIO =
             |> seekableStream
         finally
             NativeFile.close parent |> ignore
+
+    let openDirectNoFollowPath (path: string) =
+        if
+            not (Path.IsPathFullyQualified path)
+            || path.Contains '\u0000'
+            || Path.EndsInDirectorySeparator path
+            || Path.GetFullPath path <> path
+        then
+            invalidArg (nameof path) "Expected a normalized absolute file path."
+
+        openDirectBelow "/" (path.Substring(1).Split('/'))
+
+    // Ancestors may be symlinks. Pin the direct parent directory without following it
+    // and open the leaf relative to that descriptor, including during concurrent renames.
+    let openDirectChild (file: FileInfo) =
+        let directory = file.Directory |> nonNull
+
+        match directory.Parent with
+        | Null -> openDirectBelow directory.FullName [| file.Name |]
+        | NonNull parent -> openDirectBelow parent.FullName [| directory.Name; file.Name |]
 
     let openBoundedFile path = openFile false path
     let openDirectFile path = openFile true path

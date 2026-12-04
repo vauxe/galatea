@@ -76,6 +76,7 @@ let tests =
                     let list =
                         Ui.listBox
                             { Items = [ "› … literal" ]
+                              StyledRanges = Map.empty
                               ValueColumns = []
                               SectionHeaders = Set.empty
                               Dividers = Set.empty
@@ -98,6 +99,7 @@ let tests =
                     let list =
                         Ui.listBox
                             { Items = [ "first"; "second" ]
+                              StyledRanges = Map.empty
                               ValueColumns =
                                 [ Some(0, ListValueTone.Styled custom); Some(0, ListValueTone.Styled custom) ]
                               SectionHeaders = Set.empty
@@ -154,6 +156,7 @@ let tests =
                 <| fun () ->
                     let spec page =
                         { Items = [ for index in 0..19 -> string index ]
+                          StyledRanges = Map.empty
                           ValueColumns = []
                           SectionHeaders = Set.empty
                           Dividers = Set.empty
@@ -222,6 +225,7 @@ let tests =
                 <| fun () ->
                     let spec =
                         { Items = [ "Session"; "Model"; ""; "Global"; "Provider" ]
+                          StyledRanges = Map.empty
                           ValueColumns = []
                           SectionHeaders = set [ 0; 3 ]
                           Dividers = set [ 2 ]
@@ -283,6 +287,7 @@ let tests =
                               "Motion"
                               "Font"
                               "Layout" ]
+                          StyledRanges = Map.empty
                           ValueColumns = []
                           SectionHeaders = set [ 0; 3; 4 ]
                           Dividers = set [ 2 ]

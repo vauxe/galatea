@@ -1084,13 +1084,13 @@ let tests =
 
                                         Expect.equal
                                             (cellAt "bold").Foreground.Value
-                                            (rgb palette.Accent)
-                                            "strong prose uses accent"
+                                            (rgb palette.Foreground)
+                                            "strong prose retains the row foreground"
 
                                         Expect.equal
                                             (cellAt "Heading").Foreground.Value
-                                            (rgb palette.Accent)
-                                            "heading uses accent"
+                                            (rgb palette.Heading)
+                                            "heading uses its semantic color"
 
                                         Expect.equal
                                             (cellAt "link").Foreground.Value

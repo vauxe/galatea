@@ -50,7 +50,19 @@ module internal SettingChoices =
         | CellDisplay.Pixel -> "Draw the character with half-block cells for more vertical detail."
         | CellDisplay.Braille -> "Draw the character with Braille cells for finer shapes."
 
-    let describe =
+    let describeTheme (themes: Map<string, VsCodeTheme.CustomTheme>) theme =
+        match theme with
+        | ClientTheme.Auto -> theme.label, "Follow the terminal canvas and color scheme."
+        | ClientTheme.Dark -> theme.label, "Use the built-in dark palette and canvas."
+        | ClientTheme.Light -> theme.label, "Use the built-in light palette and canvas."
+        | ClientTheme.Custom id ->
+            match themes.TryFind id with
+            | Some custom ->
+                let polarity = if custom.IsLight then "light" else "dark"
+                custom.Name, $"Custom {polarity} VS Code theme · {custom.FileName}"
+            | None -> id + " (missing)", "Theme file unavailable."
+
+    let describe themes =
         function
         | SettingChoice.Effort "none" -> "none", "Request no reasoning where the model supports it."
         | SettingChoice.Effort "minimal" -> "minimal", "Request the smallest supported reasoning effort."
@@ -70,6 +82,7 @@ module internal SettingChoices =
         | SettingChoice.RawPrompt None -> "From profile", "Inherit raw prompt behavior from the selected profile."
         | SettingChoice.RawPrompt(Some true) -> "true", "Start the chat without the bundled operating instructions."
         | SettingChoice.RawPrompt(Some false) -> "false", "Start the chat with the normal operating instructions."
+        | SettingChoice.Theme value -> describeTheme themes value
         | SettingChoice.Notifications NotificationMode.Desktop ->
             "desktop", "Request desktop notifications with a bell fallback."
         | SettingChoice.Notifications NotificationMode.Bell ->
@@ -92,7 +105,7 @@ module internal SettingChoices =
         | SettingChoice.AllowUnsandboxed true -> "on", "Allow eligible shell commands to request unsandboxed execution."
         | SettingChoice.AllowUnsandboxed false -> "off", "Keep shell commands in a sandbox."
 
-    let label = describe >> fst
+    let label themes = describe themes >> fst
 
 module internal AvatarSettingFields =
     let defaultsForModel model : AvatarOptions =

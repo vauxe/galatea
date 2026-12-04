@@ -101,6 +101,8 @@
     <Compile Include="Tui/ClientClipboard.fs" />
     <Compile Include="Tui/ClientExternalEditor.fs" />
     <Compile Include="Tui/TerminalKeys.fs" />
+    <Compile Include="Tui/VsCodeTheme.fs" />
+    <Compile Include="Tui/BuiltInThemes.fs" />
     <Compile Include="Tui/TerminalTheme.fs" />
     <Compile Include="Tui/ClientItems.fs" />
     <Compile Include="Tui/Core/PanelScope.fs" />

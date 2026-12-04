@@ -145,18 +145,20 @@ module internal TranscriptPane =
                   yield chip palette.Attention "group:pending" (sprintf "▲ %d pending" pending) approvals ]
 
         let badges =
-            [ for member_ in members do
+            [ for index, member_ in List.indexed members do
+                  let hue = palette.GroupColors[index % palette.GroupColors.Length]
+
                   let marker, color =
                       if member_.question.IsSome then
                           "▲ ", palette.Attention
                       elif member_.muted then
                           "", palette.Muted
                       elif member_.state = Some SessionRunState.Running then
-                          "● ", palette.Accent
+                          "● ", hue
                       elif member_.pending_wakes > 0 then
-                          "◌ ", palette.Foreground
+                          "◌ ", hue
                       else
-                          "", palette.Foreground
+                          "", hue
 
                   let badge =
                       chip
@@ -391,6 +393,11 @@ module internal TranscriptPane =
               Measure = fun _ -> lines.Length
               Draw =
                 fun painter ->
+                    let canvas = TerminalTheme.canvasStyle palette painter
+
+                    if canvas.Background <> Color.Default then
+                        painter.FillAll canvas
+
                     let x =
                         if painter.Width >= 60 then
                             max 2 ((painter.Width - 64) / 2)
@@ -415,7 +422,12 @@ module internal TranscriptPane =
             Ui.canvas
                 { Focusable = focusable
                   Measure = fun _ -> 0
-                  Draw = fun _ -> () }
+                  Draw =
+                    fun painter ->
+                        let canvas = TerminalTheme.canvasStyle palette painter
+
+                        if canvas.Background <> Color.Default then
+                            painter.FillAll canvas }
         |> Ui.key "conversation"
         |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> onBlankClick ()))
         |> Ui.inRegion FocusRegion.Conversation

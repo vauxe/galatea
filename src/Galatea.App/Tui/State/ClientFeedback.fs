@@ -37,6 +37,7 @@ type ClientOperation =
     | Recovery
     | Notice
     | Preferences
+    | ThemeDiscovery
     | Avatar
     | Settings of SettingsOperation
 

@@ -306,6 +306,7 @@ module internal SetupCommand =
                             SetupWizardRunner.run
                                 device
                                 setup
+                                (Some(Path.Combine(directory, "tui.json")))
                                 (Result.defaultValue ClientPreferences.defaults preferences)
                                 cancellation
 

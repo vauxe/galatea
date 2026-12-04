@@ -577,9 +577,14 @@ module ClientTransition =
 
                 actAnswerQuestion session question text state)
         | ClientEvent.Act(ClientAction.OpenLink target) -> finish (fun state -> state, [ ClientEffect.OpenLink target ])
+        | ClientEvent.Act(ClientAction.OpenThemePicker arg) -> finish (SettingsActions.openThemePicker arg)
         | ClientEvent.Act ClientAction.OpenModelSettings -> finish actOpenModelSettings
         | ClientEvent.Act ClientAction.ReloadSettings ->
-            finish (querySettings RequestContext.Default SettingsRequest.Reload)
+            finish (fun state ->
+                let next, effects =
+                    querySettings RequestContext.Default SettingsRequest.Reload state
+
+                next, ClientEffect.ReloadThemes :: effects)
         | ClientEvent.Act(ClientAction.OpenAvatarSettings field) -> finish (actOpenAvatarSettings field)
         | ClientEvent.Act(ClientAction.Detail action) ->
             let apply (state: ClientSnapshot) =
@@ -746,6 +751,8 @@ module ClientTransition =
                 { state with
                     companionCharacter = character },
                 [])
+        | ClientEvent.ThemesDiscovered(themes, diagnostics) ->
+            finish (SettingsActions.themesDiscovered themes diagnostics)
         | ClientEvent.CompanionPacksDiscovered packs -> finish (fun state -> { state with companionPacks = packs }, [])
         | ClientEvent.PreferencesLoaded result -> finish (onPreferencesLoaded result)
         | ClientEvent.PreferencesSaved(operation, result) -> finish (onPreferencesSaved operation result)

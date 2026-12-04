@@ -2723,7 +2723,11 @@ let tests =
                         Cell.blank
                         "graphics leave transparent cells"
 
-                    let frame1 = { Cells = buf1; Cursor = ValueNone }
+                    let frame1 =
+                        { Cells = buf1
+                          Cursor = ValueNone
+                          CursorColor = Default }
+
                     let rendered1 = FrameOutput.render OutputOptions.Conservative ValueNone frame1
 
                     Expect.stringContains
@@ -2754,6 +2758,7 @@ let tests =
                             syncOpts
                             ValueNone
                             { Cells = bigBuf
+                              CursorColor = Default
                               Cursor = ValueSome(struct (1, 0)) }
 
                     let syncCloseIdx = bigRendered.IndexOf("\u001b[?2026l", StringComparison.Ordinal)
@@ -2787,7 +2792,11 @@ let tests =
 
                     image.Draw(painter2)
                     buf2.Dim(Rgb(0uy, 0uy, 0uy), 0.5)
-                    let frame2 = { Cells = buf2; Cursor = ValueNone }
+
+                    let frame2 =
+                        { Cells = buf2
+                          Cursor = ValueNone
+                          CursorColor = Default }
 
                     let rendered2 =
                         FrameOutput.render OutputOptions.Conservative (ValueSome frame1) frame2
@@ -2802,6 +2811,7 @@ let tests =
 
                     let resizedFrame =
                         { Cells = resizedBuf
+                          CursorColor = Default
                           Cursor = ValueNone }
 
                     let renderedResize =
@@ -2929,7 +2939,11 @@ let tests =
                         Cell.blank
                         "graphics leave transparent cells"
 
-                    let frame1 = { Cells = buf1; Cursor = ValueNone }
+                    let frame1 =
+                        { Cells = buf1
+                          Cursor = ValueNone
+                          CursorColor = Default }
+
                     let rendered1 = FrameOutput.render OutputOptions.Conservative ValueNone frame1
 
                     Expect.stringContains
@@ -2961,7 +2975,11 @@ let tests =
 
                     image.Draw(painter2)
                     buf2.Dim(Rgb(0uy, 0uy, 0uy), 0.5)
-                    let frame2 = { Cells = buf2; Cursor = ValueNone }
+
+                    let frame2 =
+                        { Cells = buf2
+                          Cursor = ValueNone
+                          CursorColor = Default }
 
                     let rendered2 =
                         FrameOutput.render OutputOptions.Conservative (ValueSome frame1) frame2

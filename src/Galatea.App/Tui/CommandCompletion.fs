@@ -24,6 +24,43 @@ module CommandCompletion =
     let index completion = completion.index
     let matches completion = completion.matches
 
+    let private fuzzyGaps (query: string) (target: string) onMatch =
+        let mutable matched = 0
+        let mutable index = 0
+        let mutable previous = -1
+        let mutable gaps = 0
+
+        while matched < query.Length && index < target.Length do
+            if Char.ToLowerInvariant query[matched] = Char.ToLowerInvariant target[index] then
+                if previous >= 0 then
+                    gaps <- gaps + index - previous - 1
+
+                onMatch index
+                previous <- index
+                matched <- matched + 1
+
+            index <- index + 1
+
+        if matched = query.Length then Some gaps else None
+
+    let internal matchRanges fuzzy completion (text: string) =
+        match completion.query with
+        | None
+        | Some "" -> []
+        | Some query ->
+            let start = text.IndexOf(query, StringComparison.OrdinalIgnoreCase)
+
+            if start >= 0 then
+                [ start, query.Length ]
+            elif fuzzy then
+                let ranges = ResizeArray<_>()
+
+                match fuzzyGaps query text (fun i -> ranges.Add(i, 1)) with
+                | Some _ -> List.ofSeq ranges
+                | None -> []
+            else
+                []
+
     let selected completion =
         completion.matches |> List.tryItem completion.index
 
@@ -37,7 +74,8 @@ module CommandCompletion =
 
             match name with
             | "btw"
-            | "compact" -> Some(name, if split < 0 then "" else token.Substring(split).Trim())
+            | "compact"
+            | "theme" -> Some(name, if split < 0 then "" else token.Substring(split).Trim())
             | _ -> None
         else
             None
@@ -47,6 +85,7 @@ module CommandCompletion =
         | "clear" -> [ "new"; "new session" ]
         | "resume" -> [ "sessions" ]
         | "config" -> [ "settings"; "defaults" ]
+        | "theme" -> [ "palette"; "colors" ]
         | "tools" -> [ "access"; "permissions"; "mcp" ]
         | "exit" -> [ "quit" ]
         | "warnings" -> [ "alerts"; "notices" ]
@@ -85,28 +124,7 @@ module CommandCompletion =
         elif item.description.Contains(query, StringComparison.OrdinalIgnoreCase) then
             Some 3
         else
-            let target = item.name
-            let q = query.ToLowerInvariant()
-            let t = target.ToLowerInvariant()
-            let mutable qi = 0
-            let mutable ti = 0
-            let mutable firstMatch = -1
-            let mutable lastMatch = -1
-            let mutable gaps = 0
-
-            while qi < q.Length && ti < t.Length do
-                if q[qi] = t[ti] then
-                    if firstMatch < 0 then
-                        firstMatch <- ti
-                    elif lastMatch >= 0 then
-                        gaps <- gaps + (ti - lastMatch - 1)
-
-                    lastMatch <- ti
-                    qi <- qi + 1
-
-                ti <- ti + 1
-
-            if qi = q.Length then Some(4 + gaps) else None
+            fuzzyGaps query item.name ignore |> Option.map ((+) 4)
 
     let private rankChoices query choices =
         choices

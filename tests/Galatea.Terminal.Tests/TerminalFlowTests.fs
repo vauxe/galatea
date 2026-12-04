@@ -26,7 +26,10 @@ let private take (mailbox: UiMailbox) =
 let private frame text =
     let cells = CellBuffer(16, 2)
     cells.Write(0, 0, text, Style.Default) |> ignore
-    { Cells = cells; Cursor = ValueNone }
+
+    { Cells = cells
+      Cursor = ValueNone
+      CursorColor = Default }
 
 let private completed (presentation: TerminalPresentation<string>) =
     task {

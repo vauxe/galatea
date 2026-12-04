@@ -17,6 +17,7 @@ type SettingChoice =
     | Effort of string
     | Permission of SessionPermissionMode
     | RawPrompt of bool option
+    | Theme of ClientTheme
     | Notifications of NotificationMode
     | AvatarDisplay of Galatea.Avatar.AvatarDisplay
     | Color of Galatea.Avatar.StageColor
@@ -33,6 +34,7 @@ type SettingChoice =
         | SettingChoice.RawPrompt(Some value)
         | SettingChoice.CompanionEmotes value
         | SettingChoice.AllowUnsandboxed value -> if value then "on" else "off"
+        | SettingChoice.Theme value -> value.key
         | SettingChoice.Notifications value -> value.key
         | SettingChoice.AvatarDisplay value -> Galatea.Avatar.AvatarOptions.displayKey value
         | SettingChoice.Color value -> value.Key

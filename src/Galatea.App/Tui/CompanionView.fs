@@ -710,7 +710,10 @@ type internal CompanionView
             takeCompleted ()
 
             if backdropAvailable width height avatar then
-                let frame = image
+                let frame =
+                    image
+                    |> Option.filter (fun (rendered, _) ->
+                        rendered.BackdropColor = backdrop && rendered.ForegroundColor = foreground)
 
                 let draw (painter: Painter) =
                     match frame with

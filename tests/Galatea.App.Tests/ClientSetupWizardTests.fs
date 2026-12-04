@@ -162,7 +162,7 @@ let private interactWith (device: TestTerminalDevice) attach services preference
         use stop = new CancellationTokenSource(TimeSpan.FromSeconds 12.)
 
         let running =
-            SetupWizardRunner.runWith attach device services preferences stop.Token
+            SetupWizardRunner.runWith attach device services None preferences stop.Token
 
         let exercise: Task = journey device stop.Token
 
@@ -3996,7 +3996,7 @@ let private unitTests =
                   Expect.isFalse (rows[summary].Contains "Model") "the summary omits the model field"
 
                   if value = "" then
-                      check input.Y input.Y "Enter a model ID" palette.Muted surface false
+                      check input.Y input.Y "Enter a model ID" palette.Placeholder surface false
                   elif value = "small-model" then
                       check input.Y input.Y value palette.Foreground surface false
                       Expect.isFalse (rows[summary].Contains value) "the model value appears only in its editor"
@@ -4530,7 +4530,7 @@ let private terminalTests =
           let buffer, _ = draw 100 30 focus.Value frame
           let lines = Array.init 30 buffer.RowText
 
-          for title, tone in [ "Provider name", palette.Accent; "Base URL", palette.Muted ] do
+          for title, tone in [ "Provider name", palette.SecondaryAccent; "Base URL", palette.Muted ] do
               let row = lines |> Array.findIndex (fun line -> line.Contains title)
               let x = lines[row].IndexOf '╭'
               Expect.equal buffer[x, row].Style.Foreground tone "border color follows editor focus"

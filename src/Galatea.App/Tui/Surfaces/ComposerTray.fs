@@ -542,7 +542,7 @@ module ComposerTray =
               Focusable = false
               Draw =
                 fun painter ->
-                    painter.FillAll Style.Default
+                    painter.FillAll(TerminalTheme.canvasStyle palette painter)
 
                     if prompts.Length = 0 then
                         painter.Write(2, 0, "No matching prompts.", TerminalTheme.foreground palette.Muted)
@@ -614,6 +614,7 @@ module ComposerTray =
                   SectionHeaders = Set.empty
                   Dividers = Set.empty
                   ActivateOnClick = false
+                  StyledRanges = Map.empty
                   ValueColumns = []
                   ActiveWhenUnfocused = false
                   ViewKey = None
@@ -622,14 +623,7 @@ module ComposerTray =
                   OnActivate = fun _ -> dismiss () }
             |> Ui.key shortcutsKey
 
-        let close =
-            let label = "[Esc Close]"
-
-            Ui.spans Clip [ [ Ui.span label (TerminalTheme.foreground palette.Accent) ] ]
-            |> Ui.key "help:escape"
-            |> Ui.fixedWidth (TextWidth.measure label)
-            |> Ui.fixedHeight 1
-            |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> dismiss ()))
+        let close = ClientChrome.hintControl palette "help:escape" "Esc Close" dismiss
 
         (if height > 1 then
              Ui.vertical [ content |> Ui.fixedHeight (height - 1); close ]
@@ -723,7 +717,14 @@ module ComposerTray =
           yield
               (Ui.listBox
                   { Items = List.map fst rows
-                    ValueColumns = []
+                    StyledRanges = Map.empty
+                    ValueColumns =
+                      rows
+                      |> List.map (fun (label, token) ->
+                          if Some label = token then
+                              Some(0, ListValueTone.Styled(TerminalTheme.foreground palette.EditedFile))
+                          else
+                              None)
                     SectionHeaders =
                       rows
                       |> List.indexed

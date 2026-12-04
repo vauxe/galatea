@@ -141,7 +141,7 @@ module internal UiDraw =
         | FrostedScrim(tint, amount, _) ->
             let area = arranged.Clip
             buffer.DimRect(area.X, area.Y, area.Width, area.Height, tint, amount)
-            children inherited
+            children { inherited with Background = Default }
         | Bordered(spec, _) ->
             let focusedStyle =
                 spec.FocusedStyle |> Option.filter (fun _ -> focusWithin.Contains arranged)
@@ -252,20 +252,17 @@ module internal UiDraw =
                                 arranged.Clip.Contains(x, row) && row = arranged.Bounds.Y + y))
 
                     let style =
-                        if header then
-                            { theme.Muted with
-                                Attributes = theme.Muted.Attributes ||| TextAttributes.Bold }
-                        elif selected && isFocused then
-                            theme.ListSelected
-                        elif rowHovered then
-                            theme.Hover
-                        elif selected then
-                            Style.withAttributes TextAttributes.Bold theme.Text
-                        else
-                            theme.Text
+                        if header then theme.SectionHeader
+                        elif selected && isFocused then theme.ListSelected
+                        elif rowHovered then theme.Hover
+                        elif selected then theme.ListInactiveSelected
+                        else theme.Text
                         |> resolve inherited
 
-                    if (selected && isFocused || rowHovered) && style.Background <> Default then
+                    let ranges = spec.StyledRanges |> Map.tryFind index |> Option.defaultValue []
+                    let fillRow = (selected || rowHovered) && style.Background <> Default
+
+                    if fillRow && ranges.IsEmpty then
                         painter.Fill(0, y, painter.Width, 1, style)
 
                     let showActiveBeam = isFocused || spec.ActiveWhenUnfocused
@@ -280,8 +277,10 @@ module internal UiDraw =
                         y,
                         marker,
                         { style with
-                            Foreground = theme.Accent.Foreground
-                            Attributes = style.Attributes &&& ~~~TextAttributes.Reverse }
+                            Foreground = theme.SecondaryAccent.Foreground
+                            Attributes =
+                                (style.Attributes ||| theme.SecondaryAccent.Attributes)
+                                &&& ~~~TextAttributes.Reverse }
                     )
                     |> ignore
 
@@ -301,7 +300,11 @@ module internal UiDraw =
 
                                 if selected && isFocused && style.Attributes.HasFlag TextAttributes.Reverse then
                                     style
-                                elif selected && isFocused || rowHovered then
+                                elif
+                                    selected && isFocused
+                                    || rowHovered
+                                    || (selected && theme.ListInactiveSelected.Background <> Default)
+                                then
                                     let attributes =
                                         if selected && isFocused then
                                             TextAttributes.Bold
@@ -346,7 +349,21 @@ module internal UiDraw =
 
                         let x1 = painter.Write(2, y, leftPart, style)
                         painter.Write(x1, y, valPart, valStyle) |> ignore
-                    | _ -> painter.Write(2, y, itemText, style) |> ignore
+                    | _ ->
+                        let ranges =
+                            ranges
+                            |> List.map (fun (start, length, range) ->
+                                let cellStyle =
+                                    match range with
+                                    | ListRangeStyle.Styled segment -> resolve style segment
+                                    | ListRangeStyle.BackdropForeground color -> Style.foreground color
+
+                                start, length, cellStyle)
+
+                        let finish = painter.Write(2, y, itemText, style, ranges = ranges)
+
+                        if fillRow && not ranges.IsEmpty && finish < painter.Width then
+                            painter.Fill(finish, y, painter.Width - finish, 1, style)
 
             ValueNone
         | Edit(spec, masked) ->

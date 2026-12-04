@@ -165,7 +165,13 @@ module internal ClientActions =
                     PanelRouter.openPanel page state
                 | _ -> state
 
-            openPanel PanelRouter.openPanel page state
+            let next, effects = openPanel PanelRouter.openPanel page state
+
+            next,
+            (if name = PanelKind.Settings then
+                 ClientEffect.ReloadThemes :: effects
+             else
+                 effects)
 
     let actOpenHub start (state: ClientSnapshot) =
         let focused =
@@ -243,6 +249,7 @@ module internal ClientActions =
         let selected =
             { selected with
                 coveredPanels = covered.coveredPanels
+                themePicker = covered.themePicker
                 interaction =
                     { selected.interaction with
                         focusReturns =

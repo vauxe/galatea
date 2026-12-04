@@ -250,6 +250,7 @@ type FormField =
     | Session of SettingField
     | Avatar of AvatarSettingField
     | Notifications
+    | Theme
     | BackdropDim
     | Companion of CompanionSettingField
     | CapabilityQuery
@@ -271,6 +272,7 @@ type FormField =
         | FormField.Default field -> "default:" + field.key
         | FormField.Session field -> "session:" + field.key
         | FormField.Avatar field -> "avatar:" + field.key
+        | FormField.Theme -> "theme"
         | FormField.Notifications -> "notifications"
         | FormField.BackdropDim -> "backdrop-dim"
         | FormField.Companion field -> "companion:" + field.key

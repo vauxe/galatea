@@ -310,7 +310,7 @@ module TerminalCapabilities =
             | _ -> Some(setMode mode enabled))
         |> String.concat ""
 
-    let internal leaveModes (originalModes: Dictionary<int, ModeSetting>) colorUpdates keyboard =
+    let internal leaveModes (originalModes: Dictionary<int, ModeSetting>) colorUpdates keyboard managedCursorColor =
         let restore mode =
             match originalModes.TryGetValue mode with
             | true, ModeSetting.Enabled -> setMode mode true
@@ -324,6 +324,7 @@ module TerminalCapabilities =
         + (if keyboard then "\u001b[<u" else "")
         + "\u001b[0m"
         + (List.rev ownedModes |> List.map restore |> String.concat "")
+        + (if managedCursorColor then "\u001b]112\u001b\\" else "")
 
     let private probeQueries =
         "\u001b[?u"

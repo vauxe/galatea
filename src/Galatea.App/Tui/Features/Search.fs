@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open System
 open System.Text.RegularExpressions
 open Galatea.Terminal
 
@@ -49,9 +50,12 @@ module internal Search =
         let entries = local.page |> Option.map _.entries |> Option.defaultValue []
         let cursor = SearchState.moreCursor loading local
 
+        let ranges = ResizeArray<_>()
+        let query = Regex.Replace(local.query.Text, @"\s+", " ").Trim()
+
         let results =
             entries
-            |> List.map (fun result ->
+            |> List.mapi (fun row result ->
                 let excerpt = Regex.Replace(result.text, @"\s+", " ").Trim()
 
                 let label =
@@ -59,6 +63,44 @@ module internal Search =
                         result.label
                     else
                         result.label + " · " + excerpt
+
+                let label = PanelWidgets.safeDisplay label
+
+                let mutable start =
+                    if excerpt = "" then
+                        label.Length
+                    else
+                        (PanelWidgets.safeDisplay (result.label + " · ")).Length
+
+                let matches =
+                    [ while query.Length > 0 && start < label.Length do
+                          let found = label.IndexOf(query, start, StringComparison.OrdinalIgnoreCase)
+
+                          if found < 0 then
+                              start <- label.Length
+                          else
+                              let palette = context.palette
+
+                              let background =
+                                  if local.selected = Some result.id || (local.selected.IsNone && row = 0) then
+                                      palette.FindMatchBackground
+                                  else
+                                      palette.FindHighlightBackground
+
+                              let highlight =
+                                  if background = Default then
+                                      ListRangeStyle.BackdropForeground palette.MatchHighlight
+                                  else
+                                      TerminalTheme.foreground palette.MatchHighlight
+                                      |> Style.withBackground background
+                                      |> ListRangeStyle.Styled
+
+                              yield found, query.Length, highlight
+
+                              start <- found + query.Length ]
+
+                if not matches.IsEmpty then
+                    ranges.Add(row, matches)
 
                 let activate () =
                     match result.record with
@@ -89,12 +131,13 @@ module internal Search =
 
               if not entries.IsEmpty then
                   yield
-                      PanelWidgets.list
-                          context.scope
-                          "results"
+                      PanelWidgets.listWithStyles
+                          (context.scope.key "results")
                           (max 1 (context.height - 6))
                           local.selected
                           (SearchMsg.Select >> dispatch)
+                          (Map.ofSeq ranges)
+                          []
                           results
               for value in Option.toList cursor do
                   yield

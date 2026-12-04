@@ -59,6 +59,86 @@ let private companionTests =
                       before
                       "repeated input preparation never invokes the renderer"
               }
+          testCaseTask "theme changes hide cached companion frames until the new colors are ready"
+          <| fun () ->
+              task {
+                  use packs = new Packs()
+                  use renderer = new CompanionRenderer()
+                  use release = new ManualResetEventSlim(false)
+                  use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                  let started =
+                      TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let dark =
+                      TerminalTheme.resolve
+                          ClientTheme.Dark
+                          { TerminalCapabilities.Unknown with
+                              Output =
+                                  { TerminalCapabilities.Unknown.Output with
+                                      ColorDepth = TrueColor } }
+
+                  let light =
+                      TerminalTheme.resolve
+                          ClientTheme.Light
+                          { TerminalCapabilities.Unknown with
+                              Output =
+                                  { TerminalCapabilities.Unknown.Output with
+                                      ColorDepth = TrueColor } }
+
+                  let struct (lightBackdrop, _) = TerminalTheme.stageColors light
+
+                  use view =
+                      new CompanionView(
+                          Some packs.Directory,
+                          ignore,
+                          getTimestamp = (fun () -> 0L),
+                          renderFrame =
+                              (fun request ->
+                                  if request.BackdropColor = lightBackdrop then
+                                      started.TrySetResult() |> ignore
+
+                                      if not (release.Wait(TimeSpan.FromSeconds 5.)) then
+                                          failtest "new theme render was not released"
+
+                                  renderer.Render request)
+                      )
+
+                  let snapshot = state false
+                  view.PublishScenario(80, 24, interaction, snapshot)
+                  let! ready = view.RenderBackdropReadyAsync(80, 24, interaction, ignore, dark)
+                  Expect.isSome ready "old theme is ready"
+
+                  try
+                      let pending = view.RenderBackdrop(80, 24, interaction, ignore, light) |> Option.get
+                      do! started.Task.WaitAsync lifetime.Token
+
+                      let bounds =
+                          { X = 0
+                            Y = 0
+                            Width = 80
+                            Height = 24 }
+
+                      let cells = CellBuffer(80, 24)
+
+                      match pending.Node with
+                      | Canvas canvas -> canvas.Draw(Painter(cells, bounds, bounds))
+                      | _ -> failtest "backdrop canvas expected"
+
+                      let struct (r, g, b) = lightBackdrop
+
+                      for y in 0..23 do
+                          for x in 0..79 do
+                              Expect.equal cells[x, y].Style.Background (Rgb(r, g, b)) "new canvas replaces old pixels"
+                              Expect.equal cells[x, y].Text " " "old character glyphs do not leak"
+
+                      release.Set()
+                      do! view.WaitForRenderAsync().WaitAsync lifetime.Token
+                      let! updated = view.RenderBackdropReadyAsync(80, 24, interaction, ignore, light)
+                      Expect.isSome updated "new theme completes"
+                  finally
+                      release.Set()
+              }
           testCaseTask "auto matches models and explicit packs and off stay deterministic"
           <| fun () ->
               task {
@@ -1010,7 +1090,7 @@ let private cadenceTests =
                   let mutable calls = 0
 
                   let discovery =
-                      StageController.CompanionDiscovery(
+                      StageController.CatalogDiscovery(
                           (fun () ->
                               let call = Interlocked.Increment(&calls)
 

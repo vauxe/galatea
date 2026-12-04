@@ -37,21 +37,35 @@ module ConversationView =
         | Number -> Some palette.Number
         | TypeName -> Some palette.TypeName
         | Function -> Some palette.Function
+        | Operator -> Some palette.Operator
+        | Punctuation -> Some palette.Punctuation
+        | Constant -> Some palette.Constant
+        | Property -> Some palette.Property
         | Added -> Some palette.Added
         | Removed -> Some palette.Removed
         | Hunk -> Some palette.Hunk
+        | Macro -> Some palette.Macro
+        | Variable -> Some palette.Variable
+        | Section -> Some palette.Section
+        | Regex -> Some palette.Regex
+        | MdHeading -> Some palette.Heading
+        | MdHeadingPunctuation -> Some palette.HeadingPunctuation
+        | MdQuote -> Some palette.Quote
+        | MdCode -> Some palette.InlineCode
+        | MdList -> Some palette.ListMarker
+        | MdLink -> Some palette.Link
         | Meta -> Some palette.Muted
 
     let private alertColor (palette: TerminalPalette) =
         function
-        | AlertKind.Note -> palette.Accent
-        | AlertKind.Tip -> palette.Added
-        | AlertKind.Important -> palette.SecondaryAccent
-        | AlertKind.Warning -> palette.Attention
-        | AlertKind.Caution -> palette.Error
+        | AlertKind.Note -> palette.AlertNote
+        | AlertKind.Tip -> palette.AlertTip
+        | AlertKind.Important -> palette.AlertImportant
+        | AlertKind.Warning -> palette.AlertWarning
+        | AlertKind.Caution -> palette.AlertCaution
 
     /// How a cell is drawn from its row style and its own emphasis and token.
-    let private cellStyle (palette: TerminalPalette) promoteStrong muted (row: Style) (cell: TranscriptCell) =
+    let private cellStyle (palette: TerminalPalette) semantic muted (row: Style) (cell: TranscriptCell) =
         let has flag = cell.emphasis.HasFlag flag
 
         let attributes =
@@ -78,35 +92,24 @@ module ConversationView =
                      TextAttributes.None)
 
         let foreground =
-            if has InlineStyle.Math then
-                if
-                    not muted
-                    && row.Foreground = palette.Foreground
-                    && palette.TypeName <> Color.Default
-                then
-                    palette.TypeName
-                else
-                    row.Foreground
-            elif not muted && has InlineStyle.TaskUnchecked then
-                palette.Muted
-            elif not muted && has InlineStyle.TaskChecked then
-                palette.Added
+            if not semantic then
+                row.Foreground
             elif has InlineStyle.Link then
                 palette.Link
+            elif cell.token <> Plain then
+                tokenColor palette cell.token |> Option.defaultValue row.Foreground
+            elif muted then
+                row.Foreground
+            elif has InlineStyle.Math then
+                palette.TypeName
+            elif has InlineStyle.TaskUnchecked then
+                palette.Muted
+            elif has InlineStyle.TaskChecked then
+                palette.Added
+            elif has InlineStyle.Code then
+                palette.InlineCode
             else
-                tokenColor palette cell.token
-                |> Option.defaultValue (
-                    if
-                        has InlineStyle.Code
-                        && row.Foreground = palette.Foreground
-                        && palette.Accent <> Color.Default
-                    then
-                        palette.Accent
-                    elif promoteStrong && has InlineStyle.Strong && row.Foreground = palette.Foreground then
-                        palette.Accent
-                    else
-                        row.Foreground
-                )
+                row.Foreground
 
         let link =
             if
@@ -190,6 +193,11 @@ module ConversationView =
         let cursorPosition = state.Cursor
 
         let ranges = state.SelectionRegionRanges
+        let hasBackdrop = painter.Buffer.HasBackdrop || painter.Buffer.Graphics.IsSome
+        let canvas = TerminalTheme.canvasStyle palette painter
+
+        if not hasBackdrop && palette.Background <> Default then
+            painter.FillAll canvas
 
         for line = 0 to rows.Length - 1 do
             let y = line + viewport.topInset
@@ -222,7 +230,8 @@ module ConversationView =
                 | Subheading
                 | AlertHeader _
                 | TableHeader -> TextAttributes.Bold
-                | CodeHeader -> TextAttributes.Italic
+                | CodeHeader
+                | Quote -> TextAttributes.Italic
                 | UserDivider -> TextAttributes.None
                 | DetailHeader when not secondary -> TextAttributes.Bold
                 | _ when row.kind = UserMessage && row.style <> DetailHeader -> TextAttributes.Bold
@@ -251,16 +260,18 @@ module ConversationView =
                     match row.style with
                     | Heading when row.kind = TranscriptKind.Notice && failed -> palette.Error
                     | Heading when row.kind = TranscriptKind.Notice && policy.needsAttention -> palette.Attention
-                    | Heading when row.kind = TranscriptKind.Notice -> palette.Accent
-                    | Heading when row.kind <> TranscriptKind.Reasoning -> palette.Accent
-                    | Subheading when row.kind <> TranscriptKind.Reasoning && palette.Function <> Color.Default ->
-                        palette.Function
-                    | Subheading -> palette.Foreground
+                    | Heading when row.kind = TranscriptKind.Notice -> palette.Info
+                    | Heading when row.kind <> TranscriptKind.Reasoning -> palette.Heading
+                    | Subheading when row.kind <> TranscriptKind.Reasoning -> palette.Heading
                     | AlertHeader kind when row.kind <> Reasoning && row.kind <> Compacted -> alertColor palette kind
-                    | TableHeader -> palette.Accent
+                    | TableHeader when row.kind <> TranscriptKind.Reasoning -> palette.Heading
                     | Rule
-                    | UserDivider
-                    | TableDivider -> palette.Hairline
+                    | UserDivider -> palette.Hairline
+                    | TableDivider ->
+                        if row.kind = Reasoning || row.kind = Compacted then
+                            palette.Muted
+                        else
+                            palette.TableBorder
                     | CodeHeader -> palette.Muted
                     | DetailHeader when row.kind = TranscriptKind.Compacted -> palette.Muted
                     | DetailHeader when not secondary && failed -> palette.Error
@@ -269,8 +280,8 @@ module ConversationView =
                     | _ when row.kind = TranscriptKind.Reasoning || row.kind = TranscriptKind.Compacted -> palette.Muted
                     | Math when palette.TypeName <> Color.Default -> palette.TypeName
                     | Omission
-                    | ReadFailure
-                    | Quote -> palette.Muted
+                    | ReadFailure -> palette.Muted
+                    | Quote -> palette.Quote
                     | _ -> palette.Foreground
 
             let rowStyle =
@@ -280,6 +291,14 @@ module ConversationView =
                             palette.Accent
                         else
                             rowColor
+                    Background =
+                        if not hasBackdrop && row.style = Code then
+                            match row.FirstSourceCell with
+                            | Some { token = Added } -> palette.AddedBackground
+                            | Some { token = Removed; text = "-" } -> palette.RemovedBackground
+                            | _ -> canvas.Background
+                        else
+                            canvas.Background
                     Attributes = attributes }
 
             painter.Fill(
@@ -317,13 +336,7 @@ module ConversationView =
 
                     let isSelected = not ranges.IsEmpty && selected ranges row cell
 
-                    let promoteStrong =
-                        not failed
-                        && not policy.needsAttention
-                        && row.kind <> Reasoning
-                        && (match row.style with
-                            | AlertBody _ -> false
-                            | _ -> true)
+                    let semantic = not failed && not policy.needsAttention
 
                     let drawn =
                         let muted =
@@ -331,20 +344,35 @@ module ConversationView =
                             || (row.kind = Reasoning && not blockHovered)
                             || row.kind = Compacted
 
-                        let normal = cellStyle palette promoteStrong muted rowStyle cell
+                        let normal = cellStyle palette semantic muted rowStyle cell
 
                         let normal =
-                            match row.style with
-                            | AlertHeader kind
-                            | AlertBody kind when cell.role = CellRole.QuoteRail ->
+                            match row.style, cell.role with
+                            | _, CellRole.TableSeparator ->
+                                { normal with
+                                    Foreground = if muted then palette.Muted else palette.TableBorder }
+                            | _, CellRole.ListMarker ->
+                                { normal with
+                                    Foreground = if muted then palette.Muted else palette.ListMarker }
+                            | (AlertHeader kind | AlertBody kind), CellRole.QuoteRail _ ->
                                 { normal with
                                     Foreground = if muted then palette.Muted else alertColor palette kind }
-                            | DetailHeader when cell.role = CellRole.DetailSuccess ->
+                            | _, CellRole.QuoteRail depth ->
+                                { normal with
+                                    Foreground =
+                                        if muted then
+                                            palette.Muted
+                                        else
+                                            palette.IndentGuides[depth % palette.IndentGuides.Length] }
+                            | DetailHeader, _ when cell.role = CellRole.DetailSuccess ->
                                 { normal with
                                     Foreground = palette.Added }
-                            | DetailHeader when
+                            | DetailHeader, _ when
                                 blockHovered || (active = Some row.entryId && cell.role = CellRole.Disclosure)
                                 ->
+                                { normal with
+                                    Foreground = palette.Accent }
+                            | DetailHeader, _ when semantic && not muted && cell.emphasis.HasFlag InlineStyle.Strong ->
                                 { normal with
                                     Foreground = palette.Accent }
                             | _ when cell.role = CellRole.DetailRail ->
@@ -361,32 +389,34 @@ module ConversationView =
                             | _ when
                                 toolPreview
                                 && not blockHovered
-                                && row.style <> Code
+                                && (match row.style with
+                                    | Prose
+                                    | AlertBody _ -> true
+                                    | _ -> false)
                                 && cell.token = Plain
                                 && cell.sourceStart >= 0
                                 && not (cell.emphasis.HasFlag InlineStyle.Code)
                                 && not (cell.emphasis.HasFlag InlineStyle.Link)
-                                && normal.Foreground = palette.Foreground
+                                && not (cell.emphasis.HasFlag InlineStyle.Math)
+                                && not (cell.emphasis.HasFlag InlineStyle.TaskChecked)
+                                && not (cell.emphasis.HasFlag InlineStyle.TaskUnchecked)
                                 ->
                                 { normal with
                                     Foreground = palette.Muted }
-                            | DetailHeader when row.kind = Message && cell.sourceStart < 0 ->
+                            | DetailHeader, _ when row.kind = Message && cell.sourceStart < 0 ->
                                 { normal with
                                     Foreground = palette.SecondaryAccent }
-                            | DetailHeader when row.kind = Compacted && cell.sourceStart < 0 ->
+                            | DetailHeader, _ when row.kind = Compacted && cell.sourceStart < 0 ->
                                 { normal with
                                     Foreground =
                                         if cell.role = CellRole.CompactionEmblem then
                                             palette.Accent
                                         else
-                                            palette.Hairline }
+                                            palette.CheckpointRule }
                             | _ when cell.role = CellRole.UserBeam && not isRewindGhosted ->
                                 { normal with
                                     Foreground = palette.SecondaryAccent }
-                            | Quote when cell.sourceStart < 0 && x < 6 ->
-                                { normal with
-                                    Foreground = palette.Accent }
-                            | DetailHeader when secondary && cell.sourceStart < 0 && x < 3 ->
+                            | DetailHeader, _ when secondary && cell.sourceStart < 0 && x < 3 ->
                                 { normal with
                                     Foreground =
                                         if failed then palette.Error
@@ -399,8 +429,13 @@ module ConversationView =
                             | _ when
                                 blockHovered
                                 && not toolPreview
-                                && normal.Foreground = palette.Muted
+                                && cell.token = Plain
                                 && cell.link = ""
+                                && (row.kind = Reasoning
+                                    || row.kind = Compacted
+                                    || row.style = CodeHeader
+                                    || row.style = Omission
+                                    || row.style = ReadFailure)
                                 ->
                                 { normal with
                                     Foreground = palette.Foreground }
@@ -446,6 +481,19 @@ module ConversationView =
                                     cell.text
                             Width = cell.width
                             NoSelect = noSelect }
+                    )
+
+            if
+                not hasBackdrop
+                && row.style = Code
+                && (row.FirstToken = Some Added || row.FirstToken = Some Removed)
+            then
+                for x = lastSelectable + 1 to painter.Width - 1 do
+                    painter.PlaceCell(
+                        x,
+                        y,
+                        { Cell.space rowStyle with
+                            NoSelect = true }
                     )
 
             if

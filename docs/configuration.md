@@ -13,6 +13,7 @@ Galatea stores user configuration and state in `~/.galatea`. Set `GALATEA_HOME` 
 ```text
 config.json                  # backend configuration
 tui.json                     # terminal client preferences
+themes/<id>.json             # optional custom VS Code color themes
 AGENTS.md                    # optional user instructions
 memory/<workspace>/MEMORY.md # optional workspace memory
 skills/<skill>/SKILL.md      # installed Skills
@@ -302,7 +303,9 @@ Project configuration has only these three fields. The host gets endpoint and cr
 
 ## Terminal client preferences
 
-`tui.json` stores client-local presentation preferences: the optional `avatar` object (`model` and optional `display` and `color`), the optional `companion` object (automatic local pack matching by default), the optional `notifications` mode (`desktop` by default, `bell`, or `off`), and the optional integer `backdrop_dim` (`0`–`100`, default `60`, omitted when `60`; `0` disables frosted scrims behind occupied UI surfaces). Edit these under **Client** in `/config`. See [Terminal avatar](avatar.md) and [Terminal client](terminal-client.md#panels-and-drawers).
+`tui.json` stores client-local presentation preferences: the optional `theme` string (`auto` by default and omitted when `auto`; built-in `dark` and `light`, or a custom theme ID matching `<GALATEA_HOME>/themes/<id>.json`), the optional `avatar` object (`model` and optional `display` and `color`), the optional `companion` object (automatic local pack matching by default), the optional `notifications` mode (`desktop` by default, `bell`, or `off`), and the optional integer `backdrop_dim` (`0`–`100`, default `60`, omitted when `60`; `0` disables frosted scrims behind occupied UI surfaces). Edit these under **Client** in `/config` or switch themes directly with `/theme`. See [Terminal avatar](avatar.md) and [Terminal client](terminal-client.md#panels-and-drawers).
+
+Custom themes live under `<GALATEA_HOME>/themes/*.json` (beside `tui.json`; workspace `.galatea/` directories are never searched). Galatea parses VS Code Color Theme JSONC files (`colors`, `tokenColors`, `semanticTokenColors`, `#RGB`/`#RGBA`/`#RRGGBB`/`#RRGGBBAA`, and same-directory `"include"` up to depth 4) with a 64-file scan cap and 512 KiB per-file limit, rejecting symlinks, path traversal, duplicate case-insensitive IDs, and reserved names (`auto`, `dark`, `light`). Files whose names start with `_` are skipped silently so shared base files can be included without appearing in the picker. If a saved custom theme file is missing or invalid, Galatea falls back to `auto` without overwriting `tui.json` and marks the row as missing in `/config`.
 
 ## ChatGPT plan
 

@@ -263,7 +263,11 @@ let private existingTests =
                     (TerminalTheme.reasoningEffortStyle palette "high")
                     "active reasoning effort"
 
-                Expect.equal (field horizon "62%").Style.Foreground palette.Muted "ordinary context is secondary"
+                Expect.equal
+                    (field horizon "62%").Style.Foreground
+                    palette.Gauge
+                    "ordinary context uses the normal gauge"
+
                 Expect.equal (field horizon " · ").Style.Foreground palette.Muted "separator is secondary"
 
                 Expect.stringContains
@@ -290,19 +294,19 @@ let private existingTests =
                          |> TextWidth.measure)
                         width
                         "colored horizon fits"
-            testCase "horizon context gauge color follows thresholds at 70, 85, and 95"
+            testCase "horizon context gauge color follows thresholds at 85 and 95"
             <| fun _ ->
                 let original = state ()
 
                 let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
                 for estimated, displayed, color in
-                    [ 690L, "69%", palette.Muted
-                      700L, "70%", palette.Accent
-                      840L, "84%", palette.Accent
-                      850L, "85%", palette.Attention
-                      940L, "94%", palette.Attention
-                      950L, "95%", palette.Error ] do
+                    [ 690L, "69%", palette.Gauge
+                      700L, "70%", palette.Gauge
+                      840L, "84%", palette.Gauge
+                      850L, "85%", palette.GaugeWarning
+                      940L, "94%", palette.GaugeWarning
+                      950L, "95%", palette.GaugeError ] do
                     let snapshot =
                         { original.sessions["abcd-one"] with
                             context =
@@ -343,7 +347,7 @@ let private existingTests =
                     let badge = horizon |> List.find (fun span -> span.Text = label)
                     let pct = horizon |> List.find (fun span -> span.Text.Trim() = "96%")
                     Expect.equal badge.Style.Foreground color (label + " keeps its color")
-                    Expect.equal pct.Style.Foreground palette.Error "critical context stays red independently"
+                    Expect.equal pct.Style.Foreground palette.GaugeError "critical context stays red independently"
             testCase "horizon fits while Status exposes recorded charges"
             <| fun _ ->
                 let original = state ()
@@ -1074,6 +1078,7 @@ module private Presentation =
                             SectionHeaders = set[0]
                             Dividers = Set.empty
                             ActivateOnClick = true
+                            StyledRanges = Map.empty
                             ValueColumns = []
                             ActiveWhenUnfocused = false
                             ViewKey = None
@@ -1106,14 +1111,21 @@ module private Presentation =
                           tree
                       |> ignore
 
-                      Expect.equal buffer[2, 0].Style.Foreground palette.Muted "section headings stay muted"
+                      Expect.equal
+                          buffer[2, 0].Style.Foreground
+                          palette.SectionHeader
+                          "section headings use the header role"
 
                       Expect.isTrue
                           (buffer[2, 0].Style.Attributes.HasFlag TextAttributes.Bold)
                           "headings retain typographic weight"
 
                       Expect.equal buffer[0, 1].Text "❯" "crisp cursor"
-                      Expect.equal buffer[0, 1].Style.Foreground palette.Accent "cursor carries the accent"
+
+                      Expect.equal
+                          buffer[0, 1].Style.Foreground
+                          palette.SecondaryAccent
+                          "cursor carries the identity accent"
 
                       Expect.equal buffer[2, 1].Style.Foreground palette.Foreground "selected text uses the foreground"
 
@@ -1170,7 +1182,10 @@ module private Presentation =
                       )
                       |> BottomChrome.horizonSpans palette 100 0
 
-                  for tokens, color in [ 84000L, palette.Accent; 85000L, palette.Attention; 95000L, palette.Error ] do
+                  for tokens, color in
+                      [ 84000L, palette.Gauge
+                        85000L, palette.GaugeWarning
+                        95000L, palette.GaugeError ] do
                       let spans = horizon tokens
 
                       Expect.equal

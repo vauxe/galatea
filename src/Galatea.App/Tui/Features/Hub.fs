@@ -10,6 +10,7 @@ open PanelWidgets
 type SessionListRow =
     { id: string
       label: string
+      guideLength: int
       hasChildren: bool }
 
     override this.ToString() = this.label
@@ -108,7 +109,7 @@ module HubRows =
                 familyOrders.Add(id, value)
                 value
 
-        let rec visibleChildren ancestors parent =
+        let rec visibleChildren ancestors guides parent =
             let ancestors = Set.add parent ancestors
 
             let siblings =
@@ -121,9 +122,10 @@ module HubRows =
                 let id = item.snapshot.session
 
                 if Set.contains id expanded then
-                    (item, isLast) :: visibleChildren ancestors id
+                    (item, guides, isLast)
+                    :: visibleChildren ancestors (guides + (if isLast then "   " else "│  ")) id
                 else
-                    [ item, isLast ])
+                    [ item, guides, isLast ])
 
         entries
         |> List.filter (fun item ->
@@ -134,11 +136,11 @@ module HubRows =
             let id = item.snapshot.session
 
             if Set.contains id expanded then
-                (item, false) :: visibleChildren Set.empty id
+                (item, "", false) :: visibleChildren Set.empty "" id
             else
-                [ item, false ])
-        |> List.map (fun (item, isLast) -> liveEntry item, isLast)
-        |> List.map (fun (item, isLast) ->
+                [ item, "", false ])
+        |> List.map (fun (item, guides, isLast) -> liveEntry item, guides, isLast)
+        |> List.map (fun (item, guides, isLast) ->
             let id = item.snapshot.session
             let parent = item.snapshot.parent |> Option.defaultValue ""
 
@@ -152,9 +154,9 @@ module HubRows =
             let prefix =
                 if parent <> "" then
                     if childCount > 0 then
-                        " " + branch + marker + " "
+                        " " + guides + branch + marker + " "
                     else
-                        " " + branch
+                        " " + guides + branch
                 elif childCount > 0 then
                     marker + " "
                 else
@@ -193,6 +195,7 @@ module HubRows =
                        |> Option.map (ClientChrome.directory 32)
                        |> Option.defaultValue "no workspace")
                 + excerpt
+              guideLength = if parent = "" then 0 else 1 + guides.Length + branch.Length
               hasChildren = childCount > 0 })
 
 module internal Hub =
@@ -480,6 +483,27 @@ module internal Hub =
             yield
                 Ui.listBox
                     { Items = rows |> List.map (snd >> safeDisplay)
+                      StyledRanges =
+                        rows
+                        |> List.indexed
+                        |> List.choose (fun (index, (row, label)) ->
+                            match row with
+                            | Some(HubRowId.Session id) when sessions.ContainsKey id ->
+
+                                let parts =
+                                    [ for pos in 0 .. sessions[id].guideLength - 1 do
+                                          if label[pos] <> ' ' then
+                                              let color =
+                                                  if label[pos] = '│' then
+                                                      frame.palette.IndentGuides[(pos / 3) % frame.palette.IndentGuides.Length]
+                                                  else
+                                                      frame.palette.TreeGuide
+
+                                              yield pos, 1, ListRangeStyle.Styled(TerminalTheme.foreground color) ]
+
+                                if parts.IsEmpty then None else Some(index, parts)
+                            | _ -> None)
+                        |> Map.ofList
                       ValueColumns = []
                       SectionHeaders = headings
                       Dividers = Set.empty

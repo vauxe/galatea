@@ -205,9 +205,12 @@ module internal SettingsActions =
                 interaction =
                     { state.interaction with
                         avatar = avatar } },
-            [ ClientEffect.ReloadCompanionPacks ]
+            [ ClientEffect.ReloadThemes; ClientEffect.ReloadCompanionPacks ]
         | Error problem ->
-            reportValidation ClientOperation.Preferences ("Interface preferences were not loaded: " + problem) state
+            let next, effects =
+                reportValidation ClientOperation.Preferences ("Interface preferences were not loaded: " + problem) state
+
+            next, ClientEffect.ReloadThemes :: effects
 
     let onPreferencesSaved operation (result: Result<ClientPreferences, string>) (state: ClientSnapshot) =
         match state.preferencesPending with
@@ -246,6 +249,7 @@ module internal SettingsActions =
                     feedback = localFeedbackFor pending.target ClientOperation.Preferences reason next },
                 queued
             | Ok saved ->
+                let themeEdit = saved.theme <> state.preferences.theme
                 let notificationEdit = saved.notifications <> state.preferences.notifications
                 let companionEdit = saved.companion <> state.preferences.companion
                 let avatarEdit = saved.avatar <> state.preferences.avatar
@@ -255,8 +259,9 @@ module internal SettingsActions =
 
                 let avatarRetry =
                     configSave
-                    && not notificationEdit
-                    && not dimEdit
+                    && pending.preferences.theme = state.preferences.theme
+                    && pending.preferences.notifications = state.preferences.notifications
+                    && pending.preferences.backdropDim = state.preferences.backdropDim
                     && saved.avatar.IsSome
                     && state.interaction.avatar.IsNone
 
@@ -272,7 +277,11 @@ module internal SettingsActions =
                     | _ -> next.interaction.avatar
 
                 let summary =
-                    if dimEdit then
+                    if themeEdit then
+                        "Theme set to "
+                        + (SettingChoices.describeTheme state.customThemes saved.theme |> fst)
+                        + "."
+                    elif dimEdit then
                         sprintf "Backdrop dim set to %d%%." saved.backdropDim
                     elif companionEdit then
                         "Companion settings saved."
@@ -431,6 +440,15 @@ module internal SettingsActions =
         let model, effort = modelBinding settings state
         reasoningSupport settings provider model state, effort
 
+    let private themeChoices state =
+        let customs =
+            state.customThemes.Values
+            |> Seq.sortBy (fun theme -> theme.Name, theme.Id)
+            |> Seq.map (fun theme -> ClientTheme.Custom theme.Id)
+            |> List.ofSeq
+
+        ClientTheme.ordered @ customs |> List.map SettingChoice.Theme
+
     let settingChoices field (state: ClientSnapshot) =
         let companion = state.preferences.companion
         let setup = (conversation state).setup
@@ -462,6 +480,7 @@ module internal SettingsActions =
                     |> Option.defaultValue true
 
                 options current SettingChoice.AllowUnsandboxed [ false; true ])
+        | FormField.Theme -> Some(SettingChoice.Theme state.preferences.theme, themeChoices state)
         | FormField.Notifications ->
             options
                 state.preferences.notifications
@@ -540,6 +559,7 @@ module internal SettingsActions =
 
                 saveChatDefault state.selected false snapshot.version section state
             | None -> state, []
+        | FormField.Theme, SettingChoice.Theme theme -> save { state.preferences with theme = theme }
         | FormField.Notifications, SettingChoice.Notifications mode ->
             save
                 { state.preferences with
@@ -627,6 +647,136 @@ module internal SettingsActions =
                 | _ -> state, []
             | None -> state, []
 
+    let private choiceOptions state choices =
+        choices
+        |> List.map (fun value ->
+            let label, description = SettingChoices.describe state.customThemes value
+
+            { key = value.key
+              label = label
+              description = description })
+
+    let themesDiscovered themes diagnostics (state: ClientSnapshot) =
+        let catalog = VsCodeTheme.catalog themes
+        let diagnostics = List.distinct diagnostics
+
+        let feedback =
+            if diagnostics = state.themeDiagnostics then
+                state.feedback
+            else
+                let owner = FeedbackOwner.Global ClientOperation.ThemeDiscovery
+
+                match diagnostics with
+                | [] -> ClientFeedback.resolve owner state.feedback
+                | issues ->
+                    let message = String.concat "\n" issues
+                    ClientFeedback.report owner message None message state.feedback
+
+        let next =
+            { state with
+                customThemes = catalog
+                themeDiagnostics = diagnostics
+                feedback = feedback }
+
+        if catalog = state.customThemes then
+            next, []
+        else
+            let pickerScopes =
+                PanelRouter.pages state
+                |> List.choose (fun panel ->
+                    match panel.state with
+                    | PanelPage.Settings local ->
+                        local.pendingPick
+                        |> Option.bind (fun (scope, field) -> if field = FormField.Theme then Some scope else None)
+                    | _ -> None)
+
+            let options = themeChoices next |> choiceOptions next
+
+            let available key =
+                options |> List.exists (fun option -> option.key = key)
+
+            let refresh (panel: ClientPanel) =
+                match panel.state with
+                | PanelPage.ChoicePicker picker when
+                    Some panel.scope = state.themePicker || List.contains panel.scope pickerScopes
+                    ->
+                    let selected =
+                        picker.selected
+                        |> Option.filter available
+                        |> Option.orElseWith (fun () ->
+                            let current =
+                                state.preferencesPending
+                                |> Option.map _.preferences.theme
+                                |> Option.defaultValue state.preferences.theme
+
+                            if available current.key then Some current.key else None)
+
+                    { panel with
+                        state =
+                            PanelPage.ChoicePicker
+                                { picker with
+                                    options = options
+                                    selected = selected } }
+                | _ -> panel
+
+            PanelRouter.map refresh next, []
+
+    let private openChoice field state show =
+        match settingChoices field state with
+        | None -> state, []
+        | Some(current, choices) ->
+            let saveDefault =
+                match field with
+                | FormField.SettingsRow SettingsRowId.SessionPermissionMode -> Some false
+                | _ -> None
+
+            let title =
+                match field with
+                | FormField.Session SettingField.ReasoningEffort -> "Reasoning effort"
+                | FormField.SettingsRow SettingsRowId.SessionPermissionMode -> "Permission mode"
+                | FormField.SettingsRow SettingsRowId.SessionRawPrompt -> "Raw prompt"
+                | FormField.SettingsRow SettingsRowId.AllowUnsandboxed -> "Allow unsandboxed"
+                | FormField.Theme -> "Theme"
+                | FormField.Notifications -> "Notifications"
+                | FormField.Avatar AvatarSettingField.Display -> "Avatar display"
+                | FormField.Avatar AvatarSettingField.Color -> "Avatar color"
+                | FormField.Companion CompanionSettingField.Character -> "Companion"
+                | FormField.Companion CompanionSettingField.Display -> "Companion display"
+                | FormField.Companion CompanionSettingField.Color -> "Companion color"
+                | FormField.Companion CompanionSettingField.Emotes -> "Companion emotes"
+                | _ -> "Choose a value"
+
+            let options = choiceOptions state choices
+
+            let current =
+                if field = FormField.Theme then
+                    SettingChoice.Theme(displayedTheme state)
+                else
+                    current
+
+            let selected =
+                if List.contains current choices then Some current.key
+                elif field = FormField.Theme then None
+                else choices |> List.tryHead |> Option.map _.key
+
+            let picker =
+                ChoicePicker.init
+                    title
+                    options
+                    selected
+                    saveDefault
+                    (field = FormField.Session SettingField.ReasoningEffort)
+
+            show picker,
+            (if field = FormField.Theme then
+                 [ ClientEffect.ReloadThemes ]
+             else
+                 [])
+
+    let private dismissCoveredThemePicker (state: ClientSnapshot) =
+        state.themePicker
+        |> Option.fold (fun current scope -> PanelRouter.dismissCovered scope id current) state
+
     let openSettingChoice field (state: ClientSnapshot) =
         match state.panel with
         | Some { state = PanelPage.Settings _ } when field = FormField.BackdropDim ->
@@ -634,51 +784,13 @@ module internal SettingsActions =
 
             PanelRouter.openPanel (PanelPage.BackdropDim(Galatea.Terminal.TextEditor text)) state, []
         | Some { state = PanelPage.Settings _ } ->
-            match settingChoices field state with
-            | Some(current, choices) ->
-                let saveDefault =
-                    match field with
-                    | FormField.SettingsRow SettingsRowId.SessionPermissionMode -> Some false
-                    | _ -> None
+            let state =
+                if field = FormField.Theme then
+                    dismissCoveredThemePicker state
+                else
+                    state
 
-                let title =
-                    match field with
-                    | FormField.Session SettingField.ReasoningEffort -> "Reasoning effort"
-                    | FormField.SettingsRow SettingsRowId.SessionPermissionMode -> "Permission mode"
-                    | FormField.SettingsRow SettingsRowId.SessionRawPrompt -> "Raw prompt"
-                    | FormField.SettingsRow SettingsRowId.AllowUnsandboxed -> "Allow unsandboxed"
-                    | FormField.Notifications -> "Notifications"
-                    | FormField.Avatar AvatarSettingField.Display -> "Avatar display"
-                    | FormField.Avatar AvatarSettingField.Color -> "Avatar color"
-                    | FormField.Companion CompanionSettingField.Character -> "Companion"
-                    | FormField.Companion CompanionSettingField.Display -> "Companion display"
-                    | FormField.Companion CompanionSettingField.Color -> "Companion color"
-                    | FormField.Companion CompanionSettingField.Emotes -> "Companion emotes"
-                    | _ -> "Choose a value"
-
-                let options =
-                    choices
-                    |> List.map (fun value ->
-                        let label, description = SettingChoices.describe value
-
-                        { key = value.key
-                          label = label
-                          description = description })
-
-                let selected =
-                    if List.contains current choices then
-                        Some current.key
-                    else
-                        choices |> List.tryHead |> Option.map _.key
-
-                let picker =
-                    ChoicePicker.init
-                        title
-                        options
-                        selected
-                        saveDefault
-                        (field = FormField.Session SettingField.ReasoningEffort)
-
+            openChoice field state (fun picker ->
                 let scope = PanelId(state.panelSequence + 1L)
 
                 state
@@ -691,10 +803,36 @@ module internal SettingsActions =
                                     { local with
                                         pendingPick = Some(scope, field) } }
                     | _ -> panel)
-                |> PanelRouter.openPanel (PanelPage.ChoicePicker picker),
-                []
-            | None -> state, []
+                |> PanelRouter.openPanel (PanelPage.ChoicePicker picker))
         | _ -> state, []
+
+    let openThemePicker themeArg (state: ClientSnapshot) =
+        match themeArg with
+        | None when ClientState.choiceTarget state = Some FormField.Theme -> state, []
+        | None ->
+            openChoice FormField.Theme state (fun picker ->
+                let next =
+                    dismissCoveredThemePicker state
+                    |> PanelRouter.openPanel (PanelPage.ChoicePicker picker)
+
+                { next with
+                    themePicker = next.panel |> Option.map _.scope })
+        | Some raw ->
+            match VsCodeTheme.parseArgument state.customThemes raw with
+            | Error reason -> reportValidation ClientOperation.Preferences reason state
+            | Ok _ when state.preferencesPending.IsSome -> savingPreferences state
+            | Ok theme when theme = state.preferences.theme ->
+                let next = resolveLocal ClientOperation.Preferences state
+
+                { next with
+                    feedback =
+                        ClientFeedback.confirm
+                            ("Theme is already "
+                             + (SettingChoices.describeTheme state.customThemes theme |> fst)
+                             + ".")
+                            next.feedback },
+                []
+            | Ok theme -> saveConfigPreferences { state.preferences with theme = theme } state
 
     let completeChoice outcome (state: ClientSnapshot) =
         let close state =
@@ -716,16 +854,8 @@ module internal SettingsActions =
         match outcome with
         | ChoiceOutcome.Cancelled -> close state
         | ChoiceOutcome.Confirmed(selection, saveDefault) ->
-            let target =
-                match state.panel, state.coveredPanels with
-                | Some picker, ({ state = PanelPage.Settings local } as parent, _) :: _ when
-                    parent.owner = picker.owner && parent.owner = state.selected
-                    ->
-                    local.pendingPick |> Option.filter (fst >> (=) picker.scope) |> Option.map snd
-                | _ -> None
-
             match
-                target
+                choiceTarget state
                 |> Option.bind (fun field ->
                     settingChoices field state
                     |> Option.map (fun (current, values) -> field, current, values))
@@ -742,7 +872,9 @@ module internal SettingsActions =
                         && view.session.IsNone
                         && view.setup.permissionMode.IsNone
 
-                    if value = current && not saveDefault && not pinPermission then
+                    let busyTheme = field = FormField.Theme && state.preferencesPending.IsSome
+
+                    if value = current && not saveDefault && not pinPermission && not busyTheme then
                         close state
                     else
                         let next, effects = applyChoice field value saveDefault state
@@ -751,6 +883,7 @@ module internal SettingsActions =
                             effects.IsEmpty
                             && state.preferencesPending.IsSome
                             && (match field with
+                                | FormField.Theme
                                 | FormField.Notifications
                                 | FormField.Companion _
                                 | FormField.Avatar _ -> true

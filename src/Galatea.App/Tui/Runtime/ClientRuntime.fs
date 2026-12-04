@@ -589,6 +589,7 @@ module internal ClientRuntime =
                 |> trackBackground
             | ClientEffect.ApplyAvatar target -> stage.ApplyAvatar target
             | ClientEffect.RefreshAvatarOptions options -> stage.RefreshAvatarOptions options
+            | ClientEffect.ReloadThemes -> stage.ReloadThemes()
             | ClientEffect.ReloadCompanionPacks -> stage.Reload()
             | ClientEffect.QuitAgent closeWindow -> requestQuitAgent closeWindow
             | ClientEffect.Quit -> requestExit ()

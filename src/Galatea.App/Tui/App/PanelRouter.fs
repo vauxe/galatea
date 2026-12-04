@@ -162,6 +162,7 @@ module internal PanelRouter =
 
         { next with
             footerPathPicker = next.footerPathPicker |> Option.filter live.Contains
+            themePicker = next.themePicker |> Option.filter live.Contains
             interaction =
                 { next.interaction with
                     readers = readers } }

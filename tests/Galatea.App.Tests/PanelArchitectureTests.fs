@@ -384,6 +384,45 @@ let tests =
                        | _ -> false))
                   "the retry submits the selected preference"
 
+          testCase "a busy preference write keeps a theme choice in its Dock"
+          <| fun () ->
+              let config = initial () |> openPanel PanelKind.Settings
+
+              let pending, effects =
+                  config |> act (ClientAction.StepSetting(FormField.BackdropDim, 1))
+
+              let operation =
+                  effects
+                  |> List.pick (function
+                      | ClientEffect.SavePreferences(id, _) -> Some id
+                      | _ -> None)
+
+              let dock = pending |> apply (ClientAction.OpenSettingChoice FormField.Theme)
+
+              let confirm =
+                  panelMessage (PanelMsg.ChoicePicker(ChoicePickerAction.Confirm "light")) dock
+
+              let rejected, effects = dock |> act confirm
+              Expect.equal rejected.panel.Value.scope dock.panel.Value.scope "the same Dock stays open"
+              Expect.isSome rejected.panel.Value.notice "the refusal is visible"
+              Expect.isEmpty effects "a busy writer emits no additional save"
+
+              let settled, _ =
+                  ClientTransition.update
+                      0L
+                      (ClientEvent.PreferencesSaved(operation, Ok rejected.preferencesPending.Value.preferences))
+                      rejected
+
+              let accepted, effects = settled |> act confirm
+              Expect.equal accepted.panel.Value.scope config.panel.Value.scope "retry returns to the same Config"
+
+              Expect.isTrue
+                  (effects
+                   |> List.exists (function
+                       | ClientEffect.SavePreferences(_, value) -> value.theme = ClientTheme.Light
+                       | _ -> false))
+                  "the retry submits the selected preference"
+
           testCase "a deleted profile leaves its path picker open with a refusal"
           <| fun () ->
               let profiles =

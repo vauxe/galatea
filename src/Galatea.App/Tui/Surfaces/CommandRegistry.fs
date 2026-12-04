@@ -113,6 +113,14 @@ module CommandRegistry =
             Some $"The side question exceeds %d{ClientLimits.maxQuestionUtf8Bytes} UTF-8 bytes."
         | _ -> sessionControl state
 
+    let private theme action (state: ClientSnapshot) =
+        match action with
+        | ClientAction.OpenThemePicker(Some raw) ->
+            match VsCodeTheme.parseArgument state.customThemes raw with
+            | Ok _ -> None
+            | Error reason -> Some reason
+        | _ -> None
+
     let private compact action state =
         match action with
         | ClientAction.CompactContext(Some focus) when Encoding.UTF8.GetByteCount focus > ClientLimits.maxFocusUtf8Bytes ->
@@ -152,6 +160,7 @@ module CommandRegistry =
               (ClientAction.OpenPanel PanelKind.Settings)
               available
               (fun _ -> available)
+          command Root "Command" "theme" "Switch interface theme" (ClientAction.OpenThemePicker None) available theme
           command
               Root
               "Command"
@@ -328,6 +337,7 @@ module CommandRegistry =
         function
         | ClientAction.AskSideQuestion _ -> ClientAction.AskSideQuestion ""
         | ClientAction.CompactContext _ -> ClientAction.CompactContext None
+        | ClientAction.OpenThemePicker _ -> ClientAction.OpenThemePicker None
         | ClientAction.NewSession _ -> ClientAction.NewSession ""
         | ClientAction.OpenAvatarSettings _ -> ClientAction.OpenAvatarSettings AvatarSettingField.Model
         | action -> action
@@ -475,6 +485,8 @@ module CommandRegistry =
                                     | ClientAction.AskSideQuestion _ -> ClientAction.AskSideQuestion argument
                                     | ClientAction.CompactContext _ when argument <> "" ->
                                         ClientAction.CompactContext(Some argument)
+                                    | ClientAction.OpenThemePicker _ when argument <> "" ->
+                                        ClientAction.OpenThemePicker(Some argument)
                                     | action -> action
 
                                 { choice with

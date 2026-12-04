@@ -30,9 +30,53 @@ module NotificationMode =
         | "off" -> Ok NotificationMode.Off
         | _ -> Error "$.notifications must be desktop, bell, or off."
 
+[<RequireQualifiedAccess>]
+type ClientTheme =
+    | Auto
+    | Dark
+    | Light
+    | Custom of id: string
+
+    member this.key =
+        match this with
+        | ClientTheme.Auto -> "auto"
+        | ClientTheme.Dark -> "dark"
+        | ClientTheme.Light -> "light"
+        | ClientTheme.Custom id -> id
+
+    member this.label =
+        match this with
+        | ClientTheme.Auto -> "Auto"
+        | ClientTheme.Dark -> "Dark"
+        | ClientTheme.Light -> "Light"
+        | ClientTheme.Custom id -> id
+
+module ClientTheme =
+    let ordered = [ ClientTheme.Auto; ClientTheme.Dark; ClientTheme.Light ]
+
+    let validCustomId (id: string) =
+        let alnum c =
+            Char.IsAsciiLetterLower c || Char.IsAsciiDigit c
+
+        not (String.IsNullOrEmpty id)
+        && id.Length <= 64
+        && alnum id[0]
+        && Seq.forall (fun c -> alnum c || c = '-' || c = '_' || c = '.') id
+        && not (id.Contains("..", StringComparison.Ordinal))
+        && not (ordered |> List.exists (fun theme -> theme.key = id))
+
+    let parse raw =
+        match raw with
+        | "auto" -> Ok ClientTheme.Auto
+        | "dark" -> Ok ClientTheme.Dark
+        | "light" -> Ok ClientTheme.Light
+        | id when validCustomId id -> Ok(ClientTheme.Custom id)
+        | _ -> Error "$.theme must be auto, dark, light, or a valid theme name."
+
 type ClientPreferences =
     { companion: CompanionOptions
       avatar: AvatarOptions option
+      theme: ClientTheme
       notifications: NotificationMode
       backdropDim: int }
 
@@ -42,6 +86,7 @@ module ClientPreferences =
     let defaults: ClientPreferences =
         { companion = CompanionOptions.defaults
           avatar = None
+          theme = ClientTheme.Auto
           notifications = NotificationMode.Desktop
           backdropDim = 60 }
 
@@ -56,6 +101,7 @@ module ClientPreferences =
     type File =
         { companion: JsonElement option
           avatar: JsonElement option
+          theme: string option
           notifications: string option
           backdrop_dim: int option }
 
@@ -110,12 +156,15 @@ module ClientPreferences =
                 |> Option.defaultValue defaults.notifications.key
                 |> NotificationMode.parse
 
+            let! theme = file.theme |> Option.defaultValue defaults.theme.key |> ClientTheme.parse
+
             let dim = defaultArg file.backdrop_dim defaults.backdropDim
             do! check (validBackdropDim dim) backdropDimError
 
             return
                 { companion = companion
                   avatar = avatar
+                  theme = theme
                   notifications = mode
                   backdropDim = dim }
         }
@@ -184,6 +233,10 @@ module ClientPreferences =
                 | None -> Ok None
                 | Some options -> AvatarOptions.tryValidate options |> Result.map Some
 
+            match preferences.theme with
+            | ClientTheme.Custom id -> do! check (ClientTheme.validCustomId id) "Invalid custom theme ID."
+            | _ -> ()
+
             let! companion = CompanionOptions.tryValidate preferences.companion
 
             do! check (validBackdropDim preferences.backdropDim) backdropDimError
@@ -196,6 +249,11 @@ module ClientPreferences =
                         else
                             Some(CompanionOptions.toJson companion)
                       avatar = validatedAvatar |> Option.map (Some >> AvatarOptions.toJson)
+                      theme =
+                        if preferences.theme = ClientTheme.Auto then
+                            None
+                        else
+                            Some preferences.theme.key
                       notifications =
                         if preferences.notifications = defaults.notifications then
                             None
@@ -337,6 +395,7 @@ module ClientPreferences =
         let before, after, current = baseline.companion, edited.companion, latest.companion
 
         { avatar = field baseline.avatar edited.avatar latest.avatar
+          theme = field baseline.theme edited.theme latest.theme
           notifications = field baseline.notifications edited.notifications latest.notifications
           backdropDim = field baseline.backdropDim edited.backdropDim latest.backdropDim
           companion =

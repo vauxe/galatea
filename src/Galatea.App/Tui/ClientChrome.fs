@@ -11,7 +11,12 @@ module ClientChrome =
     let internal hintControl (palette: TerminalPalette) key label action =
         let label = "[" + label + "]"
 
-        Ui.spans Clip [ [ Ui.span label (TerminalTheme.foreground palette.Accent) ] ]
+        Ui.spans
+            Clip
+            [ [ Ui.span
+                    label
+                    (TerminalTheme.foreground palette.KeycapForeground
+                     |> Style.withBackground palette.KeycapBackground) ] ]
         |> Ui.fixedWidth (TextWidth.measure label)
         |> Ui.fixedHeight 1
         |> Ui.key key

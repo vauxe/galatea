@@ -53,6 +53,14 @@ module internal ContextPanel =
               previous <- finish
               yield glyph, count ]
 
+    let private segmentColor (palette: TerminalPalette) glyph =
+        let index = "▓█▒▥".IndexOf(char glyph)
+
+        if index < 0 then
+            palette.Muted
+        else
+            palette.ChartColors[index]
+
     let private bar (context: PanelRenderContext<ContextMsg>) value =
         let cells = max 8 (min 40 (context.width - 2))
         let palette = context.palette
@@ -60,15 +68,7 @@ module internal ContextPanel =
         let spans =
             [ Ui.span "[" (TerminalTheme.foreground palette.Muted)
               for glyph, count in segments cells value do
-                  let color =
-                      match glyph with
-                      | '▓' -> palette.SecondaryAccent
-                      | '█' -> palette.Accent
-                      | '▒' -> palette.Foreground
-                      | '▥' -> palette.Literal
-                      | _ -> palette.Muted
-
-                  Ui.span (String(glyph, count)) (TerminalTheme.foreground color)
+                  Ui.span (String(glyph, count)) (TerminalTheme.foreground (segmentColor palette glyph))
               Ui.span
                   ("]  "
                    + tokens value.context_window
@@ -134,7 +134,16 @@ module internal ContextPanel =
                         "Cache hit", plain (percent value.spent.cache_read value.spent.input) ]
 
                   yield section "Breakdown"
-                  yield grid breakdown
+
+                  let legend (label: string) =
+                      if "▓█▒▥".Contains label[0] then
+                          [ TerminalTheme.fieldLabelSpan context.palette "  "
+                            Ui.span (string label[0]) (TerminalTheme.foreground (segmentColor context.palette label[0]))
+                            TerminalTheme.fieldLabelSpan context.palette (label.Substring 1) ]
+                      else
+                          [ TerminalTheme.fieldLabelSpan context.palette ("  " + label) ]
+
+                  yield kvGridWithLabels context.palette context.width legend breakdown
                   yield section "Session spend"
                   yield grid spend
 

@@ -224,7 +224,8 @@ let private existingTests =
 
                 let id =
                     match effects with
-                    | [ ClientEffect.Send(Request.Settings(id, SettingsRequest.Get None)) ] -> id
+                    | [ ClientEffect.ReloadThemes; ClientEffect.Send(Request.Settings(id, SettingsRequest.Get None)) ] ->
+                        id
                     | _ -> failtestf "Expected Config read, got %A" effects
 
                 let config =

@@ -31,8 +31,14 @@ type OutputOptions =
 /// given column and row or hidden when absent. Input methods draw their
 /// composition at the visible cursor.
 type Frame =
-    { Cells: CellBuffer
+    { CursorColor: Color
+      Cells: CellBuffer
       Cursor: struct (int * int) voption }
+
+    static member Create(cells, cursor) =
+        { Cells = cells
+          Cursor = cursor
+          CursorColor = Default }
 
 /// Palette reduction for terminals without 24-bit color.
 module ColorPalette =
@@ -381,6 +387,7 @@ module FrameOutput =
     let internal renderFrom
         (options: OutputOptions)
         (previous: Frame voption)
+        (previousCursorColor: Color)
         (staleGraphics: GraphicsPlacement voption)
         (next: Frame)
         =
@@ -625,8 +632,14 @@ module FrameOutput =
             appendMove output x y
             output.Append(escape).Append("[?25h") |> ignore
 
+        if options.ColorDepth <> Palette16 && previousCursorColor <> next.CursorColor then
+            match next.CursorColor, previousCursorColor with
+            | Rgb(r, g, b), _ -> output.Append(sprintf "\u001b]12;#%02X%02X%02X\u001b\\" r g b) |> ignore
+            | Default, Rgb _ -> output.Append("\u001b]112\u001b\\") |> ignore
+            | _ -> ()
+
         if not hasBody && hasBefore && previousCursor = next.Cursor then
-            ""
+            finishBuilder output
         elif not hasBody then
             if options.SynchronizedOutput then
                 output.Append(escape).Append("[?2026h") |> ignore
@@ -655,4 +668,7 @@ module FrameOutput =
             finishBuilder output
 
     let render (options: OutputOptions) (previous: Frame voption) (next: Frame) =
-        renderFrom options previous ValueNone next
+        let color =
+            previous |> ValueOption.map _.CursorColor |> ValueOption.defaultValue Default
+
+        renderFrom options previous color ValueNone next

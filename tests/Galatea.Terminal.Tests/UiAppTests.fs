@@ -112,6 +112,7 @@ let private view (sample: Sample) () =
               Ui.button "OK" (fun () -> sample.Activated.Add "ok") |> Ui.key "ok"
               Ui.listBox
                   { Items = [ "first"; "second"; "third" ]
+                    StyledRanges = Map.empty
                     ValueColumns = []
                     SectionHeaders = Set.empty
                     Dividers = Set.empty
@@ -517,6 +518,7 @@ let private selectionTests =
                               SectionHeaders = Set.empty
                               Dividers = Set.empty
                               ActivateOnClick = true
+                              StyledRanges = Map.empty
                               ValueColumns = []
                               ActiveWhenUnfocused = false
                               ViewKey = None
@@ -3006,6 +3008,71 @@ let tests =
                             "second cleanup restores mode"
                     }
 
+                testCaseTask "terminal owner restores cursor color only after a managed frame"
+                <| fun () ->
+                    task {
+                        for managed in [ true; false ] do
+                            let device = TestTerminalDevice(40, 10)
+
+                            let theme =
+                                { Theme.Plain with
+                                    CursorColor = if managed then Rgb(1uy, 2uy, 3uy) else Default }
+
+                            let app = UiApp(device, (fun () -> Ui.text "ready"), themeFor = (fun _ -> theme))
+                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                            let running = app.RunAsync cancellation.Token
+                            do! waitScreen device "ready"
+                            do! finish app running cancellation
+                            Expect.equal (device.Output.Contains "\u001b]12;#010203") managed "frame submission"
+                            Expect.equal (device.Output.Contains "\u001b]112\u001b\\") managed "conditional cleanup"
+                    }
+
+                testCaseTask "switching a managed cursor to Plain resets it exactly once per occupancy"
+                <| fun () ->
+                    task {
+                        let setCursor, resetCursor = "\u001b]12;#010203\u001b\\", "\u001b]112\u001b\\"
+
+                        for suspend in [ false; true ] do
+                            let device = TestTerminalDevice(40, 10)
+
+                            let count (sequence: string) =
+                                device.Output.Split(sequence, StringSplitOptions.None).Length - 1
+
+                            let theme =
+                                { Theme.Plain with
+                                    CursorColor = Rgb(1uy, 2uy, 3uy) }
+
+                            let app = UiApp(device, (fun () -> Ui.text "ready"), themeFor = (fun _ -> theme))
+                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                            let running = app.RunAsync cancellation.Token
+
+                            let exercise () =
+                                task {
+                                    do! waitUntil "custom cursor written" (fun () -> count setCursor = 1)
+
+                                    if suspend then
+                                        app.Post(fun () ->
+                                            app.Suspend(fun _ ->
+                                                Expect.equal (count resetCursor) 1 "cursor restored before handoff"
+                                                Task.FromResult ignore)
+                                            |> ignore)
+
+                                        do!
+                                            waitUntil "custom cursor reapplied on resume" (fun () ->
+                                                count setCursor = 2)
+
+                                    app.Post(fun () -> app.Theme <- Theme.Plain)
+                                    let resets = if suspend then 2 else 1
+                                    do! waitUntil "Plain restores the cursor" (fun () -> count resetCursor = resets)
+                                }
+
+                            do!
+                                Galatea.TestSupport.withAsyncCleanup exercise (fun () ->
+                                    finish app running cancellation)
+
+                            Expect.equal (count resetCursor) (if suspend then 2 else 1) "no extra reset on stop"
+                    }
+
                 testCaseTask "cleanup restores reported preexisting modes including hidden cursor and alternate screen"
                 <| fun () ->
                     task {
@@ -3713,6 +3780,7 @@ let tests =
                                       Ui.text "New row"
                                   Ui.listBox
                                       { Items = [ "kind"; "model" ]
+                                        StyledRanges = Map.empty
                                         ValueColumns = []
                                         SectionHeaders = Set.empty
                                         Dividers = Set.empty
@@ -3777,6 +3845,7 @@ let tests =
                         let view () =
                             Ui.listBox
                                 { Items = items
+                                  StyledRanges = Map.empty
                                   ValueColumns = []
                                   SectionHeaders = Set.empty
                                   Dividers = Set.empty
@@ -3825,6 +3894,7 @@ let tests =
                 <| fun () ->
                     let spec =
                         { Items = [ "A"; "B" ]
+                          StyledRanges = Map.empty
                           ValueColumns = []
                           SectionHeaders = Set.empty
                           Dividers = Set.empty
@@ -3875,7 +3945,12 @@ let tests =
                         let cursor =
                             UiDraw.draw Theme.Plain prepared "editor" focus ValueNone Style.Default buffer arranged
 
-                        FrameOutput.render OutputOptions.Conservative ValueNone { Cells = buffer; Cursor = cursor }
+                        FrameOutput.render
+                            OutputOptions.Conservative
+                            ValueNone
+                            { Cells = buffer
+                              Cursor = cursor
+                              CursorColor = Default }
 
                     let first = draw ()
                     let second = draw ()

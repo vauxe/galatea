@@ -91,7 +91,7 @@ module internal SetupWizardView =
         |> TerminalTheme.inputWell palette
         |> Ui.border
             { Style = color palette.Muted
-              FocusedStyle = Some(color palette.Accent)
+              FocusedStyle = Some(bold palette.SecondaryAccent)
               Title = label }
 
     type private ChoiceRow<'a> =
@@ -136,6 +136,7 @@ module internal SetupWizardView =
               SectionHeaders = headers
               Dividers = Set.empty
               ActivateOnClick = false
+              StyledRanges = Map.empty
               ValueColumns = columns
               ActiveWhenUnfocused = true
               ViewKey = None
@@ -779,7 +780,7 @@ module internal SetupWizardView =
             ClientChrome.singleLine pack.DisplayName |> ClientChrome.abbreviate (width - 4)
 
         let plate =
-            Ui.styled (bold palette.Foreground) (" ◇ " + name + " ")
+            Ui.styled (bold (TerminalTheme.backdropForeground palette)) (" ◇ " + name + " ")
             |> Ui.noSelect
             |> Ui.frostedScrim palette.Scrim 0.65
             |> Ui.fixedHeight 1

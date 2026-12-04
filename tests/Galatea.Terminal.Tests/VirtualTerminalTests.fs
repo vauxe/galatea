@@ -27,6 +27,7 @@ let tests =
 
                     let first =
                         { Cells = cells
+                          CursorColor = Default
                           Cursor = ValueSome(struct (0, 0)) }
 
                     let moved =

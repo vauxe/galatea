@@ -477,7 +477,11 @@ type internal TerminalRunLoop<'Layout>
 
                     if entered then
                         let restore =
-                            TerminalCapabilities.leaveModes originalModes modes.ManagesColorUpdates modes.PushedKeyboard
+                            TerminalCapabilities.leaveModes
+                                originalModes
+                                modes.ManagesColorUpdates
+                                modes.PushedKeyboard
+                                presentation.ManagedCursorColor
 
                         try
                             writer.WriteAsync(restore, cleanup.Token).GetAwaiter().GetResult() |> ignore
@@ -485,6 +489,7 @@ type internal TerminalRunLoop<'Layout>
                         with _ ->
                             ()
 
+                    presentation.CursorRestored()
                     modes.ManagesColorUpdates <- false
                     modes.PushedKeyboard <- false
                 finally

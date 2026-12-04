@@ -250,11 +250,15 @@ module internal PanelWidgets =
 
         Ui.border
             { Style = TerminalTheme.foreground frame.palette.Muted
-              FocusedStyle = Some(TerminalTheme.foreground frame.palette.Accent)
+              FocusedStyle =
+                Some(
+                    TerminalTheme.foreground frame.palette.SecondaryAccent
+                    |> Style.withAttributes TextAttributes.Bold
+                )
               Title = safeDisplay label }
             (TerminalTheme.inputWell frame.palette editorElement)
 
-    let listWithColumns key height selected select columns (rows: (string * string * (unit -> unit)) list) =
+    let listWithStyles key height selected select ranges columns (rows: (string * string * (unit -> unit)) list) =
         let ids, labels, activate = List.unzip3 rows
 
         let selected =
@@ -264,6 +268,7 @@ module internal PanelWidgets =
 
         Ui.listBox
             { Items = List.map safeDisplay labels
+              StyledRanges = ranges
               ValueColumns = columns
               SectionHeaders = Set.empty
               Dividers = Set.empty
@@ -277,6 +282,9 @@ module internal PanelWidgets =
         |> Ui.key key
         |> Ui.bind TerminalKeys.configureControl
         |> Ui.fixedHeight (max 1 (min height rows.Length))
+
+    let listWithColumns key height selected select columns rows =
+        listWithStyles key height selected select Map.empty columns rows
 
     let listWithKey key height selected select rows =
         listWithColumns key height selected select [] rows
@@ -350,6 +358,7 @@ module internal PanelWidgets =
             let widget =
                 Ui.listBox
                     { Items = displayItems
+                      StyledRanges = Map.empty
                       ValueColumns = valueColumns
                       SectionHeaders = headers
                       Dividers = dividers
@@ -652,7 +661,7 @@ module internal PanelWidgets =
             Clip
             [ [ Ui.span
                     titleText
-                    (TerminalTheme.foreground palette.Accent
+                    (TerminalTheme.foreground palette.SectionHeader
                      |> Style.withAttributes TextAttributes.Bold)
                 if gap > 0 then
                     Ui.decoration (" " + String.replicate gap "─") (TerminalTheme.foreground palette.Hairline) ] ]
@@ -668,7 +677,7 @@ module internal PanelWidgets =
         | PanelTone.Error -> TerminalTheme.foreground palette.Error
         | PanelTone.Foreground -> TerminalTheme.foreground palette.Foreground
 
-    let kvGrid (palette: TerminalPalette) width (pairs: (string * PanelValue) list) =
+    let kvGridWithLabels (palette: TerminalPalette) width labelSpans (pairs: (string * PanelValue) list) =
         let width = max 1 width
         let labelWidth = min 36 (max 28 (width / 3)) |> min (max 1 (width - 12))
 
@@ -676,12 +685,13 @@ module internal PanelWidgets =
             [ for key, value in pairs do
                   yield
                       Ui.horizontal
-                          [ Ui.spans
-                                Clip
-                                [ [ TerminalTheme.fieldLabelSpan palette ("  " + (safeDisplay key).TrimEnd(':')) ] ]
+                          [ Ui.spans Clip [ labelSpans ((safeDisplay key).TrimEnd(':')) ]
                             |> Ui.fixedWidth labelWidth
                             Ui.spans Wrap [ [ Ui.span (safeDisplay value.text) (valueStyle palette value.tone) ] ]
                             |> Ui.fillWidth ] ]
+
+    let kvGrid palette width =
+        kvGridWithLabels palette width (fun key -> [ TerminalTheme.fieldLabelSpan palette ("  " + key) ])
 
     let renderSectionHeader (frame: PanelRenderFrame) = sectionHeader frame.palette frame.width
 

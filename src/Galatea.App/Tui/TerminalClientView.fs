@@ -195,6 +195,13 @@ module internal TerminalClientView =
                 snapshot.interaction.avatar
                 (frost inputs.palette snapshot.preferences)
 
+        let inputs =
+            if backdrop.IsSome then
+                { inputs with
+                    palette = TerminalTheme.transparentChrome inputs.palette }
+            else
+                inputs
+
         let toggleUi () =
             dispatch (ClientAction.Avatar AvatarAction.ToggleUiOverlay)
 
@@ -244,6 +251,7 @@ module internal TerminalClientView =
                     bindAction bindings KeyActionId.ComposerInterrupt (fun () ->
                         dispatch ClientAction.DismissOrInterrupt))
 
-        { element = element; readers = readers }
+        { element = TerminalTheme.canvas backdrop.IsSome inputs.palette element
+          readers = readers }
 
     let render inputs snapshot = (prepare inputs snapshot).element

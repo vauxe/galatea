@@ -32,6 +32,7 @@ let private run argv =
               ClientDetailTests.tests
               ClientPathPickerTests.tests
               ClientPreferencesTests.tests
+              ClientThemeTests.tests
               TerminalInputTests.tests
               TerminalKeysTests.tests
               ClientUserShellTests.tests

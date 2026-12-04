@@ -210,7 +210,15 @@ let tests =
                             |> ignore
 
                         let screen = VirtualTerminal(tiers.Length, 1)
-                        screen.Apply(FrameOutput.render caps.Output ValueNone { Cells = cells; Cursor = ValueNone })
+
+                        screen.Apply(
+                            FrameOutput.render
+                                caps.Output
+                                ValueNone
+                                { Cells = cells
+                                  Cursor = ValueNone
+                                  CursorColor = Default }
+                        )
 
                         let pairs =
                             [ for x, tier in List.indexed tiers do
@@ -242,6 +250,7 @@ let tests =
                             let list =
                                 Ui.listBox
                                     { Items = [ tier; tier ]
+                                      StyledRanges = Map.empty
                                       ValueColumns = List.replicate 2 (Some(0, ListValueTone.Styled style))
                                       SectionHeaders = Set.empty
                                       Dividers = Set.empty
@@ -535,7 +544,13 @@ let tests =
 
                         check 1 "State" palette.Muted Color.Default true
                         check 1 "Ready" palette.Foreground Color.Default false
-                        check 2 "Enter a value" palette.Muted palette.Surface (palette = monochrome)
+
+                        check
+                            2
+                            "Enter a value"
+                            (TerminalTheme.theme palette).Placeholder.Foreground
+                            palette.Surface
+                            (palette = monochrome)
 
                 testCase "only one active block receives the spinner and settlement swaps it in place"
                 <| fun () ->
@@ -838,11 +853,11 @@ let tests =
                           expanded = true }
 
                     let alerts =
-                        [ AlertKind.Note, "NOTE", palette.Accent
-                          AlertKind.Tip, "TIP", palette.Added
-                          AlertKind.Important, "IMPORTANT", palette.SecondaryAccent
-                          AlertKind.Warning, "WARNING", palette.Attention
-                          AlertKind.Caution, "CAUTION", palette.Error ]
+                        [ AlertKind.Note, "NOTE", palette.AlertNote
+                          AlertKind.Tip, "TIP", palette.AlertTip
+                          AlertKind.Important, "IMPORTANT", palette.AlertImportant
+                          AlertKind.Warning, "WARNING", palette.AlertWarning
+                          AlertKind.Caution, "CAUTION", palette.AlertCaution ]
 
                     let assistant =
                         item "assistant" AssistantMessage "---\n\n- [ ] open\n- [x] done\n\nInline $x_2$\n\n$$ y_3 $$"
@@ -959,8 +974,8 @@ let tests =
                     for id, style, spine, railColor in
                         [ "reasoning", AlertHeader AlertKind.Warning, "┆ ", palette.Muted
                           "reasoning", AlertBody AlertKind.Warning, "┆ ", palette.Muted
-                          "tool", AlertHeader AlertKind.Tip, "┆ ", palette.Added
-                          "tool", AlertBody AlertKind.Tip, "┆ ", palette.Added ] do
+                          "tool", AlertHeader AlertKind.Tip, "┆ ", palette.AlertTip
+                          "tool", AlertBody AlertKind.Tip, "┆ ", palette.AlertTip ] do
                         let y =
                             reader.VisibleRows
                             |> Array.findIndex (fun row -> row.entryId = id && row.style = style)
@@ -1628,7 +1643,7 @@ let tests =
                         palette.Foreground
                         "expanded output stays at normal foreground"
 
-                    for word, color in [ "code", palette.Accent; "site", palette.Link ] do
+                    for word, color in [ "code", palette.InlineCode; "site", palette.Link ] do
                         Expect.equal (foreground word ordinary) color "collapsed output keeps the explicit style"
                         Expect.equal (foreground word hovered) color "hover keeps the explicit style"
                         Expect.equal (foreground word expanded) color "expanded output keeps the explicit style"

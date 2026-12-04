@@ -40,7 +40,10 @@ type Size =
 
 /// The styles controls draw with. `Selected` also marks focus.
 type Theme =
-    { Text: Style
+    { CursorColor: Color
+      SectionHeader: Style
+      ListInactiveSelected: Style
+      Text: Style
       Muted: Style
       Accent: Style
       SecondaryAccent: Style
@@ -56,7 +59,12 @@ type Theme =
       Placeholder: Style }
 
     static member Plain =
-        { Text = Style.Default
+        { CursorColor = Default
+          SectionHeader =
+            Style.Default
+            |> Style.withAttributes (TextAttributes.Bold ||| TextAttributes.Dim)
+          ListInactiveSelected = Style.Default |> Style.withAttributes TextAttributes.Bold
+          Text = Style.Default
           Muted = Style.Default |> Style.withAttributes TextAttributes.Dim
           Accent = Style.Default |> Style.withAttributes TextAttributes.Bold
           SecondaryAccent = Style.Default |> Style.withAttributes TextAttributes.Bold
@@ -232,12 +240,12 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect, ?hover: struct (int *
 
     /// Write text at an element-relative position. Returns the relative column
     /// after the text, counting clipped columns.
-    member _.Write(column: int, row: int, text: string, style: Style, ?noSelect) =
+    member _.Write(column: int, row: int, text: string, style: Style, ?noSelect, ?ranges) =
         let y = bounds.Y + row
         let x = bounds.X + column
 
         if y >= visible.Y && y < visible.Bottom && x < visible.Right then
-            buffer.Write(x, y, text, style, visible.Right, visible.X, ?noSelect = noSelect)
+            buffer.Write(x, y, text, style, visible.Right, visible.X, ?noSelect = noSelect, ?ranges = ranges)
             - bounds.X
         else
             column + TextWidth.measure text
@@ -359,6 +367,11 @@ type ListValueTone =
     | Attention
     | Styled of Style
 
+[<RequireQualifiedAccess>]
+type ListRangeStyle =
+    | Styled of Style
+    | BackdropForeground of Color
+
 /// A list with one highlighted item. `Selected` is the owner's current choice;
 /// the list follows it whenever it changes, and reports keyboard or pointer
 /// movement through `OnFocus`.
@@ -371,6 +384,8 @@ type ListSpec =
         ActivateOnClick: bool
         /// Optional `(valueStartIndex, tone)` per item for coloring a suffix, or the whole label at index zero.
         ValueColumns: (int * ListValueTone) option list
+        /// Sorted, non-overlapping style runs in UTF-16 offsets of each item label.
+        StyledRanges: Map<int, (int * int * ListRangeStyle) list>
         /// Draw the active selection marker even while focus is elsewhere.
         ActiveWhenUnfocused: bool
         /// Optional owner identity for retained view state, independent of the focus key.

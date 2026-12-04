@@ -11,11 +11,11 @@ open Galatea.Protocol
 open Galatea.Terminal
 
 module internal StageController =
-    type internal CompanionDiscovery
+    type internal CatalogDiscovery<'catalog>
         (
-            discover: unit -> CompanionPack list * string list,
+            discover: unit -> 'catalog,
             enqueue: (unit -> unit) -> Task<unit>,
-            apply: CompanionPack list * string list -> unit,
+            apply: 'catalog -> unit,
             cancellation: CancellationToken
         ) =
         let work =
@@ -87,17 +87,50 @@ module internal StageController =
 
         let mutable companionDiscoveryProgress: ClientProgress option = None
 
+        let mutable paletteKey = ValueNone
+
+        let mutable lifted =
+            lazy
+                ({ TerminalTheme.avatarPalette with
+                    CursorColor = palette.CursorColor
+                    SelectionTint = palette.SelectionTint
+                    Surface = palette.Surface })
+
+        let mutable lastCatalog = Map.empty
+
+        let activeData (catalog: Map<string, VsCodeTheme.CustomTheme>) =
+            function
+            | ClientTheme.Custom id -> catalog.TryFind id |> Option.map _.Data
+            | _ -> None
+
+        let refreshPalette catalog theme =
+            match terminalCapabilities, paletteKey with
+            | Some caps, ValueSome(struct (cachedTheme, cachedCaps, data)) when
+                theme = cachedTheme
+                && (obj.ReferenceEquals(caps, cachedCaps) || caps = cachedCaps)
+                && (obj.ReferenceEquals(catalog, lastCatalog) || activeData catalog theme = data)
+                ->
+                lastCatalog <- catalog
+            | Some caps, _ ->
+                palette <- TerminalTheme.resolveWith catalog theme caps
+                lastCatalog <- catalog
+                paletteKey <- ValueSome(struct (theme, caps, activeData catalog theme))
+
+                lifted <-
+                    lazy
+                        (if palette.RecessedWell <> Color.Default then
+                             TerminalTheme.overBackdrop palette
+                         elif caps.Output.ColorDepth = Palette16 then
+                             TerminalTheme.ansi16WithBackdrop TerminalTheme.avatarPalette
+                         else
+                             { TerminalTheme.avatarPalette with
+                                 CursorColor = palette.CursorColor
+                                 SelectionTint = palette.SelectionTint
+                                 Surface = palette.Surface })
+            | _ -> ()
+
         let stagePalette backdropActive =
-            if backdropActive && palette.RecessedWell = Color.Default then
-                match terminalCapabilities with
-                | Some caps when caps.Output.ColorDepth = Palette16 ->
-                    TerminalTheme.ansi16WithBackdrop TerminalTheme.avatarPalette
-                | _ ->
-                    { TerminalTheme.avatarPalette with
-                        SelectionTint = palette.SelectionTint
-                        Surface = palette.Surface }
-            else
-                palette
+            if backdropActive then lifted.Value else palette
 
         let framePalette (state: ClientSnapshot) =
             let struct (columns, lines) = device.Size
@@ -143,6 +176,8 @@ module internal StageController =
                 trackRetirement running)
 
         let publishWorkspace (state: ClientSnapshot) =
+            refreshPalette state.customThemes (ClientState.displayedTheme state)
+
             match avatar, state.interaction.avatar with
             | Some(value, _), Some interaction ->
                 let struct (columns, lines) = device.Size
@@ -182,8 +217,18 @@ module internal StageController =
             if state.setup.IsNone then
                 publishWorkspace state
 
+        let themeDirectory = VsCodeTheme.directory preferencesPath
+
+        let themeDiscovery =
+            CatalogDiscovery(
+                (fun () -> VsCodeTheme.discover themeDirectory),
+                enqueue,
+                ClientEvent.ThemesDiscovered >> post,
+                cancellation
+            )
+
         let companionDiscovery =
-            CompanionDiscovery(
+            CatalogDiscovery(
                 (fun () ->
                     companionsDirectory
                     |> Option.map CompanionCatalog.discover
@@ -228,6 +273,7 @@ module internal StageController =
                         view.Start())
 
         member _.Reload() = companionDiscovery.Reload()
+        member _.ReloadThemes() = themeDiscovery.Reload()
 
         member _.Publish(state) = publish state
 
@@ -249,7 +295,7 @@ module internal StageController =
                 |> Option.forall (fun previous -> AvatarInteraction.graphicsCapabilitiesChanged previous capabilities)
 
             terminalCapabilities <- Some capabilities
-            palette <- TerminalTheme.createForCapabilities capabilities
+            refreshPalette state.customThemes (ClientState.displayedTheme state)
             companion.ConfigureTerminal capabilities
 
             match avatar with
@@ -262,7 +308,8 @@ module internal StageController =
 
             TerminalTheme.theme (framePalette state)
 
-        member _.PrepareSetup(drawing, dispatch, state, wizard) =
+        member _.PrepareSetup(drawing, dispatch, state, (wizard: SetupWizard.Model)) =
+            refreshPalette state.customThemes wizard.preferences.theme
             let preview = SetupWizard.preview wizard
 
             if drawing then
@@ -277,10 +324,17 @@ module internal StageController =
                     preview
                     |> Option.exists (fun (options, pack) -> companion.CanPreview(columns, rows, options, pack))
 
-            let current = stagePalette active
+            let current =
+                if active then
+                    { lifted.Value with
+                        Background = palette.Background }
+                else
+                    palette
+
             current, SetupWizardRunner.view device.Size current companion drawing dispatch state wizard
 
         member _.PrepareFrame(state: ClientSnapshot, drawing) =
+            refreshPalette state.customThemes (ClientState.displayedTheme state)
             let struct (columns, lines) = device.Size
             let stagePalette = framePalette state
 
@@ -378,6 +432,7 @@ module internal StageController =
         member _.Completion =
             Task.WhenAll(
                 seq {
+                    yield themeDiscovery.Completion
                     yield companionDiscovery.Completion
                     yield! retirements
                 }

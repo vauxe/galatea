@@ -364,7 +364,8 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
     /// `left` (default 0) up to `right` (default: the buffer width). Clipping on
     /// the left supports horizontal scrolling. Returns the column after the
     /// text, counting clipped columns, so consecutive writes can continue from it.
-    member _.Write(x, y, text: string, style: Style, ?right, ?left, ?noSelect) =
+    member _.Write(x, y, text: string, style: Style, ?right, ?left, ?noSelect, ?ranges: (int * int * Style) list) =
+        let mutable remaining = defaultArg ranges []
         let right = min width (defaultArg right width)
         let left = max 0 (defaultArg left 0)
         let noSelect = defaultArg noSelect false
@@ -374,6 +375,17 @@ type CellBuffer(initialWidth: int, initialHeight: int) =
         while start < text.Length && column < right do
             let length = StringInfo.GetNextTextElementLength(text, start)
             let columns = TextWidth.cluster text start length
+
+            while not remaining.IsEmpty
+                  && (let offset, count, _ = remaining.Head in offset + count <= start) do
+                remaining <- remaining.Tail
+
+            let style =
+                match remaining with
+                | (offset, _, highlight) :: _ when offset < start + length ->
+                    { highlight with
+                        Attributes = highlight.Attributes ||| style.Attributes }
+                | _ -> style
 
             if columns > 0 then
                 if column < left then

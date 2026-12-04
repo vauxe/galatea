@@ -270,7 +270,11 @@ type UiApp
             pointer.Highlight(root, buffer)
 
             frameDrawn buffer
-            let frame = { Cells = buffer; Cursor = cursor }
+
+            let frame =
+                { Cells = buffer
+                  Cursor = cursor
+                  CursorColor = theme.CursorColor }
 
             let options =
                 modes.Capabilities

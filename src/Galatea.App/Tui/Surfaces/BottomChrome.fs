@@ -51,9 +51,9 @@ module BottomChrome =
 
         let gaugeStyle =
             match ratioOpt with
-            | Some r when r >= 0.95 -> TerminalTheme.foreground palette.Error
-            | Some r when r >= 0.85 -> attention
-            | Some r when r >= 0.70 -> accent
+            | Some r when r >= 0.95 -> TerminalTheme.foreground palette.GaugeError
+            | Some r when r >= 0.85 -> TerminalTheme.foreground palette.GaugeWarning
+            | Some _ -> TerminalTheme.foreground palette.Gauge
             | _ -> secondary
 
         let pctText = ratioOpt |> Option.map (fun r -> sprintf "%3.0f%%" (r * 100.0))
@@ -233,11 +233,6 @@ module BottomChrome =
                     let fillChar = "▰"
 
                     // The window is the input budget before automatic compaction, so a full track means compaction.
-                    let fillColor =
-                        if r >= 0.95 then palette.Error
-                        elif r >= 0.85 then palette.Attention
-                        else palette.Accent
-
                     let acc = ResizeArray<Color * StringBuilder>()
 
                     let appendCell color (glyph: string) =
@@ -248,7 +243,7 @@ module BottomChrome =
 
                     for idx = 0 to trackWidth - 1 do
                         if idx < filled then
-                            appendCell fillColor fillChar
+                            appendCell gaugeStyle.Foreground fillChar
                         else
                             appendCell palette.ComposerBorder emptyChar
 

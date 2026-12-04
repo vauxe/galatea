@@ -2034,6 +2034,21 @@ let private unitTests =
                   UiLayout.tryFind (fun node -> node.Element.Key = "group.members") tree
                   |> Option.get
 
+              let visible =
+                  members
+                  |> List.indexed
+                  |> List.choose (fun (index, member_) ->
+                      UiLayout.tryFind (fun node -> node.Element.Key = "group:member:" + member_.session_id) tree
+                      |> Option.map (fun node -> index, node.Bounds))
+
+              Expect.isNonEmpty visible "at least one member hue is checked"
+
+              for index, bounds in visible do
+                  Expect.equal
+                      buffer[bounds.X, bounds.Y].Style.Foreground
+                      palette.GroupColors[index % palette.GroupColors.Length]
+                      "member order determines hue"
+
               let count =
                   members
                   |> List.filter (fun member_ ->

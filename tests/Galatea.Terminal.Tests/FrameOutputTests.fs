@@ -11,7 +11,7 @@ let private full =
       Hyperlinks = true
       StyledUnderlines = true }
 
-let private frame (cells: CellBuffer) cursor = { Cells = cells; Cursor = cursor }
+let private frame (cells: CellBuffer) cursor = Frame.Create(cells, cursor)
 
 let private written width height (lines: (int * int * string * Style) list) =
     let buffer = CellBuffer(width, height)
@@ -128,7 +128,51 @@ let tests =
         "frame output"
         [ testList
               "unit"
-              [ testCase "selection metadata stays off the wire while the highlight uses ordinary style diffs"
+              [ testCase "OSC cursor color changes independently of cells and survives resize"
+                <| fun () ->
+                    let plain = frame (CellBuffer(4, 2)) ValueNone
+
+                    let color =
+                        { plain with
+                            CursorColor = Rgb(1uy, 171uy, 255uy) }
+
+                    for depth in [ TrueColor; Palette256 ] do
+                        let render = FrameOutput.render { full with ColorDepth = depth }
+                        let set = "\u001b]12;#01ABFF\u001b\\"
+                        let reset = "\u001b]112\u001b\\"
+                        Expect.stringContains (render ValueNone color) set "initial color"
+                        Expect.equal (render (ValueSome plain) color) set "cursor-only change"
+
+                        Expect.equal
+                            (render
+                                (ValueSome color)
+                                { color with
+                                    CursorColor = Rgb(222uy, 173uy, 190uy) })
+                            "\u001b]12;#DEADBE\u001b\\"
+                            "changing presets replaces cursor color"
+
+                        Expect.equal (render (ValueSome color) color) "" "no redundant OSC"
+                        Expect.equal (render (ValueSome color) plain) reset "revert"
+
+                        Expect.stringContains
+                            (render (ValueSome color) { plain with Cells = CellBuffer(5, 2) })
+                            reset
+                            "resize preserves cursor history"
+
+                    Expect.equal
+                        (FrameOutput.render { full with ColorDepth = Palette16 } (ValueSome plain) color)
+                        ""
+                        "native cursor at 16 colors"
+
+                    let modes = Collections.Generic.Dictionary<int, ModeSetting>()
+
+                    let leave used =
+                        TerminalCapabilities.leaveModes modes false false used
+
+                    Expect.isFalse ((leave false).Contains("\u001b]112")) "plain cleanup"
+                    Expect.equal (leave true) (leave false + "\u001b]112\u001b\\") "managed cleanup"
+
+                testCase "selection metadata stays off the wire while the highlight uses ordinary style diffs"
                 <| fun () ->
                     let plain = written 8 1 [ 0, 0, "中abcd", Style.Default ]
                     let marked = written 8 1 [ 0, 0, "中abcd", Style.Default ]

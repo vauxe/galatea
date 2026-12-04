@@ -124,6 +124,9 @@ module internal ClientState =
           requestSequence = 0L
           panelSequence = 0L
           footerPathPicker = None
+          customThemes = Map.empty
+          themeDiagnostics = []
+          themePicker = None
           workdir = workdir
           conversations = Map.ofList [ selector, fresh workdir ]
           presentationUpdates = Set.singleton selector
@@ -194,6 +197,28 @@ module internal ClientState =
         { state with
             feedback = ClientFeedback.progress "Saving preferences…" state.feedback },
         []
+
+    let choiceTarget (state: ClientSnapshot) =
+        match state.panel, state.coveredPanels with
+        | Some { state = PanelPage.ChoicePicker _
+                 scope = scope },
+          _ when state.themePicker = Some scope -> Some FormField.Theme
+        | Some { state = PanelPage.ChoicePicker _
+                 scope = scope
+                 owner = owner },
+          ({ state = PanelPage.Settings local
+             owner = parent },
+           _) :: _ when owner = parent && owner = state.selected ->
+            local.pendingPick |> Option.filter (fst >> (=) scope) |> Option.map snd
+        | _ -> None
+
+    let displayedTheme (state: ClientSnapshot) =
+        match state.panel, choiceTarget state with
+        | Some { state = PanelPage.ChoicePicker picker }, Some FormField.Theme ->
+            picker.selected |> Option.bind (ClientTheme.parse >> Result.toOption)
+        | _ -> None
+        |> Option.orElseWith (fun () -> state.preferencesPending |> Option.map _.preferences.theme)
+        |> Option.defaultValue state.preferences.theme
 
     let backdropDim (state: ClientSnapshot) =
         state.preferencesPending
@@ -1759,6 +1784,7 @@ module internal ClientState =
                 { selected with
                     panel = next.panel
                     coveredPanels = next.coveredPanels
+                    themePicker = next.themePicker
                     interaction =
                         { selected.interaction with
                             terminal = next.interaction.terminal

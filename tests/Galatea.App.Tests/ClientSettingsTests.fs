@@ -945,7 +945,11 @@ let private unitTests =
               let loaded, effects =
                   ClientTransition.update 0L (ClientEvent.PreferencesLoaded(Ok requested)) hidden
 
-              Expect.equal effects [ ClientEffect.ReloadCompanionPacks ] "loading preferences rediscovers packs"
+              Expect.equal
+                  effects
+                  [ ClientEffect.ReloadThemes; ClientEffect.ReloadCompanionPacks ]
+                  "loading preferences rediscovers local catalogs"
+
               Expect.equal loaded.preferences requested "loading commits persisted options"
 
               Expect.equal
@@ -1520,7 +1524,7 @@ let private unitTests =
               let opened, effects =
                   act (ClientAction.OpenAvatarSettings AvatarSettingField.Model) offline
 
-              Expect.isEmpty effects "local tab requires no backend read"
+              Expect.equal effects [ ClientEffect.ReloadThemes ] "offline Config only discovers local themes"
 
               Expect.isNone (tryRenderedList (filter "Avatar display" opened) ignore) "Avatar display requires a model"
 
@@ -1937,7 +1941,7 @@ let private unitTests =
               let opened, openingEffects =
                   act (ClientAction.OpenAvatarSettings AvatarSettingField.Model) offline
 
-              Expect.isEmpty openingEffects "opening offline sends no backend read"
+              Expect.equal openingEffects [ ClientEffect.ReloadThemes ] "offline Config only discovers local themes"
 
               Expect.equal (opened.panel |> Option.map _.name) (Some PanelKind.Settings) "Avatar opens Config"
 

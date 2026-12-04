@@ -958,6 +958,7 @@ type ClientAction =
     | OpenLink of string
     | OpenConversationLink of session: string * target: string
     | OpenModelSettings
+    | OpenThemePicker of string option
     | FocusPanelFilter of FormField
     | FocusPanelList of string
     | OpenSetup
@@ -1247,6 +1248,9 @@ type ClientSnapshot =
         requestSequence: int64
         panelSequence: int64
         footerPathPicker: PanelId option
+        customThemes: Map<string, VsCodeTheme.CustomTheme>
+        themeDiagnostics: string list
+        themePicker: PanelId option
         workdir: string
         conversations: Map<string, ConversationState>
         /// Conversation owners enqueue presentation work; the complete transition drains it.
@@ -1348,6 +1352,7 @@ type ClientEvent =
     | ShellFinished of target: string * id: string * share: bool * result: ShellResult
     | GitBranchRead of target: string * id: string * directory: string * branch: string option
     | CompanionResolved of string option
+    | ThemesDiscovered of VsCodeTheme.CustomTheme list * string list
     | CompanionPacksDiscovered of string list
     | PreferencesLoaded of Result<ClientPreferences, string>
     | PreferencesSaved of operation: string * result: Result<ClientPreferences, string>
@@ -1376,6 +1381,7 @@ type ClientEffect =
     | SavePreferences of operation: string * preferences: ClientPreferences
     | ApplyAvatar of AvatarOptions option
     | RefreshAvatarOptions of AvatarOptions
+    | ReloadThemes
     | ReloadCompanionPacks
     | Quit
     | QuitAgent of closeWindow: bool

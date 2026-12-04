@@ -66,6 +66,7 @@ let tests =
                           "Lifecycle hooks"
                           ""
                           "Client"
+                          "Theme"
                           "Backdrop dim"
                           "Avatar model"
                           "Companion"
@@ -82,6 +83,7 @@ let tests =
                     for label, expected in
                         [ "Reasoning effort", ListValueTone.Styled(TerminalTheme.reasoningEffortStyle palette "low")
                           "Permission mode", ListValueTone.SecondaryAccent
+                          "Theme", ListValueTone.SecondaryAccent
                           "Notifications", ListValueTone.SecondaryAccent ] do
                         let index = List.findIndex ((=) label) labels
                         let column, tone = spec.ValueColumns[index] |> Option.get
