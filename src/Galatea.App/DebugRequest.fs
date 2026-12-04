@@ -35,7 +35,7 @@ let private text (output: TextWriter) (preview: RequestPreviewSnapshot) =
     )
 
     output.WriteLine(
-        $"Suspended tool turn %b{head.suspended_tool_turn} | prospective compaction %b{head.prospective_compaction}"
+        $"Suspended tool turn {head.suspended_tool_turn.ToString().ToLowerInvariant()} | prospective compaction {head.prospective_compaction.ToString().ToLowerInvariant()}"
     )
 
     output.WriteLine($"Instructions %s{content head.instructions}")
@@ -55,7 +55,7 @@ let private text (output: TextWriter) (preview: RequestPreviewSnapshot) =
                 |> Option.defaultValue "unavailable"
 
             output.WriteLine(
-                $"  %s{entry.message} %s{entry.role} | cleared %b{entry.cleared} | text %d{entry.text_bytes} B | images %d{entry.image_parts}, %s{bytes} B | payload %s{content entry.payload}"
+                $"  %s{entry.message} %s{entry.role} | cleared {entry.cleared.ToString().ToLowerInvariant()} | text %d{entry.text_bytes} B | images %d{entry.image_parts}, %s{bytes} B | payload %s{content entry.payload}"
             )
 
     messages "Effective messages" preview.messages
@@ -96,7 +96,7 @@ let run session json (output: TextWriter) cancellation connection =
 
             match! CliRequest.send connection cancellation query with
             | Error reason -> return Error reason
-            | Ok(Notification.History(_, HistoryReply.RequestPreview page)) ->
+            | Ok(ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RequestPreview page))) ->
                 match pages with
                 | first :: _ when first.preview_at_current_head <> page.preview_at_current_head ->
                     return Error "Request preview changed while paging. Run the command again."
@@ -119,7 +119,11 @@ let run session json (output: TextWriter) cancellation connection =
                             }
 
                         if json then
-                            output.WriteLine(HostJson.serialize preview)
+                            output.WriteLine(
+                                Galatea.App.Common.JsonCodec.encodeToString
+                                    ProtocolCodecs.requestPreviewSnapshot
+                                    preview
+                            )
                         else
                             text output preview
 

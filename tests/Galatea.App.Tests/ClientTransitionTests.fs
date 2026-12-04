@@ -50,6 +50,7 @@ let private session =
         workspace = WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite)
         head = None
         budget_limit = None
+        revision = 0L
         instance = "fixture"
         tokens_charged = 0L
         context =
@@ -69,26 +70,29 @@ let private historyRequest effects =
         | _ -> None)
 
 let private historyItem position =
-    {|
-        id = "input:" + string position
-        record = string position
-        sequence = position
-        kind = "user"
-        label = "Message"
-        text = "message " + string position
-        source = "user"
-    |}
+    (TestJson.objectValue
+        [
+            "id", box ("input:" + string position)
+            "record", box (string position)
+            "sequence", box (position)
+            "kind", box ("user")
+            "label", box ("Message")
+            "text", box ("message " + string position)
+            "source", box ("user")
+        ])
 
 let private historyPage id boundary cursor positions state =
     let data =
-        HostJson.serializeToElement
-            {|
-                snapshot = boundary
-                entries = positions |> List.map historyItem
-                cursor = cursor
-            |}
+        TestJson.element (
+            TestJson.objectValue
+                [
+                    "snapshot", box (boundary)
+                    "entries", box (positions |> List.map historyItem)
+                    "cursor", box (cursor)
+                ]
+        )
 
-    (ClientTransition.update 0L) (ClientEvent.Received(HistoryResponseFixtures.notification (id, data))) state
+    (ClientTransition.update 0L) (ClientEvent.Received(HistoryResponseFixtures.notification "s" (id, data))) state
 
 let private existingTests =
     [
@@ -206,7 +210,7 @@ let private existingTests =
                     match effects with
                     | [ ClientEffect.Send(Request.HostStatus id) ] ->
                         Expect.equal (accepted.panel |> Option.bind _.requestId) (Some id) "Status owns its host query"
-                    | other -> failtestf "Expected a host status query, got %A" other
+                    | other -> failtestf "Expected a host status query, got %O" other
 
                 testCase "composer Enter accepts a slash command using a repeatable conversation identity"
                 <| fun () ->
@@ -235,7 +239,9 @@ let private existingTests =
                 <| fun () ->
                     let attached =
                         ClientState.create (absolutePath "/project") "main"
-                        |> ClientTransition.update 0L (ClientEvent.Received(Notification.Session session))
+                        |> ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
                         |> fst
 
                     let applyTo state action = apply action state |> fst
@@ -278,7 +284,7 @@ let private existingTests =
 
                     let attached =
                         ClientState.create (absolutePath "/project") "main"
-                        |> receive (Notification.Session session)
+                        |> receive (ServerFrame.Event(HostEvent.Session session))
                         |> fst
 
                     let opened, effects = apply (ClientAction.AskSideQuestion "private words") attached
@@ -289,14 +295,20 @@ let private existingTests =
                             | ClientEffect.Send(Request.Btw(id, "s", "private words")) -> Some id
                             | _ -> None)
 
-                    let other, _ = receive (Notification.Btw(id, "elsewhere", "wrong")) opened
-                    Expect.equal other.panel opened.panel "same ID on another Session cannot settle panel"
+                    let other, _ =
+                        receive (ServerFrame.Reply(HostReply.Btw(id, "elsewhere", "wrong"))) opened
+
+                    Expect.equal
+                        other.panel.Value.notice
+                        (Some(PanelNotice.Attention Response.mismatch))
+                        "same ID on another Session reports a protocol error"
+
+                    Expect.isNone other.panel.Value.request "panel wait completed"
 
                     let problem =
-                        Notification.Problem
+                        ServerFrame.Problem
                             {
-                                id = Some id
-                                session = None
+                                owner = ProblemOwner.Request id
                                 code = ProblemCode.Refused
                                 text = "private refusal"
                             }
@@ -379,7 +391,7 @@ let private existingTests =
                     let step event state = ClientTransition.update 0L event state
 
                     let at head =
-                        ClientEvent.Received(Notification.Session { session with head = Some head })
+                        ClientEvent.Received(ServerFrame.Event(HostEvent.Session { session with head = Some head }))
 
                     // Inputs on one path: each follows the one before it.
                     let historyPage id (_: int64) (_: string option) (positions: int64 list) state =
@@ -398,7 +410,9 @@ let private existingTests =
 
                         step
                             (ClientEvent.Received(
-                                Notification.History(id, HistoryResponseFixtures.page messages [] None)
+                                ServerFrame.Reply(
+                                    HostReply.History(id, "s", HistoryResponseFixtures.page messages [] None)
+                                )
                             ))
                             state
 
@@ -453,7 +467,7 @@ let private existingTests =
                     let initial, _ =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(Notification.Session session))
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
                             (ClientState.create (absolutePath "/project") "main")
 
                     let initial = { initial with connected = true }
@@ -505,7 +519,9 @@ let private existingTests =
                 <| fun () ->
                     let select snapshot =
                         ClientState.create (absolutePath "/project") "main"
-                        |> ClientTransition.update 0L (ClientEvent.Received(Notification.Session snapshot))
+                        |> ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session snapshot)))
                         |> fst
 
                     let background =
@@ -546,7 +562,9 @@ let private existingTests =
                 <| fun () ->
                     let old =
                         ClientState.create (absolutePath "/project") "main"
-                        |> ClientTransition.update 0L (ClientEvent.Received(Notification.Session session))
+                        |> ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
                         |> fst
 
                     let cached, noRead = apply ClientAction.RefreshSelectedSessionMetadata old
@@ -562,7 +580,7 @@ let private existingTests =
                     Expect.exists
                         effects
                         (function
-                        | ClientEffect.Send(Request.Sessions(_, query)) -> query.session_id = Some session.session
+                        | ClientEffect.Send(Request.GetSession(_, target)) -> target = session.session
                         | _ -> false)
                         "the old snapshot cannot satisfy the new host read"
 
@@ -671,7 +689,7 @@ let private existingTests =
 
                     let attached =
                         ClientState.create (absolutePath "/project") "main"
-                        |> receive (Notification.Session session)
+                        |> receive (ServerFrame.Event(HostEvent.Session session))
                         |> fst
 
                     let opened, effects = apply (ClientAction.OpenPanel PanelKind.Context) attached
@@ -708,7 +726,7 @@ let private existingTests =
                          ]
                          |> List.fold
                              (fun (previous, state, id) snapshot ->
-                                 let next, effects = receive (Notification.Session snapshot) state
+                                 let next, effects = receive (ServerFrame.Event(HostEvent.Session snapshot)) state
                                  let newer = readId effects
                                  Expect.notEqual newer id "Session changes supersede the outstanding read"
                                  id :: previous, next, newer)
@@ -728,7 +746,8 @@ let private existingTests =
                         "Compact preserves the active read"
 
                     let context read value =
-                        receive (Notification.History(read, HistoryReply.Context value)) >> fst
+                        receive (ServerFrame.Reply(HostReply.History(read, "s", HistoryReply.Context value)))
+                        >> fst
 
                     let newest =
                         { QueryResponseFixtures.context with
@@ -738,7 +757,9 @@ let private existingTests =
                     let resolved = context id newest compacting
 
                     let resolved, _ =
-                        receive (Notification.Accepted(compact, "s", "compact", 0L)) resolved
+                        receive
+                            (ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Control, compact, "s", "compact", 0L)))
+                            resolved
 
                     let final =
                         (resolved, prior)
@@ -749,7 +770,7 @@ let private existingTests =
                                state = PanelPage.Context actual
                                request = None
                            } -> Expect.equal actual (Some newest) "stale reads cannot replace the breakdown"
-                    | other -> failtestf "Expected the Context panel, got %A" other
+                    | other -> failtestf "Expected the Context panel, got %O" other
 
                 testCase "reload dispatches a settings request and displays the result"
                 <| fun () ->
@@ -772,7 +793,7 @@ let private existingTests =
                     let next, _ =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(Notification.Settings(id, SettingsFixtures.defaults)))
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.defaults))))
                             pending
 
                     Expect.equal
@@ -820,7 +841,11 @@ let private existingTests =
                     let accepted, _ =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(Notification.Accepted("send", session.session, "input", 1L)))
+                            (ClientEvent.Received(
+                                ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Message, "send", session.session, "input", 1L)
+                                )
+                            ))
                             pending
 
                     Expect.equal
@@ -829,7 +854,10 @@ let private existingTests =
                         "accepted draft still displays Plan"
 
                     let observed, _ =
-                        ClientTransition.update 0L (ClientEvent.Received(Notification.Session session)) accepted
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                            accepted
 
                     Expect.equal
                         (ClientState.permissionMode None observed)
@@ -846,7 +874,7 @@ let private existingTests =
 
                     let initial, _ =
                         step
-                            (ClientEvent.Received(Notification.Session session))
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
                             (ClientState.create (absolutePath "/project") "main")
 
                     let initial =
@@ -879,7 +907,11 @@ let private existingTests =
                         }
 
                     let rewinding, effects =
-                        step (ClientEvent.Received(Notification.History(read, HistoryReply.InputDraft draft))) preparing
+                        step
+                            (ClientEvent.Received(
+                                ServerFrame.Reply(HostReply.History(read, "s", HistoryReply.InputDraft draft))
+                            ))
+                            preparing
 
                     let control =
                         effects
@@ -896,7 +928,13 @@ let private existingTests =
                         apply (ClientAction.SetEditor(EditorKey.Message "main", TextEditor("new draft"))) rewinding
 
                     let accepted, _ =
-                        step (ClientEvent.Received(Notification.Accepted(control, "s", "control-record", 20L))) typed
+                        step
+                            (ClientEvent.Received(
+                                ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Control, control, "s", "control-record", 20L)
+                                )
+                            ))
+                            typed
 
                     Expect.equal
                         (ClientState.composerEditor accepted).Text
@@ -919,7 +957,11 @@ let private existingTests =
                     let reopened, _ = apply (ClientAction.OpenPanel PanelKind.Rewind) closed
 
                     let ignored, effects =
-                        step (ClientEvent.Received(Notification.History(read, HistoryReply.InputDraft draft))) reopened
+                        step
+                            (ClientEvent.Received(
+                                ServerFrame.Reply(HostReply.History(read, "s", HistoryReply.InputDraft draft))
+                            ))
+                            reopened
 
                     Expect.isFalse
                         (effects
@@ -941,7 +983,9 @@ let private existingTests =
 
                         let _, effects =
                             step
-                                (ClientEvent.Received(Notification.History(read, HistoryReply.InputDraft draft)))
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(HostReply.History(read, "s", HistoryReply.InputDraft draft))
+                                ))
                                 returned
 
                         Expect.isFalse
@@ -955,7 +999,11 @@ let private existingTests =
                         apply (ClientAction.SetEditor(EditorKey.Message "main", TextEditor("keep"))) preparing
 
                     let unchanged, effects =
-                        step (ClientEvent.Received(Notification.History(read, HistoryReply.InputDraft draft))) changed
+                        step
+                            (ClientEvent.Received(
+                                ServerFrame.Reply(HostReply.History(read, "s", HistoryReply.InputDraft draft))
+                            ))
+                            changed
 
                     Expect.isEmpty effects "editing during preparation cancels mutation"
                     Expect.equal (ClientState.composerEditor unchanged).Text "keep" "newer draft stays exact"
@@ -1004,10 +1052,10 @@ let private existingTests =
                         ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
                     let message record state =
-                        receive (Notification.Message record) state
+                        receive (ServerFrame.Event(HostEvent.Message record)) state
 
                     let at head state =
-                        receive (Notification.Session { session with head = Some head }) state
+                        receive (ServerFrame.Event(HostEvent.Session { session with head = Some head })) state
 
                     // M arrives while the step runs (sequence 2), then joins the path after the result (sequence 4).
                     let queued = HistoryResponseFixtures.queuedUser "s" "m" 2L "while working"
@@ -1062,11 +1110,11 @@ let private existingTests =
                         ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
                     let message record state =
-                        receive (Notification.Message record) state
+                        receive (ServerFrame.Event(HostEvent.Message record)) state
 
                     let state =
                         ClientState.create (absolutePath "/project") "main"
-                        |> receive (Notification.Session { session with head = Some "x" })
+                        |> receive (ServerFrame.Event(HostEvent.Session { session with head = Some "x" }))
                         |> message (HistoryResponseFixtures.user "s" "x" None 1L "kept")
                         |> message (HistoryResponseFixtures.user "s" "y" (Some "x") 2L "abandoned")
                         // Another window rewound to x and continued with n while this one was away.
@@ -1112,7 +1160,7 @@ let private existingTests =
                     let initial, effects =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(Notification.Session { session with head = Some "a" }))
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session { session with head = Some "a" })))
                             (ClientState.create (absolutePath "/project") "main")
 
                     let id, _ = historyRequest effects
@@ -1123,7 +1171,13 @@ let private existingTests =
                         ClientTransition.update
                             0L
                             (ClientEvent.Received(
-                                Notification.History(id, HistoryResponseFixtures.page [ assistant ] [ waiting ] None)
+                                ServerFrame.Reply(
+                                    HostReply.History(
+                                        id,
+                                        "s",
+                                        HistoryResponseFixtures.page [ assistant ] [ waiting ] None
+                                    )
+                                )
                             ))
                             initial
 
@@ -1158,16 +1212,21 @@ let private existingTests =
                         ClientState.create "/project" "main"
                         |> ClientTransition.update
                             0L
-                            (ClientEvent.Received(Notification.Session { session with head = Some "new" }))
+                            (ClientEvent.Received(
+                                ServerFrame.Event(HostEvent.Session { session with head = Some "new" })
+                            ))
 
                     let id, _ = historyRequest effects
 
                     let state =
                         state
                         |> receive (
-                            Notification.History(
-                                id,
-                                HistoryResponseFixtures.page [ oldTurn; reply; newTurn ] [ oldTask; newTask ] None
+                            ServerFrame.Reply(
+                                HostReply.History(
+                                    id,
+                                    "s",
+                                    HistoryResponseFixtures.page [ oldTurn; reply; newTurn ] [ oldTask; newTask ] None
+                                )
                             )
                         )
 
@@ -1202,17 +1261,21 @@ let private existingTests =
                     let attached mode state =
                         state
                         |> receive (
-                            Notification.Host
-                                {
-                                    instance = session.instance
-                                    mode = mode
-                                }
+                            ServerFrame.Event(
+                                HostEvent.Host
+                                    {
+                                        instance = session.instance
+                                        mode = mode
+                                    }
+                            )
                         )
                         |> receive (
-                            Notification.Session
-                                { session with
-                                    state = SessionRunState.Running
-                                }
+                            ServerFrame.Event(
+                                HostEvent.Session
+                                    { session with
+                                        state = SessionRunState.Running
+                                    }
+                            )
                         )
 
                     let shared =
@@ -1254,10 +1317,12 @@ let private existingTests =
                     let idle =
                         shared
                         |> receive (
-                            Notification.Session
-                                { session with
-                                    state = SessionRunState.Idle
-                                }
+                            ServerFrame.Event(
+                                HostEvent.Session
+                                    { session with
+                                        state = SessionRunState.Idle
+                                    }
+                            )
                         )
 
                     let _, quiet = apply ClientAction.Quit idle
@@ -1317,7 +1382,7 @@ let private existingTests =
                             Expect.equal actual query "search uses the current token"
                             Expect.equal delayMs delay "search uses the expected delay"
                             id
-                        | effects -> failtestf "Expected one local search effect, got %A" effects
+                        | effects -> failtestf "Expected one local search effect, got %O" effects
 
                     let opened, opening = initial |> typeText "@"
                     search "" 0 opening |> ignore
@@ -1459,7 +1524,7 @@ let private existingTests =
                     let initial, _ =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(Notification.Session session))
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
                             (ClientState.create (absolutePath "/project") "main")
 
                     let opened =
@@ -1506,10 +1571,12 @@ let private existingTests =
                     let state, _ =
                         (ClientTransition.update 0L)
                             (ClientEvent.Received(
-                                Notification.Session
-                                    { session with
-                                        state = SessionRunState.Closed
-                                    }
+                                ServerFrame.Event(
+                                    HostEvent.Session
+                                        { session with
+                                            state = SessionRunState.Closed
+                                        }
+                                )
                             ))
                             state
 
@@ -1535,12 +1602,170 @@ let private existingTests =
 
                         Expect.isSome (CommandRegistry.messageReason rejected) "the hint shares the admission rule"
 
+                testCase "reconnect handles deleted sessions and racing detail reads"
+                <| fun () ->
+                    let update event = ClientTransition.update 0L event
+
+                    let push value =
+                        update (ClientEvent.Received(ServerFrame.Event(HostEvent.Session value)))
+
+                    let seeded, _ = ClientState.create (absolutePath "/project") "main" |> push session
+
+                    let seeded, _ =
+                        update
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Deleted("not-pending", "s", 1))))
+                            seeded
+
+                    Expect.isTrue (seeded.sessions.ContainsKey "s") "foreign deletion has no authority"
+                    let offline, _ = update (ClientEvent.Disconnected "gap") seeded
+                    let connected, refresh = update ClientEvent.Reconnected offline
+                    let waiting, more = update ClientEvent.Tick connected
+
+                    let id =
+                        refresh @ more
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.GetSession(id, "s")) -> Some id
+                            | _ -> None)
+
+                    Expect.isNone
+                        (ClientState.desiredSubscription waiting)
+                        "known IDs await lookup before reconnect subscribes"
+
+                    let missing =
+                        {
+                            owner = ProblemOwner.Request id
+                            code = ProblemCode.NotFound
+                            text = "Session is unavailable."
+                        }
+
+                    let greeted, _ =
+                        update
+                            (ClientEvent.Received(
+                                ServerFrame.Event(
+                                    HostEvent.Host
+                                        {
+                                            instance = session.instance
+                                            mode = HostMode.Shared
+                                        }
+                                )
+                            ))
+                            waiting
+
+                    let failed, _ =
+                        update
+                            (ClientEvent.Received(
+                                ServerFrame.Problem
+                                    { missing with
+                                        code = ProblemCode.Unavailable
+                                    }
+                            ))
+                            greeted
+
+                    Expect.isNone
+                        (ClientState.desiredSubscription failed)
+                        "temporary failure keeps the subscription paused"
+
+                    let retrying, effects = apply ClientAction.RefreshSelectedSessionMetadata failed
+
+                    let retry =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.GetSession(id, "s")) -> Some id
+                            | _ -> None)
+
+                    let refreshed, _ =
+                        update
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.SessionDetail(retry, session))))
+                            retrying
+
+                    Expect.equal
+                        (ClientState.desiredSubscription refreshed)
+                        (Some "s")
+                        "same-host retry restores subscription"
+
+                    let removed, _ = update (ClientEvent.Received(ServerFrame.Problem missing)) waiting
+                    Expect.isFalse (removed.sessions.ContainsKey "s") "deleted detail removed"
+                    Expect.isFalse (removed.conversations.ContainsKey "main") "deleted view retired"
+                    Expect.isNone (ClientState.conversation removed).session "selection is a new draft"
+                    Expect.notEqual removed.selected "main" "fresh selector"
+
+                    let latest =
+                        { session with
+                            revision = 2L
+                            title = Some "latest"
+                            head = Some "new-head"
+                        }
+
+                    let active, _ = push latest waiting
+
+                    let result, _ =
+                        update
+                            (ClientEvent.Received(
+                                ServerFrame.Reply(HostReply.SessionDetail(id, { session with revision = 1L }))
+                            ))
+                            active
+
+                    let retained, _ = update (ClientEvent.Received(ServerFrame.Problem missing)) active
+                    Expect.equal retained.sessions["s"] latest "an intervening publication supersedes an old not_found"
+                    Expect.isFalse (retained.pending.ContainsKey id) "the stale error settles the read"
+
+                    let readFirst, _ =
+                        update (ClientEvent.Received(ServerFrame.Reply(HostReply.SessionDetail(id, latest)))) waiting
+
+                    let confirmed, _ = push session readFirst
+
+                    Expect.equal
+                        confirmed.sessions["s"]
+                        latest
+                        "an older subscription baseline preserves the newer read"
+
+                    Expect.isTrue (confirmed.liveSessions.Contains "s") "baseline still confirms the live subscription"
+
+                    Expect.equal result.sessions["s"] latest "late detail cannot roll back title or head"
+                    Expect.isFalse (result.pending.ContainsKey id) "stale receipt still completes the read"
+
+                testCase "unchanged long title closes without renaming"
+                <| fun () ->
+                    let title = String('x', 4097)
+                    let state = ClientState.create (absolutePath "/project") "main"
+
+                    let state, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(
+                                ServerFrame.Event(
+                                    HostEvent.Session
+                                        { session with
+                                            title = Some(title.Substring(0, 4096))
+                                        }
+                                )
+                            ))
+                            state
+
+                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Rename) state
+
+                    let closed, effects =
+                        apply
+                            (ClientAction.PanelMessage(opened.panel.Value.scope, PanelMsg.Rename RenameMsg.Submit))
+                            opened
+
+                    Expect.isNone closed.panel "Enter closes the unchanged editor"
+
+                    Expect.isFalse
+                        (effects
+                         |> List.exists (function
+                             | ClientEffect.Send(Request.Rename _) -> true
+                             | _ -> false))
+                        "no write"
+
                 testCase "a newer metadata response survives an older intervening live snapshot"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "main"
 
                     let seeded, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+                        (ClientTransition.update 0L)
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                            initial
 
                     let offline, _ =
                         (ClientTransition.update 0L) (ClientEvent.Disconnected "gap") seeded
@@ -1551,7 +1776,7 @@ let private existingTests =
                     let id =
                         requests
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
+                            | ClientEffect.Send(Request.GetSession(id, _)) -> Some id
                             | _ -> None)
 
                     let live =
@@ -1560,18 +1785,20 @@ let private existingTests =
                         }
 
                     let withLive, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session live)) reconnect
+                        (ClientTransition.update 0L)
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session live)))
+                            reconnect
 
                     let newest =
                         { live with
+                            revision = live.revision + 1L
                             state = SessionRunState.Closed
                         }
 
-                    let response = HostJson.serializeToElement {| entries = [| newest |] |}
 
                     let updated, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", id, response)))
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.SessionDetail(id, newest))))
                             withLive
 
                     Expect.equal
@@ -1584,11 +1811,13 @@ let private existingTests =
                     let initial = ClientState.create (absolutePath "/project") "main"
 
                     let seeded, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+                        (ClientTransition.update 0L)
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                            initial
 
                     let streamed, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Delta("s", Some "turn", false, "before")))
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Delta("s", Some "turn", false, "before"))))
                             seeded
 
                     let offline, _ =
@@ -1601,7 +1830,7 @@ let private existingTests =
 
                     let late, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Delta("s", Some "turn", false, "after")))
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Delta("s", Some "turn", false, "after"))))
                             online
 
                     Expect.equal
@@ -1629,22 +1858,26 @@ let private existingTests =
                     let decode raw =
                         match Protocol.decode 4096 raw with
                         | Ok(Request.Sessions(_, query)) -> query
-                        | result -> failtestf "Expected typed Sessions query: %A" result
+                        | result -> failtestf "Expected typed Sessions query: %O" result
 
                     Expect.equal
-                        (decode """{"kind":"sessions","id":"defaults"}""")
+                        (decode
+                            """{"v":2,"type":"request","id":"defaults","op":"session.list","args":{"include_ended":false,"attention_only":false}}""")
                         SessionsQuery.empty
                         "omitted filters use documented defaults"
 
                     for name in [ "query"; "directory"; "state"; "session_id"; "cursor" ] do
                         Expect.equal
-                            (Protocol.decode 4096 ("{\"kind\":\"sessions\",\"id\":\"nulls\",\"" + name + "\":null}"))
+                            (Protocol.decode
+                                4096
+                                (sprintf
+                                    """{"v":2,"type":"request","op":"session.list","id":"nulls","args":{"include_ended":false,"attention_only":false,"%s":null}}"""
+                                    name))
                             (Error
                                 {
-                                    id = Some "nulls"
-                                    session = None
+                                    owner = ProblemOwner.Request "nulls"
                                     code = ProblemCode.InvalidRequest
-                                    text = "$." + name + " cannot be null"
+                                    text = "$.args." + name + " has the wrong value type"
                                 })
                             "requests omit absent optional text instead of sending null"
 
@@ -1665,7 +1898,7 @@ let private existingTests =
 
                     Expect.equal
                         (decode
-                            """{"kind":"sessions","id":"false","include_ended":false,"attention_only":false,"query":""}""")
+                            """{"v":2,"type":"request","id":"false","op":"session.list","args":{"include_ended":false,"attention_only":false,"query":""}}""")
                         { SessionsQuery.empty with
                             query = Some ""
                         }
@@ -1771,7 +2004,7 @@ let private existingTests =
                         "refusal does not enter history"
 
                     let bound, effects =
-                        transition (ClientEvent.Received(Notification.Session session)) initial
+                        transition (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session))) initial
 
                     let reads =
                         effects
@@ -1785,18 +2018,20 @@ let private existingTests =
                         "new selected binding requests Git metadata once"
 
                     let _, sameEffects =
-                        transition (ClientEvent.Received(Notification.Session session)) bound
+                        transition (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session))) bound
 
                     Expect.isEmpty sameEffects "unchanged target does not repeat refresh"
 
                     let _, backgroundEffects =
                         transition
                             (ClientEvent.Received(
-                                Notification.Session
-                                    { session with
-                                        session = "background"
-                                        selector = "background"
-                                    }
+                                ServerFrame.Event(
+                                    HostEvent.Session
+                                        { session with
+                                            session = "background"
+                                            selector = "background"
+                                        }
+                                )
                             ))
                             bound
 
@@ -1812,7 +2047,9 @@ let private existingTests =
                     let initial = ClientState.create (absolutePath "/project") "main"
 
                     let online, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session running)) initial
+                        (ClientTransition.update 0L)
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session running)))
+                            initial
 
                     let requested, effects = apply ClientAction.StopAgent online
 
@@ -1828,7 +2065,11 @@ let private existingTests =
 
                     let accepted, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Accepted(id, "s", "cancel-input", 1L)))
+                            (ClientEvent.Received(
+                                ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Control, id, "s", "cancel-input", 1L)
+                                )
+                            ))
                             requested
 
                     Expect.isFalse (ClientState.hasPendingCancel "main" accepted) "receipt retires admission tracking"
@@ -1847,7 +2088,9 @@ let private existingTests =
                         (ClientTransition.update 0L) ClientEvent.Reconnected offlineObservation
 
                     let refreshed, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session running)) reconnected
+                        (ClientTransition.update 0L)
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session running)))
+                            reconnected
 
                     let _, retry = apply ClientAction.StopAgent refreshed
 
@@ -1984,10 +2227,9 @@ let private existingTests =
                     let refused, _ =
                         (ClientTransition.update 0L)
                             (ClientEvent.Received(
-                                Notification.Problem
+                                ServerFrame.Problem
                                     {
-                                        id = Some "request"
-                                        session = None
+                                        owner = ProblemOwner.Request "request"
                                         code = ProblemCode.Refused
                                         text = "refused"
                                     }
@@ -2036,10 +2278,9 @@ let private existingTests =
                     let refused, _ =
                         (ClientTransition.update 0L)
                             (ClientEvent.Received(
-                                Notification.Problem
+                                ServerFrame.Problem
                                     {
-                                        id = Some "request"
-                                        session = None
+                                        owner = ProblemOwner.Request "request"
                                         code = ProblemCode.Refused
                                         text = "refused"
                                     }
@@ -2070,10 +2311,9 @@ let private existingTests =
                     let refused, _ =
                         (ClientTransition.update 0L)
                             (ClientEvent.Received(
-                                Notification.Problem
+                                ServerFrame.Problem
                                     {
-                                        id = Some "request"
-                                        session = None
+                                        owner = ProblemOwner.Request "request"
                                         code = ProblemCode.Refused
                                         text = "refused"
                                     }
@@ -2203,10 +2443,28 @@ let private existingTests =
                             ))
                             pageRequest
 
+                    Expect.isFalse (rejected.pending.ContainsKey pageId) "wrong Session ends the pending request"
+
+                    Expect.equal
+                        rejected.conversations["main"].capabilities.Value.notice
+                        (Some Response.mismatch)
+                        "wrong target is diagnosed"
+
+                    let malformed =
+                        { QueryResponseFixtures.capabilities "s" with
+                            inherited_tools = Some []
+                        }
+
+                    let rejected, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Capabilities(pageId, malformed))))
+                            pageRequest
+
                     Expect.equal
                         rejected.conversations["main"].capabilities.Value.status
                         CapabilityStatus.Failed
-                        "a reply for another Session cannot mix pages"
+                        "a malformed continuation is refused"
 
                     Expect.equal
                         rejected.conversations["main"].capabilities.Value.entries.Length
@@ -2236,14 +2494,16 @@ let private existingTests =
                         "a new panel requested the same draft"
 
                     let reply id names =
-                        Notification.Capabilities(
-                            id,
-                            {
-                                session_id = None
-                                entries = []
-                                cursor = None
-                                inherited_tools = Some names
-                            }
+                        ServerFrame.Reply(
+                            HostReply.Capabilities(
+                                id,
+                                {
+                                    session_id = None
+                                    entries = []
+                                    cursor = None
+                                    inherited_tools = Some names
+                                }
+                            )
                         )
                         |> ClientEvent.Received
                         |> fun event state -> ClientTransition.update 0L event state |> fst
@@ -2382,11 +2642,10 @@ let private existingTests =
                     let requestId, payload =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Sessions(id, body)) -> Some(id, body)
+                            | ClientEffect.Send(Request.GetSession(id, body)) -> Some(id, body)
                             | _ -> None)
 
-                    Expect.equal payload.session_id (Some "archived") "exact Session identity is queried"
-                    Expect.isTrue payload.include_ended "ended Session is included"
+                    Expect.equal payload "archived" "exact Session identity is queried"
 
                     Expect.equal
                         (ClientState.conversation selected).workdir
@@ -2419,11 +2678,10 @@ let private existingTests =
                             workspace = WorkspaceSnapshot.Dir((absolutePath "/archived-work"), SnapshotAccess.ReadWrite)
                         }
 
-                    let response = HostJson.serializeToElement {| entries = [| archived |] |}
 
                     let hydrated, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", requestId, response)))
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.SessionDetail(requestId, archived))))
                             refused
 
                     Expect.equal
@@ -2456,48 +2714,32 @@ let private existingTests =
                     let id =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
+                            | ClientEffect.Send(Request.GetSession(id, _)) -> Some id
                             | _ -> None)
 
-                    let entryWithout (missing: string option) =
-                        let entry =
-                            System.Text.Json.Nodes.JsonNode.Parse(HostJson.serialize session)
-                            |> Option.ofObj
-                            |> Option.get
-                            |> _.AsObject()
+                    let receive missing =
+                        let root =
+                            (TestJson.node (ServerFrame.Reply(HostReply.SessionDetail(id, session)))
+                             |> nonNull)
+                                .AsObject()
 
-                        entry["activity"] <- System.Text.Json.Nodes.JsonValue.Create "idle"
-                        entry["priority"] <- System.Text.Json.Nodes.JsonValue.Create 2L
-                        entry["last_activity"] <- System.Text.Json.Nodes.JsonValue.Create 0L
-                        missing |> Option.iter (entry.Remove >> ignore)
-                        entry
+                        let detail = ((nonNull root["result"])["detail"] |> nonNull).AsObject()
+                        missing |> Option.iter (detail.Remove >> ignore)
 
-                    let accepted, _ =
-                        (ClientTransition.update 0L)
-                            (ClientEvent.Received(
-                                QueryResponseFixtures.notification (
-                                    "sessions",
-                                    id,
-                                    JsonFixture.objectValue
-                                        [ "entries", HostJson.serializeToElement [| entryWithout None |] ]
-                                )
-                            ))
-                            selected
+                        let frame =
+                            ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes (root.ToJsonString())
+                            |> Result.defaultWith failtest
+
+                        ClientTransition.update 0L (ClientEvent.Received frame) selected
+
+                    let accepted, _ = receive None
 
                     Expect.isSome
                         (ClientState.selectedSession accepted)
                         ("a complete snapshot is accepted: " + string accepted.notice)
 
                     for missing in [ "root"; "context" ] do
-                        let entry = entryWithout (Some missing)
-
-                        let response =
-                            JsonFixture.objectValue [ "entries", HostJson.serializeToElement [| entry |] ]
-
-                        let rejected, effects =
-                            (ClientTransition.update 0L)
-                                (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", id, response)))
-                                selected
+                        let rejected, effects = receive (Some missing)
 
                         Expect.isNone
                             (ClientState.selectedSession rejected)
@@ -2510,7 +2752,7 @@ let private existingTests =
                 <| fun _ ->
                     let initial, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Session session))
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
                             (ClientState.create (absolutePath "/project") "main")
 
                     let child =
@@ -2523,7 +2765,9 @@ let private existingTests =
                         }
 
                     let initial, _ =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session child)) initial
+                        (ClientTransition.update 0L)
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session child)))
+                            initial
 
                     let origin, _ = apply (ClientAction.OpenPanel PanelKind.Status) initial
 
@@ -2594,7 +2838,9 @@ let private existingTests =
                         let initial, _ =
                             ClientTransition.update
                                 0L
-                                (ClientEvent.Received(Notification.Session { session with workspace = workspace }))
+                                (ClientEvent.Received(
+                                    ServerFrame.Event(HostEvent.Session { session with workspace = workspace })
+                                ))
                                 (ClientState.create (absolutePath "/project") "main")
 
                         let initial =
@@ -2621,7 +2867,9 @@ let private existingTests =
                         let opened, _ =
                             ClientTransition.update
                                 0L
-                                (ClientEvent.Received(Notification.Sessions(query, { entries = []; cursor = None })))
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(HostReply.Sessions(query, { entries = []; cursor = None }))
+                                ))
                                 loading
 
                         let confirming, _ =
@@ -2639,7 +2887,7 @@ let private existingTests =
                         let deleted, _ =
                             ClientTransition.update
                                 0L
-                                (ClientEvent.Received(Notification.Deleted(id, session.session, 1)))
+                                (ClientEvent.Received(ServerFrame.Reply(HostReply.Deleted(id, session.session, 1))))
                                 deleting
 
                         Expect.notEqual deleted.selected "main" "deletion opens a fresh draft"
@@ -2967,7 +3215,9 @@ let private existingTests =
                             | _ -> None)
 
                     let bound, boundEffects =
-                        (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) pending
+                        (ClientTransition.update 0L)
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                            pending
 
                     let late, _ =
                         (ClientTransition.update 0L)
@@ -3014,14 +3264,16 @@ module private Presentation =
                 <| fun () ->
                     let state =
                         running ()
-                        |> note (Notification.Delta("s", None, false, "partial response"))
+                        |> note (ServerFrame.Event(HostEvent.Delta("s", None, false, "partial response")))
                         |> typeText "next request"
                         |> clock 4500L
 
                     Expect.equal (ClientState.composerEditor state).Text "next request" "streaming never locks input"
 
                     let stopped =
-                        state |> act ClientAction.Escape |> note (Notification.Session session)
+                        state
+                        |> act ClientAction.Escape
+                        |> note (ServerFrame.Event(HostEvent.Session session))
 
                     let partial =
                         (ClientState.conversation stopped).items
@@ -3092,13 +3344,16 @@ module private PanelInteraction =
                         ClientTransition.update
                             0L
                             (ClientEvent.Received(
-                                Notification.History(
-                                    id,
-                                    HistoryReply.InputDraft
-                                        {
-                                            input = "prompt"
-                                            text = "Original prompt"
-                                        }
+                                ServerFrame.Reply(
+                                    HostReply.History(
+                                        id,
+                                        "root",
+                                        HistoryReply.InputDraft
+                                            {
+                                                input = "prompt"
+                                                text = "Original prompt"
+                                            }
+                                    )
                                 )
                             ))
                             preparing

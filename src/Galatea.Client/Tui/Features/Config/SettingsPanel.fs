@@ -143,7 +143,7 @@ module internal SettingsPanel =
                  | Some session ->
                      match ClientState.allowedTools session state with
                      | [] -> "None selected"
-                     | tools -> sprintf "%d selected" tools.Length)
+                     | tools -> $"{tools.Length} selected")
                 (RowMode.Subpage(fun () -> choose SettingsMsg.OpenTools))
 
         let collection id (target: SettingsCollection) value =
@@ -241,7 +241,7 @@ module internal SettingsPanel =
                          "Set at creation"
                      else
                          (view.setup.instructions
-                          |> Option.map (Utf8.byteCount >> sprintf "%d bytes")
+                          |> Option.map (Utf8.byteCount >> (fun value1 -> $"{value1} bytes"))
                           |> Option.defaultValue "None")
                          + " · Ctrl+G $EDITOR")
                     (if view.session.IsNone then
@@ -279,7 +279,7 @@ module internal SettingsPanel =
                 collection
                     SettingsRowId.Providers
                     SettingsCollection.Providers
-                    (sprintf "%d configured%s" providers.Count providerStatus)
+                    ($"{providers.Count} configured{providerStatus}")
 
                 detail
                     SettingsRowId.ClassifierModel
@@ -330,7 +330,7 @@ module internal SettingsPanel =
             "Client",
             [
                 choiceRow FormField.Theme "Theme"
-                row FormField.BackdropDim "Backdrop dim" (sprintf "%d%%" (ClientState.backdropDim state)) defaultChoice
+                row FormField.BackdropDim "Backdrop dim" ($"{(ClientState.backdropDim state)}%%") defaultChoice
                 let model = FormField.Avatar AvatarSettingField.Model
 
                 row
@@ -424,9 +424,9 @@ module internal SettingsPanel =
         if not editing then
             let label =
                 if editor.Text = "" then
-                    sprintf "◇ Config · %d items" all
+                    $"◇ Config · {all} items"
                 else
-                    sprintf "◇ Config · ⌕ %s (%d/%d)" editor.Text matched all
+                    $"◇ Config · ⌕ {editor.Text} ({matched}/{all})"
 
             let hint = "/ filter"
 
@@ -459,7 +459,7 @@ module internal SettingsPanel =
             let hairline = TerminalTheme.foreground frame.palette.Hairline
             let inputWidth = max 1 (min desiredInput (frame.width - prefixWidth))
             let remaining = max 0 (frame.width - prefixWidth - inputWidth)
-            let count = sprintf "(%d/%d)" matched all
+            let count = $"({matched}/{all})"
             let suffix = if TextWidth.measure count <= remaining then count else ""
             let gap = remaining - TextWidth.measure suffix
 

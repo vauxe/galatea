@@ -895,11 +895,13 @@ let tests =
 
                                                         do!
                                                             peer.Notify(
-                                                                Notification.Delta(
-                                                                    "main",
-                                                                    Some "after-worker",
-                                                                    false,
-                                                                    "Conversation still works"
+                                                                ServerFrame.Event(
+                                                                    HostEvent.Delta(
+                                                                        "main",
+                                                                        Some "after-worker",
+                                                                        false,
+                                                                        "Conversation still works"
+                                                                    )
                                                                 ),
                                                                 cancellation.Token
                                                             )

@@ -182,10 +182,22 @@ let private startPty assembly arguments repository agentDirectory (environmentOv
 let private startClientWith = startPty typeof<CliInvocation>.Assembly.Location
 let private startClient = startClientWith [ "attach" ]
 
-let private requireText (item: JsonElement) (key: string) =
-    item.GetProperty(key).GetString()
-    |> Option.ofObj
-    |> Option.defaultWith (fun () -> failtestf "Expected a string in %s" key)
+let private fieldAt (item: JsonElement) (path: string) =
+    (Some item, path.Split '.')
+    ||> Array.fold (fun value key ->
+        value
+        |> Option.bind (fun (parent: JsonElement) ->
+            if parent.ValueKind <> JsonValueKind.Object then
+                None
+            else
+                match parent.TryGetProperty key with
+                | true, child -> Some child
+                | _ -> None))
+
+let private requireText item key =
+    fieldAt item key
+    |> Option.map (fun v -> v.GetString() |> nonNull)
+    |> Option.defaultWith (fun () -> failtestf "Missing %s in %O" key item)
 
 /// Keep socket requests pending until the PTY scenario supplies their responses.
 type private PtyBackend(directory: string) =
@@ -196,21 +208,45 @@ type private PtyBackend(directory: string) =
     let requests = ConcurrentQueue<JsonElement>()
     let subscriptions = ConcurrentQueue<string option>()
     let errors = ConcurrentQueue<string>()
-    let pending = ConcurrentDictionary<string, TaskCompletionSource<Notification>>()
+    let pending = ConcurrentDictionary<string, TaskCompletionSource<ServerFrame>>()
+    let details = ConcurrentDictionary<string, SessionDetail>()
+    let history = ConcurrentDictionary<string, string>()
 
     let handlers =
         {
+            sessionDetail =
+                fun key ->
+                    match details.TryGetValue key with
+                    | true, detail -> Some detail
+                    | _ -> None
             request =
                 fun request cancellation ->
                     match request with
-                    | Request.Subscribe(id, target) ->
+                    | Request.GetSession(id, target) ->
+                        match details.TryGetValue target with
+                        | true, detail -> Task.FromResult(ServerFrame.Reply(HostReply.SessionDetail(id, detail)))
+                        | _ ->
+                            Task.FromResult(
+                                ServerFrame.Problem
+                                    {
+                                        owner = ProblemOwner.Request id
+                                        code = ProblemCode.NotFound
+                                        text = "Session not found."
+                                    }
+                            )
+                    | Request.SessionSubscription(id, target) ->
                         subscriptions.Enqueue target
-                        Task.FromResult(Notification.Subscribed(id, target))
+                        Task.FromResult(ServerFrame.Reply(HostReply.Subscribed(id, target)))
                     | _ ->
                         let reply =
-                            TaskCompletionSource<Notification>(TaskCreationOptions.RunContinuationsAsynchronously)
+                            TaskCompletionSource<ServerFrame>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                         let id = Request.id request
+
+                        match request with
+                        | Request.ReadHistory(_, read) -> history[id] <- read.session
+                        | _ -> ()
+
                         Expect.isTrue (pending.TryAdd(id, reply)) "request IDs are unique"
                         use document = JsonDocument.Parse(ClientProtocol.encode request)
                         requests.Enqueue(document.RootElement.Clone())
@@ -220,16 +256,19 @@ type private PtyBackend(directory: string) =
             snapshots =
                 fun () ->
                     [
-                        Notification.Host
-                            {
-                                instance = "00112233445566778899aabbccddeeff"
-                                mode = HostMode.Shared
-                            }
+                        ServerFrame.Event(
+                            HostEvent.Host
+                                {
+                                    instance = "00112233445566778899aabbccddeeff"
+                                    mode = HostMode.Shared
+                                }
+                        )
                     ]
         }
 
     let running = transport.Run(handlers, CancellationToken.None)
 
+    member _.HistorySession id = history[id]
     member _.Requests = requests
     member _.Subscriptions = subscriptions
     member _.Errors = errors
@@ -238,6 +277,10 @@ type private PtyBackend(directory: string) =
         let notification =
             ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes packet
             |> Result.defaultWith failtest
+
+        match notification with
+        | ServerFrame.Event(HostEvent.Session detail) -> details[detail.session] <- detail
+        | _ -> ()
 
         match Response.requestId notification with
         | Some id ->
@@ -255,10 +298,19 @@ type private PtyBackend(directory: string) =
             while draining do
                 match requests.TryDequeue() with
                 | true, request ->
-                    Expect.equal (requireText request "kind") "history" "exit only leaves background history reads"
+                    Expect.equal
+                        (requireText request "op")
+                        "session.history"
+                        "exit only leaves background history reads"
 
                     do!
-                        Notification.History(requireText request "id", HistoryResponseFixtures.page [] [] None)
+                        ServerFrame.Reply(
+                            HostReply.History(
+                                requireText request "id",
+                                requireText request "args.session",
+                                HistoryResponseFixtures.page [] [] None
+                            )
+                        )
                         |> Protocol.encode
                         |> this.Emit
 
@@ -363,7 +415,7 @@ let private run setupOnly () =
                 pollChild ()
 
                 if not allowExit && exitStatus.IsSome then
-                    failtestf "client exited %A: %s" exitStatus (tail ())
+                    failtestf "client exited %O: %s" exitStatus (tail ())
 
             let until condition description =
                 let timer = Stopwatch.StartNew()
@@ -400,19 +452,27 @@ let private run setupOnly () =
                     task {
                         let request = nextRequest ()
 
-                        match requireText request "kind" with
+                        match requireText request "op" with
                         | "settings" ->
                             do!
                                 emit (
                                     Protocol.encode (
-                                        Notification.Settings(requireText request "id", SettingsFixtures.unconfigured)
+                                        ServerFrame.Reply(
+                                            HostReply.Settings(requireText request "id", SettingsFixtures.unconfigured)
+                                        )
                                     )
                                 )
 
                             return! nextWorkRequest ()
-                        | "history" ->
+                        | "session.history" ->
                             do!
-                                Notification.History(requireText request "id", HistoryResponseFixtures.page [] [] None)
+                                ServerFrame.Reply(
+                                    HostReply.History(
+                                        requireText request "id",
+                                        requireText request "args.session",
+                                        HistoryResponseFixtures.page [] [] None
+                                    )
+                                )
                                 |> Protocol.encode
                                 |> emit
 
@@ -489,10 +549,10 @@ let private run setupOnly () =
                     }
 
                 let first = nextRequest ()
-                Expect.equal (requireText first "kind") "settings" "first launch reads host metadata"
+                Expect.equal (requireText first "op") "settings" "first launch reads host metadata"
 
                 do!
-                    Notification.Settings(requireText first "id", initial)
+                    ServerFrame.Reply(HostReply.Settings(requireText first "id", initial))
                     |> Protocol.encode
                     |> emit
 
@@ -578,7 +638,7 @@ let private run setupOnly () =
                             "atomic provider and model write"
 
                         settings.Update(version, sections) |> Result.defaultWith failtest
-                    | other -> failtestf "Expected versioned setup save: %A" other
+                    | other -> failtestf "Expected versioned setup save: %O" other
 
                 let provider = saved.config.providers.Value["openai"]
                 Expect.equal saved.config.model.Value.reasoning_effort (Some "high") "wizard saves the selected effort"
@@ -588,7 +648,10 @@ let private run setupOnly () =
                 Expect.equal (ApiKeyStore.read path) (Ok key) "saved file holds the pasted key"
                 Expect.isFalse (save.GetRawText().Contains key) "wire request only carries the path"
 
-                do! Notification.Settings(requireText save "id", saved) |> Protocol.encode |> emit
+                do!
+                    ServerFrame.Reply(HostReply.Settings(requireText save "id", saved))
+                    |> Protocol.encode
+                    |> emit
 
                 until
                     (fun () ->
@@ -606,10 +669,10 @@ let private run setupOnly () =
 
                 write "/status\r"
                 let status = nextRequest ()
-                Expect.equal (requireText status "kind") "host_status" "independent Status request"
+                Expect.equal (requireText status "op") "host.status" "independent Status request"
 
                 do!
-                    Notification.HostStatus(requireText status "id", QueryResponseFixtures.hostStatus)
+                    ServerFrame.Reply(HostReply.HostStatus(requireText status "id", QueryResponseFixtures.hostStatus))
                     |> Protocol.encode
                     |> emit
 
@@ -627,53 +690,68 @@ let private run setupOnly () =
             else
                 write "hello\r"
                 let! first = nextWorkRequest ()
-                Expect.equal (requireText first "kind") "message" "first submission"
-                Expect.equal (requireText first "text") "hello" "first message text"
-                let selected = requireText first "session"
+                Expect.equal (requireText first "op") "session.message" "first submission"
+                Expect.equal (requireText first "args.text") "hello" "first message text"
+                let selected = requireText first "args.target.selector"
+                let session = SessionTarget.ofSelector selected
                 Expect.contains backend.Subscriptions (Some selected) "the draft subscribes before first submission"
 
                 do!
                     emit (
-                        "{\"kind\":\"accepted\",\"id\":"
-                        + JsonSerializer.Serialize(requireText first "id")
-                        + ",\"session\":\"s\",\"input\":\"i\",\"sequence\":1}"
+                        Protocol.encode (
+                            ServerFrame.Reply(
+                                HostReply.Accepted(AdmissionKind.Message, requireText first "id", session, "i", 1L)
+                            )
+                        )
                     )
 
-                let snapshot = QueryResponseFixtures.snapshot "s"
+                let snapshot = QueryResponseFixtures.snapshot session
 
                 do!
                     emit (
                         Protocol.encode (
-                            Notification.Session
-                                { snapshot with
-                                    instance = "00112233445566778899aabbccddeeff"
-                                    selector = selected
-                                    title = Some "Fix login"
-                                    state = SessionRunState.Running
-                                    head = Some "i"
-                                    stepping = true
-                                    binding = { snapshot.binding with model = "fake" }
-                                    workspace = WorkspaceSnapshot.Dir(repository, SnapshotAccess.ReadWrite)
-                                    context =
-                                        {
-                                            estimated_tokens = Some 10L
-                                            window_tokens = 1000L
-                                        }
-                                }
+                            ServerFrame.Event(
+                                HostEvent.Session
+                                    { snapshot with
+                                        instance = "00112233445566778899aabbccddeeff"
+                                        selector = selected
+                                        title = Some "Fix login"
+                                        state = SessionRunState.Running
+                                        head = Some "i"
+                                        stepping = true
+                                        binding = { snapshot.binding with model = "fake" }
+                                        workspace = WorkspaceSnapshot.Dir(repository, SnapshotAccess.ReadWrite)
+                                        context =
+                                            {
+                                                estimated_tokens = Some 10L
+                                                window_tokens = 1000L
+                                            }
+                                    }
+                            )
                         )
                     )
 
 
                 let initialHistory = nextRequest ()
-                Expect.equal (requireText initialHistory "kind") "history" "the Session head starts a history read"
+
+                Expect.equal
+                    (requireText initialHistory "op")
+                    "session.history"
+                    "the Session head starts a history read"
 
                 Expect.contains
                     backend.Subscriptions
-                    (Some "s")
+                    (Some session)
                     "the admitted Session subscribes before its history read"
 
                 do!
-                    Notification.History(requireText initialHistory "id", HistoryResponseFixtures.page [] [] None)
+                    ServerFrame.Reply(
+                        HostReply.History(
+                            requireText initialHistory "id",
+                            session,
+                            HistoryResponseFixtures.page [] [] None
+                        )
+                    )
                     |> Protocol.encode
                     |> emit
 
@@ -683,7 +761,10 @@ let private run setupOnly () =
                 let streamed =
                     String.concat "\n" [ for n in 1..50 -> $"line-{n}" ] + "\nstream-visible"
 
-                do! Notification.Delta("s", Some "turn", false, streamed) |> Protocol.encode |> emit
+                do!
+                    ServerFrame.Event(HostEvent.Delta(session, Some "turn", false, streamed))
+                    |> Protocol.encode
+                    |> emit
 
                 until (fun () -> screen.Contains "stream-visible") "stream while editing"
                 let activeRows = screen.Rows
@@ -736,10 +817,10 @@ let private run setupOnly () =
 
                 Expect.isFalse
                     (requests.ToArray()
-                     |> Array.exists (fun request -> requireText request "kind" = "message"))
+                     |> Array.exists (fun request -> requireText request "op" = "session.message"))
                     "pasted newline did not submit a message"
 
-                do! emit (Protocol.encode (HistoryResponseFixtures.reply "s" "turn" 3L "committed-answer"))
+                do! emit (Protocol.encode (HistoryResponseFixtures.reply session "turn" 3L "committed-answer"))
                 until (fun () -> screen.Contains "committed-answer") "committed reply"
                 let mutable resized = WindowSize(18us, 40us)
                 screen.Resize(40, 18)
@@ -791,14 +872,22 @@ let private run setupOnly () =
                 Expect.isTrue (narrowRows[17].Contains "─") "narrow datum closes the composer"
                 write "\r"
                 let! submitted = nextWorkRequest ()
-                Expect.equal (requireText submitted "text") draft "multiline paste survives output and resize"
-                Expect.equal (requireText submitted "session_id") "s" "follow-up uses admitted Session ID"
+                Expect.equal (requireText submitted "args.text") draft "multiline paste survives output and resize"
+                Expect.equal (requireText submitted "args.target.id") session "follow-up uses admitted Session ID"
 
                 do!
                     emit (
-                        "{\"kind\":\"accepted\",\"id\":"
-                        + JsonSerializer.Serialize(requireText submitted "id")
-                        + ",\"session\":\"s\",\"input\":\"followup-input\",\"sequence\":4}"
+                        Protocol.encode (
+                            ServerFrame.Reply(
+                                HostReply.Accepted(
+                                    AdmissionKind.Message,
+                                    requireText submitted "id",
+                                    session,
+                                    "followup-input",
+                                    4L
+                                )
+                            )
+                        )
                     )
 
                 let expected = "abcdefghijklmnopqrstuvwxyz0123456789"
@@ -807,7 +896,7 @@ let private run setupOnly () =
                     write (string character)
 
                     do!
-                        Notification.Delta("s", Some "turn2", false, $"background-{index}")
+                        ServerFrame.Event(HostEvent.Delta(session, Some "turn2", false, $"background-{index}"))
                         |> Protocol.encode
                         |> emit
 
@@ -823,26 +912,42 @@ let private run setupOnly () =
 
                 write "\r"
                 let! typed = nextWorkRequest ()
-                Expect.equal (requireText typed "text") expected "no input lost while output enters scrollback"
+                Expect.equal (requireText typed "args.text") expected "no input lost while output enters scrollback"
 
                 do!
                     emit (
-                        "{\"kind\":\"accepted\",\"id\":"
-                        + JsonSerializer.Serialize(requireText typed "id")
-                        + ",\"session\":\"s\",\"input\":\"typed-input\",\"sequence\":5}"
+                        Protocol.encode (
+                            ServerFrame.Reply(
+                                HostReply.Accepted(
+                                    AdmissionKind.Message,
+                                    requireText typed "id",
+                                    session,
+                                    "typed-input",
+                                    5L
+                                )
+                            )
+                        )
                     )
 
                 write "\u001b"
                 let! interrupted = nextWorkRequest ()
-                Expect.equal (requireText interrupted "kind") "control" "Escape stops active work"
-                Expect.equal (requireText interrupted "control") "cancel" "Escape requests Session cancellation"
-                Expect.equal (requireText interrupted "session") "s" "Escape targets the current Session"
+                Expect.equal (requireText interrupted "op") "session.control" "Escape stops active work"
+                Expect.equal (requireText interrupted "args.kind") "cancel" "Escape requests Session cancellation"
+                Expect.equal (requireText interrupted "args.session") session "Escape targets the current Session"
 
                 do!
                     emit (
-                        "{\"kind\":\"accepted\",\"id\":"
-                        + JsonSerializer.Serialize(requireText interrupted "id")
-                        + ",\"session\":\"s\",\"input\":\"escape-stop\",\"sequence\":6}"
+                        Protocol.encode (
+                            ServerFrame.Reply(
+                                HostReply.Accepted(
+                                    AdmissionKind.Control,
+                                    requireText interrupted "id",
+                                    session,
+                                    "escape-stop",
+                                    6L
+                                )
+                            )
+                        )
                     )
 
 
@@ -856,32 +961,48 @@ let private run setupOnly () =
                 shortWait ()
                 write "\u0003"
                 let! cancelled = nextWorkRequest ()
-                Expect.equal (requireText cancelled "kind") "control" "Ctrl+C sends a control while work is active"
-                Expect.equal (requireText cancelled "control") "cancel" "Ctrl+C cancels"
-                Expect.equal (requireText cancelled "session") "s" "cancel targets the admitted Session ID"
+
+                Expect.equal
+                    (requireText cancelled "op")
+                    "session.control"
+                    "Ctrl+C sends a control while work is active"
+
+                Expect.equal (requireText cancelled "args.kind") "cancel" "Ctrl+C cancels"
+                Expect.equal (requireText cancelled "args.session") session "cancel targets the admitted Session ID"
 
                 do!
                     emit (
-                        "{\"kind\":\"accepted\",\"id\":"
-                        + JsonSerializer.Serialize(requireText cancelled "id")
-                        + ",\"session\":\"s\",\"input\":\"cancel-input\",\"sequence\":6}"
+                        Protocol.encode (
+                            ServerFrame.Reply(
+                                HostReply.Accepted(
+                                    AdmissionKind.Control,
+                                    requireText cancelled "id",
+                                    session,
+                                    "cancel-input",
+                                    6L
+                                )
+                            )
+                        )
                     )
 
                 write "\u0010new session\r"
                 shortWait ()
                 write "first draft\r"
                 let! refused = nextWorkRequest ()
-                Expect.equal (requireText refused "kind") "message" "new conversation first admission"
-                Expect.isFalse (requireText refused "session" = selected) "new conversation has a fresh selector"
+                Expect.equal (requireText refused "op") "session.message" "new conversation first admission"
+
+                Expect.isFalse
+                    (requireText refused "args.target.selector" = selected)
+                    "new conversation has a fresh selector"
+
                 write "second draft\r"
                 shortWait ()
                 Expect.isTrue requests.IsEmpty "message waits for the creation receipt"
 
                 do!
-                    Notification.Problem
+                    ServerFrame.Problem
                         {
-                            id = Some(requireText refused "id")
-                            session = None
+                            owner = ProblemOwner.Request(requireText refused "id")
                             code = ProblemCode.Refused
                             text = "creation refused"
                         }
@@ -896,12 +1017,19 @@ let private run setupOnly () =
                 write "\r"
                 let! secondRetry = nextWorkRequest ()
 
+                let retrySession =
+                    SessionTarget.ofSelector (requireText secondRetry "args.target.selector")
+
                 Expect.equal
-                    (requireText secondRetry "text")
+                    (requireText secondRetry "args.text")
                     "second draft"
                     "newer queued message remains its own draft"
 
-                Expect.equal (requireText secondRetry "workdir") repository "rejected selector retains its directory"
+                Expect.equal
+                    (requireText secondRetry "args.target.setup.workdir")
+                    repository
+                    "rejected selector retains its directory"
+
                 write "\u0010warnings\r"
 
                 until
@@ -936,28 +1064,44 @@ let private run setupOnly () =
 
                 do!
                     emit (
-                        "{\"kind\":\"accepted\",\"id\":"
-                        + JsonSerializer.Serialize(requireText secondRetry "id")
-                        + ",\"session\":\"retry-session\",\"input\":\"retry-input\",\"sequence\":3}"
+                        Protocol.encode (
+                            ServerFrame.Reply(
+                                HostReply.Accepted(
+                                    AdmissionKind.Message,
+                                    requireText secondRetry "id",
+                                    retrySession,
+                                    "retry-input",
+                                    3L
+                                )
+                            )
+                        )
                     )
 
                 let! firstRetry = nextWorkRequest ()
 
                 Expect.equal
-                    (requireText firstRetry "text")
+                    (requireText firstRetry "args.text")
                     "first draft"
                     "recovered message sends as a distinct request"
 
                 Expect.equal
-                    (requireText firstRetry "session_id")
-                    "retry-session"
+                    (requireText firstRetry "args.target.id")
+                    retrySession
                     "recovered request follows admitted Session"
 
                 do!
                     emit (
-                        "{\"kind\":\"accepted\",\"id\":"
-                        + JsonSerializer.Serialize(requireText firstRetry "id")
-                        + ",\"session\":\"retry-session\",\"input\":\"recovered-input\",\"sequence\":4}"
+                        Protocol.encode (
+                            ServerFrame.Reply(
+                                HostReply.Accepted(
+                                    AdmissionKind.Message,
+                                    requireText firstRetry "id",
+                                    retrySession,
+                                    "recovered-input",
+                                    4L
+                                )
+                            )
+                        )
                     )
 
             let timer = Stopwatch.StartNew()
@@ -1081,7 +1225,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                         exitStatus <- Some status
 
                 if not allowExit && exitStatus.IsSome then
-                    failtestf "client exited %A: %s" exitStatus (tail ())
+                    failtestf "client exited %O: %s" exitStatus (tail ())
 
             let until condition description =
                 let timer = Stopwatch.StartNew()
@@ -1089,7 +1233,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                 while not (condition ()) do
                     if timer.Elapsed > TimeSpan.FromSeconds 8. then
                         failtestf
-                            "timeout: %s. Received %d bytes, %d requests. Last output: %A. Screen:\n%s"
+                            "timeout: %s. Received %d bytes, %d requests. Last output: %O. Screen:\n%s"
                             description
                             output.Length
                             requests.Count
@@ -1107,7 +1251,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                       |> not do
                     if timer.Elapsed > TimeSpan.FromSeconds 8. then
                         failtestf
-                            "timeout: %s. Received %d bytes, %d requests. Last output: %A. Screen:\n%s"
+                            "timeout: %s. Received %d bytes, %d requests. Last output: %O. Screen:\n%s"
                             description
                             output.Length
                             requests.Count
@@ -1152,7 +1296,7 @@ let private runKeyboardWorkflow remoteClipboard () =
 
                     let notification =
                         if kind = "history" then
-                            HistoryResponseFixtures.notification (id, document.RootElement)
+                            HistoryResponseFixtures.notification (backend.HistorySession id) (id, document.RootElement)
                         else
                             QueryResponseFixtures.notification (kind, id, document.RootElement)
 
@@ -1165,11 +1309,14 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let mutable sessionsResponse = ""
 
-            let text name (request: JsonElement) =
-                match request.TryGetProperty(name: string) with
-                | true, value when value.ValueKind = JsonValueKind.String ->
-                    value.GetString() |> Option.ofObj |> Option.defaultValue ""
-                | _ -> ""
+            let text path request =
+                fieldAt request path
+                |> Option.bind (fun value ->
+                    if value.ValueKind = JsonValueKind.String then
+                        Option.ofObj (value.GetString())
+                    else
+                        None)
+                |> Option.defaultValue ""
 
             let expectRequest =
                 let rec expectRequest description matches =
@@ -1179,18 +1326,24 @@ let private runKeyboardWorkflow remoteClipboard () =
                         if matches request then
                             return request
                         else
-                            match text "kind" request with
-                            | "settings" when text "operation" request = "get" ->
+                            match text "op" request with
+                            | "settings" when text "args.kind" request = "get" ->
                                 do! respond "settings" (text "id" request) settings
                                 return! expectRequest description matches
-                            | "history" ->
+                            | "session.history" ->
                                 do! respond "history" (text "id" request) """{"messages":[],"tasks":[]}"""
                                 return! expectRequest description matches
-                            | "sessions" when sessionsResponse <> "" ->
+                            | "session.list" when sessionsResponse <> "" ->
                                 do! respond "sessions" (text "id" request) sessionsResponse
                                 return! expectRequest description matches
-                            | "group" when text "operation" request = "list" ->
-                                do! send (Notification.Group(text "id" request, GroupReply.Listed([], None)))
+                            | "group" when text "args.kind" request = "list" ->
+                                do!
+                                    send (
+                                        ServerFrame.Reply(
+                                            HostReply.Group(text "id" request, GroupReply.Listed([], None))
+                                        )
+                                    )
+
                                 return! expectRequest description matches
                             | _ ->
                                 return
@@ -1207,9 +1360,9 @@ let private runKeyboardWorkflow remoteClipboard () =
                 task {
                     let! request =
                         expectRequest "OpenAI discovery" (fun request ->
-                            text "kind" request = "settings"
-                            && text "operation" request = "available_models"
-                            && text "provider" request = "openai")
+                            text "op" request = "settings"
+                            && text "args.kind" request = "available_models"
+                            && text "args.provider" request = "openai")
 
                     let models =
                         [
@@ -1225,12 +1378,14 @@ let private runKeyboardWorkflow remoteClipboard () =
 
                     do!
                         send (
-                            Notification.AvailableModels(
-                                text "id" request,
-                                {
-                                    provider = Some "openai"
-                                    models = models
-                                }
+                            ServerFrame.Reply(
+                                HostReply.AvailableModels(
+                                    text "id" request,
+                                    {
+                                        provider = Some "openai"
+                                        models = models
+                                    }
+                                )
                             )
                         )
                 }
@@ -1250,7 +1405,7 @@ let private runKeyboardWorkflow remoteClipboard () =
             Expect.isTrue (startupRows[23].Contains "─") "PTY idle datum closes on the final row"
 
             let! startupSettings =
-                expectRequest "startup settings" (fun request -> text "kind" request = "settings")
+                expectRequest "startup settings" (fun request -> text "op" request = "settings")
 
             do! respond "settings" (text "id" startupSettings) settings
             write "/new session\r"
@@ -1259,9 +1414,9 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let! modelQuery =
                 expectRequest "model settings" (fun request ->
-                    text "kind" request = "settings"
-                    && text "operation" request = "get"
-                    && not (fst (request.TryGetProperty "workdir")))
+                    text "op" request = "settings"
+                    && text "args.kind" request = "get"
+                    && not (fst ((TestJson.payload request).TryGetProperty "workdir")))
 
             until (fun () -> screen.Contains "Select model") "model picker loading"
             do! respond "settings" (text "id" modelQuery) settings
@@ -1273,12 +1428,15 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let! save =
                 expectRequest "model defaults save" (fun request ->
-                    text "kind" request = "settings" && text "operation" request = "update")
+                    text "op" request = "settings" && text "args.kind" request = "update")
 
-            Expect.equal (text "expected_version" save) "v1" "Enter saves using the loaded version"
+            Expect.equal (text "args.expected_version" save) "v1" "Enter saves using the loaded version"
 
             Expect.equal
-                (text "model" (save.GetProperty("values").GetProperty("model")))
+                ((TestJson.payload save).GetProperty("sections").EnumerateArray()
+                 |> Seq.pick (fun section ->
+                     fieldAt section "model_dto.model"
+                     |> Option.map (fun model -> model.GetString() |> nonNull)))
                 "custom-model"
                 "the selected model becomes the default"
 
@@ -1296,22 +1454,34 @@ let private runKeyboardWorkflow remoteClipboard () =
             write "review this note\r"
 
             let! first =
-                expectRequest "first message" (fun request -> text "kind" request = "message")
+                expectRequest "first message" (fun request -> text "op" request = "session.message")
 
             Expect.equal
-                (text "text" first)
+                (text "args.text" first)
                 "@note.txt review this note"
                 "Alt+V leaves the reference draft intact with no avatar"
 
-            Expect.equal (text "model" first) "custom-model" "chosen model applies to first message"
-            Expect.equal (text "workdir" first) workspace "the launch directory applies to the first message"
-            let selector = text "session" first
-            do! send (Notification.Accepted(text "id" first, "workflow-session", "first-input", 1L))
+            Expect.equal (text "args.target.setup.model" first) "custom-model" "chosen model applies to first message"
+
+            Expect.equal
+                (text "args.target.setup.workdir" first)
+                workspace
+                "the launch directory applies to the first message"
+
+            let selector = text "args.target.selector" first
+            let workflowSession = SessionTarget.ofSelector selector
+
+            do!
+                send (
+                    ServerFrame.Reply(
+                        HostReply.Accepted(AdmissionKind.Message, text "id" first, workflowSession, "first-input", 1L)
+                    )
+                )
 
             let snapshot =
                 {
                     group_id = None
-                    session = "workflow-session"
+                    session = workflowSession
                     selector = selector
                     title = None
                     preview = ""
@@ -1328,11 +1498,12 @@ let private runKeyboardWorkflow remoteClipboard () =
                         }
                     todos = None
                     question = None
-                    root = "workflow-session"
+                    root = workflowSession
                     profile = None
                     workspace = WorkspaceSnapshot.Dir(workspace, SnapshotAccess.ReadWrite)
                     head = None
                     budget_limit = None
+                    revision = 0L
                     instance = "00112233445566778899aabbccddeeff"
                     tokens_charged = 0L
                     context =
@@ -1344,23 +1515,25 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             do!
                 send (
-                    Notification.Session
-                        { snapshot with
-                            head = Some "first-input"
-                        }
+                    ServerFrame.Event(
+                        HostEvent.Session
+                            { snapshot with
+                                head = Some "first-input"
+                            }
+                    )
                 )
 
             let! initialHistory =
-                expectRequest "initial conversation history" (fun request -> text "kind" request = "history")
+                expectRequest "initial conversation history" (fun request -> text "op" request = "session.history")
 
             Expect.contains
                 backend.Subscriptions
-                (Some "workflow-session")
+                (Some workflowSession)
                 "the admitted Session subscribes before history"
 
             do! respond "history" (text "id" initialHistory) """{"messages":[],"tasks":[]}"""
 
-            do! send (HistoryResponseFixtures.reply "workflow-session" "reply-call" 2L "reply selection marker")
+            do! send (HistoryResponseFixtures.reply workflowSession "reply-call" 2L "reply selection marker")
 
             until (fun () -> screen.Contains "reply selection marker") "visible reply"
 
@@ -1378,11 +1551,13 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             do!
                 send (
-                    Notification.Session
-                        { snapshot with
-                            head = Some "reply-call"
-                            todos = Some checklist
-                        }
+                    ServerFrame.Event(
+                        HostEvent.Session
+                            { snapshot with
+                                head = Some "reply-call"
+                                todos = Some checklist
+                            }
+                    )
                 )
 
             until (fun () -> screen.Contains "▸ 0/2 · Check terminal") "collapsed todo"
@@ -1396,10 +1571,12 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             do!
                 send (
-                    Notification.Session
-                        { snapshot with
-                            head = Some "reply-call"
-                        }
+                    ServerFrame.Event(
+                        HostEvent.Session
+                            { snapshot with
+                                head = Some "reply-call"
+                            }
+                    )
                 )
 
             until (fun () -> not (screen.Contains "▸ 0/2 · Check terminal")) "clear removes the todo strip"
@@ -1410,8 +1587,10 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             do!
                 send (
-                    Notification.Message(
-                        HistoryResponseFixtures.user "workflow-session" "earlier-prompt" None 1L "retained prompt"
+                    ServerFrame.Event(
+                        HostEvent.Message(
+                            HistoryResponseFixtures.user workflowSession "earlier-prompt" None 1L "retained prompt"
+                        )
                     )
                 )
 
@@ -1439,9 +1618,10 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let! history =
                 expectRequest "conversation search" (fun request ->
-                    text "kind" request = "history" && text "query" request = "selection")
+                    text "op" request = "session.history"
+                    && text "args.view.conversation_query.query" request = "selection")
 
-            Expect.equal (text "session_id" history) "workflow-session" "search targets current conversation"
+            Expect.equal (text "args.session" history) workflowSession "search targets current conversation"
 
             do!
                 respond
@@ -1455,9 +1635,9 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let! cleared =
                 expectRequest "cleared conversation search" (fun request ->
-                    text "kind" request = "history"
-                    && (fst (request.TryGetProperty "query"))
-                    && text "query" request = "")
+                    text "op" request = "session.history"
+                    && ((fieldAt request "args.view.conversation_query.query").IsSome)
+                    && text "args.view.conversation_query.query" request = "")
 
             until
                 (fun () -> screen.Contains "Find in conversation" && not (screen.Contains "⌕ selection"))
@@ -1482,11 +1662,13 @@ let private runKeyboardWorkflow remoteClipboard () =
 
                 do!
                     send (
-                        Notification.Session
-                            { snapshot with
-                                head = Some "m-reply-call"
-                                budget_limit = Some 1000L
-                            }
+                        ServerFrame.Event(
+                            HostEvent.Session
+                                { snapshot with
+                                    head = Some "m-reply-call"
+                                    budget_limit = Some 1000L
+                                }
+                        )
                     )
 
                 until (fun () -> screen.Contains "Token budget: 1000.") "session update replaced the old copy notice"
@@ -1535,23 +1717,23 @@ let private runKeyboardWorkflow remoteClipboard () =
                     session = "child-id"
                     selector = "child"
                     title = Some "Child analysis"
-                    parent = Some "workflow-session"
+                    parent = Some workflowSession
                 }
 
-            do! send (Notification.Session child)
+            do! send (ServerFrame.Event(HostEvent.Session child))
             write "/resume\r"
 
             let! sessionList =
-                expectRequest "session list" (fun request -> text "kind" request = "sessions")
+                expectRequest "session list" (fun request -> text "op" request = "session.list")
 
             let sessionsBody =
-                HostJson.serialize (
+                TestJson.text (
                     {
                         entries =
                             [
                                 {
                                     snapshot =
-                                        { snapshot with
+                                        { SessionSummary.ofDetail snapshot with
                                             title = Some "Root analysis"
                                         }
                                     activity = "Idle"
@@ -1559,7 +1741,7 @@ let private runKeyboardWorkflow remoteClipboard () =
                                     last_activity = 2L
                                 }
                                 {
-                                    snapshot = child
+                                    snapshot = child |> SessionSummary.ofDetail
                                     activity = "Idle"
                                     priority = 2L
                                     last_activity = 3L
@@ -1572,7 +1754,7 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             sessionsResponse <- sessionsBody
             do! respond "sessions" (text "id" sessionList) sessionsBody
-            until (fun () -> screen.Contains "▸ New session · Idle") "collapsed child conversation"
+            until (fun () -> screen.Contains "▸ Root analysis · Idle") "collapsed child conversation"
             Expect.isFalse (screen.Contains "╰─") "children start collapsed"
             write "\u001b[C"
             until (fun () -> screen.Contains "╰─") "Right reveals child conversation"
@@ -1582,7 +1764,8 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let! childHistory =
                 expectRequest "child history" (fun request ->
-                    text "kind" request = "history" && text "session_id" request = "child-id")
+                    text "op" request = "session.history"
+                    && text "args.session" request = "child-id")
 
             Expect.contains backend.Subscriptions (Some "child-id") "selection subscribes before reading child history"
             do! respond "history" (text "id" childHistory) """{"messages":[],"tasks":[]}"""
@@ -1590,23 +1773,27 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             do!
                 send (
-                    Notification.Message(
-                        HistoryResponseFixtures.assistant
-                            "child-id"
-                            "a1"
-                            None
-                            4L
-                            ""
-                            [
-                                HistoryResponseFixtures.call "tool-call" "demo.inspect" "inspection argument marker"
-                            ]
+                    ServerFrame.Event(
+                        HostEvent.Message(
+                            HistoryResponseFixtures.assistant
+                                "child-id"
+                                "a1"
+                                None
+                                4L
+                                ""
+                                [
+                                    HistoryResponseFixtures.call "tool-call" "demo.inspect" "inspection argument marker"
+                                ]
+                        )
                     )
                 )
 
             do!
                 send (
-                    Notification.Task(
-                        HistoryResponseFixtures.task "child-id" "t1" "tool-call" "demo.inspect" TaskRunState.Running
+                    ServerFrame.Event(
+                        HostEvent.Task(
+                            HistoryResponseFixtures.task "child-id" "t1" "tool-call" "demo.inspect" TaskRunState.Running
+                        )
                     )
                 )
 
@@ -1615,26 +1802,39 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let! permissionCycle =
                 expectRequest "permission mode cycle" (fun request ->
-                    text "kind" request = "control"
-                    && text "control" request = "bind"
-                    && text "session" request = "child-id"
-                    && text "permission_mode" request = "plan")
+                    text "op" request = "session.control"
+                    && text "args.kind" request = "bind"
+                    && text "args.session" request = "child-id"
+                    && text "args.change.permission_mode" request = "plan")
 
             let permissionCycleId = text "id" permissionCycle
 
             do!
                 send (
-                    Notification.Session
-                        { child with
-                            head = Some "a1"
-                            binding =
-                                { child.binding with
-                                    permission_mode = SessionPermissionMode.Plan
-                                }
-                        }
+                    ServerFrame.Event(
+                        HostEvent.Session
+                            { child with
+                                head = Some "a1"
+                                binding =
+                                    { child.binding with
+                                        permission_mode = SessionPermissionMode.Plan
+                                    }
+                            }
+                    )
                 )
 
-            do! send (Notification.Accepted(permissionCycleId, child.session, "control-" + permissionCycleId, 4L))
+            do!
+                send (
+                    ServerFrame.Reply(
+                        HostReply.Accepted(
+                            AdmissionKind.Control,
+                            permissionCycleId,
+                            child.session,
+                            "control-" + permissionCycleId,
+                            4L
+                        )
+                    )
+                )
 
             untilStable
                 (fun () ->
@@ -1655,14 +1855,16 @@ let private runKeyboardWorkflow remoteClipboard () =
                 ] do
                 do!
                     send (
-                        Notification.Session
-                            { child with
-                                head = Some "a1"
-                                binding =
-                                    { child.binding with
-                                        permission_mode = mode
-                                    }
-                            }
+                        ServerFrame.Event(
+                            HostEvent.Session
+                                { child with
+                                    head = Some "a1"
+                                    binding =
+                                        { child.binding with
+                                            permission_mode = mode
+                                        }
+                                }
+                        )
                     )
 
                 untilStable
@@ -1710,7 +1912,7 @@ let private runKeyboardWorkflow remoteClipboard () =
             write "\u0010settings\r"
 
             let! settingsQuery =
-                expectRequest "session settings" (fun request -> text "kind" request = "settings")
+                expectRequest "session settings" (fun request -> text "op" request = "settings")
 
             do! respond "settings" (text "id" settingsQuery) settings
             settle ()
@@ -1782,7 +1984,7 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let! pickerQuery =
                 expectRequest "session picker settings" (fun request ->
-                    text "kind" request = "settings" && text "operation" request = "get")
+                    text "op" request = "settings" && text "args.kind" request = "get")
 
             do! respond "settings" (text "id" pickerQuery) settings
             do! discoverModels ()
@@ -1806,12 +2008,12 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let! rootQuery =
                 expectRequest "root Config settings" (fun request ->
-                    text "kind" request = "settings" && text "operation" request = "get")
+                    text "op" request = "settings" && text "args.kind" request = "get")
 
             do! respond "settings" (text "id" rootQuery) settings
 
             until
-                (fun () -> (backend.Subscriptions.ToArray() |> Array.tryLast) = Some(Some "workflow-session"))
+                (fun () -> (backend.Subscriptions.ToArray() |> Array.tryLast) = Some(Some workflowSession))
                 "child budget visits root Config"
 
             until (fun () -> screen.Rows[configTop ()].Contains "/ filter") "root Config list"
@@ -1850,9 +2052,9 @@ let private runKeyboardWorkflow remoteClipboard () =
             write "/status\r"
 
             let! status =
-                expectRequest "independent host status" (fun request -> text "kind" request = "host_status")
+                expectRequest "independent host status" (fun request -> text "op" request = "host.status")
 
-            do! send (Notification.HostStatus(text "id" status, QueryResponseFixtures.hostStatus))
+            do! send (ServerFrame.Reply(HostReply.HostStatus(text "id" status, QueryResponseFixtures.hostStatus)))
             until (fun () -> screen.Contains "◇ Status" && screen.Contains "Connection") "status inspector"
             Expect.isFalse (screen.Contains "Launch mode") "Status omits internal launch mode"
             Expect.isFalse (screen.Contains "Copy full status") "Status omits redundant copy"
@@ -1861,14 +2063,24 @@ let private runKeyboardWorkflow remoteClipboard () =
                 task {
                     let! query =
                         expectRequest "context breakdown" (fun request ->
-                            text "kind" request = "history" && text "view" request = "context")
+                            text "op" request = "session.history"
+                            && text "args.view.kind" request = "context")
 
                     let breakdown =
                         { QueryResponseFixtures.context with
                             cache_audit = audit
                         }
 
-                    do! send (Notification.History(text "id" query, HistoryReply.Context breakdown))
+                    do!
+                        send (
+                            ServerFrame.Reply(
+                                HostReply.History(
+                                    text "id" query,
+                                    text "args.session" query,
+                                    HistoryReply.Context breakdown
+                                )
+                            )
+                        )
 
                     until
                         (fun () -> screen.Contains "◇ Context · 42%" && screen.Contains "Session spend")
@@ -1899,9 +2111,9 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let! status =
                 expectRequest "host status after returning to the tab" (fun request ->
-                    text "kind" request = "host_status")
+                    text "op" request = "host.status")
 
-            do! send (Notification.HostStatus(text "id" status, QueryResponseFixtures.hostStatus))
+            do! send (ServerFrame.Reply(HostReply.HostStatus(text "id" status, QueryResponseFixtures.hostStatus)))
             write "\u001b"
             settle ()
             until (fun () -> not (screen.Contains "◇ Status")) "Status returns to the conversation"
@@ -1927,22 +2139,34 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let! compact =
                 expectRequest "compact from Context" (fun request ->
-                    text "kind" request = "control" && text "control" request = "compact")
+                    text "op" request = "session.control" && text "args.kind" request = "compact")
 
-            do! send (Notification.Accepted(text "id" compact, "main-session", "compact", 0L))
+            do!
+                send (
+                    ServerFrame.Reply(
+                        HostReply.Accepted(AdmissionKind.Control, text "id" compact, workflowSession, "compact", 0L)
+                    )
+                )
+
             clickTextButton 0 "Tools"
 
             let! capabilities =
                 expectRequest "manage tools from Context" (fun request ->
-                    text "kind" request = "settings" && text "operation" request = "capabilities")
+                    text "op" request = "settings" && text "args.kind" request = "capabilities")
 
-            do! send (Notification.Capabilities(text "id" capabilities, QueryResponseFixtures.capabilities "child-id"))
+            do!
+                send (
+                    ServerFrame.Reply(
+                        HostReply.Capabilities(text "id" capabilities, QueryResponseFixtures.capabilities "child-id")
+                    )
+                )
 
             write "\u001b"
 
             let! refreshed =
                 expectRequest "fresh context after closing Manage tools" (fun request ->
-                    text "kind" request = "history" && text "view" request = "context")
+                    text "op" request = "session.history"
+                    && text "args.view.kind" request = "context")
 
             let malformed =
                 { QueryResponseFixtures.context with
@@ -1950,7 +2174,16 @@ let private runKeyboardWorkflow remoteClipboard () =
                     mcp_tools_tokens = 0L
                 }
 
-            do! send (Notification.History(text "id" refreshed, HistoryReply.Context malformed))
+            do!
+                send (
+                    ServerFrame.Reply(
+                        HostReply.History(
+                            text "id" refreshed,
+                            text "args.session" refreshed,
+                            HistoryReply.Context malformed
+                        )
+                    )
+                )
 
             until
                 (fun () ->
@@ -1966,22 +2199,39 @@ let private runKeyboardWorkflow remoteClipboard () =
             write "/src/app.fs\r"
 
             let! focused =
-                expectRequest "focused compaction" (fun r -> text "control" r = "compact")
+                expectRequest "focused compaction" (fun r -> text "args.kind" r = "compact")
 
-            Expect.equal (text "focus" focused) "preserve file paths\n/src/app.fs" "slash argument remains intact"
-            do! send (Notification.Accepted(text "id" focused, text "session" focused, "compact", 0L))
+            Expect.equal (text "args.focus" focused) "preserve file paths\n/src/app.fs" "slash argument remains intact"
+
+            do!
+                send (
+                    ServerFrame.Reply(
+                        HostReply.Accepted(
+                            AdmissionKind.Control,
+                            text "id" focused,
+                            text "args.session" focused,
+                            "compact",
+                            0L
+                        )
+                    )
+                )
 
             write "/btw "
             write "\u001b[200~  private question\nwith spaces?  \u001b[201~\r"
-            let! side = expectRequest "side question" (fun r -> text "kind" r = "btw")
+            let! side = expectRequest "side question" (fun r -> text "op" r = "session.btw")
 
             Expect.equal
-                (text "question" side)
+                (text "args.question" side)
                 "private question\nwith spaces?"
                 "pasted question preserves slash intent"
 
             until (fun () -> screen.Contains "Side question" && screen.Contains "Loading") "caller-local panel pending"
-            do! send (Notification.Btw(text "id" side, text "session_id" side, "private side answer"))
+
+            do!
+                send (
+                    ServerFrame.Reply(HostReply.Btw(text "id" side, text "args.session_id" side, "private side answer"))
+                )
+
             until (fun () -> screen.Contains "private side answer") "panel displays answer"
             write "\u001b"
 
@@ -1997,10 +2247,22 @@ let private runKeyboardWorkflow remoteClipboard () =
             write "\u001b[200~/btw pasted whole\u001b[201~\r"
 
             let! pasted =
-                expectRequest "whole-command paste" (fun r -> text "kind" r = "message")
+                expectRequest "whole-command paste" (fun r -> text "op" r = "session.message")
 
-            Expect.equal (text "text" pasted) "/btw pasted whole" "whole-command paste stays literal"
-            do! send (Notification.Accepted(text "id" pasted, text "session_id" side, "pasted-input", 9L))
+            Expect.equal (text "args.text" pasted) "/btw pasted whole" "whole-command paste stays literal"
+
+            do!
+                send (
+                    ServerFrame.Reply(
+                        HostReply.Accepted(
+                            AdmissionKind.Message,
+                            text "id" pasted,
+                            text "args.session_id" side,
+                            "pasted-input",
+                            9L
+                        )
+                    )
+                )
 
             write "/btw literal words"
             settle ()
@@ -2009,10 +2271,23 @@ let private runKeyboardWorkflow remoteClipboard () =
             write "\r"
 
             let! literal =
-                expectRequest "literal slash input" (fun r -> text "kind" r = "message")
+                expectRequest "literal slash input" (fun r -> text "op" r = "session.message")
 
-            Expect.equal (text "text" literal) "/btw literal words" "Escape bypasses slash dispatch"
-            do! send (Notification.Accepted(text "id" literal, text "session_id" side, "literal-input", 10L))
+            Expect.equal (text "args.text" literal) "/btw literal words" "Escape bypasses slash dispatch"
+
+            do!
+                send (
+                    ServerFrame.Reply(
+                        HostReply.Accepted(
+                            AdmissionKind.Message,
+                            text "id" literal,
+                            text "args.session_id" side,
+                            "literal-input",
+                            10L
+                        )
+                    )
+                )
+
             let commandFile = Path.Combine(data, "command.txt")
 
             write (
@@ -2032,14 +2307,21 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             let! shellShare =
                 expectRequest "local command share" (fun request ->
-                    text "kind" request = "message"
-                    && request.GetProperty("context_only").GetBoolean())
+                    text "op" request = "session.message"
+                    && (TestJson.payload request).GetProperty("context_only").GetBoolean())
 
-            Expect.equal (text "session_id" shellShare) "child-id" "shell output shares with the selected child"
+            Expect.equal (text "args.target.id" shellShare) "child-id" "shell output shares with the selected child"
             write "\u0004"
             settle ()
             Expect.isNone exitStatus "the client waits for shell-share admission before exiting"
-            do! send (Notification.Accepted(text "id" shellShare, "child-id", "shell-input", 5L))
+
+            do!
+                send (
+                    ServerFrame.Reply(
+                        HostReply.Accepted(AdmissionKind.Message, text "id" shellShare, "child-id", "shell-input", 5L)
+                    )
+                )
+
             let timer = Stopwatch.StartNew()
 
             while exitStatus.IsNone && timer.Elapsed < TimeSpan.FromSeconds 8. do
@@ -2069,18 +2351,23 @@ let private runProviderWorkflow () =
 
             File.WriteAllText(
                 Path.Combine(data, "config.json"),
-                JsonSerializer.Serialize
-                    {|
-                        providers = provider.Providers
-                        model = provider.ModelConfig
-                        mcp =
-                            [
-                                {|
-                                    prefix = "startup_probe"
-                                    command = Path.Combine(root, "missing-helper")
-                                |}
-                            ]
-                    |}
+                TestJson.text (
+                    TestJson.objectValue
+                        [
+                            "providers", box (provider.Providers)
+                            "model", box (provider.ModelConfig)
+                            "mcp",
+                            box (
+                                [
+                                    (TestJson.objectValue
+                                        [
+                                            "prefix", box ("startup_probe")
+                                            "command", box (Path.Combine(root, "missing-helper"))
+                                        ])
+                                ]
+                            )
+                        ]
+                )
             )
 
             use host = Fixtures.startApp data root [ "host" ]
@@ -2537,7 +2824,7 @@ let tryRunSpatialChild (argv: string array) =
                     [ root; alpha; bravo ]
 
             for session in sessions do
-                do! peer.Notify(Notification.Session session, token)
+                do! peer.Notify(ServerFrame.Event(HostEvent.Session session), token)
 
             let page =
                 {
@@ -2546,7 +2833,7 @@ let tryRunSpatialChild (argv: string array) =
                             for snapshot in sessions do
                                 yield
                                     {
-                                        snapshot = snapshot
+                                        snapshot = snapshot |> SessionSummary.ofDetail
                                         activity = ""
                                         priority = 2L
                                         last_activity = 0L
@@ -2563,8 +2850,8 @@ let tryRunSpatialChild (argv: string array) =
                         let response =
                             match request with
                             | Request.Settings(id, SettingsRequest.Get _) ->
-                                Notification.Settings(id, SettingsFixtures.defaults)
-                            | Request.Sessions(id, _) -> Notification.Sessions(id, page)
+                                ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.defaults))
+                            | Request.Sessions(id, _) -> ServerFrame.Reply(HostReply.Sessions(id, page))
                             | Request.Group(id, GroupRequest.List None) ->
                                 let groups =
                                     if groupJourney then
@@ -2572,25 +2859,29 @@ let tryRunSpatialChild (argv: string array) =
                                     else
                                         []
 
-                                Notification.Group(id, GroupReply.Listed(groups, None))
+                                ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed(groups, None)))
                             | Request.Group(id, GroupRequest.Subscribe target) when groupJourney ->
-                                Notification.Group(
-                                    id,
-                                    GroupReply.Subscribed(target |> Option.map (fun _ -> spatialGroup))
+                                ServerFrame.Reply(
+                                    HostReply.Group(
+                                        id,
+                                        GroupReply.Subscribed(target |> Option.map (fun _ -> spatialGroup))
+                                    )
                                 )
                             | Request.Group(id, GroupRequest.History _) when groupJourney ->
-                                Notification.Group(
-                                    id,
-                                    GroupReply.History
-                                        {
-                                            group_id = spatialGroup.group_id
-                                            messages = [ spatialGroupPost ]
-                                            next_after = None
-                                        }
+                                ServerFrame.Reply(
+                                    HostReply.Group(
+                                        id,
+                                        GroupReply.History
+                                            {
+                                                group_id = spatialGroup.group_id
+                                                messages = [ spatialGroupPost ]
+                                                next_after = None
+                                            }
+                                    )
                                 )
                             | Request.ReadHistory(id, _) ->
-                                Notification.History(id, HistoryResponseFixtures.page [] [] None)
-                            | _ -> failwithf "Unexpected spatial PTY request: %A" request
+                                ServerFrame.Reply(HostReply.History(id, "s", HistoryResponseFixtures.page [] [] None))
+                            | _ -> failwithf "Unexpected spatial PTY request: %O" request
 
                         do! peer.Notify(response, token)
                 }
@@ -2663,7 +2954,7 @@ let private runSpatialNavigation groupJourney () =
 
             if UnixPty.waitpid (pid, &status, 1) = pid then
                 exited <- true
-                failtestf "Spatial PTY exited with %d: %A" status (output.ToString())
+                failtestf "Spatial PTY exited with %d: %O" status (output.ToString())
 
         let await label ready =
             let timer = Stopwatch.StartNew()
@@ -2673,7 +2964,7 @@ let private runSpatialNavigation groupJourney () =
 
                 if timer.Elapsed >= TimeSpan.FromSeconds 7. then
                     failtestf
-                        "Spatial PTY expected %s. Clipboard: %A. Screen:\n%s"
+                        "Spatial PTY expected %s. Clipboard: %O. Screen:\n%s"
                         label
                         screen.Clipboard
                         (String.Join("\n", screen.Rows))
@@ -2828,13 +3119,13 @@ let tests =
 
                                         if backend.Requests.IsEmpty then
                                             let! unexpected = operation
-                                            failtestf "Setup finished without contacting the host: %A" unexpected
+                                            failtestf "Setup finished without contacting the host: %O" unexpected
 
                                         let ok, request = backend.Requests.TryDequeue()
                                         Expect.isTrue ok "host received the request"
 
                                         do!
-                                            Notification.Settings(requireText request "id", settings)
+                                            ServerFrame.Reply(HostReply.Settings(requireText request "id", settings))
                                             |> Protocol.encode
                                             |> backend.Emit
 
@@ -2845,7 +3136,7 @@ let tests =
 
                                 match! reply reading snapshot with
                                 | Ok(Request.Settings(_, SettingsRequest.Get None)) -> ()
-                                | other -> failtestf "Expected settings read: %A" other
+                                | other -> failtestf "Expected settings read: %O" other
 
                                 let! read = reading
                                 Expect.equal read (Ok snapshot) "host owns initial preset readiness"
@@ -2872,7 +3163,7 @@ let tests =
                                         (version, sections)
                                         (snapshot.version, edits)
                                         "versioned update on same host"
-                                | other -> failtestf "Expected host settings update: %A" other
+                                | other -> failtestf "Expected host settings update: %O" other
 
                                 let! result = saving
                                 Expect.equal result (Ok saved) "updated host readiness is preserved"

@@ -89,7 +89,7 @@ module ClientTransition =
                 { BindingRequest.empty with
                     provider = Some provider
                     model = Some model
-                    reasoning_effort = Some effort
+                    reasoning_effort = Change.replace effort
                 }
 
             let id, next = ClientRequests.requestId state
@@ -414,7 +414,7 @@ module ClientTransition =
                 state, []
         | ClientEvent.Act(ClientAction.OpenBrowserSession id) ->
             match state.panel with
-            | Some { state = PanelPage.Hub browser } when HubActions.canOpenSession id state browser ->
+            | Some { state = PanelPage.Hub browser } when HubActions.canOpenSession id browser ->
                 act (ClientAction.SelectSession id) state
             | _ -> state, []
         | ClientEvent.Act(ClientAction.OpenConversationLink(session, target)) ->
@@ -733,6 +733,7 @@ module ClientTransition =
                 },
                 [])
         | ClientEvent.Tick -> finish (fun current -> current, [])
+        | ClientEvent.InvalidReply(id, reason) -> finish (ClientNotifications.invalidReply id reason)
         | ClientEvent.Received notification -> finish (updateNotification notification)
         | ClientEvent.FrameCopyRetryChanged retry ->
             { state with
@@ -758,7 +759,6 @@ module ClientTransition =
             finish (onClipboardFinished operation target result)
         | ClientEvent.GitBranchRead(target, id, directory, branch) ->
             finish (onGitBranchRead target id directory branch)
-        | ClientEvent.GroupSubscriptionFailed(cid, problem) -> finish (ClientGroups.subscriptionFailed cid problem)
         | ClientEvent.Disconnected reason -> finish (onDisconnected reason)
         | ClientEvent.ReconnectFailed reason ->
             finish (fun state ->
@@ -807,9 +807,7 @@ module ClientTransition =
                 nowMs = max state.nowMs nowMs
             }
 
-        if not (ClientRequests.accepts event state) then
-            state, []
-        else
+        let apply event =
             let mutable navigationEvent = event
 
             let changed, effects =
@@ -818,6 +816,10 @@ module ClientTransition =
                 | None -> state, []
 
             finalize navigationEvent state changed effects
+
+        match ClientRequests.correlate event state with
+        | None -> state, []
+        | Some event -> apply event
 
     /// Frame feedback stores view state only. It runs no transition and has no effects.
     let commitTerminal value (state: ClientSnapshot) =

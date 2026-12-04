@@ -35,10 +35,9 @@ let private query text state =
 
 let private answered id state =
     event
-        (HistoryResponseFixtures.notification (
-            id,
-            JsonFixture.objectValue [ "entries", HostJson.serializeToElement ([||]: obj array) ]
-        ))
+        (HistoryResponseFixtures.notification
+            "s"
+            (id, JsonFixture.objectValue [ "entries", TestJson.element ([||]: obj array) ]))
         state
 
 let private existingTests =
@@ -179,10 +178,12 @@ let private existingTests =
                     let receive session text state =
                         let wire =
                             Protocol.encode (
-                                Notification.Problem
+                                ServerFrame.Problem
                                     {
-                                        id = None
-                                        session = session
+                                        owner =
+                                            session
+                                            |> Option.map ProblemOwner.Session
+                                            |> Option.defaultValue ProblemOwner.Host
                                         code = ProblemCode.Refused
                                         text = text
                                     }
@@ -338,13 +339,23 @@ let private existingTests =
                     let created =
                         ClientDrafts.beginMessage invalid.selected "first" "hello" MessageOrigin.Composer invalid
                         |> fst
-                        |> event (Notification.Accepted("first", "session-real", "input-real", 1L))
+                        |> event (
+                            ServerFrame.Reply(
+                                HostReply.Accepted(
+                                    AdmissionKind.Message,
+                                    "first",
+                                    (SessionTarget.ofSelector "main"),
+                                    "input-real",
+                                    1L
+                                )
+                            )
+                        )
 
                     Expect.isFalse
                         ((ClientState.noticeDetails created).Contains "Send a message")
                         "Session admission satisfies the prerequisite"
 
-                    let emptyTitle = rename "" created |> fst
+                    let emptyTitle = rename " " created |> fst
                     Expect.stringContains emptyTitle.notice.Value "Enter a Session title" "empty title is rejected"
 
                     let requested, effects = rename "Title" emptyTitle
@@ -355,7 +366,9 @@ let private existingTests =
                             | ClientEffect.Send(Request.Rename(id, _)) -> Some id
                             | _ -> None)
 
-                    let renamed = requested |> event (Notification.Renamed(id, "session-real"))
+                    let renamed =
+                        requested
+                        |> event (ServerFrame.Reply(HostReply.Renamed(id, (SessionTarget.ofSelector "main"))))
 
                     Expect.isFalse
                         ((ClientState.noticeDetails renamed).Contains "Enter a Session title")
@@ -388,14 +401,16 @@ let private existingTests =
                 testCase "startup notices keep distinct identities and dismissal across reconnect"
                 <| fun _ ->
                     let host =
-                        Notification.Host
-                            {
-                                instance = "host"
-                                mode = HostMode.Shared
-                            }
+                        ServerFrame.Event(
+                            HostEvent.Host
+                                {
+                                    instance = "host"
+                                    mode = HostMode.Shared
+                                }
+                        )
 
                     let notice index text =
-                        Notification.StartupNotice("host", index, text)
+                        ServerFrame.Event(HostEvent.StartupNotice("host", index, text))
 
                     let connected =
                         ClientState.create (absolutePath "/project") "main"
@@ -429,10 +444,9 @@ let private existingTests =
 
                     let failed =
                         event
-                            (Notification.Problem
+                            (ServerFrame.Problem
                                 {
-                                    id = Some secondId
-                                    session = None
+                                    owner = ProblemOwner.Request secondId
                                     code = ProblemCode.Refused
                                     text = "beta refused"
                                 })
@@ -440,10 +454,9 @@ let private existingTests =
 
                     let late =
                         event
-                            (Notification.Problem
+                            (ServerFrame.Problem
                                 {
-                                    id = Some firstId
-                                    session = None
+                                    owner = ProblemOwner.Request firstId
                                     code = ProblemCode.Refused
                                     text = "alpha refused"
                                 })
@@ -497,10 +510,9 @@ let private existingTests =
 
                     let failed =
                         event
-                            (Notification.Problem
+                            (ServerFrame.Problem
                                 {
-                                    id = Some id
-                                    session = None
+                                    owner = ProblemOwner.Request id
                                     code = ProblemCode.Refused
                                     text = "current query refused"
                                 })
@@ -586,7 +598,10 @@ module private Presentation =
                 testCase "unfocused notifications require five seconds unless input is needed"
                 <| fun () ->
                     let notify snapshot state =
-                        ClientTransition.update 0L (ClientEvent.Received(Notification.Session snapshot)) state
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session snapshot)))
+                            state
                         |> snd
                         |> List.exists (function
                             | ClientEffect.NotifyAttention _ -> true

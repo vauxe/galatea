@@ -11,11 +11,12 @@ open Galatea.Protocol
 
 type internal ClientHandlers =
     {
-        request: Request -> CancellationToken -> Task<Notification>
+        request: Request -> CancellationToken -> Task<ServerFrame>
         failed: exn -> unit
         stop: unit -> unit
         /// Reads in-memory state under the transport's publication gate.
-        snapshots: unit -> Notification list
+        sessionDetail: string -> SessionDetail option
+        snapshots: unit -> ServerFrame list
     }
 
 module internal ClientHandlers =
@@ -25,10 +26,9 @@ module internal ClientHandlers =
     let respond handle request (cancellation: CancellationToken) =
         task {
             let problem code text =
-                Notification.Problem
+                ServerFrame.Problem
                     {
-                        id = Some(Request.id request)
-                        session = None
+                        owner = ProblemOwner.Request(Request.id request)
                         code = code
                         text = text
                     }
@@ -87,10 +87,9 @@ type internal SideQuestionRequests() =
             Task.WhenAll(active.ToArray()))
 
     static member Busy request =
-        Notification.Problem
+        ServerFrame.Problem
             {
-                id = Some(Request.id request)
-                session = None
+                owner = ProblemOwner.Request(Request.id request)
                 code = ProblemCode.Unavailable
                 text =
                     match request with
@@ -106,8 +105,8 @@ type internal ClientTransport =
     /// Admitted clients, including connections whose requests or output are still cleaning up.
     abstract Clients: int
     abstract ReadPublication<'T> : (unit -> 'T) -> 'T
-    abstract PublishPrepared: (unit -> Notification list) -> unit
-    abstract Publish: Notification -> unit
+    abstract PublishPrepared: (unit -> ServerFrame list) -> unit
+    abstract Publish: ServerFrame -> unit
     /// The client outcome, or Ok when a shared host stops serving.
     abstract Run: ClientHandlers * CancellationToken -> Task<Result<unit, string>>
     abstract Complete: unit -> Task<unit>
@@ -115,24 +114,26 @@ type internal ClientTransport =
 module internal NotificationRouting =
     let detailSession =
         function
-        | Notification.TurnFinished(session, _)
-        | Notification.Delta(session, _, _, _) -> Some session
-        | Notification.Message message -> Some message.session
-        | Notification.Task task -> Some task.session
+        | ServerFrame.Event(HostEvent.TurnFinished(session, _))
+        | ServerFrame.Event(HostEvent.Delta(session, _, _, _)) -> Some session
+        | ServerFrame.Event(HostEvent.Message message) -> Some message.session
+        | ServerFrame.Event(HostEvent.Task task) -> Some task.session
+        | ServerFrame.Event(HostEvent.Session detail) -> Some detail.session
+        | ServerFrame.Problem problem -> problem.session
         | _ -> None
 
     let detailChannel =
         function
-        | Notification.GroupDelta(channel, _, _, _)
-        | Notification.GroupMessage(channel, _, _, _)
-        | Notification.GroupDeleted channel -> Some channel
-        | Notification.GroupUpdated snapshot -> Some snapshot.group_id
+        | ServerFrame.Event(HostEvent.GroupDelta(channel, _, _, _))
+        | ServerFrame.Event(HostEvent.GroupMessage(channel, _, _, _))
+        | ServerFrame.Event(HostEvent.GroupDeleted channel) -> Some channel
+        | ServerFrame.Event(HostEvent.GroupUpdated snapshot) -> Some snapshot.group_id
         | _ -> None
 
 
     let isGroupDeletion =
         function
-        | Notification.GroupDeleted _ -> true
+        | ServerFrame.Event(HostEvent.GroupDeleted _) -> true
         | _ -> false
 
 module internal NotificationLine =
@@ -147,12 +148,11 @@ module internal NotificationLine =
             let id = Response.requestId notification
 
             Protocol.encode (
-                Notification.Problem
+                ServerFrame.Problem
                     {
-                        id = id
-                        session = None
+                        owner = ProblemOwner.ofRequest id
                         code = ProblemCode.TooLarge
-                        text = "Notification exceeds the client line limit; narrow or page the query."
+                        text = "ServerFrame exceeds the client line limit; narrow or page the query."
                     }
             )
 
@@ -304,8 +304,8 @@ module internal ClientTransports =
     let outputBytes = 8L * 1024L * 1024L
 
 // The transport's publication gate owns registration and the bounded snapshot handoff.
-type internal ChannelSubscription(send: Notification -> unit, close: unit -> unit) =
-    let pending = ResizeArray<Notification>()
+type internal ChannelSubscription(send: ServerFrame -> unit, close: unit -> unit) =
+    let pending = ResizeArray<ServerFrame>()
     let mutable target: string option = None
     let mutable captured = 0
     let mutable capturing = false
@@ -341,7 +341,7 @@ type internal ChannelSubscription(send: Notification -> unit, close: unit -> uni
     member _.Complete response =
         target <-
             match response with
-            | Notification.Group(_, GroupReply.Subscribed snapshot) ->
+            | ServerFrame.Reply(HostReply.Group(_, GroupReply.Subscribed snapshot)) ->
                 snapshot |> Option.map (fun value -> value.group_id)
             | _ -> None
 
@@ -350,7 +350,7 @@ type internal ChannelSubscription(send: Notification -> unit, close: unit -> uni
 
         for i in 0 .. pending.Count - 1 do
             match pending[i] with
-            | Notification.GroupUpdated _ when i < captured -> ()
+            | ServerFrame.Event(HostEvent.GroupUpdated _) when i < captured -> ()
             | notification when NotificationRouting.detailChannel notification = target -> send notification
             | _ -> ()
 

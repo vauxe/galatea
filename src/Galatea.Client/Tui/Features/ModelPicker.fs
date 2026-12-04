@@ -63,7 +63,7 @@ module internal ModelPicker =
                                 { BindingRequest.empty with
                                     provider = provider
                                     model = Some model
-                                    reasoning_effort = Some effort
+                                    reasoning_effort = Change.replace effort
                                 }
 
                             let id, next = requestId state

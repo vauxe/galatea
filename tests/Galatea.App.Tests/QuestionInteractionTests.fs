@@ -16,7 +16,7 @@ open Galatea.App.TerminalInteractionTests
 let private ok =
     function
     | Ok value -> value
-    | Error detail -> failtestf "%A" detail
+    | Error detail -> failtestf "%O" detail
 
 let private question =
     {
@@ -37,7 +37,7 @@ let private update event state = ClientTransition.update 0L event state
 let private act action state = update (ClientEvent.Act action) state
 
 let private receive snapshot state =
-    update (ClientEvent.Received(Notification.Session snapshot)) state
+    update (ClientEvent.Received(ServerFrame.Event(HostEvent.Session snapshot))) state
 
 let private initialWith question =
     let state = ClientState.create (TestPaths.absolutePath "/project") "main"
@@ -114,15 +114,15 @@ let tests =
                 [
                     testCase "snapshots round trip full questions and reject wrongly typed choices"
                     <| fun () ->
-                        let node = HostJson.serializeToNode (snapshot (Some question)) |> nonNull
+                        let node = TestJson.node (snapshot (Some question)) |> nonNull
 
                         let decode () =
                             use doc = JsonDocument.Parse(node.ToJsonString()) in
-                            HostJson.decode<SessionSnapshot> doc.RootElement
+                            (TestJson.decode ProtocolCodecs.sessionDetail) doc.RootElement
 
                         Expect.equal (decode () |> ok).question (Some question) "question survives transport"
                         let current = node["question"] |> nonNull
-                        current["options"] <- HostJson.serializeToNode [ 1; 2 ]
+                        current["options"] <- TestJson.node [ 1; 2 ]
                         Expect.isError (decode ()) "choices must be text"
                         node.AsObject().Remove "question" |> ignore
                         Expect.isNone (decode () |> ok).question "the question is optional"
@@ -190,10 +190,9 @@ let tests =
                         let failed, _ =
                             update
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some id
-                                            session = Some "session"
+                                            owner = ProblemOwner.Request id
                                             code = ProblemCode.Refused
                                             text = "Rejected by fixture"
                                         }
@@ -229,7 +228,13 @@ let tests =
                         let other, _ = act (ClientAction.OpenPanel PanelKind.Status) sent
 
                         let acknowledged, _ =
-                            update (ClientEvent.Received(Notification.Accepted(id, "session", question.id, 2L))) other
+                            update
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(
+                                        HostReply.Accepted(AdmissionKind.Answer, id, "session", question.id, 2L)
+                                    )
+                                ))
+                                other
 
                         Expect.equal
                             (acknowledged.panel |> Option.map _.name)
@@ -299,7 +304,15 @@ let tests =
                                             let acknowledged, _ =
                                                 update
                                                     (ClientEvent.Received(
-                                                        Notification.Accepted(id, "session", question.id, 2L)
+                                                        ServerFrame.Reply(
+                                                            HostReply.Accepted(
+                                                                AdmissionKind.Answer,
+                                                                id,
+                                                                "session",
+                                                                question.id,
+                                                                2L
+                                                            )
+                                                        )
                                                     ))
                                                     (fst (current ()))
 

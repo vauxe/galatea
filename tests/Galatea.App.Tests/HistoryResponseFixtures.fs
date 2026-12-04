@@ -91,7 +91,7 @@ let task session id callId name state : TaskSnapshot =
 
 /// The stored reply of the model step after `after`, as a live notification.
 let reply session after sequence text =
-    Notification.Message(assistant session ("m-" + after) (Some after) sequence text [])
+    ServerFrame.Event(HostEvent.Message(assistant session ("m-" + after) (Some after) sequence text []))
 
 let page (messages: MessageSnapshot list) (tasks: TaskSnapshot list) (cursor: string option) =
     HistoryReply.Conversation
@@ -223,9 +223,8 @@ and private recordsOfItem session (item: JsonElement) =
         failwithf "Fixture item %s has no record form; build its records directly." id
 
 /// Compact conversation fixtures name display items, which convert to the records that derive them.
-let notification (id, data: JsonElement) =
+let notification session (id, data: JsonElement) =
     if data.TryGetProperty "entries" |> fst then
-        let session = "s"
 
         let messages, tasks =
             data.GetProperty("entries").EnumerateArray()
@@ -260,30 +259,34 @@ let notification (id, data: JsonElement) =
 
         let snapshot = int64Member data "snapshot"
 
-        Notification.History(
-            id,
-            HistoryReply.Conversation
-                {
-                    snapshot = snapshot
-                    messages = messages
-                    tasks = List.concat tasks
-                    cursor = cursor
-                }
+        ServerFrame.Reply(
+            HostReply.History(
+                id,
+                session,
+                HistoryReply.Conversation
+                    {
+                        snapshot = snapshot
+                        messages = messages
+                        tasks = List.concat tasks
+                        cursor = cursor
+                    }
+            )
         )
     else
         let reply =
             if data.TryGetProperty "field" |> fst then
-                HostJson.decode<RecordTextSlice> data |> Result.map HistoryReply.RecordText
+                (TestJson.decode ProtocolCodecs.recordTextSlice) data
+                |> Result.map HistoryReply.RecordText
             else
-                HostJson.decode<ConversationPage> data |> Result.map HistoryReply.Conversation
+                (TestJson.decode ProtocolCodecs.conversationPage) data
+                |> Result.map HistoryReply.Conversation
 
         match reply with
-        | Ok reply -> Notification.History(id, reply)
+        | Ok reply -> ServerFrame.Reply(HostReply.History(id, session, reply))
         | Error error ->
-            Notification.Problem
+            ServerFrame.Problem
                 {
-                    id = Some id
-                    session = None
+                    owner = ProblemOwner.Request id
                     code = ProblemCode.Refused
                     text = error
                 }

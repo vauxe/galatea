@@ -30,24 +30,55 @@ let private run directory requests =
     }
 
 let private message id selector workdir (model: string option) =
-    let root = JsonObject()
-    root["kind"] <- JsonValue.Create "message"
-    root["id"] <- JsonValue.Create(id: string)
-    root["session"] <- JsonValue.Create(selector: string)
-    root["workdir"] <- JsonValue.Create(workdir: string)
-    root["text"] <- JsonValue.Create "saved context"
-    root["context_only"] <- JsonValue.Create true
-    model |> Option.iter (fun value -> root["model"] <- JsonValue.Create value)
-    root.ToJsonString()
+    ClientProtocol.encode (
+        Request.Message
+            {
+                id = id
+                target =
+                    MessageTarget.Selector(
+                        selector,
+                        { SessionSetup.empty with
+                            workdir = Some workdir
+                            model = model
+                        }
+                    )
+                text = "saved context"
+                attachments = []
+                context_only = true
+                require_idle = None
+                idle_overrides = None
+            }
+    )
 
-let private sessions (events: JsonElement list) =
-    events
-    |> List.find (fun item -> item.GetProperty("kind").GetString() = "sessions")
-    |> _.GetProperty("items").GetProperty("entries").EnumerateArray()
-    |> Seq.map (fun item ->
-        let snapshot = item.GetProperty("snapshot")
-        snapshot.GetProperty("selector").GetString(), snapshot.GetProperty("binding"))
-    |> Map.ofSeq
+let private sessions home (events: JsonElement list) =
+    task {
+        let page =
+            events
+            |> List.find (fun item -> TestJson.operation item = "session.list")
+            |> TestJson.payload
+
+        let sessionIds =
+            page.GetProperty("items").GetProperty("entries").EnumerateArray()
+            |> Seq.map (fun entry -> entry.GetProperty("summary").GetProperty("session").GetString() |> nonNull)
+            |> List.ofSeq
+
+        let! frames =
+            run
+                home
+                [
+                    for id in sessionIds -> ClientProtocol.encode (Request.GetSession("read-" + id, id))
+                ]
+
+        return
+            frames
+            |> List.choose (fun frame ->
+                if TestJson.operation frame = "session.get" then
+                    let detail = (TestJson.payload frame).GetProperty "detail"
+                    Some(detail.GetProperty("selector").GetString() |> nonNull, detail.GetProperty "binding")
+                else
+                    None)
+            |> Map.ofList
+    }
 
 let private projCase name action =
     testCase name (fun () -> withDirectorySync "gp-" action)
@@ -159,16 +190,9 @@ let tests =
                 |> ignore
 
                 let configuration = Config.load home |> ok
-                let request = json {| operation = "get"; workdir = root |} |> parseJson
+                let request = SettingsRequest.Get(Some root)
 
-                let view =
-                    SettingsFixtures.handle
-                        home
-                        configuration
-                        (JsonFixture.withRequestHead "settings" [] request
-                         |> SettingsRequest.decode
-                         |> ok)
-                    |> ok
+                let view = SettingsFixtures.handle home configuration request |> ok
 
                 Expect.equal view.project.Value.model "project-model" "project projection"
                 Expect.equal view.saved.Value.model configuration.model.Value.model "global remains global"
@@ -186,24 +210,56 @@ let tests =
                         let first = message "first" "a" a None
 
                         let explicit =
-                            json
-                                {|
-                                    kind = "message"
-                                    id = "explicit"
-                                    session = "c"
-                                    workdir = b
-                                    provider = "openai"
-                                    model = fallback.model
-                                    reasoning_effort = "medium"
-                                    text = "saved context"
-                                    context_only = true
-                                |}
+                            json (
+                                TestJson.objectValue
+                                    [
+                                        "v", box (2)
+                                        "type", box ("request")
+                                        "id", box ("explicit")
+                                        "op", box ("session.message")
+                                        "args",
+                                        box (
+                                            (TestJson.objectValue
+                                                [
+                                                    "text", box ("saved context")
+                                                    "context_only", box (true)
+                                                    "attachments", box ([])
+                                                    "target",
+                                                    box (
+                                                        (TestJson.objectValue
+                                                            [
+                                                                "kind", box ("selector")
+                                                                "selector", box ("c")
+                                                                "setup",
+                                                                box (
+                                                                    (TestJson.objectValue
+                                                                        [
+                                                                            "workdir", box (b)
+                                                                            "provider", box ("openai")
+                                                                            "model", box (fallback.model)
+                                                                            "reasoning_effort",
+                                                                            box (
+                                                                                (JsonElement.Parse
+                                                                                    """{"action":"set","value":"medium"}""")
+                                                                            )
+                                                                        ])
+                                                                )
+                                                            ])
+                                                    )
+                                                ])
+                                        )
+                                    ]
+                            )
 
                         let cleared =
                             let request = JsonNode.Parse(explicit) |> nonNull
                             request["id"] <- JsonValue.Create "cleared"
-                            request["session"] <- JsonValue.Create "d"
-                            request["reasoning_effort"] <- null
+                            let target = (nonNull request["args"]).AsObject()["target"] |> nonNull
+                            target["selector"] <- JsonValue.Create "d"
+
+                            (nonNull target["setup"]).AsObject()["reasoning_effort"] <-
+                                JsonNode.Parse """{"action":"clear"}"""
+
                             request.ToJsonString()
 
                         let! initialEvents =
@@ -214,10 +270,10 @@ let tests =
                                     message "second" "b" b (Some fallback.model)
                                     explicit
                                     cleared
-                                    """{"kind":"sessions","id":"initial"}"""
+                                    """{"v":2,"type":"request","id":"initial","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
                                 ]
 
-                        let initial = sessions initialEvents
+                        let! initial = sessions home initialEvents
 
                         Expect.equal
                             (initial["a"].GetProperty("reasoning_effort").GetString())
@@ -253,40 +309,40 @@ let tests =
                                     explicit
                                     explicit.Replace("medium", "high")
                                     explicit.Replace("explicit", "new-selection")
-                                    """{"kind":"message","id":"followup","session":"a","text":"saved context","context_only":true}"""
+                                    """{"v":2,"type":"request","id":"followup","op":"session.message","args":{"text":"saved context","context_only":true,"attachments":[],"target":{"kind":"selector","selector":"a","setup":{}}}}"""
                                     message "invalid" "new" a None
-                                    """{"kind":"sessions","id":"resumed"}"""
+                                    """{"v":2,"type":"request","id":"resumed","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
                                 ]
 
                         let hasEvent kind id =
                             resumed
                             |> List.exists (fun item ->
-                                item.GetProperty("kind").GetString() = kind
+                                TestJson.operation item = kind
                                 && Galatea.Tui.ClientJson.notificationId item = Some id)
 
-                        Expect.isTrue (hasEvent "accepted" "first") "redelivery does not reread configuration"
+                        Expect.isTrue (hasEvent "session.message" "first") "redelivery does not reread configuration"
 
                         let explicitKinds =
                             resumed
                             |> List.choose (fun item ->
                                 match Galatea.Tui.ClientJson.notificationId item with
-                                | Some "explicit" -> Some(item.GetProperty("kind").GetString())
+                                | Some "explicit" -> Some(TestJson.operation item)
                                 | _ -> None)
 
                         Expect.equal
                             explicitKinds
-                            [ "accepted"; "problem" ]
+                            [ "session.message"; "error" ]
                             "identical explicit selection is redelivered; changed selection conflicts"
 
                         Expect.isTrue
-                            (hasEvent "problem" "new-selection")
+                            (hasEvent "error" "new-selection")
                             "new requests cannot select a model on an existing Session"
 
                         Expect.isTrue
-                            (hasEvent "accepted" "followup")
+                            (hasEvent "session.message" "followup")
                             "existing Session accepts new input without preparing project defaults"
 
-                        let current = sessions resumed
+                        let! current = sessions home resumed
 
                         Expect.equal
                             (current["a"].GetProperty("reasoning_effort").GetString())
@@ -307,20 +363,41 @@ let tests =
                     File.WriteAllText(configPath, original)
 
                     let create =
-                        json
-                            {|
-                                kind = "message"
-                                id = "create"
-                                session = "windows"
-                                workdir = root
-                                text = "hello"
-                            |}
+                        json (
+                            TestJson.objectValue
+                                [
+                                    "v", box (2)
+                                    "type", box ("request")
+                                    "id", box ("create")
+                                    "op", box ("session.message")
+                                    "args",
+                                    box (
+                                        (TestJson.objectValue
+                                            [
+                                                "text", box ("hello")
+                                                "attachments", box ([])
+                                                "context_only", box (false)
+                                                "target",
+                                                box (
+                                                    (TestJson.objectValue
+                                                        [
+                                                            "kind", box ("selector")
+                                                            "selector", box ("windows")
+                                                            "setup",
+                                                            box ((TestJson.objectValue [ "workdir", box (root) ]))
+                                                        ])
+                                                )
+                                            ])
+                                    )
+                                ]
+                        )
 
                     let! created = run home [ create ]
 
                     let session =
                         created
-                        |> List.find (fun item -> item.GetProperty("kind").GetString() = "accepted")
+                        |> List.find (fun item -> TestJson.operation item = "session.message")
+                        |> TestJson.payload
                         |> _.GetProperty("session").GetString()
                         |> nonNull
 
@@ -358,39 +435,54 @@ let tests =
                             let response =
                                 events |> List.find (fun e -> Galatea.Tui.ClientJson.notificationId e = Some id)
 
-                            Expect.equal (response.GetProperty("kind").GetString()) kind (response.GetRawText())
+                            Expect.equal (TestJson.operation response) kind (response.GetRawText())
                         }
 
                     persisted "deep" "deepseek-flash" 1_048_576L 131_072L
-                    do! reply "small" (bind "small" None "deepseek-reasoner") "problem"
-                    do! reply "unknown" (bind "unknown" None "private-model") "problem"
+                    do! reply "small" (bind "small" None "deepseek-reasoner") "error"
+                    do! reply "unknown" (bind "unknown" None "private-model") "error"
                     persisted "deep" "deepseek-flash" 1_048_576L 131_072L
-                    do! reply "haiku" (bind "haiku" (Some "anthropic") "claude-haiku-4-5") "accepted"
+                    do! reply "haiku" (bind "haiku" (Some "anthropic") "claude-haiku-4-5") "session.control"
                     persisted "anthropic" "claude-haiku-4-5" 200_000L 8192L
 
                     // The model-only bind must still use the Session's frozen official endpoint.
                     File.WriteAllText(configPath, original.Replace("\"anthropic\":{", "\"removed\":{"))
-                    do! reply "opus" (bind "opus" None "claude-opus-5-5") "accepted"
+                    do! reply "opus" (bind "opus" None "claude-opus-5-5") "session.control"
                     persisted "anthropic" "claude-opus-5-5" 1_000_000L 8192L
 
                     let idle =
-                        json
-                            {|
-                                kind = "message"
-                                id = "idle"
-                                session_id = session
-                                text = "context"
-                                context_only = true
-                                require_idle = true
-                                idle_overrides =
-                                    {|
-                                        binding = {| model = "claude-haiku-4-5" |}
-                                    |}
-                            |}
+                        json (
+                            TestJson.objectValue
+                                [
+                                    "v", box (2)
+                                    "type", box ("request")
+                                    "id", box ("idle")
+                                    "op", box ("session.message")
+                                    "args",
+                                    box (
+                                        (TestJson.objectValue
+                                            [
+                                                "text", box ("context")
+                                                "context_only", box (true)
+                                                "require_idle", box (true)
+                                                "idle_overrides",
+                                                box (
+                                                    (JsonElement.Parse """{"binding":{"model":"claude-haiku-4-5"}}""")
+                                                )
+                                                "attachments", box ([])
+                                                "target",
+                                                box (
+                                                    (TestJson.objectValue
+                                                        [ "kind", box ("session"); "id", box (session) ])
+                                                )
+                                            ])
+                                    )
+                                ]
+                        )
 
-                    do! reply "idle" idle "accepted"
+                    do! reply "idle" idle "session.message"
                     persisted "anthropic" "claude-haiku-4-5" 200_000L 8192L
-                    do! reply "back" (bind "back" (Some "deep") "deepseek-flash") "accepted"
+                    do! reply "back" (bind "back" (Some "deep") "deepseek-flash") "session.control"
                     persisted "deep" "deepseek-flash" 1_048_576L 131_072L
                 })
             projTask "accepted session-id messages retain their receipts after close" (fun root ->
@@ -401,28 +493,48 @@ let tests =
 
                     let session =
                         created
-                        |> List.find (fun item -> item.GetProperty("kind").GetString() = "accepted")
+                        |> List.find (fun item -> TestJson.operation item = "session.message")
+                        |> TestJson.payload
                         |> _.GetProperty("session").GetString()
                         |> nonNull
 
                     let admitted =
-                        json
-                            {|
-                                kind = "message"
-                                id = "saved"
-                                session_id = session
-                                text = "saved context"
-                                context_only = true
-                            |}
+                        json (
+                            TestJson.objectValue
+                                [
+                                    "v", box (2)
+                                    "type", box ("request")
+                                    "id", box ("saved")
+                                    "op", box ("session.message")
+                                    "args",
+                                    box (
+                                        (TestJson.objectValue
+                                            [
+                                                "text", box ("saved context")
+                                                "context_only", box (true)
+                                                "attachments", box ([])
+                                                "target",
+                                                box (
+                                                    (TestJson.objectValue
+                                                        [ "kind", box ("session"); "id", box (session) ])
+                                                )
+                                            ])
+                                    )
+                                ]
+                        )
 
                     let close =
-                        json
-                            {|
-                                kind = "control"
-                                id = "close"
-                                session = session
-                                control = "close"
-                            |}
+                        json (
+                            TestJson.objectValue
+                                [
+                                    "v", box (2)
+                                    "type", box ("request")
+                                    "id", box ("close")
+                                    "op", box ("session.control")
+                                    "args",
+                                    box ((TestJson.objectValue [ "session", box (session); "kind", box ("close") ]))
+                                ]
+                        )
 
                     let! _ = run home [ admitted; close ]
                     let! events = run home [ admitted; admitted.Replace("saved", "new") ]
@@ -430,16 +542,16 @@ let tests =
                     let responses =
                         events
                         |> List.choose (fun item ->
-                            let kind = item.GetProperty("kind").GetString()
+                            let kind = TestJson.operation item
 
-                            if kind = "accepted" || kind = "problem" then
+                            if Galatea.Tui.ClientJson.notificationId item |> Option.isSome then
                                 Some kind
                             else
                                 None)
 
                     Expect.equal
                         responses
-                        [ "accepted"; "problem" ]
+                        [ "session.message"; "error" ]
                         "receipts survive close while new input remains refused"
                 })
         ]

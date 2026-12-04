@@ -34,7 +34,7 @@ type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?em
                 {
                     id = "shell-start"
                     name = "shell"
-                    arguments = JsonSerializer.Serialize {| command = command |}
+                    arguments = TestJson.text (TestJson.objectValue [ "command", box (command) ])
                 }))
 
     let respond (context: HttpListenerContext) =
@@ -87,56 +87,63 @@ type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?em
                 match firstCall with
                 | Some call when Interlocked.CompareExchange(&callSent, 1, 0) = 0 ->
                     [|
-                        JsonSerializer.SerializeToElement
-                            {|
-                                ``type`` = "function_call"
-                                call_id = call.id
-                                name = call.name
-                                arguments = call.arguments
-                            |}
+                        TestJson.element (
+                            TestJson.objectValue
+                                [
+                                    "type", box ("function_call")
+                                    "call_id", box (call.id)
+                                    "name", box (call.name)
+                                    "arguments", box (call.arguments)
+                                ]
+                        )
                     |],
                     []
                 | _ ->
                     let reply = "Mock reply: " + lastUser
 
                     [|
-                        JsonSerializer.SerializeToElement
-                            {|
-                                ``type`` = "message"
-                                role = "assistant"
-                                content =
-                                    [|
-                                        {|
-                                            ``type`` = "output_text"
-                                            text = reply
-                                        |}
-                                    |]
-                            |}
+                        TestJson.element (
+                            TestJson.objectValue
+                                [
+                                    "type", box ("message")
+                                    "role", box ("assistant")
+                                    "content",
+                                    box (
+                                        [|
+                                            (TestJson.objectValue [ "type", box ("output_text"); "text", box (reply) ])
+                                        |]
+                                    )
+                                ]
+                        )
                     |],
                     [
                         if defaultArg emitDeltas true then
-                            JsonSerializer.Serialize
-                                {|
-                                    ``type`` = "response.output_text.delta"
-                                    delta = reply
-                                |}
+                            TestJson.text (
+                                TestJson.objectValue
+                                    [ "type", box ("response.output_text.delta"); "delta", box (reply) ]
+                            )
                     ]
 
             let completed =
-                JsonSerializer.Serialize
-                    {|
-                        ``type`` = "response.completed"
-                        response =
-                            {|
-                                status = "completed"
-                                output = output
-                                usage =
-                                    {|
-                                        input_tokens = 10
-                                        output_tokens = 10
-                                    |}
-                            |}
-                    |}
+                TestJson.text (
+                    TestJson.objectValue
+                        [
+                            "type", box ("response.completed")
+                            "response",
+                            box (
+                                (TestJson.objectValue
+                                    [
+                                        "status", box ("completed")
+                                        "output", box (output)
+                                        "usage",
+                                        box (
+                                            (TestJson.objectValue
+                                                [ "input_tokens", box (10); "output_tokens", box (10) ])
+                                        )
+                                    ])
+                            )
+                        ]
+                )
 
             let bytes =
                 deltas @ [ completed ]
@@ -181,30 +188,23 @@ type internal MockProviderServer(?shellCommand: string, ?toolCall: ToolCall, ?em
         Map.ofList
             [
                 "mock",
-                {|
-                    kind = "openai"
-                    key_env = "GALATEA_FIXTURE_KEY"
-                    base_url = endpoint
-                |}
+                (TestJson.objectValue
+                    [
+                        "kind", box ("openai")
+                        "key_env", box ("GALATEA_FIXTURE_KEY")
+                        "base_url", box (endpoint)
+                    ])
             ]
 
     member _.ModelConfig =
-        {|
-            provider = "mock"
-            model = "mock-model"
-            max_tokens = 1024
-        |}
+        (JsonElement.Parse """{"provider":"mock","model":"mock-model","max_tokens":1024}""")
 
     member this.Configure directory =
         Directory.CreateDirectory directory |> ignore
 
         File.WriteAllText(
             Path.Combine(directory, "config.json"),
-            JsonSerializer.Serialize
-                {|
-                    providers = this.Providers
-                    model = this.ModelConfig
-                |}
+            TestJson.text (TestJson.objectValue [ "providers", box (this.Providers); "model", box (this.ModelConfig) ])
         )
 
     interface IAsyncDisposable with

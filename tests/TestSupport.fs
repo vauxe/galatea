@@ -201,7 +201,16 @@ let runTests argv tests =
         eprintfn "%s" detail
         2
     | Ok kinds when argv = [| "--list-test-kinds" |] ->
-        printfn "%s" (JsonSerializer.Serialize(Set.toArray kinds))
+        use output = Console.OpenStandardOutput()
+        use writer = new Utf8JsonWriter(output)
+        writer.WriteStartArray()
+
+        for kind in kinds do
+            writer.WriteStringValue(kind: string)
+
+        writer.WriteEndArray()
+        writer.Flush()
+        output.WriteByte 10uy
         0
     | Ok _ ->
         match arguments argv with

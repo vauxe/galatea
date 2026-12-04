@@ -11,6 +11,7 @@
     <Compile Include="../TestSupport.fs" Link="TestSupport.fs" />
     <Compile Include="../GitFixture.fs" Link="GitFixture.fs" />
     <Compile Include="TestPaths.fs" />
+    <Compile Include="TestJson.fs" />
     <Compile Include="Fixtures.fs" />
     <Compile Include="JsonFixture.fs" />
     <Compile Include="JsonCodecTests.fs" />
@@ -35,6 +36,7 @@
     <Compile Include="MaintenanceTests.fs" />
     <Compile Include="ClientTransportTests.fs" />
     <Compile Include="RequestDecodingTests.fs" />
+    <Compile Include="ReflectionGateTests.fs" />
     <Compile Include="ProtocolSchemaTests.fs" />
     <Compile Include="InProcessTransportTests.fs" />
     <Compile Include="SocketInputTests.fs" />

@@ -263,13 +263,13 @@ let private projectionTests =
                     Expect.isTrue content.complete "only the body determines its completeness"
                     Expect.isFalse call.arguments_complete "arguments remain bounded"
                     Expect.isLessThan reasoning.Length large.Length "reasoning remains bounded"
-                | other -> failtestf "Unexpected projection %A" other
+                | other -> failtestf "Unexpected projection %O" other
 
                 match (make large).body with
                 | MessageContent.Assistant(content, _, _) ->
                     Expect.isFalse content.complete "a capped body can be read in slices"
                     Expect.equal content.parts [ HistoryPart.Text(String.replicate 1_365 "界") ] "4 KiB UTF-8 preview"
-                | other -> failtestf "Unexpected projection %A" other
+                | other -> failtestf "Unexpected projection %O" other
 
             testCase "capability search matches every field before pagination and bounds UTF-8 descriptions"
             <| fun () ->
@@ -395,7 +395,7 @@ let private projectionTests =
                 | MessageContent.Result(_, ToolReply.Finished { diff = Some preview }) ->
                     Expect.equal preview.text ("+" + String.replicate 1_023 "😀") "preserves complete UTF-8 characters"
                     Expect.isFalse preview.complete "more bytes can be read"
-                | other -> failtestf "expected a tool diff preview, got %A" other
+                | other -> failtestf "expected a tool diff preview, got %O" other
 
                 Expect.equal
                     (BackendProjection.fieldText (Some(assistant, Some outcome)) (Some call.id) RecordField.Diff)
@@ -425,7 +425,7 @@ let private projectionTests =
                 match (BackendProjection.messageRecord context (fun _ -> None) (List.last view.chain)).body with
                 | MessageContent.Result(_, ToolReply.Finished result) ->
                     Expect.isFalse result.complete "saved preview is not full text"
-                | other -> failtestf "Expected result: %A" other
+                | other -> failtestf "Expected result: %O" other
 
                 let task =
                     {
@@ -445,7 +445,7 @@ let private projectionTests =
                 match (BackendProjection.taskRecord context task).state with
                 | TaskRunState.Done result ->
                     Expect.isFalse result.complete "background saved preview is also incomplete"
-                | other -> failtestf "Expected done task: %A" other
+                | other -> failtestf "Expected done task: %O" other
 
             testCase "conversation pages associate repeated call IDs with their issuing assistant turn"
             <| fun () ->
@@ -533,7 +533,7 @@ let private projectionTests =
                         parts.parts
                         [ HistoryPart.Saved("files/diff.patch", preview, Some 123L) ]
                         "retains patch reference"
-                | other -> failtestf "expected a background task input, got %A" other
+                | other -> failtestf "expected a background task input, got %O" other
 
                 Expect.equal
                     (BackendProjection.fieldText (Some(stored, None)) None (RecordField.Part 0))
@@ -712,7 +712,7 @@ let private projectionTests =
                         content.parts
                         [ HistoryPart.Image("files/image.png", "image/png", Some 42L) ]
                         "message bytes"
-                | body -> failtestf "Expected input, got %A" body
+                | body -> failtestf "Expected input, got %O" body
 
             testCase "history paging covers the active chain's messages exactly once in order"
             <| fun () ->
@@ -782,7 +782,7 @@ let private projectionTests =
                     Expect.equal preview ("Attachment large.txt (saved in full):\n" + prefix) "ends before the pair"
                     let strict = Text.UTF8Encoding(false, true)
                     Expect.equal (strict.GetString(strict.GetBytes preview)) preview "valid UTF-16 encodes strictly"
-                | other -> failtestf "Expected saved attachment, got %A" other
+                | other -> failtestf "Expected saved attachment, got %O" other
 
             testCase "record text slices reassemble the full text on character boundaries"
             <| fun () ->
@@ -853,7 +853,7 @@ let private projectionTests =
                 match BackendProjection.fieldText (Some(view.chain[3], None)) None RecordField.Text with
                 | Ok(FieldText.Inline text) ->
                     Expect.equal summary.text text "the preview and full read use the same source coordinates"
-                | other -> failtestf "Expected inline summary text, got %A" other
+                | other -> failtestf "Expected inline summary text, got %O" other
 
             testCase "a Plan MCP approval offers only one-time approval"
             <| fun () ->
@@ -960,7 +960,7 @@ let private projectionTests =
                 let delivered =
                     live
                     |> List.pick (function
-                        | Notification.Session snapshot -> snapshot.question
+                        | ServerFrame.Event(HostEvent.Session snapshot) -> snapshot.question
                         | _ -> None)
 
                 Expect.equal delivered attached "reattachment shows the original warning"
@@ -1040,7 +1040,7 @@ let private projectionTests =
                     "Always allow adds: run(/reviewed "
                     "the rule uses the same directory"
 
-                let notification = Notification.Session snapshot
+                let notification = ServerFrame.Event(HostEvent.Session snapshot)
 
                 let decoded =
                     Protocol.encode notification
@@ -1085,7 +1085,7 @@ let private projectionTests =
                     Expect.isFalse call.arguments_complete "the call preview was cut"
                     Expect.isTrue content.complete "the separate call preview leaves the body complete"
                     Expect.isFalse outcome.complete "the outcome preview was cut"
-                | bodies -> failtestf "Expected an assistant and its result, got %A" bodies
+                | bodies -> failtestf "Expected an assistant and its result, got %O" bodies
 
                 let stored = Some(view.chain[0], None)
 
@@ -1159,7 +1159,7 @@ let private projectionTests =
                             match read query with
                             | Error(ProblemCode.Refused, reason) ->
                                 Expect.stringContains reason "refresh" "actionable refusal"
-                            | other -> failtestf "Expected cursor refusal, got %A" other
+                            | other -> failtestf "Expected cursor refusal, got %O" other
 
                         let frozen = newest ()
                         append "four" |> ignore
@@ -1195,7 +1195,7 @@ let private projectionTests =
                                 }
                         with
                         | Error(ProblemCode.InvalidRequest, _) -> ()
-                        | other -> failtestf "Expected invalid cursor syntax, got %A" other
+                        | other -> failtestf "Expected invalid cursor syntax, got %O" other
                     })
 
             testCaseTask "conversation pages center on a record and carry the issuing turn on result searches"
@@ -1515,7 +1515,7 @@ let private projectionTests =
                 let afters notifications =
                     notifications
                     |> List.choose (function
-                        | Notification.Delta(_, after, _, text) -> Some(after, text)
+                        | ServerFrame.Event(HostEvent.Delta(_, after, _, text)) -> Some(after, text)
                         | _ -> None)
 
                 Expect.equal (afters first) [ Some "m0", "he" ] "the first delta follows the head"
@@ -1543,7 +1543,7 @@ let private projectionTests =
                 Expect.isTrue
                     (stored
                      |> List.exists (function
-                         | Notification.Message record ->
+                         | ServerFrame.Event(HostEvent.Message record) ->
                              record.id = "m1"
                              && (match record.body with
                                  | MessageContent.Assistant _ -> true
@@ -1560,7 +1560,7 @@ let private projectionTests =
 
                 let first, state = Presentation.session context observed Presentation.empty
                 let second, _ = Presentation.session context observed state
-                Expect.hasLength first 1 "first snapshot"
+                Expect.hasLength first 2 "first detail and first summary"
                 Expect.isEmpty second "unchanged"
         ]
 
@@ -1654,7 +1654,7 @@ let private tool name kind (target: string -> Target) =
     }
 
 type private Client(connection: IClientConnection) =
-    let received = ConcurrentQueue<Notification>()
+    let received = ConcurrentQueue<ServerFrame>()
 
     do
         task {
@@ -1670,7 +1670,7 @@ type private Client(connection: IClientConnection) =
     member _.Received = List.ofSeq received
 
     member this.WaitFor
-        (pick: Notification -> 'T option, message: string, ?after: int, ?cancellation: CancellationToken)
+        (pick: ServerFrame -> 'T option, message: string, ?after: int, ?cancellation: CancellationToken)
         =
         task {
             let mutable found = None
@@ -1708,8 +1708,8 @@ type private Client(connection: IClientConnection) =
             let! reply = this.Ask(Request.Subscribe(Guid.NewGuid().ToString("N"), target))
 
             match reply with
-            | Notification.Subscribed(_, session) -> return session
-            | _ -> return failtestf "expected subscription acknowledgement, got %A" reply
+            | ServerFrame.Reply(HostReply.Subscribed(_, session)) -> return session
+            | _ -> return failtestf "expected subscription acknowledgement, got %O" reply
         }
 
     /// Waits for an idle snapshot of a Session after it stored a message at `position` or later.
@@ -1718,10 +1718,12 @@ type private Client(connection: IClientConnection) =
             (fun _ ->
                 this.Received
                 |> List.skipWhile (function
-                    | Notification.Message message -> not (message.session = session && message.sequence >= position)
+                    | ServerFrame.Event(HostEvent.Message message) ->
+                        not (message.session = session && message.sequence >= position)
                     | _ -> position > 0L)
                 |> List.tryPick (function
-                    | Notification.Session s when s.session = session && s.state = SessionRunState.Idle -> Some s
+                    | ServerFrame.Event(HostEvent.Session s) when s.session = session && s.state = SessionRunState.Idle ->
+                        Some s
                     | _ -> None)),
             "Session became idle"
         )
@@ -1758,13 +1760,13 @@ let private toSession id session text =
 
 let private acceptedOf =
     function
-    | Notification.Accepted(_, session, input, sequence) -> session, input, sequence
-    | other -> failtestf "expected accepted, got %A" other
+    | ServerFrame.Reply(HostReply.Accepted(_, _, session, input, sequence)) -> session, input, sequence
+    | other -> failtestf "expected accepted, got %O" other
 
 let private problemOf =
     function
-    | Notification.Problem problem -> problem.text
-    | other -> failtestf "expected a problem, got %A" other
+    | ServerFrame.Problem problem -> problem.text
+    | other -> failtestf "expected a problem, got %O" other
 
 let private readHistory (client: Client) id session token =
     task {
@@ -1780,9 +1782,9 @@ let private readHistory (client: Client) id session token =
                 cancellation = token
             )
         with
-        | Notification.History(_, HistoryReply.Conversation page) ->
+        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.Conversation page)) ->
             return Galatea.Tui.RecordProjection.items page.messages page.tasks
-        | other -> return failtestf "expected history, got %A" other
+        | other -> return failtestf "expected history, got %O" other
     }
 
 let private historyOf client id session =
@@ -1887,7 +1889,7 @@ let private todoJourney =
                 let snapshot (client: Client) session after predicate =
                     client.WaitFor(
                         (function
-                        | Notification.Session s when
+                        | ServerFrame.Event(HostEvent.Session s) when
                             s.session = session && s.state = SessionRunState.Idle && predicate s
                             ->
                             Some s
@@ -1897,7 +1899,7 @@ let private todoJourney =
                     )
 
                 let assertOmitted row =
-                    let wire = Protocol.encode (Notification.Session row)
+                    let wire = Protocol.encode (ServerFrame.Event(HostEvent.Session row))
 
                     Expect.isFalse
                         (wire.Contains(Json.write "todos", StringComparison.Ordinal))
@@ -1946,11 +1948,12 @@ let private todoJourney =
                             let! result =
                                 client.WaitFor(
                                     (function
-                                    | Notification.Message {
-                                                               session = owner
-                                                               sequence = sequence
-                                                               body = MessageContent.Summary summary
-                                                           } when owner = session -> Some(sequence, summary.text)
+                                    | ServerFrame.Event(HostEvent.Message {
+                                                                              session = owner
+                                                                              sequence = sequence
+                                                                              body = MessageContent.Summary summary
+                                                                          }) when owner = session ->
+                                        Some(sequence, summary.text)
                                     | _ -> None),
                                     "stored summary",
                                     after = after
@@ -1968,6 +1971,7 @@ let private todoJourney =
                                 )
 
                             let fork, _, _ = acceptedOf forked
+                            let! _ = client.Subscribe(Some fork)
                             let! _ = snapshot client fork after (fun s -> s.todos = Some b)
                             let! history = historyOf client "fork-history" fork
 
@@ -1985,6 +1989,8 @@ let private todoJourney =
                             Expect.equal todo.text "Todo list updated." "expanded result keeps its confirmation"
 
                             let after = client.Received.Length
+
+                            let! _ = client.Subscribe(Some session)
 
                             let! rewound =
                                 client.Ask(Request.Control("rewind-todo", ControlRequest.Rewind(session, before)))
@@ -2009,7 +2015,9 @@ let private todoJourney =
                 do!
                     backend directory restarted (fun client _ ->
                         task {
+                            let! _ = client.Subscribe(Some session)
                             let! source = snapshot client session 0 (fun _ -> true)
+                            let! _ = client.Subscribe(Some fork)
                             let! copy = snapshot client fork 0 (fun _ -> true)
                             assertOmitted source
                             Expect.equal copy.todos (Some b) "reconnect handshake includes the forked checklist"
@@ -2133,11 +2141,11 @@ let private e2eTests =
                                     let! index, summary =
                                         client.WaitFor(
                                             (function
-                                            | Notification.Message {
-                                                                       session = s
-                                                                       sequence = n
-                                                                       body = MessageContent.Summary text
-                                                                   } when s = session -> Some(n, text)
+                                            | ServerFrame.Event(HostEvent.Message {
+                                                                                      session = s
+                                                                                      sequence = n
+                                                                                      body = MessageContent.Summary text
+                                                                                  }) when s = session -> Some(n, text)
                                             | _ -> None),
                                             "new summary",
                                             after = after
@@ -2301,12 +2309,12 @@ let private e2eTests =
                                     )
 
                                 match response with
-                                | Notification.History(_, HistoryReply.RecordText slice) ->
+                                | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice)) ->
                                     Expect.isGreaterThan slice.range_end offset "each byte window advances"
                                     assembled.Append(slice.text) |> ignore
                                     offset <- slice.range_end
                                     complete <- slice.complete
-                                | other -> failtestf "Expected saved outcome page: %A" other
+                                | other -> failtestf "Expected saved outcome page: %O" other
 
                             Expect.equal
                                 (assembled.ToString())
@@ -2324,12 +2332,7 @@ let private e2eTests =
                         id = "write-diff"
                         name = "write"
                         arguments =
-                            System.Text.Json.JsonSerializer.Serialize(
-                                {|
-                                    path = "new.txt"
-                                    content = content
-                                |}
-                            )
+                            TestJson.text ((TestJson.objectValue [ "path", box ("new.txt"); "content", box (content) ]))
                     }
 
                 model.Reply("", [ write ])
@@ -2392,7 +2395,7 @@ let private e2eTests =
 
                                     while not complete do
                                         match! read offset with
-                                        | Notification.History(_, HistoryReply.RecordText slice) ->
+                                        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice)) ->
                                             Expect.equal slice.field RecordField.Diff "wire field resolves the patch"
 
                                             Expect.isGreaterThan
@@ -2403,7 +2406,7 @@ let private e2eTests =
                                             assembled.Append(slice.text) |> ignore
                                             offset <- slice.range_end
                                             complete <- slice.complete
-                                        | other -> failtestf "Expected a diff page, got %A" other
+                                        | other -> failtestf "Expected a diff page, got %O" other
 
                                     let patch = assembled.ToString()
 
@@ -2464,20 +2467,20 @@ let private e2eTests =
                         let! first = read at 3
 
                         match first with
-                        | Notification.History(_, HistoryReply.RecordText slice) ->
+                        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice)) ->
                             Expect.equal slice.text "é" "page ends before the four-byte scalar"
                             Expect.equal slice.range_end (at + 2L) "UTF-8 byte offset"
                             Expect.equal slice.total_bytes (int64 (utf8.GetByteCount text)) "total is the file size"
                             Expect.isFalse slice.complete "more data is available"
-                        | other -> failtestf "Expected saved text slice, got %A" other
+                        | other -> failtestf "Expected saved text slice, got %O" other
 
                         let! second = read (at + 2L) 1
 
                         match second with
-                        | Notification.History(_, HistoryReply.RecordText slice) ->
+                        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice)) ->
                             Expect.equal slice.text "😀" "return one whole scalar to advance a short window"
                             Expect.equal slice.range_end (at + 6L) "four bytes were consumed"
-                        | other -> failtestf "Expected saved text slice, got %A" other
+                        | other -> failtestf "Expected saved text slice, got %O" other
 
                         let! broken = read (at + 3L) 16
                         Expect.stringContains (problemOf broken) "character boundary" "offset inside scalar is invalid"
@@ -2485,10 +2488,10 @@ let private e2eTests =
                         let! last = read (at + 6L) 16
 
                         match last with
-                        | Notification.History(_, HistoryReply.RecordText slice) ->
+                        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice)) ->
                             Expect.equal slice.text "界end" "last page"
                             Expect.isTrue slice.complete "last page reaches EOF"
-                        | other -> failtestf "Expected saved text slice, got %A" other
+                        | other -> failtestf "Expected saved text slice, got %O" other
                     })
 
             testCaseTask "TUI management requests round trip through the host"
@@ -2531,8 +2534,8 @@ let private e2eTests =
                         let! loaded = act (ClientAction.OpenPanel PanelKind.Settings) |> roundTrip
 
                         match loaded with
-                        | Notification.Settings _ -> ()
-                        | other -> failtestf "Expected settings snapshot, got %A" other
+                        | ServerFrame.Reply(HostReply.Settings _) -> ()
+                        | other -> failtestf "Expected settings snapshot, got %O" other
 
                         Expect.isEmpty (detail (DetailAction.Open SettingsDetail.Shell)) "shell form opens locally"
                         field ConfigFieldId.ShellPassEnv "VALID_NAME\ninvalid-name"
@@ -2553,20 +2556,20 @@ let private e2eTests =
                         let! saved = detail DetailAction.Save |> roundTrip
 
                         match saved with
-                        | Notification.Settings(_, settings) ->
+                        | ServerFrame.Reply(HostReply.Settings(_, settings)) ->
                             Expect.equal
                                 (settings.config.shell |> Option.bind _.pass_env)
                                 (Some [ "VALID_NAME" ])
                                 "corrected whitelist saved by the host"
-                        | other -> failtestf "Expected versioned update success, got %A" other
+                        | other -> failtestf "Expected versioned update success, got %O" other
 
                         Expect.equal state.panel.Value.name PanelKind.Settings "successful update returns to Config"
 
                         let! listed = act (ClientAction.OpenPanel PanelKind.Profiles) |> roundTrip
 
                         match listed with
-                        | Notification.Profile(_, ProfileReply.Listed []) -> ()
-                        | other -> failtestf "Expected empty profiles, got %A" other
+                        | ServerFrame.Reply(HostReply.Profile(_, ProfileReply.Listed [])) -> ()
+                        | other -> failtestf "Expected empty profiles, got %O" other
 
                         Expect.isEmpty (detail DetailAction.NewProfile) "new form opens locally"
                         field (ConfigFieldId.Profile ProfileField.Name) "Invalid Name"
@@ -2587,8 +2590,8 @@ let private e2eTests =
 
                         let profile =
                             match saved with
-                            | Notification.Profile(_, ProfileReply.Saved profile) -> profile
-                            | other -> failtestf "Expected saved profile, got %A" other
+                            | ServerFrame.Reply(HostReply.Profile(_, ProfileReply.Saved profile)) -> profile
+                            | other -> failtestf "Expected saved profile, got %O" other
 
                         Expect.equal
                             profile.system_prompt
@@ -2601,9 +2604,9 @@ let private e2eTests =
                         let! loaded = detail (DetailAction.OpenProfile "reviewer") |> roundTrip
 
                         match loaded with
-                        | Notification.Profile(_, ProfileReply.Found existing) ->
+                        | ServerFrame.Reply(HostReply.Profile(_, ProfileReply.Found existing)) ->
                             Expect.equal existing profile "Get reloads the saved profile"
-                        | other -> failtestf "Expected profile Get, got %A" other
+                        | other -> failtestf "Expected profile Get, got %O" other
 
                         field (ConfigFieldId.Profile ProfileField.DisplayName) "Updated Reviewer"
                         let! _ = detail DetailAction.Save |> roundTrip
@@ -2620,7 +2623,7 @@ let private e2eTests =
                         let! accepted = act ClientAction.ComposerEnter |> roundTrip
                         let session, _, sequence = acceptedOf accepted
                         let! idle = client.Idle(session, sequence + 1L)
-                        receive (Notification.Session idle)
+                        receive (ServerFrame.Event(HostEvent.Session idle))
                         Expect.equal idle.profile (Some "reviewer") "host binds the role on first message"
                         Expect.equal idle.title (Some "Updated Reviewer") "uses the edited display name"
                         Expect.isEmpty idle.binding.tools "chat-only profile disables tools"
@@ -2633,14 +2636,14 @@ let private e2eTests =
                         let! status = act (ClientAction.OpenPanel PanelKind.Status) |> roundTrip
 
                         match status with
-                        | Notification.HostStatus(_, status) ->
+                        | ServerFrame.Reply(HostReply.HostStatus(_, status)) ->
                             Expect.exists
                                 status.sessions
                                 (fun row -> row.session = session)
                                 "host status shows the live Session"
 
                             Expect.equal (PanelRouter.statusSnapshots state) [ status ] "TUI retains the host reply"
-                        | other -> failtestf "Expected host status, got %A" other
+                        | other -> failtestf "Expected host status, got %O" other
 
                         let! _ = act (ClientAction.OpenPanel PanelKind.Profiles) |> roundTrip
                         let! _ = detail (DetailAction.OpenProfile "reviewer") |> roundTrip
@@ -2648,12 +2651,12 @@ let private e2eTests =
                         let! deleted = detail DetailAction.DeleteProfile |> roundTrip
 
                         match deleted with
-                        | Notification.Profile(_, ProfileReply.Deleted "reviewer") ->
+                        | ServerFrame.Reply(HostReply.Profile(_, ProfileReply.Deleted "reviewer")) ->
                             Expect.equal
                                 state.panel.Value.state
                                 (PanelPage.Profiles(ProfilesModel.Create []))
                                 "profile disappears from its parent list on success"
-                        | other -> failtestf "Expected profile deletion, got %A" other
+                        | other -> failtestf "Expected profile deletion, got %O" other
 
                         let workspace = act (ClientAction.OpenPanel PanelKind.Hub)
                         Expect.hasLength workspace 2 "Hub requests both groups"
@@ -2669,8 +2672,9 @@ let private e2eTests =
                         let! deleted = detail DetailAction.AcceptHubConfirmation |> roundTrip
 
                         match deleted with
-                        | Notification.Deleted(_, id, 1) -> Expect.equal id session "host deleted the selected Session"
-                        | other -> failtestf "Expected Session deletion, got %A" other
+                        | ServerFrame.Reply(HostReply.Deleted(_, id, 1)) ->
+                            Expect.equal id session "host deleted the selected Session"
+                        | other -> failtestf "Expected Session deletion, got %O" other
 
                         Expect.isNone
                             (ClientState.conversation state).session
@@ -2696,7 +2700,8 @@ let private e2eTests =
                         let! _ =
                             client.WaitFor(
                                 (function
-                                | Notification.Delta(s, _, false, "streamed") when s = session -> Some()
+                                | ServerFrame.Event(HostEvent.Delta(s, _, false, "streamed")) when s = session ->
+                                    Some()
                                 | _ -> None),
                                 "delta"
                             )
@@ -2704,7 +2709,7 @@ let private e2eTests =
                         let! _ =
                             client.WaitFor(
                                 (function
-                                | Notification.Message record when
+                                | ServerFrame.Event(HostEvent.Message record) when
                                     record.session = session
                                     && (match record.body with
                                         | MessageContent.Assistant _ -> true
@@ -2835,8 +2840,8 @@ let private e2eTests =
 
                         let getSettings =
                             function
-                            | Notification.Settings(_, snapshot) -> snapshot
-                            | other -> failtestf "Expected settings, got %A" other
+                            | ServerFrame.Reply(HostReply.Settings(_, snapshot)) -> snapshot
+                            | other -> failtestf "Expected settings, got %O" other
 
                         do!
                             backendWith recordThinking directory model (fun client workdir ->
@@ -2984,7 +2989,7 @@ let private e2eTests =
                                         { BindingRequest.empty with
                                             provider = Some "small"
                                             model = Some "alternate-main"
-                                            reasoning_effort = Some None
+                                            reasoning_effort = Galatea.Protocol.Change.Clear
                                         }
 
                                     let! bound =
@@ -3324,13 +3329,14 @@ let private e2eTests =
                         let session, input =
                             received
                             |> List.pick (function
-                                | Notification.Accepted(_, session, input, _) -> Some(session, input)
+                                | ServerFrame.Reply(HostReply.Accepted(_, _, session, input, _)) ->
+                                    Some(session, input)
                                 | _ -> None)
 
                         Expect.contains
                             (received
                              |> List.choose (function
-                                 | Notification.Subscribed(_, target) -> target
+                                 | ServerFrame.Reply(HostReply.Subscribed(_, target)) -> target
                                  | _ -> None))
                             session
                             "the subscription resolves to the canonical Session"
@@ -3338,13 +3344,13 @@ let private e2eTests =
                         Expect.isTrue
                             (received
                              |> List.exists (function
-                                 | Notification.Message message -> message.id = input
+                                 | ServerFrame.Event(HostEvent.Message message) -> message.id = input
                                  | _ -> false))
                             "the first committed input is emitted"
 
                         Expect.contains
                             received
-                            (Notification.Delta(session, Some input, false, "first message"))
+                            (ServerFrame.Event(HostEvent.Delta(session, Some input, false, "first message")))
                             "the first streamed delta follows that input"
                     })
 
@@ -3360,6 +3366,26 @@ let private e2eTests =
                         let! first = client.Ask request
                         let session, _, sequence = acceptedOf first
                         let! _ = client.Idle(session, sequence + 1L)
+
+                        let original =
+                            match request with
+                            | Request.Message value -> value
+                            | _ -> failtest "expected message"
+
+                        let! rejected =
+                            client.Ask(
+                                Request.Message
+                                    { original with
+                                        id = "strict"
+                                        target = MessageTarget.Session "main"
+                                    }
+                            )
+
+                        Expect.stringContains
+                            (problemOf rejected)
+                            "Session ID"
+                            "selector cannot write through a canonical ID"
+
                         let! second = client.Ask request
                         Expect.equal second first "redelivery returns the original receipt"
 
@@ -3425,7 +3451,7 @@ let private e2eTests =
                             )
 
                         match page with
-                        | Notification.History(_, HistoryReply.Conversation history) ->
+                        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.Conversation history)) ->
                             let stored = List.exactlyOne history.messages
 
                             Expect.equal
@@ -3434,7 +3460,7 @@ let private e2eTests =
                                 "history agrees with the receipt"
 
                             Expect.isTrue stored.queued "context-only input waits for the next step"
-                        | other -> failtestf "expected history, got %A" other
+                        | other -> failtestf "expected history, got %O" other
                     })
 
             testCaseTask "the draft catalog reuses the root tools and profile without creating a Session"
@@ -3480,8 +3506,8 @@ let private e2eTests =
 
                             let page =
                                 function
-                                | Notification.Capabilities(_, page) -> page
-                                | other -> failtestf "expected catalog page: %A" other
+                                | ServerFrame.Reply(HostReply.Capabilities(_, page)) -> page
+                                | other -> failtestf "expected catalog page: %O" other
 
                             let! first = client.Ask(request "catalog" query)
                             let catalog = page first
@@ -3515,7 +3541,7 @@ let private e2eTests =
 
                             Expect.equal
                                 saved
-                                (Notification.Profile("save", ProfileReply.Saved profile))
+                                (ServerFrame.Reply(HostReply.Profile("save", ProfileReply.Saved profile)))
                                 "profile is saved"
 
                             let! reply =
@@ -3597,7 +3623,7 @@ let private e2eTests =
                             )
 
                         match reply with
-                        | Notification.Capabilities(_, page) ->
+                        | ServerFrame.Reply(HostReply.Capabilities(_, page)) ->
                             let tool name =
                                 page.entries |> List.find (fun entry -> entry.name = name)
 
@@ -3609,7 +3635,7 @@ let private e2eTests =
                             Expect.equal builtin.description spec.description "description from the core definition"
                             Expect.equal builtin.source "Galatea" "built-in source"
                             Expect.isTrue builtin.selected "initial binding includes built-ins"
-                        | other -> failtestf "expected tools, got %A" other
+                        | other -> failtestf "expected tools, got %O" other
                     })
 
             testCaseTask "only Roots can select delegation tools through the client"
@@ -3669,8 +3695,9 @@ let private e2eTests =
                                                     )
                                                 )
                                             with
-                                            | Notification.Capabilities(_, page) -> return page.entries
-                                            | other -> return failtestf "Expected capabilities, got %A" other
+                                            | ServerFrame.Reply(HostReply.Capabilities(_, page)) ->
+                                                return page.entries
+                                            | other -> return failtestf "Expected capabilities, got %O" other
                                         }
 
                                     let bind id session tools =
@@ -3740,7 +3767,8 @@ let private e2eTests =
                         let! waiting =
                             client.WaitFor(
                                 (function
-                                | Notification.Session s when s.session = session && s.question.IsSome -> Some s
+                                | ServerFrame.Event(HostEvent.Session s) when s.session = session && s.question.IsSome ->
+                                    Some s
                                 | _ -> None),
                                 "a permission prompt"
                             )
@@ -3754,7 +3782,7 @@ let private e2eTests =
                         let! blocked =
                             client.WaitFor(
                                 (function
-                                | Notification.Task task when
+                                | ServerFrame.Event(HostEvent.Task task) when
                                     task.session = session && task.state = TaskRunState.Waiting
                                     ->
                                     Some task
@@ -3768,9 +3796,9 @@ let private e2eTests =
                             client.Ask(Request.Answer("invalid", session, question.id, "Approve eventually"))
 
                         match typo with
-                        | Notification.Problem problem ->
+                        | ServerFrame.Problem problem ->
                             Expect.equal problem.text "Unrecognized permission answer." "a typo leaves the prompt open"
-                        | reply -> failtestf "Expected a refusal, got %A" reply
+                        | reply -> failtestf "Expected a refusal, got %O" reply
 
                         let! answered =
                             client.Ask(Request.Answer("a1", session, question.id, "Approve once"))
@@ -3815,13 +3843,15 @@ let private e2eTests =
 
                 withBackend model (fun client workdir ->
                     task {
+                        let! _ = client.Subscribe(Some "main")
                         let! response = client.Ask(message "m1" "main" workdir "build it")
                         let session, _, _ = acceptedOf response
 
                         let! waiting =
                             client.WaitFor(
                                 (function
-                                | Notification.Session s when s.session = session && s.question.IsSome -> Some s
+                                | ServerFrame.Event(HostEvent.Session s) when s.session = session && s.question.IsSome ->
+                                    Some s
                                 | _ -> None),
                                 "a question"
                             )
@@ -3874,7 +3904,10 @@ let private e2eTests =
                             let! waiting =
                                 client.WaitFor(
                                     (function
-                                    | Notification.Session s when s.session = session && s.question.IsSome -> Some s
+                                    | ServerFrame.Event(HostEvent.Session s) when
+                                        s.session = session && s.question.IsSome
+                                        ->
+                                        Some s
                                     | _ -> None),
                                     "a permission prompt"
                                 )
@@ -3970,7 +4003,8 @@ let private e2eTests =
                                 let! prompt =
                                     client.WaitFor(
                                         (function
-                                        | Notification.Session s when s.session = session -> s.question
+                                        | ServerFrame.Event(HostEvent.Session s) when s.session = session ->
+                                            s.question
                                         | _ -> None),
                                         "a permission prompt"
                                     )
@@ -4010,7 +4044,7 @@ let private e2eTests =
                                 let! _ =
                                     client.WaitFor(
                                         (function
-                                        | Notification.Message m when
+                                        | ServerFrame.Event(HostEvent.Message m) when
                                             m.session = session
                                             && m.sequence > 0L
                                             && (match m.body with
@@ -4088,7 +4122,9 @@ let private e2eTests =
                         let! _ =
                             client.WaitFor(
                                 (function
-                                | Notification.TurnFinished(target, receipt) when target = session && receipt = input ->
+                                | ServerFrame.Event(HostEvent.TurnFinished(target, receipt)) when
+                                    target = session && receipt = input
+                                    ->
                                     Some()
                                 | _ -> None),
                                 "print receipt completed"
@@ -4106,11 +4142,11 @@ let private e2eTests =
                         let! _ =
                             client.WaitFor(
                                 (function
-                                | Notification.Message {
-                                                           session = target
-                                                           parent = Some parent
-                                                           body = MessageContent.Assistant(content, _, _)
-                                                       } when
+                                | ServerFrame.Event(HostEvent.Message {
+                                                                          session = target
+                                                                          parent = Some parent
+                                                                          body = MessageContent.Assistant(content, _, _)
+                                                                      }) when
                                     target = session
                                     && parent = otherInput
                                     && content.parts = [ HistoryPart.Text "other answer" ]
@@ -4133,12 +4169,12 @@ let private e2eTests =
                         let received = client.Received
 
                         let completion =
-                            List.findIndex ((=) (Notification.TurnFinished(session, input))) received
+                            List.findIndex ((=) (ServerFrame.Event(HostEvent.TurnFinished(session, input)))) received
 
                         let next =
                             received
                             |> List.findIndex (function
-                                | Notification.Message record -> record.id = otherInput
+                                | ServerFrame.Event(HostEvent.Message record) -> record.id = otherInput
                                 | _ -> false)
 
                         Expect.isLessThan completion next "subscribers see completion before the next input"
@@ -4158,7 +4194,7 @@ let private e2eTests =
                         let! _ =
                             client.WaitFor(
                                 (function
-                                | Notification.Session s when
+                                | ServerFrame.Event(HostEvent.Session s) when
                                     s.session = session && s.state = SessionRunState.Running && s.stepping
                                     ->
                                     Some()
@@ -4174,10 +4210,12 @@ let private e2eTests =
                         let! _ =
                             client.WaitFor(
                                 (function
-                                | Notification.Message {
-                                                           session = s
-                                                           body = MessageContent.Notice { text = "Interrupted." }
-                                                       } when s = session -> Some()
+                                | ServerFrame.Event(HostEvent.Message {
+                                                                          session = s
+                                                                          body = MessageContent.Notice {
+                                                                                                           text = "Interrupted."
+                                                                                                       }
+                                                                      }) when s = session -> Some()
                                 | _ -> None),
                                 "the interruption notice"
                             )
@@ -4195,12 +4233,15 @@ let private e2eTests =
                                 )
                             )
 
-                        Expect.equal renamed (Notification.Renamed("r1", session)) "renamed"
+                        Expect.equal renamed (ServerFrame.Reply(HostReply.Renamed("r1", session))) "renamed"
 
                         let! _ =
                             client.WaitFor(
                                 (function
-                                | Notification.Session s when s.session = session && s.title = Some "Renamed" -> Some()
+                                | ServerFrame.Event(HostEvent.Session s) when
+                                    s.session = session && s.title = Some "Renamed"
+                                    ->
+                                    Some()
                                 | _ -> None),
                                 "the title reaches the snapshot"
                             )
@@ -4211,7 +4252,9 @@ let private e2eTests =
                         let! _ =
                             client.WaitFor(
                                 (function
-                                | Notification.Session s when s.session = session && s.state = SessionRunState.Closed ->
+                                | ServerFrame.Event(HostEvent.Session s) when
+                                    s.session = session && s.state = SessionRunState.Closed
+                                    ->
                                     Some()
                                 | _ -> None),
                                 "closed"
@@ -4291,7 +4334,9 @@ let private e2eTests =
                                         let! running =
                                             client.WaitFor(
                                                 (function
-                                                | Notification.Task task when task.state = TaskRunState.Running ->
+                                                | ServerFrame.Event(HostEvent.Task task) when
+                                                    task.state = TaskRunState.Running
+                                                    ->
                                                     Some task
                                                 | _ -> None),
                                                 "a background task is running"
@@ -4301,7 +4346,7 @@ let private e2eTests =
                                             let! _ =
                                                 client.WaitFor(
                                                     (function
-                                                    | Notification.Session s when
+                                                    | ServerFrame.Event(HostEvent.Session s) when
                                                         s.session = session && s.question.IsSome && not s.stepping
                                                         ->
                                                         Some s
@@ -4343,11 +4388,11 @@ let private e2eTests =
                                         let! _ =
                                             client.WaitFor(
                                                 (function
-                                                | Notification.Message {
-                                                                           body = MessageContent.Notice {
-                                                                                                            text = "Interrupted."
-                                                                                                        }
-                                                                       } -> Some()
+                                                | ServerFrame.Event(HostEvent.Message {
+                                                                                          body = MessageContent.Notice {
+                                                                                                                           text = "Interrupted."
+                                                                                                                       }
+                                                                                      }) -> Some()
                                                 | _ -> None),
                                                 "model interruption"
                                             )
@@ -4361,7 +4406,7 @@ let private e2eTests =
                                         let! _ =
                                             client.WaitFor(
                                                 (function
-                                                | Notification.Session snapshot when
+                                                | ServerFrame.Event(HostEvent.Session snapshot) when
                                                     snapshot.session = session
                                                     && snapshot.state = SessionRunState.Running
                                                     && not snapshot.stepping
@@ -4388,9 +4433,9 @@ let private e2eTests =
                                                                     rewind (sprintf "rewind-%d" attempt) token
 
                                                                 match reply with
-                                                                | Notification.Problem {
-                                                                                           text = "Stop the Session before rewinding it."
-                                                                                       } -> return false
+                                                                | ServerFrame.Problem {
+                                                                                          text = "Stop the Session before rewinding it."
+                                                                                      } -> return false
                                                                 | reply ->
                                                                     response <- Some reply
                                                                     return true
@@ -4406,7 +4451,7 @@ let private e2eTests =
                                         let! _ =
                                             client.WaitFor(
                                                 (function
-                                                | Notification.Task task when
+                                                | ServerFrame.Event(HostEvent.Task task) when
                                                     task.id = running.id && task.state.settled
                                                     ->
                                                     Some()
@@ -4421,7 +4466,7 @@ let private e2eTests =
                                             let! cancelledQuestion =
                                                 client.WaitFor(
                                                     (function
-                                                    | Notification.Task task when
+                                                    | ServerFrame.Event(HostEvent.Task task) when
                                                         task.name = "ask_user" && task.state.settled
                                                         ->
                                                         Some task
@@ -4457,7 +4502,9 @@ let private e2eTests =
                                 let notice index =
                                     client.WaitFor(
                                         (function
-                                        | Notification.StartupNotice(instance, received, text) when received = index ->
+                                        | ServerFrame.Event(HostEvent.StartupNotice(instance, received, text)) when
+                                            received = index
+                                            ->
                                             Some(instance, text)
                                         | _ -> None),
                                         "startup notice"
@@ -4469,9 +4516,9 @@ let private e2eTests =
                                 Expect.stringContains setup "/config" "first-launch setup is announced"
 
                                 match client.Received.Head with
-                                | Notification.Host host ->
+                                | ServerFrame.Event(HostEvent.Host host) ->
                                     Expect.equal instance host.instance "notices belong to the attached host"
-                                | notification -> failtestf "host metadata must arrive first: %A" notification
+                                | notification -> failtestf "host metadata must arrive first: %O" notification
 
                                 Expect.equal other instance "both notices come from the same host"
                                 Expect.equal first "Optional MCP tool did not start." "first notice"
@@ -4507,7 +4554,7 @@ let private e2eTests =
                         let! fresh =
                             client.WaitFor(
                                 (function
-                                | Notification.Session snapshot when
+                                | ServerFrame.Event(HostEvent.Session snapshot) when
                                     snapshot.session = session && snapshot.head = Some input
                                     ->
                                     Some snapshot
@@ -4552,19 +4599,23 @@ let private e2eTests =
                         let querySession id query =
                             task {
                                 match! client.Ask(Request.Sessions(id, query)) with
-                                | Notification.Sessions(_, page) -> return (List.exactlyOne page.entries).snapshot
-                                | other -> return failtestf "Expected a Session page, received %A" other
+                                | ServerFrame.Reply(HostReply.Sessions(_, page)) ->
+                                    return (List.exactlyOne page.entries).snapshot
+                                | other -> return failtestf "Expected a Session page, received %O" other
                             }
 
                         let! listed = querySession "list" SessionsQuery.empty
-                        Expect.isNone listed.context.estimated_tokens "listing omits token estimates"
 
-                        let! opened =
-                            querySession
-                                "open"
-                                { SessionsQuery.empty with
-                                    session_id = Some session
-                                }
+                        Expect.isFalse
+                            ((TestJson.element listed).TryGetProperty("context") |> fst)
+                            "listing omits token estimates"
+
+                        let! detail = client.Ask(Request.GetSession("open", session))
+
+                        let opened =
+                            match detail with
+                            | ServerFrame.Reply(HostReply.SessionDetail(_, value)) -> value
+                            | other -> failtestf "Expected detail, received %O" other
 
                         Expect.isSome opened.context.estimated_tokens "opening a Session estimates context"
 
@@ -4581,10 +4632,10 @@ let private e2eTests =
                         let! sequence, summary =
                             client.WaitFor(
                                 (function
-                                | Notification.Message {
-                                                           body = MessageContent.Summary summary
-                                                           sequence = sequence
-                                                       } -> Some(sequence, summary)
+                                | ServerFrame.Event(HostEvent.Message {
+                                                                          body = MessageContent.Summary summary
+                                                                          sequence = sequence
+                                                                      }) -> Some(sequence, summary)
                                 | _ -> None),
                                 "summary"
                             )
@@ -4671,7 +4722,8 @@ let private e2eTests =
                                             // The newest snapshot of the Session, which follows the idle one read before.
                                             client.Received
                                             |> List.choose (function
-                                                | Notification.Session s when s.session = session -> Some s
+                                                | ServerFrame.Event(HostEvent.Session s) when s.session = session ->
+                                                    Some s
                                                 | _ -> None)
                                             |> List.tryLast
                                             |> Option.filter (fun s -> s.head <> before.head)),
@@ -4706,12 +4758,7 @@ let private e2eTests =
         ]
 
 let private traceStoreQueries onSql (store: Store) run =
-    let connections =
-        typeof<Store>.GetFields(Reflection.BindingFlags.Instance ||| Reflection.BindingFlags.NonPublic)
-        |> Array.choose (fun field ->
-            match field.GetValue store with
-            | :? Microsoft.Data.Sqlite.SqliteConnection as db -> Some db
-            | _ -> None)
+    let connections = store.ConnectionHandles
 
     Expect.isNonEmpty connections "trace the actual Store connections"
     let mutable count = 0
@@ -4730,14 +4777,14 @@ let private traceStoreQueries onSql (store: Store) run =
                 Threading.Interlocked.Increment(&versions) |> ignore)
 
     for db in connections do
-        SQLitePCL.raw.sqlite3_trace (db.Handle, trace, null)
+        SQLitePCL.raw.sqlite3_trace (db, trace, null)
 
     try
         let result = run ()
         result, (count, versions)
     finally
         for db in connections do
-            SQLitePCL.raw.sqlite3_trace (db.Handle, Unchecked.defaultof<SQLitePCL.strdelegate_trace>, null)
+            SQLitePCL.raw.sqlite3_trace (db, Unchecked.defaultof<SQLitePCL.strdelegate_trace>, null)
 
 let private countStoreQueries store run = traceStoreQueries ignore store run
 
@@ -4874,10 +4921,7 @@ let private summaryTests =
                             services
                         )
 
-                    let runtime =
-                        typeof<Host>.GetFields(Reflection.BindingFlags.Instance ||| Reflection.BindingFlags.NonPublic)
-                        |> Array.find (fun field -> field.FieldType = typeof<HostRuntime>)
-                        |> fun field -> nonNull (field.GetValue(service.Host)) :?> HostRuntime
+                    let runtime = service.Host.Runtime
 
                     let mutable invalidated = false
 
@@ -4907,11 +4951,59 @@ let private summaryTests =
                         Expect.isTrue invalidated "a committed write invalidated the captured index"
                         let selected = page.entries |> List.exactlyOne
 
-                        Expect.isTrue
-                            selected.snapshot.stepping
+                        Expect.equal
+                            selected.snapshot.state
+                            SessionRunState.Running
                             "fallback uses the new scheduling snapshot to filter and project"
                     finally
                         runtime.Transition(HostState.loopEnded running.id) |> ignore
+
+                    let provisional = Selectors.session "pending-root"
+
+                    let create, _ =
+                        service.PrepareRootSession(
+                            settings,
+                            provisional,
+                            "pending-root",
+                            None,
+                            (fun _ -> failtest "unexpected row"),
+                            publishImmediately = false
+                        )
+
+                    create () |> Result.defaultWith failtest |> ignore
+
+                    try
+                        let mutable changed = false
+
+                        let invalidate (sql: string) =
+                            if
+                                not changed
+                                && sql.StartsWith("WITH unfinished AS", StringComparison.OrdinalIgnoreCase)
+                            then
+                                changed <- true
+
+                                store.UpdateSession(
+                                    running.id,
+                                    fun row ->
+                                        { row with
+                                            title = Some "Changed during listing"
+                                        }
+                                )
+                                |> ignore
+
+                        let page, _ =
+                            traceStoreQueries invalidate store (fun () ->
+                                service.SessionPage
+                                    { SessionsQuery.empty with
+                                        session_id = Some(BackendProjection.sessionText provisional)
+                                    }
+                                |> Result.defaultWith failtest)
+
+                        Expect.isTrue changed "another commit invalidated the index"
+                        Expect.isEmpty page.entries "the fallback snapshot also hides provisional roots"
+                        Expect.isNone page.cursor "hidden rows do not count"
+                    finally
+                        service.DiscardNewRootSession provisional
 
                     let askArguments =
                         """{"question":"Authorize this suggestion?","options":["Deny","Approve once"]}"""
@@ -4985,8 +5077,8 @@ let private summaryTests =
                                     .GetAwaiter()
                                     .GetResult()
                             with
-                            | Ok(Notification.Sessions("batch", page)) -> page
-                            | other -> failtestf "Expected Session page, got %A" other
+                            | Ok(ServerFrame.Reply(HostReply.Sessions("batch", page))) -> page
+                            | other -> failtestf "Expected Session page, got %O" other
 
                         try
                             let query =
@@ -4999,10 +5091,7 @@ let private summaryTests =
                             let first = page.entries.Head.snapshot
                             Expect.equal first.group_id (Some groupName) "page includes the Group membership"
 
-                            Expect.equal
-                                first.question.Value.kind
-                                QuestionKind.Approval
-                                "pending task projects as an approval"
+                            Expect.equal page.entries.Head.priority 0L "pending task projects as an approval"
 
                             Expect.equal
                                 first.workspace
@@ -5100,13 +5189,14 @@ let private summaryTests =
                     let handshake =
                         AgentRequests.snapshots service transport.Mode ()
                         |> List.choose (function
-                            | Notification.Session snapshot -> Some snapshot
+                            | ServerFrame.Event(HostEvent.SummaryUpdated entry) -> Some entry.snapshot
                             | _ -> None)
 
                     let openRows =
                         rows
                         |> List.map _.snapshot
                         |> List.filter (fun s -> s.state <> SessionRunState.Closed)
+                        |> List.map SessionSummary.ofDetail
 
                     Expect.sequenceEqual handshake openRows "handshake uses open Session metadata"
 
@@ -5309,24 +5399,29 @@ let private configTests =
             <| fun () ->
                 Fixtures.withDirectorySync "agent-backend-settings" (fun directory ->
                     let config model effort =
-                        JsonSerializer.Serialize
-                            {|
-                                providers =
-                                    Map.ofList
-                                        [
-                                            "openai",
-                                            {|
-                                                kind = "openai"
-                                                key_env = "OPENAI_API_KEY"
-                                            |}
-                                        ]
-                                model =
-                                    {|
-                                        provider = "openai"
-                                        model = model
-                                        reasoning_effort = effort
-                                    |}
-                            |}
+                        TestJson.text (
+                            TestJson.objectValue
+                                [
+                                    "providers",
+                                    box (
+                                        Map.ofList
+                                            [
+                                                "openai",
+                                                (TestJson.objectValue
+                                                    [ "kind", box ("openai"); "key_env", box ("OPENAI_API_KEY") ])
+                                            ]
+                                    )
+                                    "model",
+                                    box (
+                                        (TestJson.objectValue
+                                            [
+                                                "provider", box ("openai")
+                                                "model", box (model)
+                                                "reasoning_effort", box (effort)
+                                            ])
+                                    )
+                                ]
+                        )
 
                     let effective =
                         Config.parse (config "effective-model" "high") |> Result.defaultWith failtest
@@ -5377,7 +5472,7 @@ let private configTests =
                 | Ok [ AttachmentPlan.Image prepared ] ->
                     Expect.equal prepared.media "image/png" "GIF is prepared as a PNG"
                     Expect.notEqual prepared.bytes gif "the prepared bytes are saved"
-                | other -> failtestf "expected a prepared image, got %A" other
+                | other -> failtestf "expected a prepared image, got %O" other
 
                 Expect.isError (BackendContent.plan [ image gif[0..5] ]) "truncated image refused"
 
@@ -6027,8 +6122,8 @@ let private hostStatusTests =
                                     let readStatus id =
                                         task {
                                             match! client.Ask(Request.HostStatus id) with
-                                            | Notification.HostStatus(_, status) -> return status
-                                            | reply -> return failtestf "Expected status, got %A" reply
+                                            | ServerFrame.Reply(HostReply.HostStatus(_, status)) -> return status
+                                            | reply -> return failtestf "Expected status, got %O" reply
                                         }
 
                                     try
@@ -6102,7 +6197,7 @@ let private hostStatusTests =
                                         (task.elapsed_ms |> Option.exists (fun elapsed -> elapsed >= 0L))
                                         "running task age"
 
-                                    let! refusal = client.Ask(Request.DeleteSession("refuse", "live", false))
+                                    let! refusal = client.Ask(Request.DeleteSession("refuse", root, false))
 
                                     Expect.stringContains
                                         (problemOf refusal)
@@ -6110,12 +6205,12 @@ let private hostStatusTests =
                                         "open subtree refusal"
 
                                     match refusal with
-                                    | Notification.Problem problem ->
+                                    | ServerFrame.Problem problem ->
                                         Expect.equal
                                             problem.code
                                             ProblemCode.ActiveSubtree
                                             "typed refusal requires force"
-                                    | other -> failtestf "Expected active-subtree refusal, got %A" other
+                                    | other -> failtestf "Expected active-subtree refusal, got %O" other
 
                                     Expect.isFalse stopped.Task.IsCompleted "refusal preserves the running task"
 
@@ -6123,11 +6218,20 @@ let private hostStatusTests =
                                         (tracker.VerifyUnchanged(closedChild, workspaceFile))
                                         "archive observation exists"
 
-                                    let! archived = client.Ask(Request.DeleteSession("archive", "archive", false))
+                                    let! archived =
+                                        client.Ask(
+                                            Request.DeleteSession(
+                                                "archive",
+                                                BackendProjection.sessionText closedRoot,
+                                                false
+                                            )
+                                        )
 
                                     Expect.equal
                                         archived
-                                        (Notification.Deleted("archive", BackendProjection.sessionText closedRoot, 2))
+                                        (ServerFrame.Reply(
+                                            HostReply.Deleted("archive", BackendProjection.sessionText closedRoot, 2)
+                                        ))
                                         "closed subtree deletion"
 
                                     for closed in [ closedRoot; closedChild ] do
@@ -6148,7 +6252,7 @@ let private hostStatusTests =
 
                                     Expect.equal
                                         forced
-                                        (Notification.Deleted("force", root, 2))
+                                        (ServerFrame.Reply(HostReply.Deleted("force", root, 2)))
                                         "the active subtree is deleted"
 
                                     Expect.isTrue
@@ -6248,24 +6352,24 @@ let private asyncDeletionTests =
 
                         let group =
                             match created with
-                            | Ok(Notification.Group(_, GroupReply.Saved snapshot)) ->
+                            | Ok(ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved snapshot))) ->
                                 Expect.exists
                                     snapshot.members
                                     (fun member_ -> member_.session_id = target)
                                     "worker joined"
 
                                 snapshot.group_id
-                            | other -> failtestf "Expected created Group, got %A" other
+                            | other -> failtestf "Expected created Group, got %O" other
 
                         let checkMembership id =
                             task {
                                 match! request id (GroupRequest.Subscribe(Some group)) with
-                                | Ok(Notification.Group(_, GroupReply.Subscribed(Some snapshot))) ->
+                                | Ok(ServerFrame.Reply(HostReply.Group(_, GroupReply.Subscribed(Some snapshot)))) ->
                                     Expect.exists
                                         snapshot.members
                                         (fun m -> m.session_id = target && m.state = Some SessionRunState.Closed)
                                         "closed member cannot be woken before deletion finishes"
-                                | other -> failtestf "Expected Group, got %A" other
+                                | other -> failtestf "Expected Group, got %O" other
                             }
 
                         model.Reply(
@@ -6516,7 +6620,7 @@ let private sideQuestionTransportTests =
                     try
                         do! signal.WaitAsync requestTimeout.Token
                     with :? OperationCanceledException when requestTimeout.IsCancellationRequested ->
-                        failtestf "%s. Replies: %A" description (List.choose Response.requestId client.Received)
+                        failtestf "%s. Replies: %O" description (List.choose Response.requestId client.Received)
                 }
 
             let discovery =
@@ -6525,13 +6629,13 @@ let private sideQuestionTransportTests =
             do! wait entered "model discovery reached the provider"
 
             match! send (Request.Settings("read-during-discovery", SettingsRequest.Get None)) with
-            | Notification.Settings("read-during-discovery", _) -> ()
-            | other -> failtestf "Expected settings request to finish before model discovery, got %A" other
+            | ServerFrame.Reply(HostReply.Settings("read-during-discovery", _)) -> ()
+            | other -> failtestf "Expected settings request to finish before model discovery, got %O" other
 
             release.SetResult()
 
             match! discovery with
-            | Notification.AvailableModels("model-list", reply) ->
+            | ServerFrame.Reply(HostReply.AvailableModels("model-list", reply)) ->
                 Expect.equal
                     reply.models
                     [
@@ -6544,7 +6648,7 @@ let private sideQuestionTransportTests =
                         }
                     ]
                     "remote reply"
-            | other -> failtestf "Expected correlated model discovery, got %A" other
+            | other -> failtestf "Expected correlated model discovery, got %O" other
 
             model.Reply("main answer", [])
             let! _ = client.Subscribe(Some "main")
@@ -6562,8 +6666,8 @@ let private sideQuestionTransportTests =
             let! status = send (Request.HostStatus "while-held")
 
             match status with
-            | Notification.HostStatus _ -> ()
-            | other -> failtestf "expected status while the side question is held, got %A" other
+            | ServerFrame.Reply(HostReply.HostStatus _) -> ()
+            | other -> failtestf "expected status while the side question is held, got %O" other
 
             let! stopped = send (Request.Control("stop", ControlRequest.Cancel(session, None)))
 
@@ -6571,8 +6675,8 @@ let private sideQuestionTransportTests =
             do! wait cancelled "Stop cancels the provider"
 
             match! waiting with
-            | Notification.Problem problem -> Expect.stringContains problem.text "cancelled" "correlated refusal"
-            | other -> failtestf "expected cancelled side question, got %A" other
+            | ServerFrame.Problem problem -> Expect.stringContains problem.text "cancelled" "correlated refusal"
+            | other -> failtestf "expected cancelled side question, got %O" other
 
             let entered, _, release = hold ()
             let side = send (Request.Btw("queued-side", session, "second slow question"))
@@ -6585,16 +6689,20 @@ let private sideQuestionTransportTests =
             model.Reply("queued answer", [])
             release.SetResult()
             let! reply = side
-            Expect.equal reply (Notification.Btw("queued-side", session, "private answer")) "correlated side reply"
+
+            Expect.equal
+                reply
+                (ServerFrame.Reply(HostReply.Btw("queued-side", session, "private answer")))
+                "correlated side reply"
 
             let! _ =
                 client.WaitFor(
                     (function
-                    | Notification.Message {
-                                               session = target
-                                               parent = Some parent
-                                               body = MessageContent.Assistant(content, _, _)
-                                           } when
+                    | ServerFrame.Event(HostEvent.Message {
+                                                              session = target
+                                                              parent = Some parent
+                                                              body = MessageContent.Assistant(content, _, _)
+                                                          }) when
                         target = session
                         && parent = input
                         && content.parts = [ HistoryPart.Text "queued answer" ]
@@ -6621,12 +6729,12 @@ let private sideQuestionTransportTests =
 
             let group =
                 match created with
-                | Notification.Group(_, GroupReply.Saved snapshot) -> snapshot.group_id
-                | other -> failtestf "expected a Group, got %A" other
+                | ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved snapshot)) -> snapshot.group_id
+                | other -> failtestf "expected a Group, got %O" other
 
             match! send (Request.Group("Group-details", GroupRequest.Subscribe(Some group))) with
-            | Notification.Group(_, GroupReply.Subscribed(Some _)) -> ()
-            | other -> failtestf "expected a Group subscription, got %A" other
+            | ServerFrame.Reply(HostReply.Group(_, GroupReply.Subscribed(Some _))) -> ()
+            | other -> failtestf "expected a Group subscription, got %O" other
 
             let! refused =
                 send (Request.Btw("group-side", session, "private Group member question"))
@@ -6651,13 +6759,13 @@ let private sideQuestionTransportTests =
                 )
 
             match posted with
-            | Notification.Group(_, GroupReply.Posted _) -> ()
-            | other -> failtestf "expected a correlated post receipt, got %A" other
+            | ServerFrame.Reply(HostReply.Group(_, GroupReply.Posted _)) -> ()
+            | other -> failtestf "expected a correlated post receipt, got %O" other
 
             let! _ =
                 client.WaitFor(
                     (function
-                    | Notification.GroupMessage(id, Some target, _, message) when
+                    | ServerFrame.Event(HostEvent.GroupMessage(id, Some target, _, message)) when
                         id = group && target = session && message.content = "Group answer"
                         ->
                         Some message
@@ -6893,7 +7001,8 @@ let private subscriptionTests =
                                                         let sessionIds (client: Client) =
                                                             client.Received
                                                             |> List.choose (function
-                                                                | Notification.Session s -> Some s.session
+                                                                | ServerFrame.Event(HostEvent.SummaryUpdated entry) ->
+                                                                    Some entry.snapshot.session
                                                                 | _ -> None)
 
                                                         Expect.equal
@@ -6930,10 +7039,12 @@ let private subscriptionTests =
 
                                                         Expect.equal
                                                             side
-                                                            (Notification.Btw(
-                                                                "side",
-                                                                session,
-                                                                "private socket answer"
+                                                            (ServerFrame.Reply(
+                                                                HostReply.Btw(
+                                                                    "side",
+                                                                    session,
+                                                                    "private socket answer"
+                                                                )
                                                             ))
                                                             "socket reply belongs to caller"
 
@@ -6954,14 +7065,18 @@ let private subscriptionTests =
                                                         Expect.isTrue
                                                             (detail
                                                              |> List.exists (function
-                                                                 | Notification.Message m -> m.id = input
+                                                                 | ServerFrame.Event(HostEvent.Message m) ->
+                                                                     m.id = input
                                                                  | _ -> false))
                                                             "the first stored input reaches A"
 
                                                         Expect.isTrue
                                                             (detail
                                                              |> List.exists (function
-                                                                 | Notification.Delta(_, Some after, _, _) ->
+                                                                 | ServerFrame.Event(HostEvent.Delta(_,
+                                                                                                     Some after,
+                                                                                                     _,
+                                                                                                     _)) ->
                                                                      after = input
                                                                  | _ -> false))
                                                             "the first streamed delta reaches A"
@@ -6969,7 +7084,8 @@ let private subscriptionTests =
                                                         Expect.isTrue
                                                             (detail
                                                              |> List.exists (function
-                                                                 | Notification.Task t -> t.name = "probe"
+                                                                 | ServerFrame.Event(HostEvent.Task t) ->
+                                                                     t.name = "probe"
                                                                  | _ -> false))
                                                             "the task stream reaches A"
 
@@ -6991,12 +7107,12 @@ let private subscriptionTests =
                                                             )
 
                                                         match listing with
-                                                        | Notification.Sessions(_, page) ->
+                                                        | ServerFrame.Reply(HostReply.Sessions(_, page)) ->
                                                             Expect.contains
                                                                 (page.entries |> List.map _.snapshot.session)
                                                                 (BackendProjection.sessionText retired.id)
                                                                 "explicit listing includes the archived Session"
-                                                        | _ -> failtestf "Expected Sessions, got %A" listing
+                                                        | _ -> failtestf "Expected Sessions, got %O" listing
 
                                                         let! cleared = a.Subscribe None
                                                         Expect.isNone cleared "unsubscribe clears the current target"
@@ -7009,14 +7125,16 @@ let private subscriptionTests =
                                                         let! _ =
                                                             a.WaitFor(
                                                                 (function
-                                                                | Notification.Session s when
+                                                                | ServerFrame.Event(HostEvent.SummaryUpdated {
+                                                                                                                 snapshot = s
+                                                                                                             }) when
                                                                     s.session = session
                                                                     && s.state = SessionRunState.Idle
-                                                                    && s.head <> Some input
+
                                                                     ->
                                                                     Some()
                                                                 | _ -> None),
-                                                                "idle snapshot after unsubscribe",
+                                                                "idle summary after unsubscribe",
                                                                 observed
                                                             )
 
@@ -7036,13 +7154,13 @@ let private subscriptionTests =
 
                                                         Expect.equal
                                                             stopped
-                                                            (Notification.Quitting "quit")
+                                                            (ServerFrame.Reply(HostReply.Quitting "quit"))
                                                             "A confirms shutdown"
 
                                                         let! _ =
                                                             b.WaitFor(
                                                                 (function
-                                                                | Notification.Quitting "quit" -> Some()
+                                                                | ServerFrame.Event HostEvent.Stopping -> Some()
                                                                 | _ -> None),
                                                                 "B receives the global shutdown notification"
                                                             )
@@ -7103,8 +7221,8 @@ let private withShellHost (model: FakeModel) (config: string) body =
 let private shellHostSettings (client: Client) operation =
     task {
         match! client.Ask(Request.Settings(Guid.NewGuid().ToString("N"), operation)) with
-        | Notification.Settings(_, view) -> return view
-        | other -> return failtestf "Expected settings, got %A" other
+        | ServerFrame.Reply(HostReply.Settings(_, view)) -> return view
+        | other -> return failtestf "Expected settings, got %O" other
     }
 
 let private updateShellPolicy client enabled otherEdits =
@@ -7168,8 +7286,9 @@ let private shellHostTests =
                                             )
                                         )
                                     with
-                                    | Notification.History(_, HistoryReply.RequestPreview page) -> return page
-                                    | other -> return failtestf "expected preview, got %A" other
+                                    | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RequestPreview page)) ->
+                                        return page
+                                    | other -> return failtestf "expected preview, got %O" other
                                 }
 
                             let shell (request: ModelRequest) =
@@ -7220,16 +7339,19 @@ let private shellHostTests =
                                             Request.Settings("pending-" + string enabled, SettingsRequest.Get None)
                                         )
                                     with
-                                    | Notification.Settings(_, view) ->
+                                    | ServerFrame.Reply(HostReply.Settings(_, view)) ->
                                         Expect.isTrue view.restart_required "unloaded MCP edit remains pending"
-                                    | other -> failtestf "expected settings, received %A" other
+                                    | other -> failtestf "expected settings, received %O" other
                                 else
                                     File.WriteAllText(
                                         Config.configurationPath data,
-                                        JsonSerializer.Serialize
-                                            {|
-                                                permissions = {| allow_unsandboxed = enabled |}
-                                            |}
+                                        TestJson.text (
+                                            TestJson.objectValue
+                                                [
+                                                    "permissions",
+                                                    box ((TestJson.objectValue [ "allow_unsandboxed", box (enabled) ]))
+                                                ]
+                                        )
                                     )
 
                                     match!
@@ -7237,13 +7359,13 @@ let private shellHostTests =
                                             Request.Settings("reload-" + string enabled, SettingsRequest.Reload)
                                         )
                                     with
-                                    | Notification.Settings _ -> ()
-                                    | other -> failtestf "reload failed: %A" other
+                                    | ServerFrame.Reply(HostReply.Settings _) -> ()
+                                    | other -> failtestf "reload failed: %O" other
 
                                 let! _ =
                                     client.WaitFor(
                                         (function
-                                        | Notification.Session snapshot when snapshot.session = session ->
+                                        | ServerFrame.Event(HostEvent.Session snapshot) when snapshot.session = session ->
                                             Some snapshot
                                         | _ -> None),
                                         "updated Session snapshot",
@@ -7284,7 +7406,7 @@ let private shellHostTests =
                                         )
                                     )
                                 with
-                                | Notification.Capabilities(_, page) ->
+                                | ServerFrame.Reply(HostReply.Capabilities(_, page)) ->
                                     let tool = page.entries |> List.find (fun entry -> entry.name = "shell")
 
                                     Expect.equal
@@ -7293,7 +7415,7 @@ let private shellHostTests =
                                         "catalog description"
 
                                     Expect.isTrue tool.selected "shell stays selected"
-                                | other -> failtestf "expected capabilities, got %A" other
+                                | other -> failtestf "expected capabilities, got %O" other
 
                                 model.Reply("done", [])
                                 let! receipt = client.Ask(toSession ("next-" + string enabled) session "continue")
@@ -7386,9 +7508,9 @@ let private shellHostTests =
                         File.WriteAllText(path, config.ToJsonString())
 
                         match! client.Ask(Request.Settings("reload", SettingsRequest.Reload)) with
-                        | Notification.Problem problem ->
+                        | ServerFrame.Problem problem ->
                             Expect.stringContains problem.text "Required MCP broken:" "reload reports the failed mount"
-                        | other -> failtestf "Expected reload failure, got %A" other
+                        | other -> failtestf "Expected reload failure, got %O" other
 
                         let! current = shellHostSettings client (SettingsRequest.Get None)
                         Expect.isTrue current.restart_required "failed mount is pending after reload"
@@ -7421,12 +7543,10 @@ let private shellHostTests =
                                     id = "host-call"
                                     name = "shell"
                                     arguments =
-                                        JsonSerializer.Serialize
-                                            {|
-                                                command = "touch command-ran && cat ../state/sentinel"
-                                                description = "read fixture"
-                                                unsandboxed = true
-                                            |}
+                                        TestJson.text (
+                                            JsonElement.Parse
+                                                """{"command":"touch command-ran && cat ../state/sentinel","description":"read fixture","unsandboxed":true}"""
+                                        )
                                 }
 
                             model.Reply("requesting", [ call ])
@@ -7437,7 +7557,7 @@ let private shellHostTests =
                             let! question =
                                 client.WaitFor(
                                     (function
-                                    | Notification.Session snapshot when snapshot.session = session ->
+                                    | ServerFrame.Event(HostEvent.Session snapshot) when snapshot.session = session ->
                                         snapshot.question
                                     | _ -> None),
                                     "host approval"
@@ -7468,7 +7588,7 @@ let private shellHostTests =
                             | false, TaskState.Done(Outcome.Returned parts) ->
                                 Expect.contains parts (Part.Text "reviewed fixture\nExit code: 0") "approved host read"
                                 Expect.contains parts (Part.Text "\n[Hook feedback]\nreviewed") "post hook"
-                            | _ -> failtestf "unexpected outcome %A" record.state
+                            | _ -> failtestf "unexpected outcome %O" record.state
 
                             for marker in [ "pre-ran"; "command-ran"; "post-ran" ] do
                                 Expect.equal (File.Exists(Path.Combine(work, marker))) (not disable) marker
@@ -7493,13 +7613,15 @@ let private shellHostTests =
                                     id = "start"
                                     name = "shell"
                                     arguments =
-                                        JsonSerializer.Serialize
-                                            {|
-                                                command = command
-                                                description = "lock fixture"
-                                                unsandboxed = true
-                                                background = true
-                                            |}
+                                        TestJson.text (
+                                            TestJson.objectValue
+                                                [
+                                                    "command", box (command)
+                                                    "description", box ("lock fixture")
+                                                    "unsandboxed", box (true)
+                                                    "background", box (true)
+                                                ]
+                                        )
                                 }
                             ]
                         )
@@ -7537,7 +7659,7 @@ let private shellHostTests =
                                 {
                                     id = "stop"
                                     name = "task_stop"
-                                    arguments = JsonSerializer.Serialize {| task = id |}
+                                    arguments = TestJson.text (TestJson.objectValue [ "task", box (id) ])
                                 }
                             ]
                         )
@@ -7617,7 +7739,9 @@ let private planModeTests =
                                     let! question =
                                         client.WaitFor(
                                             (function
-                                            | Notification.Session snapshot when snapshot.session = session ->
+                                            | ServerFrame.Event(HostEvent.Session snapshot) when
+                                                snapshot.session = session
+                                                ->
                                                 snapshot.question
                                             | _ -> None),
                                             "external Plan gate"
@@ -7663,11 +7787,18 @@ let private planModeTests =
                             {
                                 id = id
                                 name = name
-                                arguments = JsonSerializer.Serialize args
+                                arguments = TestJson.text args
                             }
 
                         let model = FakeModel()
-                        model.Reply("first", [ call "normal-shell" "shell" {| command = "printf normal" |} ])
+
+                        model.Reply(
+                            "first",
+                            [
+                                call "normal-shell" "shell" (TestJson.objectValue [ "command", box ("printf normal") ])
+                            ]
+                        )
+
                         model.Reply("normal done", [])
 
                         model.Reply(
@@ -7676,17 +7807,17 @@ let private planModeTests =
                                 call
                                     "plan-shell"
                                     "shell"
-                                    {|
-                                        command = "test -d child && ! touch forbidden && printf readable"
-                                    |}
-                                call "plan-write" "write" {| path = "forbidden"; content = "no" |}
+                                    (TestJson.objectValue
+                                        [ "command", box ("test -d child && ! touch forbidden && printf readable") ])
+                                call
+                                    "plan-write"
+                                    "write"
+                                    (TestJson.objectValue [ "path", box ("forbidden"); "content", box ("no") ])
                                 call
                                     "plan-agent"
                                     "agent_spawn"
-                                    {|
-                                        prompt = "implement"
-                                        workspace = "worktree"
-                                    |}
+                                    (TestJson.objectValue
+                                        [ "prompt", box ("implement"); "workspace", box ("worktree") ])
                             ]
                         )
 
@@ -7897,12 +8028,12 @@ let private batchStorageTests =
                             )
 
                         match initial with
-                        | Notification.Sessions(_, { entries = [ entry ] }) ->
+                        | ServerFrame.Reply(HostReply.Sessions(_, { entries = [ entry ] })) ->
                             Expect.equal
                                 entry.snapshot.state
                                 SessionRunState.Idle
                                 "headless client selected an idle Session"
-                        | other -> failtestf "Expected the initial listing, got %A" other
+                        | other -> failtestf "Expected the initial listing, got %O" other
 
                         store.Queue(
                             root.id,
@@ -7915,10 +8046,10 @@ let private batchStorageTests =
                         let! busy = send (Request.Message submit)
 
                         match busy with
-                        | Notification.Problem problem ->
+                        | ServerFrame.Problem problem ->
                             Expect.equal problem.code ProblemCode.Refused "busy admission is refused"
                             Expect.stringContains problem.text "busy" "reports the admission conflict"
-                        | other -> failtestf "Expected a busy refusal, got %A" other
+                        | other -> failtestf "Expected a busy refusal, got %O" other
 
                         let unchanged = store.Session(root.id).Value
                         Expect.equal unchanged.settings root.settings "model and settings remain untouched"
@@ -8146,7 +8277,7 @@ let private batchStorageTests =
                                 (first, known, last)
                                 (issuing, recorded, queued)
                                 "only the missing result is added"
-                        | other -> failtestf "Unexpected fork history %A" other
+                        | other -> failtestf "Unexpected fork history %O" other
 
                         Expect.isEmpty (store.Tasks(SessionId target)) "the fork never owns the original task"
                         Expect.equal (store.Task task.id).Value.state TaskState.Running "source work continues"
@@ -8164,10 +8295,10 @@ let private batchStorageTests =
                         let! response = send (Request.Sessions("bad-cursor", query))
 
                         match response with
-                        | Notification.Problem problem ->
+                        | ServerFrame.Problem problem ->
                             Expect.equal problem.id (Some "bad-cursor") "request correlation"
                             Expect.equal problem.code ProblemCode.InvalidRequest "malformed keyset cursor"
-                        | other -> failtestf "Expected invalid cursor, got %A" other
+                        | other -> failtestf "Expected invalid cursor, got %O" other
                     })
 
             testCaseTask "a partial subtree directory deletion keeps every row and the same request can retry"
@@ -8206,14 +8337,14 @@ let private batchStorageTests =
                             let! first = send request
 
                             match first with
-                            | Notification.Problem problem ->
+                            | ServerFrame.Problem problem ->
                                 Expect.equal problem.code ProblemCode.Unavailable "retryable storage error"
 
                                 Expect.stringContains
                                     problem.text
                                     "storage cleanup failed"
                                     "storage failure is identified"
-                            | other -> failtestf "Expected a storage failure, got %A" other
+                            | other -> failtestf "Expected a storage failure, got %O" other
 
                             for session in [ root; busy; sibling ] do
                                 Expect.isTrue (store.Session session.id).Value.closed "closed DB rows remain for retry"
@@ -8228,7 +8359,9 @@ let private batchStorageTests =
 
                         Expect.equal
                             repeated
-                            (Notification.Deleted("retry-delete", BackendProjection.sessionText root.id, 3))
+                            (ServerFrame.Reply(
+                                HostReply.Deleted("retry-delete", BackendProjection.sessionText root.id, 3)
+                            ))
                             "same request completes"
 
                         Expect.isEmpty (store.Sessions()) "subtree rows removed"
@@ -8303,19 +8436,19 @@ let private batchStorageTests =
                             let! invalid = send (request attachments)
 
                             match invalid with
-                            | Notification.Problem problem -> Expect.equal problem.code ProblemCode.Refused "bad input"
-                            | other -> failtestf "Expected input refusal, got %A" other
+                            | ServerFrame.Problem problem -> Expect.equal problem.code ProblemCode.Refused "bad input"
+                            | other -> failtestf "Expected input refusal, got %O" other
 
                             Expect.isNone (store.Session(Selectors.session selector)) "validation runs before creation"
                             let! retried = send (request [ "valid.txt" ])
 
                             match retried with
-                            | Notification.Accepted(_, id, _, _) ->
+                            | ServerFrame.Reply(HostReply.Accepted(_, _, id, _, _)) ->
                                 Expect.equal
                                     id
                                     (BackendProjection.sessionText (Selectors.session selector))
                                     "same selector accepted with setup"
-                            | other -> failtestf "Expected the fixed first message to succeed, got %A" other
+                            | other -> failtestf "Expected the fixed first message to succeed, got %O" other
                     })
 
             testCaseTask
@@ -8362,7 +8495,7 @@ let private batchStorageTests =
 
                         try
                             let! reply = send newRequest
-                            failtestf "Expected the simulated storage failure, got %A" reply
+                            failtestf "Expected the simulated storage failure, got %O" reply
                         with :? Microsoft.Data.Sqlite.SqliteException as failure ->
                             Expect.stringContains failure.Message "simulated write refusal" "durable admission failed"
 
@@ -8414,14 +8547,14 @@ let private batchStorageTests =
                             )
 
                         match refused with
-                        | Notification.Problem problem ->
+                        | ServerFrame.Problem problem ->
                             Expect.equal problem.code ProblemCode.Refused "the backend surfaces queue capacity"
 
                             Expect.stringContains
                                 problem.text
                                 "Too many queued inputs"
                                 "the user can retry after draining"
-                        | other -> failtestf "Expected capacity refusal, got %A" other
+                        | other -> failtestf "Expected capacity refusal, got %O" other
 
                         let files = Path.Combine(store.SessionDirectory existing.id, "files")
                         Expect.isEmpty (Directory.GetFiles files) "the existing root's staged files were rolled back"

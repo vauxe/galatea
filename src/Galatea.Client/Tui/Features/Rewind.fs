@@ -26,7 +26,7 @@ module internal Rewind =
             if pending.IsSome then
                 "Confirm pending rewind"
             else
-                sprintf "Rewind · %d subsequent turn(s)" laterTurns
+                $"Rewind · {laterTurns} subsequent turn(s)"
 
         let description =
             if pending.IsSome then

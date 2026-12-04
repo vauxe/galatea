@@ -249,25 +249,16 @@ let tests =
 
                 let entries =
                     [|
-                        {|
-                            id = "input:record"
-                            kind = "user"
-                            label = "You"
-                            text = "retained shell context"
-                            sequence = 20L
-                            record = "record"
-                            state = "complete"
-                            availability = "exact"
-                        |}
+                        (JsonElement.Parse
+                            """{"id":"input:record","kind":"user","label":"You","text":"retained shell context","sequence":20,"record":"record","state":"complete","availability":"exact"}""")
                     |]
 
                 let loaded, _ =
                     (ClientTransition.update 0L)
                         (ClientEvent.Received(
-                            HistoryResponseFixtures.notification (
-                                request,
-                                JsonFixture.objectValue [ "entries", HostJson.serializeToElement entries ]
-                            )
+                            HistoryResponseFixtures.notification
+                                "session"
+                                (request, JsonFixture.objectValue [ "entries", TestJson.element entries ])
                         ))
                         loading
 
@@ -275,7 +266,11 @@ let tests =
 
                 let accepted, _ =
                     (ClientTransition.update 0L)
-                        (ClientEvent.Received(Notification.Accepted("shell-local", "session", "record", 20L)))
+                        (ClientEvent.Received(
+                            ServerFrame.Reply(
+                                HostReply.Accepted(AdmissionKind.Message, "shell-local", "session", "record", 20L)
+                            )
+                        ))
                         loaded
 
                 let view = accepted.conversations["main"]

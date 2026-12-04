@@ -62,7 +62,11 @@ module internal GroupForms =
             workspace = workspace
             provider = value GroupMemberField.Provider |> optional
             model = value GroupMemberField.Model |> optional
-            reasoning_effort = value GroupMemberField.Effort |> optional |> Option.map Some
+            reasoning_effort =
+                value GroupMemberField.Effort
+                |> optional
+                |> Option.map Change.Set
+                |> Option.defaultValue Change.Keep
         },
         (if workspace = GroupWorkspace.None then
              None

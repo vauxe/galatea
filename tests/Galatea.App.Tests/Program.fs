@@ -75,6 +75,7 @@ let private run argv =
                 CollaborationTests.tests
                 RequestDecodingTests.tests
                 ReplyDecodingTests.tests
+                ReflectionGateTests.tests
                 ProtocolSchemaTests.tests
                 InProcessTransportTests.tests
                 SocketInputTests.tests
@@ -108,9 +109,11 @@ let private runAsyncProbes argv =
 
 [<EntryPoint>]
 let main argv =
+    if System.Text.Json.JsonSerializer.IsReflectionEnabledByDefault then
+        failwith "JSON reflection must be disabled."
+
     match argv with
     | [| "--json-readers-probe" |] ->
-        System.AppContext.SetSwitch("System.Text.Json.JsonSerializer.IsReflectionEnabledByDefault", false)
         JsonCodecTests.reflectionDisabledProbe ()
         0
     | _ ->

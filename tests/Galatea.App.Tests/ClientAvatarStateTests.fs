@@ -226,7 +226,7 @@ let private bridgeTests =
                     PanelPage.ProfileDetail(ProfileForm.Create(ProfileDetail.ConfirmDelete "p"))
                     PanelPage.GroupEditor(GroupDetail.ConfirmDelete("c", "Group"))
                 ] do
-                testCase (sprintf "destructive %A" panel.kind)
+                testCase (sprintf "destructive %O" panel.kind)
                 <| fun () ->
                     let input, _ =
                         observe
@@ -556,7 +556,10 @@ let private outcomeTests =
                 let admission, sent = observe 243. sending tracker
                 Expect.isNone admission.CacheAgeSeconds "sending clears the cue before the running snapshot"
 
-                let accepted = sending |> receive (Notification.Accepted(id, "main", "next", 1L))
+                let accepted =
+                    sending
+                    |> receive (ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Message, id, "main", "next", 1L)))
+
                 Expect.isFalse accepted.sessions["main"].stepping "receipt arrives before stepping"
                 Expect.isFalse (accepted.pending.ContainsKey id) "the send is acknowledged"
                 let acknowledged, acceptedTracker = observe 244. accepted sent
@@ -568,10 +571,9 @@ let private outcomeTests =
                 let refused =
                     sending
                     |> receive (
-                        Notification.Problem
+                        ServerFrame.Problem
                             {
-                                id = Some id
-                                session = Some "main"
+                                owner = ProblemOwner.Request id
                                 code = ProblemCode.Refused
                                 text = "Message refused."
                             }
@@ -587,13 +589,16 @@ let private outcomeTests =
 
                 match sharing.pending["share"].request with
                 | Request.Message { context_only = true } -> ()
-                | request -> failtestf "Expected a context-only message, got %A" request
+                | request -> failtestf "Expected a context-only message, got %O" request
 
                 let shared, sharingTracker = observe 243. sharing tracker
                 Expect.equal shared.CacheAgeSeconds (Some 241.) "context-only sends keep showing the cache age"
 
                 let receivedShare =
-                    sharing |> receive (Notification.Accepted("share", "main", "shell-input", 1L))
+                    sharing
+                    |> receive (
+                        ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Message, "share", "main", "shell-input", 1L))
+                    )
 
                 let receivedAge, _ = observe 244. receivedShare sharingTracker
                 Expect.equal receivedAge.CacheAgeSeconds (Some 242.) "context-only acknowledgement keeps the timestamp"
@@ -646,7 +651,7 @@ let private outcomeTests =
                                                       target = MessageTarget.Selector("main", _)
                                                   }
                     } ] -> ()
-                | pending -> failtestf "Expected one selector-addressed message, got %A" pending
+                | pending -> failtestf "Expected one selector-addressed message, got %O" pending
 
                 let admission, _ = observe 242. sending tracker
                 Expect.isNone admission.CacheAgeSeconds "submission clears the age before model work"
@@ -725,7 +730,7 @@ let private outcomeTests =
                 let id =
                     match sending.pending |> Map.toList |> List.map (snd >> _.request) with
                     | [ Request.Group(id, GroupRequest.Post("group", "hello", _)) ] -> id
-                    | requests -> failtestf "Expected one post to the active Group, got %A" requests
+                    | requests -> failtestf "Expected one post to the active Group, got %O" requests
 
                 let admission, tracker = observe 242. sending tracker
                 Expect.isNone admission.CacheAgeSeconds "the pending post clears the age immediately"
@@ -733,20 +738,22 @@ let private outcomeTests =
                 let acknowledged =
                     sending
                     |> receive (
-                        Notification.Group(
-                            id,
-                            GroupReply.Posted
-                                {
-                                    group_id = "group"
-                                    seq = 1L
-                                    id = "post"
-                                    sender_kind = GroupActorKind.User
+                        ServerFrame.Reply(
+                            HostReply.Group(
+                                id,
+                                GroupReply.Posted
+                                    {
+                                        group_id = "group"
+                                        seq = 1L
+                                        id = "post"
+                                        sender_kind = GroupActorKind.User
 
-                                    session_id = None
-                                    handle = "You"
-                                    content = "hello"
-                                    created_at = 0L
-                                }
+                                        session_id = None
+                                        handle = "You"
+                                        content = "hello"
+                                        created_at = 0L
+                                    }
+                            )
                         )
                     )
 
@@ -770,10 +777,9 @@ let private outcomeTests =
                     ClientTransition.update
                         0L
                         (ClientEvent.Received(
-                            Notification.Problem
+                            ServerFrame.Problem
                                 {
-                                    id = Some id
-                                    session = Some "main"
+                                    owner = ProblemOwner.Request id
                                     code = ProblemCode.Refused
                                     text = "The Session budget is spent."
                                 }
@@ -821,7 +827,10 @@ let private outcomeTests =
                         "the transport reconnect still has stale Session data"
 
                     let refreshed =
-                        ClientTransition.update 0L (ClientEvent.Received(Notification.Session(session false))) connected
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Session(session false))))
+                            connected
                         |> fst
 
                     let idle, tracker = observe 601. refreshed tracker
@@ -829,7 +838,7 @@ let private outcomeTests =
                     Expect.equal tracker.LastModelActivityAt (Some 1.) "the pre-outage timestamp is preserved"
                     Expect.equal idle.CacheAgeSeconds (Some 600.) "reconnect retains the real elapsed cache age"
                     Expect.equal idle.CompletedTurnRevision 0 "the idle baseline is not a completion"
-            testCase "empty reconnect metadata keeps stale stepping offline"
+            testCase "unavailable reconnect metadata keeps stale stepping offline"
             <| fun () ->
                 let running = state true
                 let _, tracker = observe 1. running AvatarDirectorFixture.initial
@@ -845,12 +854,19 @@ let private outcomeTests =
                 let id =
                     reconnecting.pending
                     |> Map.toList
-                    |> List.find (fun (_, pending) -> pending.context = RequestContext.SessionMetadata)
+                    |> List.find (fun (_, pending) -> pending.operation = ClientOperation.SessionMetadata)
                     |> fst
 
                 let empty =
                     reconnecting
-                    |> receive (Notification.Sessions(id, { entries = []; cursor = None }))
+                    |> receive (
+                        ServerFrame.Problem
+                            {
+                                owner = ProblemOwner.Request id
+                                code = ProblemCode.Unavailable
+                                text = "Session unavailable."
+                            }
+                    )
 
                 Expect.isFalse (ClientState.hasPendingMetadata None empty) "the metadata request has retired"
                 Expect.isEmpty empty.metadataRefresh "the refresh queue is empty"
@@ -864,7 +880,7 @@ let private outcomeTests =
                 let task id =
                     HistoryResponseFixtures.task "main" id id "read" TaskRunState.Running
 
-                let running = state true |> receive (Notification.Task(task "old"))
+                let running = state true |> receive (ServerFrame.Event(HostEvent.Task(task "old")))
                 let _, tracker = observe 1. running AvatarDirectorFixture.initial
 
                 let offline =
@@ -878,28 +894,12 @@ let private outcomeTests =
                 let id =
                     reconnecting.pending
                     |> Map.toList
-                    |> List.find (fun (_, pending) -> pending.context = RequestContext.SessionMetadata)
+                    |> List.find (fun (_, pending) -> pending.operation = ClientOperation.SessionMetadata)
                     |> fst
 
                 let refreshed =
                     reconnecting
-                    |> receive (
-                        Notification.Sessions(
-                            id,
-                            {
-                                entries =
-                                    [
-                                        {
-                                            snapshot = session false
-                                            activity = ""
-                                            priority = 0L
-                                            last_activity = 0L
-                                        }
-                                    ]
-                                cursor = None
-                            }
-                        )
-                    )
+                    |> receive (ServerFrame.Reply(HostReply.SessionDetail(id, session false)))
 
                 Expect.equal
                     (ClientState.activeCalls "main" refreshed |> List.map _.call)
@@ -913,12 +913,14 @@ let private outcomeTests =
                 let stillIdle, tracker = observe 5. refreshed tracker
                 Expect.equal stillIdle.CacheAgeSeconds (Some 4.) "the retained call also stays stale on later frames"
 
-                let newCall = refreshed |> receive (Notification.Task(task "new"))
+                let newCall = refreshed |> receive (ServerFrame.Event(HostEvent.Task(task "new")))
                 let activity, tracker = observe 6. newCall tracker
                 Expect.isTrue activity.IsRunningTool "a new call is live"
                 Expect.equal tracker.LastModelActivityAt (Some 6.) "new work refreshes the clock"
 
-                let nextTurn = newCall |> receive (Notification.Session(session true))
+                let nextTurn =
+                    newCall |> receive (ServerFrame.Event(HostEvent.Session(session true)))
+
                 let input, tracker = observe 7. nextTurn tracker
                 Expect.isTrue tracker.Stepping "a new turn is observed"
                 Expect.isNone input.CacheAgeSeconds "the new turn keeps the cue clear"
@@ -1081,7 +1083,11 @@ let private outcomeTests =
                     HistoryResponseFixtures.notice "main" "historical" None 2L "Missed prior failure."
 
                 let page = HistoryResponseFixtures.page [ historical ] [] None
-                let replayed = loading |> receive (Notification.History(historyId, page))
+
+                let replayed =
+                    loading
+                    |> receive (ServerFrame.Reply(HostReply.History(historyId, "main", page)))
+
                 Expect.isNone replayed.conversations["main"].historyRequest "catch-up finished"
                 Expect.isTrue (replayed.conversations["main"].items.ContainsKey "input:historical") "notice was loaded"
 
@@ -1101,7 +1107,7 @@ let private outcomeTests =
                     HistoryResponseFixtures.notice "main" "live" (Some "historical") 3L "Live failure."
 
                 let input, tracker =
-                    observe 4. (replayed |> receive (Notification.Message live)) tracker
+                    observe 4. (replayed |> receive (ServerFrame.Event(HostEvent.Message live))) tracker
 
                 Expect.isTrue tracker.HasError "a live notice still latches an error"
 

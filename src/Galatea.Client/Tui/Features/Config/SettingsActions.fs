@@ -31,10 +31,10 @@ module internal SettingsActions =
 
             let summary =
                 match workdir, model, Option.flatten effort with
-                | _, Some m, Some e -> Some(sprintf "Model: %s · effort: %s." m e)
-                | _, Some m, None -> Some(sprintf "Session model: %s." m)
-                | _, None, Some e -> Some(sprintf "Reasoning effort: %s." e)
-                | Some w, None, None -> Some(sprintf "Working directory: %s." w)
+                | _, Some m, Some e -> Some($"Model: {m} · effort: {e}.")
+                | _, Some m, None -> Some($"Session model: {m}.")
+                | _, None, Some e -> Some($"Reasoning effort: {e}.")
+                | Some w, None, None -> Some($"Working directory: {w}.")
                 | None, None, None when effort.IsSome -> Some "Reasoning effort cleared."
                 | None, None, None -> None
 
@@ -73,7 +73,7 @@ module internal SettingsActions =
                 { BindingRequest.empty with
                     workdir = workdir
                     model = model
-                    reasoning_effort = effort
+                    reasoning_effort = Change.ofOverride effort
                 }
 
             sendControl (fun session -> ControlRequest.Bind(session, change)) state
@@ -303,11 +303,11 @@ module internal SettingsActions =
                         + (SettingChoices.describeTheme state.customThemes saved.theme |> fst)
                         + "."
                     elif dimEdit then
-                        sprintf "Backdrop dim set to %d%%." saved.backdropDim
+                        $"Backdrop dim set to {saved.backdropDim}%%."
                     elif companionEdit then
                         "Companion settings saved."
                     elif notificationEdit then
-                        "Notification preferences saved."
+                        "ServerFrame preferences saved."
                     elif saved.avatar.IsSome then
                         "Avatar settings saved."
                     else

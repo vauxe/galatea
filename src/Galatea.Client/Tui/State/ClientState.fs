@@ -18,7 +18,7 @@ module internal ClientState =
         state.pending
         |> Map.exists (fun _ pending ->
             pending.current
-            && pending.context = RequestContext.SessionMetadata
+            && pending.operation = ClientOperation.SessionMetadata
             && Option.forall ((=) pending.target) target)
 
     let hasPendingCancel target (state: ClientSnapshot) =
@@ -35,8 +35,9 @@ module internal ClientState =
             match pending.request with
             | Request.Message message when not message.context_only ->
                 match state.drafts.TryFind id with
-                | Some(PromptDraft.Submitted _) -> false
+                | Some(PromptDraft.Submitted _) -> pending.unconfirmed
                 | _ -> true
+            | Request.Message _
             | Request.Group(_, GroupRequest.Post _) -> pending.unconfirmed
             | _ -> false)
 
@@ -132,6 +133,7 @@ module internal ClientState =
             workdir = workdir
             conversations = Map.ofList [ selector, fresh workdir ]
             presentationUpdates = Set.singleton selector
+            confirmedSessions = Set.empty
             sessionInstance = None
             host = None
             sessions = Map.empty
@@ -259,8 +261,10 @@ module internal ClientState =
     let desiredSubscription state =
         match state.active with
         | ActiveSurface.Session key ->
-            (conversation state).session
-            |> Option.orElseWith (fun () -> Some key |> Option.filter (String.IsNullOrWhiteSpace >> not))
+            match (conversation state).session with
+            | Some id when state.sessions.ContainsKey id && not (state.confirmedSessions.Contains id) -> None
+            | Some id -> Some id
+            | None -> Some key |> Option.filter (String.IsNullOrWhiteSpace >> not)
         | ActiveSurface.Group _ -> None
 
     let desiredGroupSubscription state =
@@ -339,7 +343,7 @@ module internal ClientState =
             |> Seq.map snd
             |> Seq.tryFind (fun s -> s.selector = state.selected)
 
-    let allowedTools (session: SessionSnapshot) (state: ClientSnapshot) =
+    let allowedTools (session: SessionDetail) (state: ClientSnapshot) =
         state.pending
         |> Map.toSeq
         |> Seq.choose (fun (id, pending) ->
@@ -525,7 +529,7 @@ module internal ClientState =
                         else
                             None))))
 
-    let runningCalls (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+    let runningCalls (snapshot: SessionDetail) (state: ClientSnapshot) =
         match state.records.TryFind snapshot.session with
         | Some records ->
             records.liveTasks
@@ -539,7 +543,7 @@ module internal ClientState =
     let blockedCalls session state =
         activeCalls session state |> List.filter _.awaitingApproval
 
-    let budgetOwner (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+    let budgetOwner (snapshot: SessionDetail) (state: ClientSnapshot) =
         if snapshot.root = snapshot.session then
             Some snapshot
         else
@@ -553,7 +557,7 @@ module internal ClientState =
             |> Option.map (fun limit -> max 0L (limit - root.tokens_charged)))
 
     /// Whether the host's head for a Session is a message this client has not read.
-    let missingHead (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+    let missingHead (snapshot: SessionDetail) (state: ClientSnapshot) =
         snapshot.head
         |> Option.exists (fun head ->
             state.records.TryFind snapshot.session
@@ -562,7 +566,7 @@ module internal ClientState =
     /// Whether the head moved back to a message this client holds, abandoning the messages that followed it: a
     /// rewind. A head that a held message follows is behind the path; sequences cannot tell, because queued input
     /// joins the path with its earlier arrival sequence.
-    let headRewound (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+    let headRewound (snapshot: SessionDetail) (state: ClientSnapshot) =
         match snapshot.head, state.records.TryFind snapshot.session with
         | Some head, Some records ->
             records.messages.ContainsKey head
@@ -744,7 +748,10 @@ module internal ClientState =
            | _ -> false
 
     let controlRequest create state =
-        let target = (conversation state).session |> Option.defaultValue state.selected
+        let target =
+            (conversation state).session
+            |> Option.defaultWith (fun () -> SessionTarget.ofSelector state.selected)
+
         create target
 
     let refreshGitBranch state =
@@ -772,22 +779,23 @@ module internal ClientState =
                 next,
             [ ClientEffect.ReadGitBranch(state.selected, id, view.workdir) ]
 
+    let liveRevision session (state: ClientSnapshot) =
+        if state.liveSessions.Contains session then
+            state.sessions.TryFind session
+            |> Option.map (fun detail -> detail.instance, detail.revision)
+        else
+            None
+
     let requestSessionMetadata initiatedByUser target session state =
         let id, next = requestId state
 
-        let request =
-            Request.Sessions(
-                id,
-                { SessionsQuery.empty with
-                    session_id = Some session
-                    include_ended = true
-                }
-            )
+        let request = Request.GetSession(id, session)
+        let context = RequestContext.SessionMetadata(liveRevision session state)
 
         if initiatedByUser then
-            sendAs target None RequestContext.SessionMetadata request next
+            sendAs target None context request next
         else
-            sendBackground target None RequestContext.SessionMetadata request next
+            sendBackground target None context request next
 
     let sendRequest context request (state: ClientSnapshot) =
         let view =
@@ -805,6 +813,7 @@ module internal ClientState =
         else
             let next =
                 match request with
+                | Request.Sessions _ -> PanelRouter.update (ClientPanel.updateSessions HubModel.beginQuery) next
                 | Request.Settings(_, SettingsRequest.Update _) ->
                     PanelRouter.mapConfiguration (fun panel -> { panel with notice = None }) next
                 | _ -> next
@@ -1140,26 +1149,29 @@ module internal ClientState =
     let prepareEvent event (state: ClientSnapshot) =
         let state =
             match event with
-            | ClientEvent.Received(Notification.Group(_, GroupReply.Subscribed(Some snapshot))) when
+            | ClientEvent.Received(ServerFrame.Reply(HostReply.Group(_, GroupReply.Subscribed(Some snapshot)))) when
                 desiredGroupSubscription state = Some snapshot.group_id
                 ->
                 clearGroupSubscriptionError snapshot.group_id state
-            | ClientEvent.Received(Notification.GroupDeleted cid) -> clearGroupSubscriptionError cid state
-            | ClientEvent.Received(Notification.GroupMessage(cid, _, _, _))
-            | ClientEvent.Received(Notification.GroupDelta(cid, _, _, _)) when desiredGroupSubscription state = Some cid ->
+            | ClientEvent.Received(ServerFrame.Event(HostEvent.GroupDeleted cid)) ->
                 clearGroupSubscriptionError cid state
-            | ClientEvent.Received(Notification.Settings(id, _))
-            | ClientEvent.Received(Notification.Accepted(id, _, _, _))
-            | ClientEvent.Received(Notification.History(id, _))
-            | ClientEvent.Received(Notification.Sessions(id, _))
-            | ClientEvent.Received(Notification.Capabilities(id, _))
-            | ClientEvent.Received(Notification.Group(id, _))
-            | ClientEvent.Received(Notification.GroupPreset(id, _))
-            | ClientEvent.Received(Notification.Profile(id, _))
-            | ClientEvent.Received(Notification.HostStatus(id, _))
-            | ClientEvent.Received(Notification.Worktree(id, _))
-            | ClientEvent.Received(Notification.Deleted(id, _, _))
-            | ClientEvent.Received(Notification.Renamed(id, _)) ->
+            | ClientEvent.Received(ServerFrame.Event(HostEvent.GroupMessage(cid, _, _, _)))
+            | ClientEvent.Received(ServerFrame.Event(HostEvent.GroupDelta(cid, _, _, _))) when
+                desiredGroupSubscription state = Some cid
+                ->
+                clearGroupSubscriptionError cid state
+            | ClientEvent.Received(ServerFrame.Reply(HostReply.Settings(id, _)))
+            | ClientEvent.Received(ServerFrame.Reply(HostReply.Accepted(_, id, _, _, _)))
+            | ClientEvent.Received(ServerFrame.Reply(HostReply.History(id, _, _)))
+            | ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(id, _)))
+            | ClientEvent.Received(ServerFrame.Reply(HostReply.Capabilities(id, _)))
+            | ClientEvent.Received(ServerFrame.Reply(HostReply.Group(id, _)))
+            | ClientEvent.Received(ServerFrame.Reply(HostReply.GroupPreset(id, _)))
+            | ClientEvent.Received(ServerFrame.Reply(HostReply.Profile(id, _)))
+            | ClientEvent.Received(ServerFrame.Reply(HostReply.HostStatus(id, _)))
+            | ClientEvent.Received(ServerFrame.Reply(HostReply.Worktree(id, _)))
+            | ClientEvent.Received(ServerFrame.Reply(HostReply.Deleted(id, _, _)))
+            | ClientEvent.Received(ServerFrame.Reply(HostReply.Renamed(id, _))) ->
                 match state.pending.TryFind id with
                 | Some pending when pending.current ->
                     { state with
@@ -1264,7 +1276,7 @@ module internal ClientState =
                         ]
                     | _ ->
                         SettingFields.modelChoicesFor provider settings
-                        |> List.mapi (fun index slug -> slug, sprintf "%d. %s" (index + 1) slug)
+                        |> List.mapi (fun index slug -> slug, $"{(index + 1)}. {slug}")
                         |> List.filter (fun (slug, _) -> AvailableModel.matches query slug slug)
 
                 if query = "" || not rows.IsEmpty then
@@ -1765,7 +1777,8 @@ module internal ClientState =
             state.sessions.TryFind session
             |> Option.exists (fun snapshot ->
                 snapshot.state <> SessionRunState.Closed
-                && state.sessionInstance = Some snapshot.instance)
+                && state.sessionInstance = Some snapshot.instance
+                && state.confirmedSessions.Contains session)
             ->
             state, []
         | Some _ when not state.connected ->
@@ -1828,7 +1841,8 @@ module internal ClientState =
                 next.sessions.TryFind id
                 |> Option.exists (fun snapshot ->
                     snapshot.state <> SessionRunState.Closed
-                    && next.sessionInstance = Some snapshot.instance)
+                    && next.sessionInstance = Some snapshot.instance
+                    && next.confirmedSessions.Contains id)
             then
                 next, historyEffects
             else

@@ -19,38 +19,37 @@ let private seeded key session =
 let private sentHistory effects =
     effects
     |> List.pick (function
-        | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, ClientJson.text "around" body)
+        | ClientEffect.Send(HistoryRequest(id, body)) ->
+            Some(id, ClientJson.text "around" (body.GetProperty("view").GetProperty("conversation_query")))
         | _ -> None)
+
+let private target id (state: ClientSnapshot) =
+    match state.pending.TryFind id |> Option.map _.request with
+    | Some(Request.ReadHistory(_, read)) -> read.session
+    | None -> "session"
+    | _ -> failtest "Expected a pending history read"
 
 let private answer id state =
     (ClientTransition.update 0L)
         (ClientEvent.Received(
-            HistoryResponseFixtures.notification (
-                id,
-                JsonFixture.objectValue [ "entries", HostJson.serializeToElement ([||]: obj array) ]
-            )
+            HistoryResponseFixtures.notification
+                (target id state)
+                (id, JsonFixture.objectValue [ "entries", TestJson.element ([||]: obj array) ])
         ))
         state
 
 let private answerWithEntry id state =
     let entries =
         [|
-            {|
-                id = "stream:stale-entry"
-                kind = "assistant"
-                label = "Agent"
-                text = "old history"
-                sequence = 1L
-                state = "complete"
-            |}
+            (JsonElement.Parse
+                """{"id":"stream:stale-entry","kind":"assistant","label":"Agent","text":"old history","sequence":1,"state":"complete"}""")
         |]
 
     (ClientTransition.update 0L)
         (ClientEvent.Received(
-            HistoryResponseFixtures.notification (
-                id,
-                JsonFixture.objectValue [ "entries", HostJson.serializeToElement entries ]
-            )
+            HistoryResponseFixtures.notification
+                (target id state)
+                (id, JsonFixture.objectValue [ "entries", TestJson.element entries ])
         ))
         state
 
@@ -80,33 +79,35 @@ let private historyPage entries continuation state =
             loading.conversations["main"].historyRequest |> Option.map fst |> Option.get
 
     let fields =
-        [ "entries", HostJson.serializeToElement entries ]
+        [ "entries", TestJson.element entries ]
         @ (continuation
            |> Option.map (fun value -> [ "cursor", JsonFixture.value value ])
            |> Option.defaultValue [])
 
-    receive (HistoryResponseFixtures.notification (request, JsonFixture.objectValue fields)) loading
+    receive (HistoryResponseFixtures.notification "session" (request, JsonFixture.objectValue fields)) loading
 
 let private observationEntries turn _observation sequence reasoning answer =
     [|
-        {|
-            id = "stream:" + turn
-            kind = "assistant"
-            label = "Assistant"
-            text = answer
-            sequence = sequence
-            state = "complete"
-            availability = "exact"
-        |}
-        {|
-            id = "stream:" + turn + ":reasoning"
-            kind = "reasoning"
-            label = "Reasoning"
-            text = reasoning
-            sequence = sequence
-            state = "complete"
-            availability = "exact"
-        |}
+        (TestJson.objectValue
+            [
+                "id", box ("stream:" + turn)
+                "kind", box ("assistant")
+                "label", box ("Assistant")
+                "text", box (answer)
+                "sequence", box (sequence)
+                "state", box ("complete")
+                "availability", box ("exact")
+            ])
+        (TestJson.objectValue
+            [
+                "id", box ("stream:" + turn + ":reasoning")
+                "kind", box ("reasoning")
+                "label", box ("Reasoning")
+                "text", box (reasoning)
+                "sequence", box (sequence)
+                "state", box ("complete")
+                "availability", box ("exact")
+            ])
     |]
 
 let private recordReads effects =
@@ -125,18 +126,21 @@ let private sliced (id, record, field, range: HistoryRange) (text: string) total
     let finish = range.offset + int64 (System.Text.Encoding.UTF8.GetByteCount text)
 
     packet (
-        Notification.History(
-            id,
-            HistoryReply.RecordText
-                {
-                    record = record
-                    field = field
-                    range_start = range.offset
-                    range_end = finish
-                    total_bytes = total
-                    complete = finish = total
-                    text = text
-                }
+        ServerFrame.Reply(
+            HostReply.History(
+                id,
+                "session",
+                HistoryReply.RecordText
+                    {
+                        record = record
+                        field = field
+                        range_start = range.offset
+                        range_end = finish
+                        total_bytes = total
+                        complete = finish = total
+                        text = text
+                    }
+            )
         )
     )
 
@@ -159,11 +163,15 @@ let tests =
                         let state =
                             seeded "main" "session"
                             |> receive (
-                                Notification.Message(HistoryResponseFixtures.user "session" "old" None 1L "older")
+                                ServerFrame.Event(
+                                    HostEvent.Message(HistoryResponseFixtures.user "session" "old" None 1L "older")
+                                )
                             )
                             |> receive (
-                                Notification.Message(
-                                    HistoryResponseFixtures.user "session" "new" (Some "old") 2L "newest"
+                                ServerFrame.Event(
+                                    HostEvent.Message(
+                                        HistoryResponseFixtures.user "session" "new" (Some "old") 2L "newest"
+                                    )
                                 )
                             )
 
@@ -226,13 +234,17 @@ let tests =
                         let state =
                             seeded "main" "session"
                             |> receive (
-                                Notification.Message(
-                                    HistoryResponseFixtures.user "session" "old" None 1L "review older"
+                                ServerFrame.Event(
+                                    HostEvent.Message(
+                                        HistoryResponseFixtures.user "session" "old" None 1L "review older"
+                                    )
                                 )
                             )
                             |> receive (
-                                Notification.Message(
-                                    HistoryResponseFixtures.user "session" "new" (Some "old") 2L "review newest"
+                                ServerFrame.Event(
+                                    HostEvent.Message(
+                                        HistoryResponseFixtures.user "session" "new" (Some "old") 2L "review newest"
+                                    )
                                 )
                             )
 
@@ -327,7 +339,7 @@ let tests =
                         let assistant =
                             HistoryResponseFixtures.assistant "session" "turn" None 1L "" [ call ]
 
-                        let initial = receive (Notification.Message assistant) initial
+                        let initial = receive (ServerFrame.Event(HostEvent.Message assistant)) initial
                         let expanded, effects = apply (ClientAction.ToggleDetails "call:turn/tool") initial
                         let arguments = recordReads effects |> List.exactlyOne
                         let _, _, field, _ = arguments
@@ -355,7 +367,7 @@ let tests =
                         let finished =
                             HistoryResponseFixtures.finished "session" "result" (Some "turn") 2L "tool" outcome
 
-                        let loading, effects = packet (Notification.Message finished) loaded
+                        let loading, effects = packet (ServerFrame.Event(HostEvent.Message finished)) loaded
                         let reads = recordReads effects
 
                         Expect.equal
@@ -421,10 +433,9 @@ let tests =
 
                         let refreshed, effects =
                             packet
-                                (Notification.Problem
+                                (ServerFrame.Problem
                                     {
-                                        id = Some request
-                                        session = Some "session"
+                                        owner = ProblemOwner.Request request
                                         code = ProblemCode.Refused
                                         text = "Conversation path changed; refresh the Session before reading history."
                                     })
@@ -452,7 +463,7 @@ let tests =
                         let initial = seeded "main" "session"
 
                         let streamed =
-                            receive (Notification.Delta("session", Some "turn", false, text)) initial
+                            receive (ServerFrame.Event(HostEvent.Delta("session", Some "turn", false, text))) initial
 
                         let message =
                             { HistoryResponseFixtures.assistant "session" "reply" (Some "turn") 2L "" [] with
@@ -464,7 +475,8 @@ let tests =
                                     )
                             }
 
-                        let committed, effects = packet (Notification.Message message) streamed
+                        let committed, effects =
+                            packet (ServerFrame.Event(HostEvent.Message message)) streamed
 
                         let item (state: ClientSnapshot) =
                             state.conversations["main"].items["stream:turn"]
@@ -482,7 +494,10 @@ let tests =
                         let _, _, field, range = first
                         Expect.equal field RecordField.Text "a single text body uses its retained field"
                         Expect.equal range.maximumBytes 16_384 "a background request uses the existing chunk limit"
-                        let same, duplicate = packet (Notification.Message message) committed
+
+                        let same, duplicate =
+                            packet (ServerFrame.Event(HostEvent.Message message)) committed
+
                         Expect.isEmpty (recordReads duplicate) "a repeated commit does not duplicate the active read"
 
                         let total = int64 (System.Text.Encoding.UTF8.GetByteCount text)
@@ -532,15 +547,18 @@ let tests =
                         let records = [ user; assistant "a1" "user" 2L; assistant "a2" "a1" 3L ]
 
                         let page =
-                            Notification.History(
-                                id,
-                                HistoryReply.Conversation
-                                    {
-                                        snapshot = Some 3L
-                                        cursor = None
-                                        messages = records
-                                        tasks = []
-                                    }
+                            ServerFrame.Reply(
+                                HostReply.History(
+                                    id,
+                                    "session",
+                                    HistoryReply.Conversation
+                                        {
+                                            snapshot = Some 3L
+                                            cursor = None
+                                            messages = records
+                                            tasks = []
+                                        }
+                                )
                             )
 
                         let loaded, effects = packet page loaded
@@ -763,10 +781,9 @@ let tests =
                         let following, effects =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some first
-                                            session = None
+                                            owner = ProblemOwner.Request first
                                             code = ProblemCode.Refused
                                             text = "page failed"
                                         }
@@ -779,10 +796,9 @@ let tests =
                         let failed, effects =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some second
-                                            session = None
+                                            owner = ProblemOwner.Request second
                                             code = ProblemCode.Refused
                                             text = "jump failed"
                                         }
@@ -897,19 +913,23 @@ let tests =
 
                         for firstReasoning in [ true; false ] do
                             let first =
-                                Notification.Delta(
-                                    "session",
-                                    Some "turn",
-                                    firstReasoning,
-                                    if firstReasoning then "thinking" else "answer"
+                                ServerFrame.Event(
+                                    HostEvent.Delta(
+                                        "session",
+                                        Some "turn",
+                                        firstReasoning,
+                                        if firstReasoning then "thinking" else "answer"
+                                    )
                                 )
 
                             let second =
-                                Notification.Delta(
-                                    "session",
-                                    Some "turn",
-                                    not firstReasoning,
-                                    if firstReasoning then "answer" else "thinking"
+                                ServerFrame.Event(
+                                    HostEvent.Delta(
+                                        "session",
+                                        Some "turn",
+                                        not firstReasoning,
+                                        if firstReasoning then "answer" else "thinking"
+                                    )
                                 )
 
                             let expected =
@@ -972,8 +992,12 @@ let tests =
 
                         let late =
                             retained
-                            |> receive (Notification.Delta("session", Some "turn", false, "late answer"))
-                            |> receive (Notification.Delta("session", Some "turn", true, "late reasoning"))
+                            |> receive (
+                                ServerFrame.Event(HostEvent.Delta("session", Some "turn", false, "late answer"))
+                            )
+                            |> receive (
+                                ServerFrame.Event(HostEvent.Delta("session", Some "turn", true, "late reasoning"))
+                            )
 
                         Expect.equal (projectedIds late) [ reasonId; answerId ] "late events add no duplicate rows"
 
@@ -996,17 +1020,8 @@ let tests =
                     <| fun _ ->
                         let preview =
                             [|
-                                {|
-                                    id = "call:a/open"
-                                    kind = "tool"
-                                    label = "open"
-                                    text = "output preview"
-                                    arguments = "arguments preview"
-                                    record = "observation-record"
-                                    sequence = 20L
-                                    state = "returned"
-                                    availability = "chunked"
-                                |}
+                                (JsonElement.Parse
+                                    """{"id":"call:a/open","kind":"tool","label":"open","text":"output preview","arguments":"arguments preview","record":"observation-record","sequence":20,"state":"returned","availability":"chunked"}""")
                             |]
 
                         let initial = seeded "main" "session" |> historyPage preview (Some "older")
@@ -1020,40 +1035,37 @@ let tests =
                                 | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
                                 | _ -> None)
 
-                        Expect.equal (ClientJson.text "field" body) "arguments" "the read targets tool arguments"
+                        Expect.equal
+                            (ClientJson.text "kind" (body.GetProperty("view").GetProperty "field"))
+                            "arguments"
+                            "the read targets tool arguments"
+
                         let exactArguments = "{\"path\":\"readme.md\"}"
                         let byteCount = int64 (System.Text.Encoding.UTF8.GetByteCount exactArguments)
 
                         let completedRead =
                             receive
-                                (HistoryResponseFixtures.notification (
-                                    request,
-                                    HostJson.serializeToElement
-                                        {|
-                                            record = "a/open"
-                                            field = "arguments"
-                                            range_start = 0L
-                                            range_end = byteCount
-                                            total_bytes = byteCount
-                                            complete = true
-                                            text = exactArguments
-                                        |}
-                                ))
+                                (HistoryResponseFixtures.notification
+                                    "session"
+                                    (request,
+                                     TestJson.element (
+                                         TestJson.objectValue
+                                             [
+                                                 "record", box ("a/open")
+                                                 "field", box (TestJson.objectValue [ "kind", box "arguments" ])
+                                                 "range_start", box (0L)
+                                                 "range_end", box (byteCount)
+                                                 "total_bytes", box (byteCount)
+                                                 "complete", box (true)
+                                                 "text", box (exactArguments)
+                                             ]
+                                     )))
                                 reading
 
                         let exactHistory =
                             [|
-                                {|
-                                    id = "call:a/open"
-                                    kind = "tool"
-                                    label = "open"
-                                    text = "Complete output"
-                                    arguments = "arguments preview"
-                                    record = "observation-record"
-                                    sequence = 20L
-                                    state = "returned"
-                                    availability = "exact"
-                                |}
+                                (JsonElement.Parse
+                                    """{"id":"call:a/open","kind":"tool","label":"open","text":"Complete output","arguments":"arguments preview","record":"observation-record","sequence":20,"state":"returned","availability":"exact"}""")
                             |]
 
                         let merged = historyPage exactHistory None completedRead
@@ -1071,15 +1083,8 @@ let tests =
                     <| fun _ ->
                         let old =
                             [|
-                                {|
-                                    id = "input:old"
-                                    kind = "user"
-                                    label = "You"
-                                    text = "earlier"
-                                    sequence = 10L
-                                    state = "complete"
-                                    availability = "exact"
-                                |}
+                                (JsonElement.Parse
+                                    """{"id":"input:old","kind":"user","label":"You","text":"earlier","sequence":10,"state":"complete","availability":"exact"}""")
                             |]
 
                         let initial =
@@ -1104,7 +1109,11 @@ let tests =
                             "a later reply follows the pending input"
 
                         let accepted =
-                            receive (Notification.Accepted("request", "session", "new", 20L)) withLater
+                            receive
+                                (ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Message, "request", "session", "new", 20L)
+                                ))
+                                withLater
 
                         Expect.equal
                             (projectedIds accepted)
@@ -1131,22 +1140,27 @@ let tests =
 
                             let retained =
                                 [|
-                                    {|
-                                        id = "input:new"
-                                        kind = "user"
-                                        label = "You"
-                                        text = "retained input"
-                                        record = "input-record"
-                                        sequence = 20L
-                                        state = inputState.key
-                                        availability = "exact"
-                                    |}
+                                    (TestJson.objectValue
+                                        [
+                                            "id", box ("input:new")
+                                            "kind", box ("user")
+                                            "label", box ("You")
+                                            "text", box ("retained input")
+                                            "record", box ("input-record")
+                                            "sequence", box (20L)
+                                            "state", box (inputState.key)
+                                            "availability", box ("exact")
+                                        ])
                                 |]
 
                             let loaded = historyPage retained None pending
 
                             let accepted =
-                                receive (Notification.Accepted("request", "session", "new", 20L)) loaded
+                                receive
+                                    (ServerFrame.Reply(
+                                        HostReply.Accepted(AdmissionKind.Message, "request", "session", "new", 20L)
+                                    ))
+                                    loaded
 
                             let item = accepted.conversations["main"].items["input:new"]
                             Expect.equal (projectedIds accepted) [ "input:new" ] "late admission leaves one input row"
@@ -1176,47 +1190,39 @@ let tests =
 
                         let live =
                             seeded "main" "session"
-                            |> receive (Notification.Delta("session", Some "newer", false, "first shown"))
-                            |> receive (Notification.Delta("session", Some "older", false, "second shown"))
+                            |> receive (
+                                ServerFrame.Event(HostEvent.Delta("session", Some "newer", false, "first shown"))
+                            )
+                            |> receive (
+                                ServerFrame.Event(HostEvent.Delta("session", Some "older", false, "second shown"))
+                            )
 
                         let entries =
                             [|
-                                {|
-                                    id = firstLive
-                                    kind = "assistant"
-                                    label = "Assistant"
-                                    text = "first retained"
-                                    sequence = 30L
-                                    state = "complete"
-                                    availability = "exact"
-                                |}
-                                {|
-                                    id = "input:middle"
-                                    kind = "user"
-                                    label = "You"
-                                    text = "middle"
-                                    sequence = 20L
-                                    state = "complete"
-                                    availability = "exact"
-                                |}
-                                {|
-                                    id = "input:old"
-                                    kind = "user"
-                                    label = "You"
-                                    text = "old"
-                                    sequence = 5L
-                                    state = "complete"
-                                    availability = "exact"
-                                |}
-                                {|
-                                    id = secondLive
-                                    kind = "assistant"
-                                    label = "Assistant"
-                                    text = "second retained"
-                                    sequence = 10L
-                                    state = "complete"
-                                    availability = "exact"
-                                |}
+                                (TestJson.objectValue
+                                    [
+                                        "id", box (firstLive)
+                                        "kind", box ("assistant")
+                                        "label", box ("Assistant")
+                                        "text", box ("first retained")
+                                        "sequence", box (30L)
+                                        "state", box ("complete")
+                                        "availability", box ("exact")
+                                    ])
+                                (JsonElement.Parse
+                                    """{"id":"input:middle","kind":"user","label":"You","text":"middle","sequence":20,"state":"complete","availability":"exact"}""")
+                                (JsonElement.Parse
+                                    """{"id":"input:old","kind":"user","label":"You","text":"old","sequence":5,"state":"complete","availability":"exact"}""")
+                                (TestJson.objectValue
+                                    [
+                                        "id", box (secondLive)
+                                        "kind", box ("assistant")
+                                        "label", box ("Assistant")
+                                        "text", box ("second retained")
+                                        "sequence", box (10L)
+                                        "state", box ("complete")
+                                        "availability", box ("exact")
+                                    ])
                             |]
 
                         let merged = historyPage entries None live

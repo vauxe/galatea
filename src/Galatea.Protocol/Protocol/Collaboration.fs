@@ -19,7 +19,7 @@ type Profile =
         system_prompt: string
     }
 
-[<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
+[<RequireQualifiedAccess>]
 type ProfileRequest =
     | List
     | Get of name: string
@@ -77,8 +77,6 @@ module ProfileRequest =
             return request
         }
 
-    let decode root =
-        HostJson.decode<ProfileRequest> root |> Result.bind validate
 
     let matches request reply =
         match request, reply with
@@ -88,52 +86,64 @@ module ProfileRequest =
         | ProfileRequest.Delete name, ProfileReply.Deleted deleted -> name = deleted
         | _ -> false
 
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type GroupOrder =
     | Parallel
     | Serial
 
-    member this.key = WireValues.key this
+    member this.key =
+        match this with
+        | GroupOrder.Parallel -> "parallel"
+        | GroupOrder.Serial -> "serial"
+
+    static member internal ofWireKey =
+        function
+        | "parallel" -> Some GroupOrder.Parallel
+        | "serial" -> Some GroupOrder.Serial
+        | _ -> None
 
     static member parse value =
-        WireValues.tryParse<GroupOrder> value |> ofOption "Unknown group order."
+        GroupOrder.ofWireKey value |> ofOption "Unknown group order."
 
-    interface IWireValue<GroupOrder> with
-        member this.key = this.key
-        static member parse value = GroupOrder.parse value
 
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type GroupActorKind =
     | User
     | Agent
     | System
 
-    member this.key = WireValues.key this
+    member this.key =
+        match this with
+        | GroupActorKind.User -> "user"
+        | GroupActorKind.Agent -> "agent"
+        | GroupActorKind.System -> "system"
+
+    static member internal ofWireKey =
+        function
+        | "user" -> Some GroupActorKind.User
+        | "agent" -> Some GroupActorKind.Agent
+        | "system" -> Some GroupActorKind.System
+        | _ -> None
 
     static member parse value =
-        WireValues.tryParse<GroupActorKind> value
-        |> ofOption "Unknown group actor kind."
+        GroupActorKind.ofWireKey value |> ofOption "Unknown group actor kind."
 
-    interface IWireValue<GroupActorKind> with
-        member this.key = this.key
-        static member parse value = GroupActorKind.parse value
 
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type GroupWorkspace =
     | None
     | DirRo
     | DirRw
     | Worktree
 
-    member this.key = WireValues.key this
+    member this.key =
+        match this with
+        | GroupWorkspace.None -> "none"
+        | GroupWorkspace.DirRo -> "dir_ro"
+        | GroupWorkspace.DirRw -> "dir_rw"
+        | GroupWorkspace.Worktree -> "worktree"
 
-    interface IWireValue<GroupWorkspace> with
-        member this.key = this.key
 
-        static member parse value =
-            WireValues.tryParse<GroupWorkspace> value |> ofOption "Invalid GroupWorkspace."
-
-[<WireContract("")>]
 type GroupPresetMember =
     {
         handle: string
@@ -143,7 +153,7 @@ type GroupPresetMember =
         workspace: GroupWorkspace
         provider: string option
         model: string option
-        reasoning_effort: WirePatch<string>
+        reasoning_effort: Change<string>
     }
 
 type GroupPreset =
@@ -153,7 +163,7 @@ type GroupPreset =
         members: GroupPresetMember list
     }
 
-[<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
+[<RequireQualifiedAccess>]
 type GroupPresetRequest =
     | List
     | Get of name: string
@@ -168,7 +178,6 @@ type GroupPresetReply =
     | Saved of preset: GroupPreset
     | Deleted of name: string
 
-[<WireContract("")>]
 type InlineAgentSpec =
     {
         handle: string
@@ -179,7 +188,7 @@ type InlineAgentSpec =
         workdir: string option
         provider: string option
         model: string option
-        reasoning_effort: WirePatch<string>
+        reasoning_effort: Change<string>
     }
 
 [<RequireQualifiedAccess>]
@@ -259,6 +268,18 @@ type GroupHistory =
         next_after: int64 option
     }
 
+module GroupHistory =
+    let advances after (page: GroupHistory) =
+        let rec loop previous messages =
+            match messages with
+            | (row: GroupMessage) :: rest -> row.group_id = page.group_id && row.seq > previous && loop row.seq rest
+            | [] ->
+                page.next_after
+                |> Option.forall (fun cursor -> not page.messages.IsEmpty && cursor = previous)
+
+        loop after page.messages
+
+
 [<RequireQualifiedAccess>]
 type GroupMemberEdit =
     | Remove of session_id: string
@@ -281,17 +302,17 @@ type GroupEdit =
         members: GroupMemberEdit list
     }
 
-[<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
+[<RequireQualifiedAccess>]
 type GroupRequest =
-    | [<WireCase("list", "cursor?")>] List of cursor: string option
+    | List of cursor: string option
     | Create of title: string * members: GroupMemberSpec list
     | CreateFromPreset of name: string * workdir: string
     | Edit of group_id: string * changes: GroupEdit
     | Delete of group_id: string
     | Post of group_id: string * content: string * dispatch: GroupDispatch
     | Continue of group_id: string
-    | [<WireCase("history", "group_id", "after?")>] History of group_id: string * after: int64 option
-    | [<WireCase("subscribe", "group_id?")>] Subscribe of group_id: string option
+    | History of group_id: string * after: int64 option
+    | Subscribe of group_id: string option
 
 [<RequireQualifiedAccess>]
 type GroupReply =
@@ -347,7 +368,7 @@ module GroupRequest =
                         (RequestChecks.boundedText "$.role_prompt" ClientLimits.maxInstructionsUtf8Bytes)
                         spec.role_prompt
 
-                do! RequestChecks.modelOptions spec.provider spec.model (Option.flatten spec.reasoning_effort)
+                do! RequestChecks.modelOptions spec.provider spec.model (Change.apply None spec.reasoning_effort)
             }
 
     let private validateAdditions specs =
@@ -437,8 +458,13 @@ module GroupRequest =
         | GroupRequest.Edit(id, _), GroupReply.Saved snapshot -> id = snapshot.group_id
         | GroupRequest.Delete id, GroupReply.Deleted deleted
         | GroupRequest.Continue id, GroupReply.Continued deleted -> id = deleted
-        | GroupRequest.Post(id, _, _), GroupReply.Posted message -> id = message.group_id
-        | GroupRequest.History(id, _), GroupReply.History page -> id = page.group_id
+        | GroupRequest.Post(id, content, _), GroupReply.Posted message ->
+            id = message.group_id
+            && message.sender_kind = GroupActorKind.User
+            && message.session_id.IsNone
+            && message.content = content
+        | GroupRequest.History(id, after), GroupReply.History page ->
+            id = page.group_id && GroupHistory.advances (defaultArg after 0L) page
         | GroupRequest.Subscribe group, GroupReply.Subscribed snapshot ->
             group = Option.map (fun (row: GroupSnapshot) -> row.group_id) snapshot
         | _ -> false
@@ -499,7 +525,7 @@ module GroupPresetRequest =
         | GroupPresetRequest.Delete name, GroupPresetReply.Deleted deleted -> name = deleted
         | _ -> false
 
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type WorktreeStatus =
     | Creating
     | Active
@@ -511,13 +537,18 @@ type WorktreeStatus =
     | Reclaimed
     | Foreign
 
-    member this.key = WireValues.key this
+    member this.key =
+        match this with
+        | WorktreeStatus.Creating -> "creating"
+        | WorktreeStatus.Active -> "active"
+        | WorktreeStatus.Clean -> "clean"
+        | WorktreeStatus.Merged -> "merged"
+        | WorktreeStatus.Dirty -> "dirty"
+        | WorktreeStatus.Unmerged -> "unmerged"
+        | WorktreeStatus.Missing -> "missing"
+        | WorktreeStatus.Reclaimed -> "reclaimed"
+        | WorktreeStatus.Foreign -> "foreign"
 
-    interface IWireValue<WorktreeStatus> with
-        member this.key = this.key
-
-        static member parse value =
-            WireValues.tryParse<WorktreeStatus> value |> ofOption "Unknown WorktreeStatus."
 
 type WorktreeSnapshot =
     {
@@ -536,7 +567,7 @@ type WorktreeSnapshot =
         updated_at: int64
     }
 
-[<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
+[<RequireQualifiedAccess>]
 type WorktreeRequest =
     | List of cursor: string option * page_size: int option
     | Apply of worktree_id: string * target_dir: string * reclaim: bool

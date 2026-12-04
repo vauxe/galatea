@@ -21,7 +21,9 @@ let initial () =
     { ClientState.create "/project" "root" with
         connected = true
     }
-    |> ClientTransition.update 0L (ClientEvent.Received(Notification.Session(QueryResponseFixtures.snapshot "root")))
+    |> ClientTransition.update
+        0L
+        (ClientEvent.Received(ServerFrame.Event(HostEvent.Session(QueryResponseFixtures.snapshot "root"))))
     |> fst
 
 let openPanel kind = apply (ClientAction.OpenPanel kind)
@@ -322,7 +324,7 @@ let sessions () =
                                 [ root; child ]
                                 |> List.map (fun snapshot ->
                                     {
-                                        snapshot = snapshot
+                                        snapshot = snapshot |> SessionSummary.ofDetail
                                         activity = ""
                                         priority = 2L
                                         last_activity = 1L
@@ -405,7 +407,7 @@ let groupsWith snapshots =
     ClientTransition.update
         0L
         (ClientEvent.Received(
-            Notification.Group(id, GroupReply.Listed(List.map GroupSummary.ofSnapshot snapshots, None))
+            ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed(List.map GroupSummary.ofSnapshot snapshots, None)))
         ))
         state
     |> fst
@@ -415,9 +417,10 @@ let groups () = groupsWith [ group ]
 let manage () =
     groups ()
     |> apply (ClientAction.Group(GroupAction.Open "group"))
+    |> ClientRequests.registerSubscription (Request.Group("runtime", GroupRequest.Subscribe(Some "group")))
     |> ClientTransition.update
         0L
-        (ClientEvent.Received(Notification.Group("runtime", GroupReply.Subscribed(Some group))))
+        (ClientEvent.Received(ServerFrame.Reply(HostReply.Group("runtime", GroupReply.Subscribed(Some group)))))
     |> fst
     |> ready
     |> apply (ClientAction.Group(GroupAction.Manage "group"))
@@ -473,11 +476,13 @@ let question () =
     |> ClientTransition.update
         0L
         (ClientEvent.Received(
-            Notification.Session
-                { root with
-                    question = Some q
-                    state = SessionRunState.Waiting
-                }
+            ServerFrame.Event(
+                HostEvent.Session
+                    { root with
+                        question = Some q
+                        state = SessionRunState.Waiting
+                    }
+            )
         ))
     |> fst
 

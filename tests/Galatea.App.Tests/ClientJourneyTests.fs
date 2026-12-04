@@ -23,7 +23,7 @@ let private eventually (presentation: TestPresentation) (cancellation: Cancellat
         while not (condition ()) do
             if timer.Elapsed >= TimeSpan.FromSeconds 5. then
                 failtestf
-                    "Expected %s. Editor=%A. Screen:\n%s"
+                    "Expected %s. Editor=%O. Screen:\n%s"
                     description
                     presentation.FocusedEditor
                     presentation.Screen
@@ -48,10 +48,10 @@ let private respond (writer: ClientConnectionFixture) kind id (json: string) can
             send
                 writer
                 ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
-                      Notification.Settings(id, SettingsFixtures.snapshot document.RootElement)
+                      ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.snapshot document.RootElement))
                   else
                       (if kind = "history" then
-                           HistoryResponseFixtures.notification (id, document.RootElement)
+                           HistoryResponseFixtures.notification (writer.HistorySession id) (id, document.RootElement)
                        else
                            QueryResponseFixtures.notification (kind, id, document.RootElement))))
                 cancellation
@@ -63,47 +63,53 @@ let private settings =
         """{"version":"v1","saved":{"kind":"openai","model":"echo"},"model_choices":["echo"],"reasoning_choices":[]}"""
 
 let private sessionNotice id selector title state _runningCalls =
-    Notification.Session
-        {
-            group_id = None
-            session = id
-            selector = selector
-            title = title
-            preview = ""
-            parent = None
-            state = state
-            stepping = state = SessionRunState.Running
-            binding =
-                {
-                    provider = None
-                    model = "echo"
-                    reasoning_effort = None
-                    tools = []
-                    permission_mode = SessionPermissionMode.Ask
-                }
-            todos = None
-            question = None
-            root = id
-            profile = None
-            workspace = WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
-            head = None
-            budget_limit = None
-            instance = "fixture"
-            tokens_charged = 0L
-            context =
-                {
-                    estimated_tokens = None
-                    window_tokens = 10000L
-                }
-        }
+    ServerFrame.Event(
+        HostEvent.Session
+            {
+                group_id = None
+                session = id
+                selector = selector
+                title = title
+                preview = ""
+                parent = None
+                state = state
+                stepping = state = SessionRunState.Running
+                binding =
+                    {
+                        provider = None
+                        model = "echo"
+                        reasoning_effort = None
+                        tools = []
+                        permission_mode = SessionPermissionMode.Ask
+                    }
+                todos = None
+                question = None
+                root = id
+                profile = None
+                workspace = WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
+                head = None
+                budget_limit = None
+                revision = 0L
+                instance = "fixture"
+                tokens_charged = 0L
+                context =
+                    {
+                        estimated_tokens = None
+                        window_tokens = 10000L
+                    }
+            }
+    )
 
-let private nextUserRequest reader writer cancellation =
+let private nextUserRequest reader (writer: ClientConnectionFixture) cancellation =
     let rec loop () =
         task {
             let! awaited7 = read reader cancellation
 
             match awaited7 with
-            | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
+            | Request.GetSession(id, target) ->
+                do! writer.Notify(writer.DetailReply(id, target), cancellation)
+                return! loop ()
+            | SettingsRequest(id, body) when ClientJson.text "kind" body = "get" ->
                 do! respond writer "settings" id settings cancellation
                 return! loop ()
             | HistoryRequest(id, _) ->
@@ -121,7 +127,7 @@ let private expectNoUserRequest reader writer (cancellation: CancellationToken) 
 
         try
             let! request = nextUserRequest reader writer deadline.Token
-            return failtestf "Unexpected user request: %A" request
+            return failtestf "Unexpected user request: %O" request
         with :? OperationCanceledException when
             deadline.IsCancellationRequested && not cancellation.IsCancellationRequested ->
             return ()
@@ -172,9 +178,13 @@ let private withClientAtWithSettings startupSettings workdir (preferences: Clien
                             let! awaited14 = read reader cancellation.Token
 
                             match awaited14 with
-                            | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
-                                do! send writer (Notification.Settings(id, startupSettings)) cancellation.Token
-                            | request -> failtestf "Expected startup settings query, got %A" request
+                            | SettingsRequest(id, body) when ClientJson.text "kind" body = "get" ->
+                                do!
+                                    send
+                                        writer
+                                        (ServerFrame.Reply(HostReply.Settings(id, startupSettings)))
+                                        cancellation.Token
+                            | request -> failtestf "Expected startup settings query, got %O" request
 
                             do! presentation.WaitFor("❯ ", cancellation.Token) |> waitUnit
 
@@ -255,7 +265,9 @@ let private todoJourney =
                 let receive notification =
                     update (ClientEvent.Received notification)
 
-                let note snapshot = receive (Notification.Session snapshot)
+                let note snapshot =
+                    receive (ServerFrame.Event(HostEvent.Session snapshot))
+
                 let layout = Composer.layout 80 24
 
                 let todo title =
@@ -359,9 +371,13 @@ let tests =
                                 let id =
                                     match requested with
                                     | Request.Profile(id, ProfileRequest.List) -> id
-                                    | other -> failtestf "Expected profile list, got %A" other
+                                    | other -> failtestf "Expected profile list, got %O" other
 
-                                do! send writer (Notification.Profile(id, ProfileReply.Listed [])) cancellation
+                                do!
+                                    send
+                                        writer
+                                        (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Listed [])))
+                                        cancellation
 
                                 do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
                                 do! presentation.TabToMetric("profiles:button:detail:new", cancellation)
@@ -390,7 +406,7 @@ let tests =
                                 let id, saved =
                                     match requested with
                                     | Request.Profile(id, ProfileRequest.Save profile) -> id, profile
-                                    | other -> failtestf "Expected profile save, got %A" other
+                                    | other -> failtestf "Expected profile save, got %O" other
 
                                 Expect.equal saved.name "reviewer" "name is entered through the real terminal editor"
 
@@ -399,7 +415,12 @@ let tests =
                                     "first line\nsecond line"
                                     "plain Enter is a newline in profile prompts"
 
-                                do! send writer (Notification.Profile(id, ProfileReply.Saved saved)) cancellation
+                                do!
+                                    send
+                                        writer
+                                        (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Saved saved)))
+                                        cancellation
+
                                 do! presentation.TabToMetric("profile-detail:button:detail:start", cancellation)
                                 presentation.Push "\r"
                                 do! presentation.WaitForFocusedRegion("composer", cancellation)
@@ -416,7 +437,7 @@ let tests =
                                         setup.profile
                                         (Some "reviewer")
                                         "draft creation sends the saved profile"
-                                | other -> failtestf "Expected a new Session message, got %A" other
+                                | other -> failtestf "Expected a new Session message, got %O" other
                             })
 
                     testCaseTask "permission glyph and datum stay consistent for all modes in the terminal"
@@ -425,7 +446,7 @@ let tests =
                             task {
                                 let session =
                                     match sessionNotice "modes" "main" (Some "Mode test") SessionRunState.Idle 0 with
-                                    | Notification.Session snapshot -> snapshot
+                                    | ServerFrame.Event(HostEvent.Session snapshot) -> snapshot
                                     | _ -> failtest "Expected Session fixture."
 
                                 let mutable colors = []
@@ -440,13 +461,15 @@ let tests =
                                     do!
                                         send
                                             writer
-                                            (Notification.Session
-                                                { session with
-                                                    binding =
-                                                        { session.binding with
-                                                            permission_mode = mode
-                                                        }
-                                                })
+                                            (ServerFrame.Event(
+                                                HostEvent.Session
+                                                    { session with
+                                                        binding =
+                                                            { session.binding with
+                                                                permission_mode = mode
+                                                            }
+                                                    }
+                                            ))
                                             cancellation
 
                                     let! frame, x, y =
@@ -482,7 +505,7 @@ let tests =
                             task {
                                 let root =
                                     match sessionNotice "root" "main" (Some "Root") SessionRunState.Idle 0 with
-                                    | Notification.Session snapshot -> snapshot
+                                    | ServerFrame.Event(HostEvent.Session snapshot) -> snapshot
                                     | _ -> failtest "Expected Session fixture."
 
                                 let child =
@@ -495,7 +518,7 @@ let tests =
                                         state = SessionRunState.Running
                                     }
 
-                                do! send writer (Notification.Session root) cancellation
+                                do! send writer (ServerFrame.Event(HostEvent.Session root)) cancellation
 
                                 for worker in
                                     [
@@ -505,7 +528,7 @@ let tests =
                                             preview = "Needs approval"
                                         }
                                     ] do
-                                    do! send writer (Notification.Session worker) cancellation
+                                    do! send writer (ServerFrame.Event(HostEvent.Session worker)) cancellation
 
                                     let! frame, bounds =
                                         presentation.WaitForFrame(
@@ -525,10 +548,12 @@ let tests =
                                 do!
                                     send
                                         writer
-                                        (Notification.Session
-                                            { child with
-                                                state = SessionRunState.Idle
-                                            })
+                                        (ServerFrame.Event(
+                                            HostEvent.Session
+                                                { child with
+                                                    state = SessionRunState.Idle
+                                                }
+                                        ))
                                         cancellation
 
                                 do!
@@ -542,10 +567,10 @@ let tests =
                             task {
                                 let session =
                                     match sessionNotice "keys" "main" (Some "Key bindings") SessionRunState.Idle 0 with
-                                    | Notification.Session snapshot -> snapshot
+                                    | ServerFrame.Event(HostEvent.Session snapshot) -> snapshot
                                     | _ -> failtest "Expected Session fixture."
 
-                                do! send writer (Notification.Session session) cancellation
+                                do! send writer (ServerFrame.Event(HostEvent.Session session)) cancellation
                                 do! presentation.WaitFor("Key bindings", cancellation)
                                 presentation.Push("\u001b[Z")
 
@@ -557,18 +582,20 @@ let tests =
                                         change.permission_mode
                                         (Some SessionPermissionMode.Plan)
                                         "Shift+Tab selects Plan"
-                                | other -> failtestf "Expected permission binding, got %A" other
+                                | other -> failtestf "Expected permission binding, got %O" other
 
                                 do!
                                     send
                                         writer
-                                        (Notification.Session
-                                            { session with
-                                                binding =
-                                                    { session.binding with
-                                                        permission_mode = SessionPermissionMode.Plan
-                                                    }
-                                            })
+                                        (ServerFrame.Event(
+                                            HostEvent.Session
+                                                { session with
+                                                    binding =
+                                                        { session.binding with
+                                                            permission_mode = SessionPermissionMode.Plan
+                                                        }
+                                                }
+                                        ))
                                         cancellation
 
                                 do! presentation.WaitFor("plan", cancellation) |> waitUnit
@@ -579,22 +606,24 @@ let tests =
                                 match model with
                                 | Request.Settings(id, SettingsRequest.Get None) ->
                                     do! respond writer "settings" id settings cancellation
-                                | other -> failtestf "Expected model picker settings, got %A" other
+                                | other -> failtestf "Expected model picker settings, got %O" other
 
                                 match! read reader cancellation with
                                 | Request.Settings(id, SettingsRequest.AvailableModels(Some "openai")) ->
                                     do!
                                         send
                                             writer
-                                            (Notification.AvailableModels(
-                                                id,
-                                                {
-                                                    provider = Some "openai"
-                                                    models = []
-                                                }
+                                            (ServerFrame.Reply(
+                                                HostReply.AvailableModels(
+                                                    id,
+                                                    {
+                                                        provider = Some "openai"
+                                                        models = []
+                                                    }
+                                                )
                                             ))
                                             cancellation
-                                | other -> failtestf "Expected OpenAI discovery, got %A" other
+                                | other -> failtestf "Expected OpenAI discovery, got %O" other
 
                                 do! presentation.WaitFor("No models returned by openai", cancellation)
                                 do! presentation.WaitFor("Select model", cancellation) |> waitUnit
@@ -635,8 +664,10 @@ let tests =
                                     do!
                                         send
                                             writer
-                                            (Notification.Message(
-                                                HistoryResponseFixtures.user "history" id parent sequence prompt
+                                            (ServerFrame.Event(
+                                                HostEvent.Message(
+                                                    HistoryResponseFixtures.user "history" id parent sequence prompt
+                                                )
                                             ))
                                             cancellation
 
@@ -1098,7 +1129,7 @@ let tests =
                                         | Request.Sessions(id, payload) ->
                                             Expect.equal payload.attention_only true "attention is a backend filter"
                                             do! respond writer "sessions" id "{\"entries\":[]}" cancellation
-                                        | request -> failtestf "Expected attention Sessions query, got %A" request
+                                        | request -> failtestf "Expected attention Sessions query, got %O" request
 
                                         do! presentation.WaitFor("No matching sessions.", cancellation) |> waitUnit
 
@@ -1191,15 +1222,18 @@ let tests =
                                                 return!
                                                     send
                                                         writer
-                                                        (Notification.Accepted(
-                                                            message.id,
-                                                            "session-id",
-                                                            "shell-input",
-                                                            1L
+                                                        (ServerFrame.Reply(
+                                                            HostReply.Accepted(
+                                                                AdmissionKind.Message,
+                                                                message.id,
+                                                                "session-id",
+                                                                "shell-input",
+                                                                1L
+                                                            )
                                                         ))
                                                         cancellation
 
-                                            | other -> return failtestf "Expected shared shell result, got %A" other
+                                            | other -> return failtestf "Expected shared shell result, got %O" other
                                         })
 
                         }
@@ -1413,11 +1447,13 @@ let tests =
                                         do!
                                             send
                                                 writer
-                                                (Notification.Host
-                                                    {
-                                                        instance = "fixture"
-                                                        mode = HostMode.Shared
-                                                    })
+                                                (ServerFrame.Event(
+                                                    HostEvent.Host
+                                                        {
+                                                            instance = "fixture"
+                                                            mode = HostMode.Shared
+                                                        }
+                                                ))
                                                 cancellation
 
                                         do!
@@ -1456,10 +1492,15 @@ let tests =
 
                                         match request with
                                         | Request.QuitAgent id ->
-                                            do! send writer (Notification.Quitting "unrelated") cancellation
+                                            do!
+                                                send
+                                                    writer
+                                                    (ServerFrame.Reply(HostReply.Quitting "unrelated"))
+                                                    cancellation
+
                                             do! expectNoUserRequest reader writer cancellation
                                             Expect.isFalse (restored ()) "an unrelated reply leaves the window open"
-                                            do! send writer (Notification.Quitting id) cancellation
+                                            do! send writer (ServerFrame.Reply(HostReply.Quitting id)) cancellation
 
                                             return!
                                                 eventually
@@ -1467,7 +1508,7 @@ let tests =
                                                     cancellation
                                                     "terminal restored after shutdown reply"
                                                     restored
-                                        | other -> return failtestf "Expected host shutdown, got %A" other
+                                        | other -> return failtestf "Expected host shutdown, got %O" other
                                     })
                         }
 
@@ -1598,7 +1639,13 @@ let tests =
 
                                 Expect.equal (pulses ()) 1 "waiting owns the only spinner"
                                 let reasoning = [ 1..8 ] |> List.map (sprintf "trace-%d") |> String.concat "\n"
-                                do! send writer (Notification.Delta(session, None, true, reasoning)) cancellation
+
+                                do!
+                                    send
+                                        writer
+                                        (ServerFrame.Event(HostEvent.Delta(session, None, true, reasoning)))
+                                        cancellation
+
                                 do! presentation.WaitFor("trace-8", cancellation) |> waitUnit
 
                                 Expect.isFalse
@@ -1612,7 +1659,13 @@ let tests =
                                 Expect.equal (pulses ()) 1 "the active reasoning title owns the spinner"
 
                                 let reply = String.concat "\n" [ for index in 1..70 -> sprintf "body-%02d" index ]
-                                do! send writer (Notification.Delta(session, None, false, reply)) cancellation
+
+                                do!
+                                    send
+                                        writer
+                                        (ServerFrame.Event(HostEvent.Delta(session, None, false, reply)))
+                                        cancellation
+
                                 do! presentation.WaitFor("body-70", cancellation) |> waitUnit
                                 do! presentation.TabToMetric("conversation", cancellation)
 
@@ -1661,7 +1714,7 @@ let tests =
                                 let reply =
                                     HistoryResponseFixtures.assistant session "reply" None 1L "copy from this turn" []
 
-                                do! send writer (Notification.Message reply) cancellation
+                                do! send writer (ServerFrame.Event(HostEvent.Message reply)) cancellation
                                 do! presentation.WaitFor("copy from this turn", cancellation) |> waitUnit
 
                                 let copy () = presentation.Push("/copy\r")
@@ -1701,10 +1754,9 @@ let tests =
                                         do!
                                             send
                                                 writer
-                                                (Notification.Problem
+                                                (ServerFrame.Problem
                                                     {
-                                                        id = None
-                                                        session = None
+                                                        owner = ProblemOwner.Host
                                                         code = ProblemCode.Refused
                                                         text = original
                                                     })
@@ -1950,7 +2002,7 @@ let tests =
                                                     "input targets a fresh selector"
                                         | request ->
                                             return
-                                                failtestf "Expected a message in the new conversation, got %A" request
+                                                failtestf "Expected a message in the new conversation, got %O" request
                                     })
 
                         }
@@ -2048,7 +2100,7 @@ let tests =
                                                 target
                                                 "created-session"
                                                 "compact targets the current Session directly"
-                                        | other -> failtestf "Expected compact, got %A" other
+                                        | other -> failtestf "Expected compact, got %O" other
 
                                         do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
                                         return! expectNoUserRequest reader writer cancellation
@@ -2065,14 +2117,14 @@ let tests =
                                 let id =
                                     match requested with
                                     | Request.Profile(id, ProfileRequest.List) -> id
-                                    | other -> failtestf "Expected profile list, got %A" other
+                                    | other -> failtestf "Expected profile list, got %O" other
 
                                 do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
 
                                 do!
                                     send
                                         writer
-                                        (Notification.Profile(id, ProfileReply.Listed [ "reviewer" ]))
+                                        (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Listed [ "reviewer" ])))
                                         cancellation
 
                                 do! presentation.WaitFor("reviewer", cancellation)
@@ -2094,10 +2146,16 @@ let tests =
                                 let id =
                                     match requested with
                                     | Request.Profile(id, ProfileRequest.List) -> id
-                                    | other -> failtestf "Expected profile list, got %A" other
+                                    | other -> failtestf "Expected profile list, got %O" other
 
                                 do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
-                                do! send writer (Notification.Profile(id, ProfileReply.Listed [])) cancellation
+
+                                do!
+                                    send
+                                        writer
+                                        (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Listed [])))
+                                        cancellation
+
                                 do! presentation.WaitFor("No profiles saved yet.", cancellation)
                                 do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
                                 presentation.Push "n"
@@ -2118,8 +2176,12 @@ let tests =
 
                                 match requested with
                                 | SettingsRequest(id, _) ->
-                                    do! send writer (Notification.Settings(id, SettingsFixtures.defaults)) cancellation
-                                | other -> failtestf "Expected Config query, got %A" other
+                                    do!
+                                        send
+                                            writer
+                                            (ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.defaults)))
+                                            cancellation
+                                | other -> failtestf "Expected Config query, got %O" other
 
                                 do! presentation.WaitFor("openai / echo", cancellation)
 
@@ -2168,8 +2230,8 @@ let tests =
 
                                 match requested with
                                 | SettingsRequest(id, _) ->
-                                    do! send writer (Notification.Settings(id, settings)) cancellation
-                                | other -> failtestf "Expected Config query, got %A" other
+                                    do! send writer (ServerFrame.Reply(HostReply.Settings(id, settings))) cancellation
+                                | other -> failtestf "Expected Config query, got %O" other
 
                                 do! presentation.WaitFor("openai / echo", cancellation)
 
@@ -2216,7 +2278,7 @@ let tests =
                                         version = "moved"
                                     }
 
-                                do! send writer (Notification.Settings(id, updated)) cancellation
+                                do! send writer (ServerFrame.Reply(HostReply.Settings(id, updated))) cancellation
                                 do! presentation.WaitForFocusedMetric("settings-detail:list", cancellation)
 
                                 Expect.stringStarts
@@ -2248,7 +2310,7 @@ let tests =
 
                                 let entry =
                                     {
-                                        snapshot = session
+                                        snapshot = session |> SessionSummary.ofDetail
                                         activity = ""
                                         priority = 0L
                                         last_activity = 0L
@@ -2259,9 +2321,11 @@ let tests =
                                     do!
                                         send
                                             writer
-                                            (Notification.Sessions(id, { entries = [ entry ]; cursor = None }))
+                                            (ServerFrame.Reply(
+                                                HostReply.Sessions(id, { entries = [ entry ]; cursor = None })
+                                            ))
                                             cancellation
-                                | other -> failtestf "Expected Sessions query, got %A" other
+                                | other -> failtestf "Expected Sessions query, got %O" other
 
                                 do! presentation.WaitFor("Archived session", cancellation)
                                 do! presentation.WaitForFocusedMetric("hub:list", cancellation)
@@ -2324,6 +2388,7 @@ let tests =
                                                     WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
                                                 head = Some "a1"
                                                 budget_limit = None
+                                                revision = 0L
                                                 instance = "fixture"
                                                 tokens_charged = 0L
                                                 context =
@@ -2337,31 +2402,40 @@ let tests =
                                         do!
                                             send
                                                 writer
-                                                (Notification.Message(
-                                                    HistoryResponseFixtures.assistant
-                                                        "sess-gate"
-                                                        "a1"
-                                                        None
-                                                        1L
-                                                        ""
-                                                        [ HistoryResponseFixtures.call "call-approve" "shell" "{}" ]
+                                                (ServerFrame.Event(
+                                                    HostEvent.Message(
+                                                        HistoryResponseFixtures.assistant
+                                                            "sess-gate"
+                                                            "a1"
+                                                            None
+                                                            1L
+                                                            ""
+                                                            [
+                                                                HistoryResponseFixtures.call
+                                                                    "call-approve"
+                                                                    "shell"
+                                                                    "{}"
+                                                            ]
+                                                    )
                                                 ))
                                                 cancellation
 
                                         do!
                                             send
                                                 writer
-                                                (Notification.Task(
-                                                    HistoryResponseFixtures.task
-                                                        "sess-gate"
-                                                        "t1"
-                                                        "call-approve"
-                                                        "shell"
-                                                        TaskRunState.Waiting
+                                                (ServerFrame.Event(
+                                                    HostEvent.Task(
+                                                        HistoryResponseFixtures.task
+                                                            "sess-gate"
+                                                            "t1"
+                                                            "call-approve"
+                                                            "shell"
+                                                            TaskRunState.Waiting
+                                                    )
                                                 ))
                                                 cancellation
 
-                                        do! send writer (Notification.Session baseSession) cancellation
+                                        do! send writer (ServerFrame.Event(HostEvent.Session baseSession)) cancellation
                                         do! presentation.WaitFor("Approval required", cancellation) |> waitUnit
                                         presentation.Push("\u001b")
                                         do! presentation.WaitForFocusedRegion("composer", cancellation)
@@ -2388,9 +2462,17 @@ let tests =
                                             do!
                                                 send
                                                     writer
-                                                    (Notification.Accepted(reqId, "sess-gate", "a1/call-approve", 1L))
+                                                    (ServerFrame.Reply(
+                                                        HostReply.Accepted(
+                                                            AdmissionKind.Answer,
+                                                            reqId,
+                                                            "sess-gate",
+                                                            "a1/call-approve",
+                                                            1L
+                                                        )
+                                                    ))
                                                     cancellation
-                                        | other -> failtestf "Expected Approve once answer request, got %A" other
+                                        | other -> failtestf "Expected Approve once answer request, got %O" other
 
                                         // Ordinary structured question supports Down + Enter choice without Alt chords.
                                         let ordinarySession =
@@ -2405,7 +2487,11 @@ let tests =
                                                         }
                                             }
 
-                                        do! send writer (Notification.Session ordinarySession) cancellation
+                                        do!
+                                            send
+                                                writer
+                                                (ServerFrame.Event(HostEvent.Session ordinarySession))
+                                                cancellation
 
                                         do!
                                             eventually
@@ -2446,7 +2532,7 @@ let tests =
 
                                         match ordinaryReq.Value with
                                         | Request.Answer(_, "sess-gate", "q-ordinary", "Beta") -> ()
-                                        | other -> failtestf "Expected Beta answer from Down+Enter, got %A" other
+                                        | other -> failtestf "Expected Beta answer from Down+Enter, got %O" other
                                     })
                         }
                     testCaseTask "slash stays isolated while omni switches Sessions and panels"
@@ -2481,6 +2567,7 @@ let tests =
                                                     WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
                                                 head = None
                                                 budget_limit = None
+                                                revision = 0L
                                                 instance = "fixture"
                                                 tokens_charged = 0L
                                                 context =
@@ -2498,8 +2585,14 @@ let tests =
                                                 parent = Some "sess-root"
                                             }
 
-                                        do! send writer (Notification.Session rootSession) cancellation
-                                        do! send writer (Notification.Session childSession) cancellation
+                                        do! send writer (ServerFrame.Event(HostEvent.Session rootSession)) cancellation
+
+                                        do!
+                                            send
+                                                writer
+                                                (ServerFrame.Event(HostEvent.Session childSession))
+                                                cancellation
+
                                         do! presentation.WaitFor("Root session", cancellation) |> waitUnit
                                         do! presentation.WaitFor("subagent", cancellation) |> waitUnit
 
@@ -2631,20 +2724,22 @@ let tests =
                                         | Request.Control(_, ControlRequest.Bind("sess-root", change)) ->
                                             Expect.equal
                                                 change.reasoning_effort
-                                                (Some(Some "xhigh"))
+                                                (Galatea.Protocol.Change.Set "xhigh")
                                                 "Right selects the next supported tier"
-                                        | other -> failtestf "Expected reasoning effort binding, got %A" other
+                                        | other -> failtestf "Expected reasoning effort binding, got %O" other
 
                                         do!
                                             send
                                                 writer
-                                                (Notification.Session
-                                                    { rootSession with
-                                                        binding =
-                                                            { rootSession.binding with
-                                                                reasoning_effort = Some "xhigh"
-                                                            }
-                                                    })
+                                                (ServerFrame.Event(
+                                                    HostEvent.Session
+                                                        { rootSession with
+                                                            binding =
+                                                                { rootSession.binding with
+                                                                    reasoning_effort = Some "xhigh"
+                                                                }
+                                                        }
+                                                ))
                                                 cancellation
 
                                         do!
@@ -2757,9 +2852,9 @@ let tests =
                                     match
                                         sessionNotice "scrub" "main" (Some "Scrub check") SessionRunState.Idle []
                                     with
-                                    | Notification.Session snapshot ->
-                                        Notification.Session { snapshot with head = Some "a8" }
-                                    | other -> failtestf "Expected Session fixture, got %A" other
+                                    | ServerFrame.Event(HostEvent.Session snapshot) ->
+                                        ServerFrame.Event(HostEvent.Session { snapshot with head = Some "a8" })
+                                    | other -> failtestf "Expected Session fixture, got %O" other
 
                                 do! send writer session cancellation
 
@@ -2794,12 +2889,15 @@ let tests =
                                     do!
                                         send
                                             writer
-                                            (Notification.History(
-                                                id,
-                                                HistoryResponseFixtures.page messages [] (Some "older")
+                                            (ServerFrame.Reply(
+                                                HostReply.History(
+                                                    id,
+                                                    writer.HistorySession id,
+                                                    HistoryResponseFixtures.page messages [] (Some "older")
+                                                )
                                             ))
                                             cancellation
-                                | other -> failtestf "Expected history, got %A" other
+                                | other -> failtestf "Expected history, got %O" other
 
                                 let! full =
                                     presentation.WaitForFrame(
@@ -2852,7 +2950,9 @@ let tests =
                                 match olderRead with
                                 | HistoryRequest(id, body) ->
                                     Expect.equal
-                                        (ClientJson.text "cursor" body)
+                                        (ClientJson.text
+                                            "cursor"
+                                            (body.GetProperty("view").GetProperty("conversation_query")))
                                         "older"
                                         "Older loads the preceding page"
 
@@ -2861,9 +2961,15 @@ let tests =
                                     do!
                                         send
                                             writer
-                                            (Notification.History(id, HistoryResponseFixtures.page [ older ] [] None))
+                                            (ServerFrame.Reply(
+                                                HostReply.History(
+                                                    id,
+                                                    writer.HistorySession id,
+                                                    HistoryResponseFixtures.page [ older ] [] None
+                                                )
+                                            ))
                                             cancellation
-                                | other -> failtestf "Expected Older history, got %A" other
+                                | other -> failtestf "Expected Older history, got %O" other
 
                                 do! presentation.WaitForAbsent("l older", cancellation)
                                 do! promptVisible "Scrub prompt 08"
@@ -2903,7 +3009,7 @@ let tests =
                                                           view = HistoryReadView.InputDraft draft
                                                       }) ->
                                     Expect.equal draft.value "u7" "click selects and prepares the clicked prompt"
-                                | other -> failtestf "Expected clicked prompt draft, got %A" other
+                                | other -> failtestf "Expected clicked prompt draft, got %O" other
 
                                 do! promptVisible "Scrub prompt 07"
                                 presentation.Push "\u001b"
@@ -2942,6 +3048,7 @@ let tests =
                                                     WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
                                                 head = Some "rec-4"
                                                 budget_limit = None
+                                                revision = 0L
                                                 instance = "fixture"
                                                 tokens_charged = 0L
                                                 context =
@@ -2999,13 +3106,19 @@ let tests =
                                                     cursor = None
                                                 }
 
-                                        do! send writer (Notification.Session session) cancellation
+                                        do! send writer (ServerFrame.Event(HostEvent.Session session)) cancellation
                                         let! histReq = read reader cancellation
 
                                         match histReq with
                                         | HistoryRequest(id, _) ->
-                                            do! send writer (Notification.History(id, historyPage)) cancellation
-                                        | other -> failtestf "Expected initial history read, got %A" other
+                                            do!
+                                                send
+                                                    writer
+                                                    (ServerFrame.Reply(
+                                                        HostReply.History(id, "sess-rewind", historyPage)
+                                                    ))
+                                                    cancellation
+                                        | other -> failtestf "Expected initial history read, got %O" other
 
                                         do! presentation.WaitFor("latest answer", cancellation) |> waitUnit
                                         presentation.Push("/Edit previous prompt\r")
@@ -3035,12 +3148,18 @@ let tests =
                                         match older with
                                         | HistoryRequest(id, body) ->
                                             Expect.equal
-                                                (ClientJson.text "cursor" body)
+                                                (ClientJson.text
+                                                    "cursor"
+                                                    (body.GetProperty("view").GetProperty("conversation_query")))
                                                 "older-page"
                                                 "Older reads the preceding history page"
 
-                                            do! send writer (Notification.History(id, olderPage)) cancellation
-                                        | other -> failtestf "Expected earlier history, got %A" other
+                                            do!
+                                                send
+                                                    writer
+                                                    (ServerFrame.Reply(HostReply.History(id, "sess-rewind", olderPage)))
+                                                    cancellation
+                                        | other -> failtestf "Expected earlier history, got %O" other
 
                                         do! presentation.WaitFor("first prompt", cancellation) |> waitUnit
 
@@ -3056,7 +3175,7 @@ let tests =
 
                                         match forkReq with
                                         | Request.Control(_, ControlRequest.Fork("sess-rewind", _, Some "rec-1")) -> ()
-                                        | other -> failtestf "Expected Fork before rec-1, got %A" other
+                                        | other -> failtestf "Expected Fork before rec-1, got %O" other
                                     })
                         }
                 ]
@@ -3111,7 +3230,7 @@ let tests =
                         match ConversationLinks.parse "https://example.test/a" with
                         | Some(ConversationLink.Web uri) ->
                             Expect.equal uri.AbsoluteUri "https://example.test/a" "HTTP target"
-                        | other -> failtestf "Expected web target, got %A" other
+                        | other -> failtestf "Expected web target, got %O" other
 
                         for rejected in [ "javascript:alert(1)"; "file:///tmp/private"; "mailto:a@example.test"; "#L4" ] do
                             Expect.equal (ConversationLinks.parse rejected) None ("Reject " + rejected)

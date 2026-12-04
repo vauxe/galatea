@@ -51,7 +51,7 @@ module internal Fault =
                     | None -> ()
                     yield failure.message
                     match failure.retryAfter with
-                    | Some delay -> yield $"Suggested retry delay: %g{delay.TotalSeconds} seconds."
+                    | Some delay -> yield $"Suggested retry delay: {delay.TotalSeconds:g6} seconds."
                     | None -> ()
                 ]
                 |> String.concat " "

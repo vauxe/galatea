@@ -273,11 +273,7 @@ module internal ClientRuntime =
                 with error ->
                     act (ClientAction.Notice("Cannot open link: " + error.Message))
             | Some(ConversationLink.File(path, line)) ->
-                act (
-                    ClientAction.Notice(
-                        sprintf "%s:%d · open it in your editor, or reference it with @%s." path line path
-                    )
-                )
+                act (ClientAction.Notice($"{path}:{line} · open it in your editor, or reference it with @{path}."))
             | None -> act (ClientAction.Notice "This link is not a web address or a file location.")
 
         let mutable preparedReaders: Map<ReaderKey, TranscriptState> = Map.empty
@@ -489,10 +485,9 @@ module internal ClientRuntime =
                 if not (transport.TrySend request) then
                     post (
                         ClientEvent.Received(
-                            Notification.Problem
+                            ServerFrame.Problem
                                 {
-                                    id = Some(Request.id request)
-                                    session = None
+                                    owner = ProblemOwner.Request(Request.id request)
                                     code = ProblemCode.Unavailable
                                     text = "Client send queue is full or closed; request was not sent."
                                 }
@@ -599,16 +594,15 @@ module internal ClientRuntime =
 
         let mutable lastSubscribedSession = None
         let mutable lastSubscribedGroup = None
-        let mutable groupSubscriptionRequest = None
 
         let syncSubscription reconnected reopenedGroup =
-            let sync (desired: string option) previous retry makeRequest onSent =
-                if desired <> previous || (retry && desired.IsSome) then
+            let sync desired previous retry makeRequest =
+                if desired <> previous || (retry && Option.isSome desired) then
                     let id = Guid.NewGuid().ToString("N")
                     let request = makeRequest id desired
 
                     if transport.TrySend request then
-                        onSent id desired
+                        state <- ClientRequests.registerSubscription request state
                         desired
                     else
                         transport.Disconnect(transport.Generation, "Could not synchronize live subscriptions.")
@@ -619,18 +613,32 @@ module internal ClientRuntime =
             if not state.connected then
                 lastSubscribedSession <- None
                 lastSubscribedGroup <- None
-                groupSubscriptionRequest <- None
             else
+                let desired =
+                    ClientState.desiredSubscription state
+                    |> Option.map (fun session ->
+                        if (ClientState.conversation state).session = Some session then
+                            Choice1Of2 session
+                        else
+                            Choice2Of2 session)
+
                 lastSubscribedSession <-
-                    sync
-                        (ClientState.desiredSubscription state)
-                        lastSubscribedSession
-                        reconnected
-                        (fun id target -> Request.Subscribe(id, target))
-                        (fun _ _ -> ())
+                    sync desired lastSubscribedSession reconnected (fun id target ->
+                        match target with
+                        | Some(Choice1Of2 session) -> Request.SubscribeSession(id, session)
+                        | Some(Choice2Of2 name) -> Request.Subscribe(id, Some name)
+                        | None -> Request.Subscribe(id, None))
 
                 let retry =
-                    reopenedGroup && state.subscribedGroup.IsNone && groupSubscriptionRequest.IsNone
+                    reopenedGroup
+                    && state.subscribedGroup.IsNone
+                    && not (
+                        state.pending
+                        |> Map.exists (fun _ owner ->
+                            match owner.request with
+                            | Request.Group(_, GroupRequest.Subscribe _) -> true
+                            | _ -> false)
+                    )
 
                 lastSubscribedGroup <-
                     sync
@@ -638,21 +646,24 @@ module internal ClientRuntime =
                         lastSubscribedGroup
                         (reconnected || retry)
                         (fun id target -> Request.Group(id, GroupRequest.Subscribe target))
-                        (fun id target -> groupSubscriptionRequest <- target |> Option.map (fun cid -> id, cid))
 
         let handle event =
             for id, reply in Option.toList shutdownReply do
                 match event with
-                | ClientEvent.Received(Notification.Quitting confirmed) when confirmed = id ->
+                | ClientEvent.Received(ServerFrame.Reply(HostReply.Quitting confirmed)) when confirmed = id ->
                     reply.TrySetResult(Ok()) |> ignore
-                | ClientEvent.Received(Notification.Problem problem) when problem.id = Some id ->
+                | ClientEvent.Received(ServerFrame.Problem problem) when problem.id = Some id ->
                     reply.TrySetResult(Error problem.text) |> ignore
+                | ClientEvent.InvalidReply(replyId, reason) when replyId = id ->
+                    reply.TrySetResult(Error reason) |> ignore
+                | ClientEvent.Received frame when Response.requestId frame = Some id ->
+                    reply.TrySetResult(Error Response.mismatch) |> ignore
                 | ClientEvent.Disconnected reason ->
                     reply.TrySetResult(Error("Could not confirm shutdown. " + reason)) |> ignore
                 | _ -> ()
 
             match event with
-            | ClientEvent.Received(Notification.Problem problem) when exiting () ->
+            | ClientEvent.Received(ServerFrame.Problem problem) when exiting () ->
                 match problem.id |> Option.bind state.pending.TryFind with
                 | Some pending ->
                     match pending.request with
@@ -661,18 +672,6 @@ module internal ClientRuntime =
                     | _ -> ()
                 | None -> ()
             | _ -> ()
-
-            let event =
-                match event, groupSubscriptionRequest with
-                | ClientEvent.Received(Notification.Group(id, GroupReply.Subscribed _)), Some(request, _) when
-                    id = request
-                    ->
-                    groupSubscriptionRequest <- None
-                    event
-                | ClientEvent.Received(Notification.Problem problem), Some(id, cid) when problem.id = Some id ->
-                    groupSubscriptionRequest <- None
-                    ClientEvent.GroupSubscriptionFailed(cid, problem)
-                | _ -> event
 
             let connected = state.connected
             let groupOpenVersion = state.groupOpenVersion
@@ -983,6 +982,9 @@ module internal ClientRuntime =
                 this.RunUi ui)
 
         member this.RunClient(attach, startup, loadInitialSession) =
+            if loadInitialSession then
+                state <- ClientConversations.change selector (ConversationState.bind selector) state
+
             this.RunWithCleanup(fun trackReceive ->
                 task {
                     this.Start()

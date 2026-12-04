@@ -116,7 +116,7 @@ module internal CliArgs =
         | "--effort" ->
             setting (fun binding text ->
                 { binding with
-                    reasoning_effort = Some(Some text)
+                    reasoning_effort = Change.Set text
                 })
         | "--permission-mode" ->
             value
@@ -260,7 +260,7 @@ module internal CliArgs =
                     RequestChecks.modelOptions
                         parsed.binding.provider
                         parsed.binding.model
-                        (Option.flatten parsed.binding.reasoning_effort)
+                        (Change.apply None parsed.binding.reasoning_effort)
 
                 return
                     CliInvocation.Print

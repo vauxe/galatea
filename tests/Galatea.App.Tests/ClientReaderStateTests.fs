@@ -201,7 +201,9 @@ let private existingTests =
                         }
 
                     let update event state = ClientTransition.update 0L event state
-                    let loading, _ = update (ClientEvent.Received(Notification.Message message)) initial
+
+                    let loading, _ =
+                        update (ClientEvent.Received(ServerFrame.Event(HostEvent.Message message))) initial
 
                     let read, _ =
                         loading.pending
@@ -216,10 +218,9 @@ let private existingTests =
                     let failed, effects =
                         update
                             (ClientEvent.Received(
-                                Notification.Problem
+                                ServerFrame.Problem
                                     {
-                                        id = Some read
-                                        session = None
+                                        owner = ProblemOwner.Request read
                                         code = ProblemCode.Unavailable
                                         text = "read failed"
                                     }
@@ -236,8 +237,16 @@ let private existingTests =
                         failed
                         |> update (
                             ClientEvent.Received(
-                                Notification.Message(
-                                    HistoryResponseFixtures.assistant "session" "reply" (Some "prompt") 2L "answer" []
+                                ServerFrame.Event(
+                                    HostEvent.Message(
+                                        HistoryResponseFixtures.assistant
+                                            "session"
+                                            "reply"
+                                            (Some "prompt")
+                                            2L
+                                            "answer"
+                                            []
+                                    )
                                 )
                             )
                         )
@@ -651,7 +660,9 @@ let private existingTests =
                         ClientTransition.update
                             0L
                             (ClientEvent.Received(
-                                Notification.History(request, HistoryResponseFixtures.page [] [] None)
+                                ServerFrame.Reply(
+                                    HostReply.History(request, "session", HistoryResponseFixtures.page [] [] None)
+                                )
                             ))
                             loading
 
@@ -756,7 +767,7 @@ let private existingTests =
                 testCase "record text rejects missing fields, wrong types and duplicates"
                 <| fun () ->
                     let record =
-                        """{"record":"entry","field":"text","range_start":0,"range_end":3,"total_bytes":3,"complete":true,"text":"abc"}"""
+                        """{"record":"entry","field":{"kind":"text"},"range_start":0,"range_end":3,"total_bytes":3,"complete":true,"text":"abc"}"""
 
                     let mutations json required decode =
                         let parse text =
@@ -790,13 +801,15 @@ let private existingTests =
                             "complete"
                             "text"
                         ]
-                        (HostJson.decode<RecordTextSlice> >> Result.map ignore)
+                        ((TestJson.decode ProtocolCodecs.recordTextSlice) >> Result.map ignore)
 
                     use empty =
                         JsonDocument.Parse
-                            """{"record":"entry","field":"text","range_start":0,"range_end":0,"total_bytes":0,"complete":true,"text":""}"""
+                            """{"record":"entry","field":{"kind":"text"},"range_start":0,"range_end":0,"total_bytes":0,"complete":true,"text":""}"""
 
-                    Expect.isOk (HostJson.decode<RecordTextSlice> empty.RootElement) "explicit empty text is valid"
+                    Expect.isOk
+                        ((TestJson.decode ProtocolCodecs.recordTextSlice) empty.RootElement)
+                        "explicit empty text is valid"
                 testCase "malformed text completion preserves the source and retires copy intent"
                 <| fun () ->
                     let item =
@@ -830,16 +843,18 @@ let private existingTests =
                             | _ -> None)
 
                     let malformed =
-                        HostJson.serializeToElement
-                            {|
-                                record = item.record.Value.value
-                                field = "text"
-                                complete = true
-                            |}
+                        TestJson.element (
+                            TestJson.objectValue
+                                [
+                                    "record", box (item.record.Value.value)
+                                    "field", box (TestJson.objectValue [ "kind", box "text" ])
+                                    "complete", box (true)
+                                ]
+                        )
 
                     let rejected, effects =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (id, malformed)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification "session" (id, malformed)))
                             loading
 
                     Expect.equal
@@ -915,18 +930,21 @@ let private existingTests =
                         ClientTransition.update
                             0L
                             (ClientEvent.Received(
-                                Notification.History(
-                                    id,
-                                    HistoryReply.RecordText
-                                        {
-                                            record = item.record.Value
-                                            field = RecordField.Arguments
-                                            range_start = 0L
-                                            range_end = 4L
-                                            total_bytes = 8L
-                                            complete = false
-                                            text = "part"
-                                        }
+                                ServerFrame.Reply(
+                                    HostReply.History(
+                                        id,
+                                        "session",
+                                        HistoryReply.RecordText
+                                            {
+                                                record = item.record.Value
+                                                field = RecordField.Arguments
+                                                range_start = 0L
+                                                range_end = 4L
+                                                total_bytes = 8L
+                                                complete = false
+                                                text = "part"
+                                            }
+                                    )
                                 )
                             ))
                             loading
@@ -968,19 +986,21 @@ let private existingTests =
 
                         (ClientTransition.update 0L)
                             (ClientEvent.Received(
-                                HistoryResponseFixtures.notification (
-                                    request,
-                                    HostJson.serializeToElement
-                                        {|
-                                            record = item.record.Value.value
-                                            field = "text"
-                                            range_start = start
-                                            range_end = finish
-                                            total_bytes = total
-                                            complete = complete
-                                            text = text
-                                        |}
-                                )
+                                HistoryResponseFixtures.notification
+                                    "session"
+                                    (request,
+                                     TestJson.element (
+                                         TestJson.objectValue
+                                             [
+                                                 "record", box (item.record.Value.value)
+                                                 "field", box (TestJson.objectValue [ "kind", box "text" ])
+                                                 "range_start", box (start)
+                                                 "range_end", box (finish)
+                                                 "total_bytes", box (total)
+                                                 "complete", box (complete)
+                                                 "text", box (text)
+                                             ]
+                                     ))
                             ))
                             state
                         |> fst
@@ -1048,24 +1068,27 @@ let private existingTests =
                     let reply id start finish text state =
                         update
                             (ClientEvent.Received(
-                                Notification.History(
-                                    id,
-                                    HistoryReply.RecordText
-                                        {
-                                            record = RecordId.create "reply"
-                                            field = RecordField.Text
-                                            range_start = start
-                                            range_end = finish
-                                            total_bytes = 8L
-                                            complete = finish = 8L
-                                            text = text
-                                        }
+                                ServerFrame.Reply(
+                                    HostReply.History(
+                                        id,
+                                        "session",
+                                        HistoryReply.RecordText
+                                            {
+                                                record = RecordId.create "reply"
+                                                field = RecordField.Text
+                                                range_start = start
+                                                range_end = finish
+                                                total_bytes = 8L
+                                                complete = finish = 8L
+                                                text = text
+                                            }
+                                    )
                                 )
                             ))
                             state
 
                     let loading, effects =
-                        update (ClientEvent.Received(Notification.Message message)) initial
+                        update (ClientEvent.Received(ServerFrame.Event(HostEvent.Message message))) initial
 
                     let first, _ = request effects
                     let partial, effects = reply first 0L 4L "part" loading
@@ -1118,18 +1141,21 @@ let private existingTests =
                         ClientTransition.update
                             0L
                             (ClientEvent.Received(
-                                Notification.History(
-                                    id,
-                                    HistoryReply.RecordText
-                                        {
-                                            record = item.record.Value
-                                            field = RecordField.Text
-                                            range_start = start
-                                            range_end = finish
-                                            total_bytes = total
-                                            complete = complete
-                                            text = text
-                                        }
+                                ServerFrame.Reply(
+                                    HostReply.History(
+                                        id,
+                                        "session",
+                                        HistoryReply.RecordText
+                                            {
+                                                record = item.record.Value
+                                                field = RecordField.Text
+                                                range_start = start
+                                                range_end = finish
+                                                total_bytes = total
+                                                complete = complete
+                                                text = text
+                                            }
+                                    )
                                 )
                             ))
 
@@ -1306,7 +1332,7 @@ let private existingTests =
                     let snapshot =
                         match effects with
                         | [ ClientEffect.CopySelection((ReaderKey.Conversation "main"), snapshot) ] -> snapshot
-                        | _ -> failtestf "Expected one explicit selection copy, got %A" effects
+                        | _ -> failtestf "Expected one explicit selection copy, got %O" effects
 
                     Expect.equal snapshot.SelectedText "abc" "the copy carries the selected source text"
 
@@ -1382,7 +1408,7 @@ let private existingTests =
                     let snapshot =
                         match effects with
                         | [ ClientEffect.CopySelection((ReaderKey.Conversation "main"), snapshot) ] -> snapshot
-                        | _ -> failtestf "Expected one explicit selection copy, got %A" effects
+                        | _ -> failtestf "Expected one explicit selection copy, got %O" effects
 
                     let reselected =
                         selected.ClearSelection().BeginSelection(position 0).ExtendSelection(position 6)
@@ -1514,7 +1540,7 @@ let private existingTests =
 
                     let addChunk (state: ClientSnapshot) =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Delta("main", Some "turn", false, chunk)))
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Delta("main", Some "turn", false, chunk))))
                             state
                         |> fst
 
@@ -1549,7 +1575,7 @@ let private existingTests =
 
                     let addChunk (state: ClientSnapshot) =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Delta("main", Some "turn", false, chunk)))
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Delta("main", Some "turn", false, chunk))))
                             state
                         |> fst
 
@@ -1624,7 +1650,7 @@ let private existingTests =
 
                     let delta text state =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Delta("main", Some "turn", false, text)))
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Delta("main", Some "turn", false, text))))
                             state
                         |> fst
 
@@ -1669,7 +1695,7 @@ let private existingTests =
 
                     let delta text state =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Delta("main", Some "turn", false, text)))
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Delta("main", Some "turn", false, text))))
                             state
                         |> fst
 
@@ -1781,7 +1807,9 @@ let private existingTests =
 
                     let changed, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Delta("main", Some "turn", false, "new streamed output")))
+                            (ClientEvent.Received(
+                                ServerFrame.Event(HostEvent.Delta("main", Some "turn", false, "new streamed output"))
+                            ))
                             hidden
 
                     let reconciled = ClientPresentationFixture.refresh hidden 80 24 changed
@@ -1804,7 +1832,7 @@ let private existingTests =
                         effects
                         |> List.pick (function
                             | ClientEffect.Send(HistoryRequest(id, body)) when
-                                ClientJson.text "view" body = "record_text"
+                                ClientJson.text "kind" (body.GetProperty("view")) = "record_text"
                                 ->
                                 Some id
                             | _ -> None)
@@ -1821,19 +1849,21 @@ let private existingTests =
                     Expect.isNone editing.pendingCopy "suspension abandons the delayed copy"
 
                     let response =
-                        HistoryResponseFixtures.notification (
-                            request,
-                            HostJson.serializeToElement
-                                {|
-                                    record = item.record.Value.value
-                                    field = "text"
-                                    range_start = 0L
-                                    range_end = 4L
-                                    total_bytes = 4L
-                                    complete = true
-                                    text = "full"
-                                |}
-                        )
+                        HistoryResponseFixtures.notification
+                            "session"
+                            (request,
+                             TestJson.element (
+                                 TestJson.objectValue
+                                     [
+                                         "record", box (item.record.Value.value)
+                                         "field", box (TestJson.objectValue [ "kind", box "text" ])
+                                         "range_start", box (0L)
+                                         "range_end", box (4L)
+                                         "total_bytes", box (4L)
+                                         "complete", box (true)
+                                         "text", box ("full")
+                                     ]
+                             ))
 
                     let loaded, effects =
                         ClientTransition.update 0L (ClientEvent.Received response) editing
@@ -1885,10 +1915,9 @@ let private existingTests =
                     let failed, _ =
                         (ClientTransition.update 0L)
                             (ClientEvent.Received(
-                                Notification.Problem
+                                ServerFrame.Problem
                                     {
-                                        id = Some(request effects)
-                                        session = None
+                                        owner = ProblemOwner.Request(request effects)
                                         code = ProblemCode.Refused
                                         text = "Read failed."
                                     }
@@ -1905,19 +1934,21 @@ let private existingTests =
                     let loaded, effects =
                         (ClientTransition.update 0L)
                             (ClientEvent.Received(
-                                HistoryResponseFixtures.notification (
-                                    request effects,
-                                    HostJson.serializeToElement
-                                        {|
-                                            record = item.record.Value.value
-                                            field = "text"
-                                            range_start = 0L
-                                            range_end = 3L
-                                            total_bytes = 3L
-                                            complete = true
-                                            text = "abc"
-                                        |}
-                                )
+                                HistoryResponseFixtures.notification
+                                    "session"
+                                    (request effects,
+                                     TestJson.element (
+                                         TestJson.objectValue
+                                             [
+                                                 "record", box (item.record.Value.value)
+                                                 "field", box (TestJson.objectValue [ "kind", box "text" ])
+                                                 "range_start", box (0L)
+                                                 "range_end", box (3L)
+                                                 "total_bytes", box (3L)
+                                                 "complete", box (true)
+                                                 "text", box ("abc")
+                                             ]
+                                     ))
                             ))
                             viewing
 
@@ -1956,7 +1987,7 @@ let private existingTests =
                         effects
                         |> List.pick (function
                             | ClientEffect.Send(HistoryRequest(id, body)) when
-                                ClientJson.text "view" body = "record_text"
+                                ClientJson.text "kind" (body.GetProperty("view")) = "record_text"
                                 ->
                                 Some(id, body)
                             | _ -> None)
@@ -1964,19 +1995,21 @@ let private existingTests =
                     let reply record id start finish total complete text state =
                         (ClientTransition.update 0L)
                             (ClientEvent.Received(
-                                HistoryResponseFixtures.notification (
-                                    id,
-                                    HostJson.serializeToElement
-                                        {|
-                                            record = record
-                                            field = "text"
-                                            range_start = start
-                                            range_end = finish
-                                            total_bytes = total
-                                            complete = complete
-                                            text = text
-                                        |}
-                                )
+                                HistoryResponseFixtures.notification
+                                    "session"
+                                    (id,
+                                     TestJson.element (
+                                         TestJson.objectValue
+                                             [
+                                                 "record", box (record)
+                                                 "field", box (TestJson.objectValue [ "kind", box "text" ])
+                                                 "range_start", box (start)
+                                                 "range_end", box (finish)
+                                                 "total_bytes", box (total)
+                                                 "complete", box (complete)
+                                                 "text", box (text)
+                                             ]
+                                     ))
                             ))
                             state
 
@@ -1988,7 +2021,7 @@ let private existingTests =
                     let oldId, oldBody = request effects
 
                     Expect.equal
-                        (ClientJson.text "record" oldBody)
+                        (ClientJson.text "record" (oldBody.GetProperty("view")))
                         "observation:old"
                         "the first read targets the old CallObservation"
 
@@ -2025,11 +2058,14 @@ let private existingTests =
                     let newId, newBody = request effects
 
                     Expect.equal
-                        (ClientJson.text "record" newBody)
+                        (ClientJson.text "record" (newBody.GetProperty("view")))
                         "observation:new"
                         "old read does not block the new one"
 
-                    Expect.equal (ClientJson.number "offset" newBody) 0L "new CallObservation starts at byte zero"
+                    Expect.equal
+                        (ClientJson.number "offset" (newBody.GetProperty("view").GetProperty("range")))
+                        0L
+                        "new CallObservation starts at byte zero"
 
                     let afterOld, oldEffects =
                         reply oldItem.record.Value.value oldContinuationId 4L 9L 9L true "exact" readingNew
@@ -2128,7 +2164,7 @@ module private Presentation =
                     let inspection =
                         match inspected.panel.Value.state with
                         | PanelPage.Item local -> local.inspection
-                        | page -> failtestf "Expected Item, got %A" page
+                        | page -> failtestf "Expected Item, got %O" page
 
                     Expect.equal inspected.panel.Value.name PanelKind.Item "opens Item inspection"
                     Expect.isFalse inspection.fromSelection "inspects the full group"
@@ -2271,7 +2307,7 @@ module private Rewind =
             ]
 
         created
-        |> note (Notification.History(id, HistoryResponseFixtures.page messages [] (Some "older")))
+        |> note (ServerFrame.Reply(HostReply.History(id, "s", HistoryResponseFixtures.page messages [] (Some "older"))))
 
     let private frame width height state =
         let _, arranged = render width height false state
@@ -2395,7 +2431,13 @@ module private Rewind =
                     let loaded =
                         loading
                         |> note (
-                            Notification.History(historyId effects, HistoryResponseFixtures.page [ older ] [] None)
+                            ServerFrame.Reply(
+                                HostReply.History(
+                                    historyId effects,
+                                    "s",
+                                    HistoryResponseFixtures.page [ older ] [] None
+                                )
+                            )
                         )
 
                     visibleTarget "u8" (loaded |> frame 80 24)
@@ -2434,7 +2476,8 @@ module private Rewind =
                                     let id =
                                         effects
                                         |> List.pick (function
-                                            | ClientEffect.Send(Request.Control(id, ControlRequest.Fork _)) -> Some id
+                                            | ClientEffect.Send(Request.Control(id, ControlRequest.Fork(_, selector, _))) ->
+                                                Some(id, SessionTarget.ofSelector selector)
                                             | _ -> None)
 
                                     next, Some id
@@ -2449,10 +2492,20 @@ module private Rewind =
 
                             let away =
                                 match forkRequest with
-                                | Some id -> departing |> note (Notification.Accepted(id, "other", "fork-record", 20L))
+                                | Some(id, forkId) ->
+                                    departing
+                                    |> note (
+                                        ServerFrame.Reply(
+                                            HostReply.Accepted(AdmissionKind.Control, id, forkId, "fork-record", 20L)
+                                        )
+                                    )
                                 | None -> departing |> act (ClientAction.SelectSession "other")
 
-                            Expect.equal away.selected "other" "navigation reaches the other conversation"
+                            Expect.equal
+                                away.selected
+                                (forkRequest |> Option.map snd |> Option.defaultValue "other")
+                                "navigation reaches the other conversation"
+
                             Expect.isNone away.panel "navigation dismisses active panels"
                             Expect.isEmpty away.coveredPanels "navigation dismisses covered panels"
 
@@ -2498,7 +2551,9 @@ module private Rewind =
                         let submitted, effects =
                             ClientTransition.update
                                 0L
-                                (ClientEvent.Received(Notification.History(read, HistoryReply.InputDraft draft)))
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(HostReply.History(read, "s", HistoryReply.InputDraft draft))
+                                ))
                                 preparing
 
                         let control =
@@ -2515,7 +2570,12 @@ module private Rewind =
                         let reader = waiting.interaction.reader key
 
                         let accepted =
-                            waiting |> note (Notification.Accepted(control, "s", "rewind-record", 20L))
+                            waiting
+                            |> note (
+                                ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Control, control, "s", "rewind-record", 20L)
+                                )
+                            )
 
                         Expect.equal
                             (accepted.panel |> Option.map _.scope)

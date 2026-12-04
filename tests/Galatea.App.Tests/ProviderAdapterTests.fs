@@ -85,8 +85,7 @@ let private noFiles (_: SessionId) (_: FileRef) : byte array = failwith "no file
 let private parse (value: string) = JsonNode.Parse value |> nonNull
 
 let private parseRendered (value: JsonObject) =
-    JsonNode.Parse(ReadOnlySpan(JsonSerializer.SerializeToUtf8Bytes value))
-    |> nonNull
+    JsonNode.Parse(ReadOnlySpan(TestJson.bytes value)) |> nonNull
 
 /// The node at a dotted path; numeric segments index arrays.
 let private at (path: string) (value: JsonNode) : JsonNode | null =
@@ -1016,7 +1015,7 @@ let private decodingTests =
 
                 match native.data with
                 | NativeData.ResponsesItems items -> Expect.equal items.Length 3 "all replayable items"
-                | other -> failtestf "unexpected native data %A" other
+                | other -> failtestf "unexpected native data %O" other
 
             testCase "Responses incomplete reasons map to output limit or Other while keeping output"
             <| fun () ->
@@ -1028,7 +1027,7 @@ let private decodingTests =
                         ""
                         (element (
                             """{"status":"incomplete","incomplete_details":{"reason":"""
-                            + JsonSerializer.Serialize(reason: string)
+                            + TestJson.text (reason: string)
                             + """},"output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]},{"type":"function_call","call_id":"good","name":"sum","arguments":"{}","status":"completed"},{"type":"function_call","call_id":"bad","name":"sum","arguments":"{","status":"incomplete"}]}"""
                         ))
                     |> decoded
@@ -1054,7 +1053,7 @@ let private decodingTests =
 
                 match ResponsesDialect.finish state with
                 | Error failure -> Expect.equal failure.kind ProviderErrorKind.Other "malformed"
-                | Ok turn -> failtestf "unexpected turn %A" turn
+                | Ok turn -> failtestf "unexpected turn %O" turn
 
             testCase "Messages stream accumulates blocks and counts cached input in total input"
             <| fun () ->
@@ -1265,7 +1264,11 @@ let private failureTests =
                         "input is too long"
                         "too many tokens"
                     ] do
-                    let body = JsonSerializer.Serialize {| error = {| message = message |} |}
+                    let body =
+                        TestJson.text (
+                            TestJson.objectValue [ "error", box ((TestJson.objectValue [ "message", box (message) ])) ]
+                        )
+
                     let error = classify 400 [] body
                     Expect.equal error.kind ProviderErrorKind.ContextLimit message
                     Expect.isFalse error.started message
@@ -1281,20 +1284,29 @@ let private failureTests =
                         "too many tokens allowed for output"
                         "context window must be a number"
                     ] do
-                    let body = JsonSerializer.Serialize {| error = {| message = message |} |}
+                    let body =
+                        TestJson.text (
+                            TestJson.objectValue [ "error", box ((TestJson.objectValue [ "message", box (message) ])) ]
+                        )
+
                     Expect.equal (classify 400 [] body).kind ProviderErrorKind.InvalidRequest message
 
                 for parameter in [ "max_tokens"; "max_output_tokens"; "max_completion_tokens" ] do
                     let body =
-                        JsonSerializer.Serialize
-                            {|
-                                error =
-                                    {|
-                                        code = "context_length_exceeded"
-                                        param = parameter
-                                        message = "token count exceeds the maximum"
-                                    |}
-                            |}
+                        TestJson.text (
+                            TestJson.objectValue
+                                [
+                                    "error",
+                                    box (
+                                        (TestJson.objectValue
+                                            [
+                                                "code", box ("context_length_exceeded")
+                                                "param", box (parameter)
+                                                "message", box ("token count exceeds the maximum")
+                                            ])
+                                    )
+                                ]
+                        )
 
                     Expect.equal (classify 400 [] body).kind ProviderErrorKind.InvalidRequest parameter
 
@@ -1428,7 +1440,8 @@ let private safeText =
 
 let private argumentsGen =
     Gen.map2
-        (fun (number: int) (label: string) -> JsonSerializer.Serialize {| value = number; label = label |})
+        (fun (number: int) (label: string) ->
+            TestJson.text (TestJson.objectValue [ "value", box (number); "label", box (label) ]))
         (Gen.choose (-1000, 1000))
         safeText
 
@@ -1444,38 +1457,62 @@ let private propertyTests =
                     let events =
                         [
                             for piece in content ->
-                                JsonSerializer.Serialize
-                                    {|
-                                        choices =
-                                            [|
-                                                {|
-                                                    index = 0
-                                                    delta = {| content = piece |}
-                                                |}
-                                            |]
-                                    |}
+                                TestJson.text (
+                                    TestJson.objectValue
+                                        [
+                                            "choices",
+                                            box (
+                                                [|
+                                                    (TestJson.objectValue
+                                                        [
+                                                            "index", box (0)
+                                                            "delta",
+                                                            box ((TestJson.objectValue [ "content", box (piece) ]))
+                                                        ])
+                                                |]
+                                            )
+                                        ]
+                                )
                             for piece in arguments ->
-                                JsonSerializer.Serialize
-                                    {|
-                                        choices =
-                                            [|
-                                                {|
-                                                    index = 0
-                                                    delta =
-                                                        {|
-                                                            tool_calls =
-                                                                [|
-                                                                    {|
-                                                                        index = 0
-                                                                        id = "call"
-                                                                        ``function`` =
-                                                                            {| name = "sum"; arguments = piece |}
-                                                                    |}
-                                                                |]
-                                                        |}
-                                                |}
-                                            |]
-                                    |}
+                                TestJson.text (
+                                    TestJson.objectValue
+                                        [
+                                            "choices",
+                                            box (
+                                                [|
+                                                    (TestJson.objectValue
+                                                        [
+                                                            "index", box (0)
+                                                            "delta",
+                                                            box (
+                                                                (TestJson.objectValue
+                                                                    [
+                                                                        "tool_calls",
+                                                                        box (
+                                                                            [|
+                                                                                (TestJson.objectValue
+                                                                                    [
+                                                                                        "index", box (0)
+                                                                                        "id", box ("call")
+                                                                                        "function",
+                                                                                        box (
+                                                                                            (TestJson.objectValue
+                                                                                                [
+                                                                                                    "name", box ("sum")
+                                                                                                    "arguments",
+                                                                                                    box (piece)
+                                                                                                ])
+                                                                                        )
+                                                                                    ])
+                                                                            |]
+                                                                        )
+                                                                    ])
+                                                            )
+                                                        ])
+                                                |]
+                                            )
+                                        ]
+                                )
                             yield """{"choices":[{"index":0,"finish_reason":"tool_calls","delta":{}}]}"""
                         ]
 
@@ -1496,7 +1533,7 @@ let private propertyTests =
 
                 let decode (text: string list) (arguments: string list) =
                     let delta index kind field (piece: string) =
-                        $"""{{"type":"content_block_delta","index":%d{index},"delta":{{"type":"%s{kind}","%s{field}":%s{JsonSerializer.Serialize piece}}}}}"""
+                        $"""{{"type":"content_block_delta","index":%d{index},"delta":{{"type":"%s{kind}","%s{field}":%s{TestJson.text piece}}}}}"""
 
                     [
                         """{"type":"message_start","message":{"content":[],"stop_reason":null,"usage":{"input_tokens":1}}}"""
@@ -1538,31 +1575,35 @@ let private propertyTests =
                             yield!
                                 texts
                                 |> List.mapi (fun index text ->
-                                    JsonSerializer.Serialize
-                                        {|
-                                            ``type`` = "message"
-                                            id = $"msg_%d{index}"
-                                            role = "assistant"
-                                            content =
-                                                [|
-                                                    {|
-                                                        ``type`` = "output_text"
-                                                        text = text
-                                                    |}
-                                                |]
-                                        |})
+                                    TestJson.text (
+                                        TestJson.objectValue
+                                            [
+                                                "type", box ("message")
+                                                "id", box ($"msg_%d{index}")
+                                                "role", box ("assistant")
+                                                "content",
+                                                box (
+                                                    [|
+                                                        (TestJson.objectValue
+                                                            [ "type", box ("output_text"); "text", box (text) ])
+                                                    |]
+                                                )
+                                            ]
+                                    ))
                             yield!
                                 calls
                                 |> List.mapi (fun index arguments ->
-                                    JsonSerializer.Serialize
-                                        {|
-                                            ``type`` = "function_call"
-                                            id = $"fc_%d{index}"
-                                            call_id = $"call_%d{index}"
-                                            name = "sum"
-                                            arguments = arguments
-                                            status = "completed"
-                                        |})
+                                    TestJson.text (
+                                        TestJson.objectValue
+                                            [
+                                                "type", box ("function_call")
+                                                "id", box ($"fc_%d{index}")
+                                                "call_id", box ($"call_%d{index}")
+                                                "name", box ("sum")
+                                                "arguments", box (arguments)
+                                                "status", box ("completed")
+                                            ]
+                                    ))
                         ])
 
                 Check.One(
@@ -1604,15 +1645,20 @@ let private propertyTests =
                             let usage =
                                 MessagesDialect.usage (
                                     element (
-                                        JsonSerializer.Serialize
-                                            {|
-                                                usage =
-                                                    {|
-                                                        input_tokens = fresh
-                                                        cache_read_input_tokens = read
-                                                        cache_creation_input_tokens = written
-                                                    |}
-                                            |}
+                                        TestJson.text (
+                                            TestJson.objectValue
+                                                [
+                                                    "usage",
+                                                    box (
+                                                        (TestJson.objectValue
+                                                            [
+                                                                "input_tokens", box (fresh)
+                                                                "cache_read_input_tokens", box (read)
+                                                                "cache_creation_input_tokens", box (written)
+                                                            ])
+                                                    )
+                                                ]
+                                        )
                                     )
                                 )
 
@@ -1664,11 +1710,11 @@ let private withKey (action: string -> Task<unit>) =
 let private ok (result: Result<AssistantTurn, ProviderError>) =
     match result with
     | Ok turn -> turn
-    | Error error -> failtestf "unexpected provider error: %A" error
+    | Error error -> failtestf "unexpected provider error: %O" error
 
 let private failed (result: Result<AssistantTurn, ProviderError>) =
     match result with
-    | Ok turn -> failtestf "unexpected success: %A" turn
+    | Ok turn -> failtestf "unexpected success: %O" turn
     | Error error -> error
 
 let private wireErrorCases =
@@ -1738,10 +1784,17 @@ let private httpTests =
                                         "credential"
 
                                     let body =
-                                        JsonSerializer.Serialize(
-                                            {|
-                                                data = [| for i in 1..405 -> {| id = string<int> i |} |]
-                                            |}
+                                        TestJson.text (
+                                            (TestJson.objectValue
+                                                [
+                                                    "data",
+                                                    box (
+                                                        [|
+                                                            for i in 1..405 ->
+                                                                (TestJson.objectValue [ "id", box (string<int> i) ])
+                                                        |]
+                                                    )
+                                                ])
                                         )
 
                                     do! respond context 200 "application/json" [] (String(' ', 1_100_000) + body)
@@ -1774,33 +1827,36 @@ let private httpTests =
                                 |> Result.defaultWith failtest
 
                             let responses =
-                                {|
-                                    kind = "openai"
-                                    base_url = url + "/responses/v1"
-                                    key_env = variable
-                                |}
+                                (TestJson.objectValue
+                                    [
+                                        "kind", box ("openai")
+                                        "base_url", box (url + "/responses/v1")
+                                        "key_env", box (variable)
+                                    ])
 
                             let router =
-                                {|
-                                    kind = "openai-compat"
-                                    base_url = url + "/router/v1"
-                                    key_file = keyPath
-                                |}
+                                (TestJson.objectValue
+                                    [
+                                        "kind", box ("openai-compat")
+                                        "base_url", box (url + "/router/v1")
+                                        "key_file", box (keyPath)
+                                    ])
 
                             let config =
-                                JsonSerializer.Serialize(
-                                    {|
-                                        providers =
-                                            {|
-                                                responses = responses
-                                                router = router
-                                            |}
-                                        model =
-                                            {|
-                                                provider = "router"
-                                                model = "tts-private"
-                                            |}
-                                    |}
+                                TestJson.text (
+                                    (TestJson.objectValue
+                                        [
+                                            "providers",
+                                            box (
+                                                (TestJson.objectValue
+                                                    [ "responses", box (responses); "router", box (router) ])
+                                            )
+                                            "model",
+                                            box (
+                                                (TestJson.objectValue
+                                                    [ "provider", box ("router"); "model", box ("tts-private") ])
+                                            )
+                                        ])
                                 )
 
                             File.WriteAllText(Config.configurationPath directory, config)
@@ -1912,7 +1968,13 @@ let private httpTests =
                                             )
                                         )
 
-                                    let! effort = bind "effort" (Some "router") "tts-private" (Some(Some "high"))
+                                    let! effort =
+                                        bind
+                                            "effort"
+                                            (Some "router")
+                                            "tts-private"
+                                            (Galatea.Protocol.Change.Set "high")
+
                                     Expect.isOk effort "explicit same-provider and slug rebind after rotation"
 
                                     let shrinking = discover "router"
@@ -2750,7 +2812,7 @@ let private deadlineTests =
 
                             match (store.Head root.id).Value.body with
                             | MessageBody.Notice reason -> Expect.stringContains reason "deadline" "failure notice"
-                            | other -> failtestf "Expected failure notice, got %A" other
+                            | other -> failtestf "Expected failure notice, got %O" other
                         }))
 
             testCaseTask "an SSE heartbeat resets the deadline and a terminal event disposes the response"
@@ -2855,7 +2917,7 @@ let private deadlineTests =
 
                         try
                             let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
-                            failtestf "Expected caller cancellation, got %A" result
+                            failtestf "Expected caller cancellation, got %O" result
                         with :? OperationCanceledException as failure ->
                             Expect.equal failure.CancellationToken caller.Token "cancellation belongs to the caller"
                     })
@@ -2976,7 +3038,7 @@ let private responseRegressionTests =
                 let nativeIds native =
                     match Native.matching model native with
                     | Some(NativeData.ResponsesItems items) -> items |> List.choose (Json.peekText "id")
-                    | other -> failtestf "Expected Responses items, got %A" other
+                    | other -> failtestf "Expected Responses items, got %O" other
 
                 Expect.equal (nativeIds turn.native) [ "rs_1"; "rs_2"; "msg_1" ] "ordered replay without calls"
 
@@ -3022,7 +3084,7 @@ let private responseRegressionTests =
                             """{"status":"cancelled","output":[]}"""
                         ] do
                         match ResponsesDialect.step model ResponsesDialect.initial (element event) with
-                        | Ok value -> failtestf "Cancellation became a successful stream event: %A" value
+                        | Ok value -> failtestf "Cancellation became a successful stream event: %O" value
                         | Error fault ->
                             Expect.equal fault.kind ProviderErrorKind.Other "not retryable"
                             Expect.isNone fault.retryAfter "no retry delay"
@@ -3155,7 +3217,7 @@ let private anthropicRegressionTests =
 
                 let full =
                     """{"type":"message","content":[{"type":"text","text":"Visible"},{"type":"tool_use","id":"unsafe","name":"sum","input":{}}],"stop_reason":"refusal","stop_details":{"explanation":"""
-                    + JsonSerializer.Serialize longDetails
+                    + TestJson.text longDetails
                     + """},"usage":{"input_tokens":4,"output_tokens":0,"cache_read_input_tokens":2,"cache_creation_input_tokens":3}}"""
 
                 let streamed, _ =
@@ -3170,7 +3232,7 @@ let private anthropicRegressionTests =
                             """{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"unsafe","name":"sum","input":{}}}"""
                             """{"type":"content_block_stop","index":1}"""
                             """{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"explanation":"""
-                            + JsonSerializer.Serialize longDetails
+                            + TestJson.text longDetails
                             + """}},"usage":{"input_tokens":null,"output_tokens":0,"cache_read_input_tokens":-1,"cache_creation_input_tokens":null}}"""
                             """{"type":"message_delta","delta":{},"usage":{"output_tokens":null}}"""
                             """{"type":"message_stop"}"""
@@ -3348,7 +3410,7 @@ let private chatRegressionTests =
 
                 let oldNative =
                     """{"kind":"openai-compat","model":"fixture-model","dialect":"chat","data":"legacy thoughts","scope":"""
-                    + JsonSerializer.Serialize model.scope
+                    + TestJson.text model.scope
                     + "}"
 
                 let oldTurn =
@@ -3869,7 +3931,7 @@ let private boundaryRegressionTests =
                 match Native.matching model turn.native with
                 | Some(NativeData.ChatContent extra) ->
                     Expect.equal (extra.toolExtras |> Map.keys |> Seq.toList) [ "one" ] "late signature tagged by ID"
-                | other -> failtestf "Expected native Chat data, got %A" other
+                | other -> failtestf "Expected native Chat data, got %O" other
 
                 let step state raw =
                     ChatDialect.step model state (element raw)
@@ -4460,24 +4522,29 @@ let private boundaryRegressionTests =
                         let infer endpoint =
                             task {
                                 let raw =
-                                    JsonSerializer.Serialize
-                                        {|
-                                            providers =
-                                                Map.ofList
-                                                    [
-                                                        "openai",
-                                                        {|
-                                                            kind = "openai"
-                                                            base_url = endpoint
-                                                            key_env = key
-                                                        |}
-                                                    ]
-                                            model =
-                                                {|
-                                                    provider = "openai"
-                                                    model = "fixture-model"
-                                                |}
-                                        |}
+                                    TestJson.text (
+                                        TestJson.objectValue
+                                            [
+                                                "providers",
+                                                box (
+                                                    Map.ofList
+                                                        [
+                                                            "openai",
+                                                            (TestJson.objectValue
+                                                                [
+                                                                    "kind", box ("openai")
+                                                                    "base_url", box (endpoint)
+                                                                    "key_env", box (key)
+                                                                ])
+                                                        ]
+                                                )
+                                                "model",
+                                                box (
+                                                    (TestJson.objectValue
+                                                        [ "provider", box ("openai"); "model", box ("fixture-model") ])
+                                                )
+                                            ]
+                                    )
 
                                 let config =
                                     (Config.parse raw |> Fixtures.requireOk "provider configuration").model.Value
@@ -4709,7 +4776,7 @@ let private boundaryRegressionTests =
                             match (store.Head root.id).Value.body with
                             | MessageBody.Notice reason ->
                                 Expect.stringContains reason "max_output_tokens" "reports validation error"
-                            | other -> failtestf "Expected validation notice, got %A" other
+                            | other -> failtestf "Expected validation notice, got %O" other
                         }))
 
             testCase "reasoning summary controls requests and leaves opaque replay available"
@@ -5049,10 +5116,12 @@ let private modelReasoningTests =
                 Expect.equal (parse false body |> Result.map List.length) (Ok 8) "third parties own their IDs"
 
                 let large =
-                    JsonSerializer.Serialize(
-                        {|
-                            data = [| for i in 1..1050 -> {| id = string<int> i |} |]
-                        |}
+                    TestJson.text (
+                        (TestJson.objectValue
+                            [
+                                "data",
+                                box ([| for i in 1..1050 -> (TestJson.objectValue [ "id", box (string<int> i) ]) |])
+                            ])
                     )
 
                 Expect.equal (parse false large |> Result.map List.length) (Ok 1000) "gateway catalog bound"
@@ -5166,16 +5235,19 @@ let private modelReasoningTests =
                                         calls <- calls + 1
 
                                         let body =
-                                            JsonSerializer.Serialize(
-                                                {|
-                                                    data =
-                                                        [|
-                                                            for i in start .. start + pageSize - 1 ->
-                                                                {| id = string<int> i |}
-                                                        |]
-                                                    has_more = hasMore calls
-                                                    last_id = "page/" + cursor calls
-                                                |}
+                                            TestJson.text (
+                                                (TestJson.objectValue
+                                                    [
+                                                        "data",
+                                                        box (
+                                                            [|
+                                                                for i in start .. start + pageSize - 1 ->
+                                                                    (TestJson.objectValue [ "id", box (string<int> i) ])
+                                                            |]
+                                                        )
+                                                        "has_more", box (hasMore calls)
+                                                        "last_id", box ("page/" + cursor calls)
+                                                    ])
                                             )
 
                                         let response = new HttpResponseMessage(HttpStatusCode.OK)

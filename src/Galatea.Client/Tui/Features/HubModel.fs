@@ -29,9 +29,11 @@ type HubModel =
     {
         filter: TextEditor
         page: (string * SessionPage) option
+        updates: Map<string, SessionListEntry>
         expandedSessions: Set<string>
         focusedRow: HubRowId option
         hubStart: HubStart
+        refreshNeeded: bool
         attentionOnly: bool
         confirmation: HubConfirmation option
     }
@@ -40,9 +42,11 @@ type HubModel =
         {
             filter = EmptyEditor.value
             page = None
+            updates = Map.empty
             expandedSessions = Set.empty
             focusedRow = None
             hubStart = HubStart.Relevant
+            refreshNeeded = false
             attentionOnly = false
             confirmation = None
         }
@@ -63,6 +67,34 @@ module HubModel =
         | Some(query, page) when not pending && query = model.filter.Text.Trim() -> page.cursor
         | _ -> None
 
+    let current (row: SessionListEntry) (model: HubModel) =
+        Map.tryFind row.snapshot.session model.updates |> Option.defaultValue row
+
+    let private retainParents (entries: SessionListEntry list) (updates: Map<string, SessionListEntry>) =
+        let parents = entries |> List.choose (fun row -> row.snapshot.parent) |> Set.ofList
+        let listed = entries |> List.map _.snapshot.session |> Set.ofList
+
+        updates
+        |> Map.filter (fun id _ -> parents.Contains id && not (listed.Contains id))
+
+    let beginQuery model =
+        let page =
+            model.page
+            |> Option.map (fun (key, page) ->
+                key,
+                { page with
+                    entries = page.entries |> List.map (fun row -> current row model)
+                })
+
+        { model with
+            page = page
+            updates =
+                page
+                |> Option.map (fun (_, p) -> retainParents p.entries model.updates)
+                |> Option.defaultValue Map.empty
+            refreshNeeded = false
+        }
+
     let accept (query: SessionsQuery) (page: SessionPage) (browser: HubModel) =
 
         let previous =
@@ -76,6 +108,7 @@ module HubModel =
             |> List.rev
             |> List.distinctBy _.snapshot.session
             |> List.rev
+            |> List.map (fun row -> current row browser)
 
         let focusedRow, expanded =
             match browser.focusedRow, query.cursor with
@@ -106,10 +139,41 @@ module HubModel =
             | _ -> browser.focusedRow, browser.expandedSessions
 
         { browser with
+            updates = retainParents entries browser.updates
             focusedRow = focusedRow
             expandedSessions = expanded
             page = Some(defaultArg query.query "", { page with entries = entries })
         }
+
+    let needsRefresh (entry: SessionListEntry) model =
+        match model.page with
+        | Some(query, page) ->
+            query <> ""
+            || (not model.attentionOnly || entry.priority = 0L)
+               && not (
+                   page.entries
+                   |> List.exists (fun row -> row.snapshot.session = entry.snapshot.session)
+               )
+        | None -> true
+
+    let updateSummary (entry: SessionListEntry) model =
+        let model =
+            { model with
+                refreshNeeded = model.refreshNeeded || needsRefresh entry model
+            }
+
+        match model.page with
+        | None -> model
+        | Some(_, page) when
+            page.entries
+            |> List.exists (fun row ->
+                row.snapshot.session = entry.snapshot.session
+                || (current row model).snapshot.parent = Some entry.snapshot.session)
+            ->
+            { model with
+                updates = Map.add entry.snapshot.session entry model.updates
+            }
+        | _ -> model
 
     let remove ids model =
         let keep id = not (Set.contains id ids)
@@ -122,6 +186,7 @@ module HubModel =
                     { page with
                         entries = List.filter (fun entry -> keep entry.snapshot.session) page.entries
                     })
+            updates = model.updates |> Map.filter (fun key _ -> keep key)
             expandedSessions = Set.difference model.expandedSessions ids
             confirmation =
                 model.confirmation

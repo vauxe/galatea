@@ -5,20 +5,17 @@
     <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />
     <Compile Include="../Shared/GroupHandle.fs" Link="GroupHandle.fs" />
     <Compile Include="Common/StrictJson.fs" />
-    <Compile Include="Common/WireValueContracts.fs" />
-    <Compile Include="Common/WireValue.fs" />
     <Compile Include="Common/ResultWorkflow.fs" />
-    <Compile Include="Common/WireContract.fs" />
     <Compile Include="Common/ProviderKind.fs" />
     <Compile Include="Common/ProviderPresets.fs" />
     <Compile Include="Common/ModelWindows.fs" />
     <Compile Include="Common/ModelCatalog.fs" />
-    <Compile Include="Common/ModelReasoning.fs" />
     <Compile Include="Common/Text.fs" />
+    <Compile Include="Common/UnicodeText.fs" />
     <Compile Include="Common/JsonCodec.fs" />
+    <Compile Include="Common/ModelReasoning.fs" />
     <Compile Include="Common/HelperProcess.fs" />
     <Compile Include="Common/ResourceCleanup.fs" />
-    <Compile Include="Common/UnicodeText.fs" />
     <Compile Include="Common/HostFilePath.fs" />
     <Compile Include="Common/SafeFs.fs" />
     <Compile Include="Common/BoundedIO.fs" />
@@ -37,6 +34,9 @@
     <Compile Include="Protocol/CapabilityPage.fs" />
     <Compile Include="Protocol/Collaboration.fs" />
     <Compile Include="Protocol/Protocol.fs" />
+    <Compile Include="Protocol/ProtocolCodecs.fs" />
+    <Compile Include="Protocol/FrameCodec.fs" />
+    <Compile Include="Protocol/ProtocolIO.fs" />
     <Compile Include="Protocol/ClientProtocol.fs" />
   </ItemGroup>
 
@@ -46,15 +46,15 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="FSharp.SystemTextJson" />
-  </ItemGroup>
-
-  <ItemGroup>
     <InternalsVisibleTo Include="Galatea.Client" />
     <InternalsVisibleTo Include="Galatea.Runtime" />
     <InternalsVisibleTo Include="Galatea.App" />
     <InternalsVisibleTo Include="Galatea.App.Tests" />
     <InternalsVisibleTo Include="Galatea.Terminal.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
   </ItemGroup>
 
 </Project>

@@ -10,6 +10,7 @@ open System.Numerics
 open System.IO.Compression
 open System.Text
 open System.Text.Json
+open Galatea.App.Common
 open System.Diagnostics
 open System.Security.Cryptography
 open System.Runtime.InteropServices
@@ -102,11 +103,8 @@ let hashFile path =
 
 let repository = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
-let writeJson name value =
-    File.WriteAllText(
-        Path.Combine(output, name),
-        JsonSerializer.Serialize(value, JsonSerializerOptions(WriteIndented = true))
-    )
+let writeJson name emit =
+    File.WriteAllText(Path.Combine(output, name), JsonCodec.writeString JsonCodec.indented emit)
 
 // Minimal RGB PNG writer using the platform's zlib implementation.
 let png path width height (rgb: byte array) =
@@ -216,22 +214,8 @@ let sources =
         [ ".fs"; ".c"; ".cpp"; ".h"; ".wgsl"; ".bin" ]
         |> List.contains (Path.GetExtension p))
     |> Seq.sort
-    |> Seq.map (fun p ->
-        {|
-            path = Path.GetRelativePath(repository, p)
-            sha256 = hashFile p
-        |})
+    |> Seq.map (fun p -> Path.GetRelativePath(repository, p), hashFile p)
     |> Seq.toArray
-
-let textures =
-    model.Textures
-    |> Array.mapi (fun index t ->
-        {|
-            index = index
-            width = t.Width
-            height = t.Height
-            decodedRgbaSha256 = Convert.ToHexString(SHA256.HashData(t.Rgba))
-        |})
 
 let binaryFiles =
     [|
@@ -242,41 +226,64 @@ let binaryFiles =
             |> Array.filter (fun p -> [ ".so"; ".dll"; ".dylib" ] |> List.contains (Path.GetExtension p))
         yield! Directory.GetFiles(Path.Combine(NativeLibraries.AssetDirectory, "shaders"))
     |]
-    |> Array.map (fun p -> {| path = p; sha256 = hashFile p |})
+    |> Array.map (fun p -> p, hashFile p)
 
-writeJson
-    "manifest.json"
-    {|
-        capturedUtc = DateTimeOffset.UtcNow
-        model = modelPath
-        modelSha256 = hashFile modelPath
-        modelName = model.Name
-        renderer = renderer.Description
-        runtime = RuntimeInformation.FrameworkDescription
-        operatingSystem = RuntimeInformation.OSDescription
-        columns = columns
-        rows = rows
-        sampleWidth = width
-        sampleHeight = height
-        atlasSha256 = hashFile atlasPath
-        profile = optional "--profile"
-        profileSha256 = optional "--profile" |> Option.map hashFile
-        motionProfile = optional "--motion-profile"
-        motionProfileSha256 =
-            optional "--motion-profile"
-            |> Option.bind (fun p ->
-                if String.Equals(p, "authored", StringComparison.OrdinalIgnoreCase) then
-                    None
-                else
-                    Some(hashFile p))
-        textures = textures
-        sources = sources
-        binaries = binaryFiles
-        motionSampleRate = 10
-        terminalScreenshot = "Not captured. Reconstructed coverage and ANSI are not a terminal screenshot."
-    |}
+writeJson "manifest.json" (fun w ->
+    let files (key: string) (values: (string * string) array) =
+        w.WriteStartArray key
 
-let reports = ResizeArray<obj>()
+        for path, hash in values do
+            w.WriteStartObject()
+            w.WriteString("path", path)
+            w.WriteString("sha256", hash)
+            w.WriteEndObject()
+
+        w.WriteEndArray()
+
+    let optionalText (key: string) (text: string option) = w.WriteString(key, Option.toObj text)
+    w.WriteStartObject()
+    w.WriteString("capturedUtc", DateTimeOffset.UtcNow)
+    w.WriteString("model", modelPath)
+    w.WriteString("modelSha256", hashFile modelPath)
+    w.WriteString("modelName", model.Name)
+    w.WriteString("renderer", renderer.Description)
+    w.WriteString("runtime", RuntimeInformation.FrameworkDescription)
+    w.WriteString("operatingSystem", RuntimeInformation.OSDescription)
+    w.WriteNumber("columns", columns)
+    w.WriteNumber("rows", rows)
+    w.WriteNumber("sampleWidth", width)
+    w.WriteNumber("sampleHeight", height)
+    w.WriteString("atlasSha256", hashFile atlasPath)
+    optionalText "profile" (optional "--profile")
+    optionalText "profileSha256" (optional "--profile" |> Option.map hashFile)
+    let motion = optional "--motion-profile"
+    optionalText "motionProfile" motion
+
+    optionalText
+        "motionProfileSha256"
+        (motion
+         |> Option.filter (fun p -> not (String.Equals(p, "authored", StringComparison.OrdinalIgnoreCase)))
+         |> Option.map hashFile)
+
+    w.WriteStartArray "textures"
+
+    model.Textures
+    |> Array.iteri (fun index t ->
+        w.WriteStartObject()
+        w.WriteNumber("index", index)
+        w.WriteNumber("width", t.Width)
+        w.WriteNumber("height", t.Height)
+        w.WriteString("decodedRgbaSha256", Convert.ToHexString(SHA256.HashData(t.Rgba)))
+        w.WriteEndObject())
+
+    w.WriteEndArray()
+    files "sources" sources
+    files "binaries" binaryFiles
+    w.WriteNumber("motionSampleRate", 10)
+    w.WriteString("terminalScreenshot", "Not captured. Reconstructed coverage and ANSI are not a terminal screenshot.")
+    w.WriteEndObject())
+
+let reports = ResizeArray<JsonElement>()
 
 let capture name (state: SceneState) =
     let frame =
@@ -343,26 +350,42 @@ let capture name (state: SceneState) =
         ansi.Append("\u001b[0m\n") |> ignore
 
     File.WriteAllText(Path.Combine(output, name + ".ansi"), ansi.ToString())
-    writeJson (name + "-cells.json") frame.Cells
+
+    writeJson (name + "-cells.json") (fun w ->
+        w.WriteStartArray()
+
+        for cell in frame.Cells do
+            w.WriteNumberValue cell
+
+        w.WriteEndArray())
 
     reports.Add(
-        box
-            {|
-                name = name
-                time = state.Time
-                yaw = state.Yaw
-                pitch = state.Pitch
-                zoom = state.Zoom
-                composition = string state.Composition
-                action = string state.Action
-                actionStart = state.ActionStart
-                expression = string state.Expression
-                speakingUntil = state.SpeakingUntil
-                pan = [| state.Pan.X; state.Pan.Y; state.Pan.Z |]
-                gaze = [| state.Gaze.X; state.Gaze.Y |]
-                occupiedSamples = occupied
-                modelRgbRmse = sqrt (squaredError / float (occupied * 3))
-            |}
+        JsonCodec.writeElement (fun w ->
+            w.WriteStartObject()
+            w.WriteString("name", name)
+            w.WriteNumber("time", state.Time)
+            w.WriteNumber("yaw", state.Yaw)
+            w.WriteNumber("pitch", state.Pitch)
+            w.WriteNumber("zoom", state.Zoom)
+            w.WriteString("composition", string state.Composition)
+            w.WriteString("action", string state.Action)
+            w.WriteNumber("actionStart", state.ActionStart)
+            w.WriteString("expression", string state.Expression)
+            w.WriteNumber("speakingUntil", state.SpeakingUntil)
+            w.WriteNumber("occupiedSamples", occupied)
+            w.WriteNumber("modelRgbRmse", sqrt (squaredError / float (occupied * 3)))
+
+            let vector (key: string) (components: float32 list) =
+                w.WriteStartArray key
+
+                for v in components do
+                    w.WriteNumberValue v
+
+                w.WriteEndArray()
+
+            vector "pan" [ state.Pan.X; state.Pan.Y; state.Pan.Z ]
+            vector "gaze" [ state.Gaze.X; state.Gaze.Y ]
+            w.WriteEndObject())
     )
 
     printfn "Captured %s" name
@@ -411,7 +434,14 @@ try
                 SpeakingUntil = 10.
             }
 
-    writeJson "frames.json" (reports.ToArray())
+    writeJson "frames.json" (fun w ->
+        w.WriteStartArray()
+
+        for report in reports do
+            report.WriteTo w
+
+        w.WriteEndArray())
+
     renderer.Reset()
 
     for _ in 1..5 do
@@ -444,19 +474,36 @@ try
 
     let sorted = Array.sort timings
 
-    writeJson
+    let writeTimings name (scope: string) dimensions (values: float array) =
+        let ordered = Array.sort values
+
+        writeJson name (fun w ->
+            w.WriteStartObject()
+            w.WriteBoolean("captureEnabled", false)
+            w.WriteNumber("warmupFrames", 5)
+            w.WriteNumber("samples", values.Length)
+
+            if dimensions then
+                w.WriteNumber("width", width)
+                w.WriteNumber("height", height)
+
+            w.WriteNumber("medianMilliseconds", ordered[ordered.Length / 2])
+            w.WriteNumber("p95Milliseconds", ordered[int (ceil (float ordered.Length * 0.95)) - 1])
+            w.WriteNumber("maximumMilliseconds", Array.last ordered)
+            w.WriteStartArray "frameMilliseconds"
+
+            for ms in values do
+                w.WriteNumberValue ms
+
+            w.WriteEndArray()
+            w.WriteString("scope", scope)
+            w.WriteEndObject())
+
+    writeTimings
         "timing.json"
-        {|
-            captureEnabled = false
-            warmupFrames = 5
-            samples = timings.Length
-            medianMilliseconds = sorted[sorted.Length / 2]
-            p95Milliseconds = sorted[int (ceil (float sorted.Length * 0.95)) - 1]
-            maximumMilliseconds = Array.max sorted
-            frameMilliseconds = timings
-            scope =
-                "Managed RenderFrame through GPU readback; excludes worker pipe, terminal output, and physical presentation."
-        |}
+        "Managed RenderFrame through GPU readback; excludes worker pipe, terminal output, and physical presentation."
+        false
+        timings
 
     printfn "Renderer: %s; warm P95 %.2f ms" renderer.Description sorted[56]
 
@@ -480,22 +527,10 @@ try
 
             timer.Elapsed.TotalMilliseconds)
 
-    let pixelSorted = Array.sort pixelTimings
-
-    writeJson
+    writeTimings
         "pixel-timing.json"
-        {|
-            captureEnabled = false
-            warmupFrames = 5
-            samples = pixelTimings.Length
-            width = width
-            height = height
-            medianMilliseconds = pixelSorted[pixelSorted.Length / 2]
-            p95Milliseconds = pixelSorted[int (ceil (float pixelSorted.Length * 0.95)) - 1]
-            maximumMilliseconds = Array.max pixelSorted
-            frameMilliseconds = pixelTimings
-            scope =
-                "Managed RenderPixels through GPU readback; excludes window upload, display scheduling, and physical presentation."
-        |}
+        "Managed RenderPixels through GPU readback; excludes window upload, display scheduling, and physical presentation."
+        true
+        pixelTimings
 finally
     (renderer :> IDisposable).Dispose()

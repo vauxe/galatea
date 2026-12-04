@@ -36,6 +36,7 @@ let session =
         root = "s"
         profile = None
         workspace = WorkspaceSnapshot.Dir("/project", SnapshotAccess.ReadWrite)
+        revision = 0L
         instance = "host"
         head = None
         state = SessionRunState.Idle
@@ -60,7 +61,8 @@ let session =
     }
 
 let ready () =
-    ClientState.create "/project" "s" |> note (Notification.Session session)
+    ClientState.create "/project" "s"
+    |> note (ServerFrame.Event(HostEvent.Session session))
 
 let typeText text state =
     act (ClientAction.SetEditor(ClientState.composerKey state, TextEditor text)) state
@@ -69,11 +71,13 @@ let running () =
     ready ()
     |> clock 1000L
     |> note (
-        Notification.Session
-            { session with
-                state = SessionRunState.Running
-                stepping = true
-            }
+        ServerFrame.Event(
+            HostEvent.Session
+                { session with
+                    state = SessionRunState.Running
+                    stepping = true
+                }
+        )
     )
 
 let renderWith dispatch width height avatar (state: ClientSnapshot) =

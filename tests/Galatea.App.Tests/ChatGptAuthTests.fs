@@ -68,7 +68,7 @@ let private rejectionAsync action =
 
 let private valid outcome =
     outcome
-    |> Result.defaultWith (fun reason -> failtestf "unexpected error: %A" reason)
+    |> Result.defaultWith (fun reason -> failtestf "unexpected error: %O" reason)
 
 let private objectOf raw = ChatGptOAuth.objectOf raw |> valid
 
@@ -84,32 +84,39 @@ let private authorize (source: ChatGptAuth.Source) cancellation =
 let private keys (rsa: RSA) =
     let key = rsa.ExportParameters false
 
-    JsonSerializer.Serialize
-        {|
-            keys =
-                [|
-                    {|
-                        kty = "RSA"
-                        kid = "test"
-                        alg = "RS256"
-                        n = base64 (nonNull key.Modulus)
-                        e = base64 (nonNull key.Exponent)
-                    |}
-                |]
-        |}
+    TestJson.text (
+        TestJson.objectValue
+            [
+                "keys",
+                box (
+                    [|
+                        (TestJson.objectValue
+                            [
+                                "kty", box ("RSA")
+                                "kid", box ("test")
+                                "alg", box ("RS256")
+                                "n", box (base64 (nonNull key.Modulus))
+                                "e", box (base64 (nonNull key.Exponent))
+                            ])
+                    |]
+                )
+            ]
+    )
     |> objectOf
 
 let private claims now =
-    JsonSerializer.Serialize
-        {|
-            iss = issuer
-            sub = "subject"
-            aud = [| "oaiapp_test" |]
-            nonce = "nonce"
-            email = "person@example.test"
-            iat = now
-            exp = now + 3600L
-        |}
+    TestJson.text (
+        TestJson.objectValue
+            [
+                "iss", box (issuer)
+                "sub", box ("subject")
+                "aud", box ([| "oaiapp_test" |])
+                "nonce", box ("nonce")
+                "email", box ("person@example.test")
+                "iat", box (now)
+                "exp", box (now + 3600L)
+            ]
+    )
     |> System.Text.Json.Nodes.JsonNode.Parse
     |> nonNull
 
@@ -157,7 +164,7 @@ let private unitTests =
                                 match sent, outcome with
                                 | false, ChatGptOAuth.NotSent _
                                 | true, ChatGptOAuth.Uncertain _ -> ()
-                                | _ -> failtestf "Unexpected grant classification: %A" outcome
+                                | _ -> failtestf "Unexpected grant classification: %O" outcome
 
                                 let! discovery =
                                     ChatGptOAuth.getJsonUsing
@@ -201,7 +208,7 @@ let private unitTests =
                             match outcome with
                             | ChatGptOAuth.Uncertain error ->
                                 Expect.isFalse (error.message.Contains "secret") "no credential disclosure"
-                            | other -> failtestf "Expected uncertain grant, got %A" other
+                            | other -> failtestf "Expected uncertain grant, got %O" other
                         }
 
                     testCaseTask "refresh cannot send until its journal has been published"
@@ -254,11 +261,13 @@ let private unitTests =
                                 let discovery _ _ =
                                     Task.FromResult(
                                         Ok(
-                                            JsonSerializer.SerializeToElement
-                                                {|
-                                                    issuer = issuer
-                                                    revocation_endpoint = issuer + "/revoke"
-                                                |}
+                                            TestJson.element (
+                                                TestJson.objectValue
+                                                    [
+                                                        "issuer", box (issuer)
+                                                        "revocation_endpoint", box (issuer + "/revoke")
+                                                    ]
+                                            )
                                         )
                                     )
 
@@ -471,18 +480,19 @@ let private unitTests =
                             let point = ec.ExportParameters(false).Q
 
                             let key =
-                                {|
-                                    kty = "EC"
-                                    kid = "ec"
-                                    alg = "ES256"
-                                    ``use`` = "sig"
-                                    crv = "P-256"
-                                    x = base64 (nonNull point.X)
-                                    y = base64 (nonNull point.Y)
-                                |}
+                                (TestJson.objectValue
+                                    [
+                                        "kty", box ("EC")
+                                        "kid", box ("ec")
+                                        "alg", box ("ES256")
+                                        "use", box ("sig")
+                                        "crv", box ("P-256")
+                                        "x", box (base64 (nonNull point.X))
+                                        "y", box (base64 (nonNull point.Y))
+                                    ])
 
                             let keySet values =
-                                JsonSerializer.Serialize {| keys = values |} |> objectOf
+                                TestJson.text (TestJson.objectValue [ "keys", box (values) ]) |> objectOf
 
                             let now = DateTimeOffset.UtcNow
 
@@ -501,9 +511,15 @@ let private unitTests =
                             Expect.isError ambiguous "duplicate key IDs are ambiguous"
                             let! critical = verify (keySet [ key ]) """{"alg":"ES256","kid":"ec","crit":null}"""
                             Expect.isError critical "any crit member is unsupported"
-                            let! misuse = verify (keySet [ {| key with ``use`` = "enc" |} ]) header
+
+                            let! misuse =
+                                verify (keySet [ (TestJson.overlay key [ "use", box ("enc") ]) ]) header
+
                             Expect.isError misuse "an encryption key cannot sign"
-                            let! mismatch = verify (keySet [ {| key with alg = "ES384" |} ]) header
+
+                            let! mismatch =
+                                verify (keySet [ (TestJson.overlay key [ "alg", box ("ES384") ]) ]) header
+
                             Expect.isError mismatch "the key algorithm must match the token"
                             let! malformed = verify (objectOf """{"keys":[false]}""") header
                             Expect.isError malformed "malformed JWKS returns a refusal"
@@ -756,7 +772,7 @@ let private unitTests =
                                                         return ChatGptAuth.Uncertain(error, None)
                                                     | ChatGptOAuth.Rejected(error, code) ->
                                                         return ChatGptAuth.Rejected(error, code)
-                                                    | other -> return failtestf "Unexpected grant: %A" other
+                                                    | other -> return failtestf "Unexpected grant: %O" other
                                                 }
 
                                             let source = createSourceWith refresh path |> Option.get
@@ -937,7 +953,7 @@ let private unitTests =
                                 grant [ "grant_type", "refresh_token"; "refresh_token", "secret" ] cancelled.Token
                             with
                             | NotSent error when not error.started -> ()
-                            | other -> failtestf "Expected an unsent grant, got %A" other
+                            | other -> failtestf "Expected an unsent grant, got %O" other
                         }
                     testCaseTask "running source cannot silently adopt a different account"
                     <| fun () ->
@@ -1129,19 +1145,22 @@ let private unitTests =
                     testCase "subscription configuration rejects private and custom endpoints"
                     <| fun () ->
                         let parse endpoint =
-                            JsonSerializer.Serialize
-                                {|
-                                    providers =
-                                        Map.ofList
-                                            [
-                                                "plan",
-                                                {|
-                                                    kind = "chatgpt"
-                                                    base_url = endpoint
-                                                |}
-                                            ]
-                                    model = {| provider = "plan"; model = "test" |}
-                                |}
+                            TestJson.text (
+                                TestJson.objectValue
+                                    [
+                                        "providers",
+                                        box (
+                                            Map.ofList
+                                                [
+                                                    "plan",
+                                                    (TestJson.objectValue
+                                                        [ "kind", box ("chatgpt"); "base_url", box (endpoint) ])
+                                                ]
+                                        )
+                                        "model",
+                                        box ((TestJson.objectValue [ "provider", box ("plan"); "model", box ("test") ]))
+                                    ]
+                            )
                             |> Config.parse
 
                         for endpoint in
@@ -1281,15 +1300,17 @@ let private browserLogin validIdentity idleConnection =
                                     Task.FromResult(
                                         Granted(
                                             objectOf (
-                                                JsonSerializer.Serialize
-                                                    {|
-                                                        access_token = "new-access"
-                                                        refresh_token = "new-refresh"
-                                                        id_token = token
-                                                        token_type = "Bearer"
-                                                        expires_in = 3600
-                                                        scope = scopes
-                                                    |}
+                                                TestJson.text (
+                                                    TestJson.objectValue
+                                                        [
+                                                            "access_token", box ("new-access")
+                                                            "refresh_token", box ("new-refresh")
+                                                            "id_token", box (token)
+                                                            "token_type", box ("Bearer")
+                                                            "expires_in", box (3600)
+                                                            "scope", box (scopes)
+                                                        ]
+                                                )
                                             )
                                         )
                                     )
@@ -1411,7 +1432,7 @@ let private discoveryTests =
 
                         let config =
                             """{"providers":{"sub":{"kind":"chatgpt","auth_file":PATH}},"model":{"provider":"sub","model":"gpt-6.1-terra"}}"""
-                                .Replace("PATH", HostJson.serialize path)
+                                .Replace("PATH", TestJson.text path)
 
                         let file = Config.configurationPath directory
                         File.WriteAllText(file, config)
@@ -1485,7 +1506,7 @@ let private discoveryTests =
                             view.default_chatgpt.Value.can_query
                             "default ready without provider configuration"
 
-                        let raw = Galatea.Protocol.HostJson.serialize view
+                        let raw = TestJson.text view
 
                         for secret in
                             [
@@ -1545,7 +1566,7 @@ let private discoveryTests =
                         match! query () with
                         | Error(error, _) ->
                             Expect.stringContains error.message "/stop-host" "pinned account requires restart"
-                        | Ok value -> failtestf "Changed credentials used: %A" value
+                        | Ok value -> failtestf "Changed credentials used: %O" value
                     })
 
             testCaseTask "registration source refuses a configured parent symlink retargeted to another account"
@@ -1620,7 +1641,7 @@ let private discoveryTests =
                         }
 
                     match! ChatGptLogin.queryModelsWith (getJsonUsing client) source CancellationToken.None with
-                    | Ok value -> failtestf "Redirect became model listing: %A" value
+                    | Ok value -> failtestf "Redirect became model listing: %O" value
                     | Error(error, _) ->
                         Expect.isFalse (error.message.Contains "credential-sentinel") "response body omitted"
 
@@ -1731,11 +1752,11 @@ let private runningHostSettings () =
                     let! saved = apply "first"
 
                     match valid saved with
-                    | Notification.Settings(_, settings) ->
+                    | ServerFrame.Reply(HostReply.Settings(_, settings)) ->
                         Expect.notEqual settings.version version "running Host accepted the new version"
                         Expect.equal settings.saved.Value.model "first" "running Host publishes the selected model"
                         Expect.equal settings.config.shell config.document.shell "unrelated settings preserved"
-                    | other -> failtestf "Expected updated Host settings, got %A" other
+                    | other -> failtestf "Expected updated Host settings, got %O" other
 
                     match! apply "stale" with
                     | Error detail -> Expect.stringContains detail "Configuration changed" "Host rejects stale version"
@@ -1748,12 +1769,12 @@ let private runningHostSettings () =
                             (Request.Settings(CliRequest.id (), SettingsRequest.Get None))
 
                     match valid reply with
-                    | Notification.Settings(_, settings) ->
+                    | ServerFrame.Reply(HostReply.Settings(_, settings)) ->
                         Expect.equal
                             settings.saved.Value.model
                             "first"
                             "stale update cannot overwrite in-memory settings"
-                    | other -> failtestf "Expected current Host settings, got %A" other
+                    | other -> failtestf "Expected current Host settings, got %O" other
 
                     return Ok()
                 }

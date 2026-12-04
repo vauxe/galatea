@@ -27,7 +27,7 @@ let private waitScreen (device: TestTerminalDevice) (text: string) =
 
         while not (device.Contains text) do
             if timer.Elapsed > TimeSpan.FromSeconds 5. then
-                failtestf "Timed out waiting for %A. Screen:\n%s" text device.Text
+                failtestf "Timed out waiting for %O. Screen:\n%s" text device.Text
 
             do! System.Threading.Tasks.Task.Delay(10)
 

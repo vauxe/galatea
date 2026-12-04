@@ -26,10 +26,10 @@ let private query writer kind id (json: string) cancellation =
             send
                 writer
                 ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
-                      Notification.Settings(id, SettingsFixtures.snapshot document.RootElement)
+                      ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.snapshot document.RootElement))
                   else
                       (if kind = "history" then
-                           HistoryResponseFixtures.notification (id, document.RootElement)
+                           HistoryResponseFixtures.notification (writer.HistorySession id) (id, document.RootElement)
                        else
                            QueryResponseFixtures.notification (kind, id, document.RootElement))))
                 cancellation
@@ -46,13 +46,13 @@ let private readMessage reader writer cancellation =
 
             match awaited4 with
             | Request.Message message when not message.context_only -> return message
-            | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
+            | SettingsRequest(id, body) when ClientJson.text "kind" body = "get" ->
                 do! query writer "settings" id settings cancellation
                 return! next ()
             | HistoryRequest(id, _) ->
                 do! query writer "history" id """{"entries":[]}""" cancellation
                 return! next ()
-            | request -> return failtestf "Expected a message, got %A" request
+            | request -> return failtestf "Expected a message, got %O" request
         }
 
     next ()
@@ -81,11 +81,11 @@ let private expectNoAutomaticMessage (connection: ClientConnectionFixture) reade
                 let! awaited10 = readRequest reader cancellation
 
                 match awaited10 with
-                | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
+                | SettingsRequest(id, body) when ClientJson.text "kind" body = "get" ->
                     do! query writer "settings" id settings cancellation
                 | HistoryRequest(id, _) -> do! query writer "history" id """{"entries":[]}""" cancellation
                 | Request.Message message -> failtestf "Message %s was replayed without user action." message.id
-                | request -> failtestf "Unexpected reconnect request: %A" request
+                | request -> failtestf "Unexpected reconnect request: %O" request
             else
                 do! Task.Delay(20, cancellation)
 
@@ -190,14 +190,22 @@ let tests =
                                     do!
                                         send
                                             firstWriter
-                                            (Notification.Accepted(firstMessage.id, "shared-session", "first-input", 1L))
+                                            (ServerFrame.Reply(
+                                                HostReply.Accepted(
+                                                    AdmissionKind.Message,
+                                                    firstMessage.id,
+                                                    (SessionTarget.ofSelector "shared"),
+                                                    "first-input",
+                                                    1L
+                                                )
+                                            ))
                                             cancellation.Token
 
 
                                     let snapshot =
                                         {
                                             group_id = None
-                                            session = "shared-session"
+                                            session = (SessionTarget.ofSelector "shared")
                                             selector = "shared"
                                             title = None
                                             preview = "shared"
@@ -214,12 +222,13 @@ let tests =
                                                 }
                                             todos = None
                                             question = None
-                                            root = "shared-session"
+                                            root = (SessionTarget.ofSelector "shared")
                                             profile = None
                                             workspace =
                                                 WorkspaceSnapshot.Dir(Path.GetTempPath(), SnapshotAccess.ReadWrite)
                                             head = None
                                             budget_limit = None
+                                            revision = 0L
                                             instance = "fixture"
                                             tokens_charged = 0L
                                             context =
@@ -230,16 +239,22 @@ let tests =
                                         }
 
                                     for writer in [ firstWriter; secondWriter ] do
-                                        do! send writer (Notification.Session snapshot) cancellation.Token
+                                        do!
+                                            send
+                                                writer
+                                                (ServerFrame.Event(HostEvent.Session snapshot))
+                                                cancellation.Token
 
                                         do!
                                             send
                                                 writer
-                                                (Notification.Delta(
-                                                    "shared-session",
-                                                    Some "turn-1",
-                                                    false,
-                                                    "shared stream"
+                                                (ServerFrame.Event(
+                                                    HostEvent.Delta(
+                                                        (SessionTarget.ofSelector "shared"),
+                                                        Some "turn-1",
+                                                        false,
+                                                        "shared stream"
+                                                    )
                                                 ))
                                                 cancellation.Token
 
@@ -253,7 +268,11 @@ let tests =
 
                                     for writer in [ firstWriter; secondWriter ] do
                                         let reply =
-                                            HistoryResponseFixtures.reply "shared-session" "turn-1" 2L "confirmed reply"
+                                            HistoryResponseFixtures.reply
+                                                (SessionTarget.ofSelector "shared")
+                                                "turn-1"
+                                                2L
+                                                "confirmed reply"
 
                                         do! send writer reply cancellation.Token
                                         do! send writer reply cancellation.Token
@@ -297,17 +316,20 @@ let tests =
 
                                     Expect.equal
                                         (Message.sessionId secondMessage)
-                                        (Some "shared-session")
+                                        (Some(SessionTarget.ofSelector "shared"))
                                         "remaining client targets existing Session"
 
                                     do!
                                         send
                                             secondWriter
-                                            (Notification.Accepted(
-                                                secondMessage.id,
-                                                "shared-session",
-                                                "second-input",
-                                                3L
+                                            (ServerFrame.Reply(
+                                                HostReply.Accepted(
+                                                    AdmissionKind.Message,
+                                                    secondMessage.id,
+                                                    (SessionTarget.ofSelector "shared"),
+                                                    "second-input",
+                                                    3L
+                                                )
                                             ))
                                             cancellation.Token
 

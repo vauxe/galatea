@@ -8,13 +8,12 @@ open System.Threading.Tasks
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
-[<WireContract("")>]
 type SessionSetup =
     {
         workdir: string option
         provider: string option
         model: string option
-        reasoning_effort: WirePatch<string>
+        reasoning_effort: Change<string>
         instructions: string option
         profile: string option
         raw_prompt: bool option
@@ -29,7 +28,7 @@ module SessionSetup =
             workdir = None
             provider = None
             model = None
-            reasoning_effort = None
+            reasoning_effort = Change.Keep
             instructions = None
             profile = None
             raw_prompt = None
@@ -47,29 +46,25 @@ module SessionSetup =
 
     let validate setup =
         result {
-            do! RequestChecks.modelOptions setup.provider setup.model (Option.flatten setup.reasoning_effort)
+            do! RequestChecks.modelOptions setup.provider setup.model (Change.apply None setup.reasoning_effort)
             do! validateDetails setup.instructions setup.profile setup.tools
             do! check (setup.max_budget |> Option.forall (fun limit -> limit > 0L)) "$.max_budget must be positive."
         }
 
 /// Where a message goes. A selector names a root Session; a new Session needs a working directory.
-[<RequireQualifiedAccess; WireContract("")>]
+[<RequireQualifiedAccess>]
 type MessageTarget =
-    | [<WireCase("", "session", "")>] Selector of selector: string * setup: SessionSetup
-    | [<WireCase("", "session_id")>] Session of id: string
+    | Selector of selector: string * setup: SessionSetup
+    | Session of id: string
 
-[<WireContract("")>]
 type Message =
     {
         id: string
         text: string
-        [<WireField("attachments=[]")>]
         attachments: string list
-        [<WireField("context_only=false")>]
         context_only: bool
         require_idle: bool option
         idle_overrides: IdleOverrides option
-        [<WireField("")>]
         target: MessageTarget
     }
 
@@ -92,38 +87,38 @@ module Message =
     let workdir = setting _.workdir
     let provider = setting _.provider
     let model = setting _.model
-    let reasoningEffort = setting (_.reasoning_effort >> Option.flatten)
+    let reasoningEffort = setting (_.reasoning_effort >> Change.apply None)
 
-[<WireContract("")>]
 type RenameRequest = { session_id: string; title: string }
 
-[<RequireQualifiedAccess; WireContract("kind")>]
+[<RequireQualifiedAccess>]
 type Request =
-    | [<WireCase("answer", "id", "session_id", "question_id", "text")>] Answer of
-        id: string *
-        session: string *
-        question: string *
-        text: string
-    | [<WireCase("quit_agent", "id")>] QuitAgent of id: string
-    | [<WireCase("message", "")>] Message of Message
-    | [<WireCase("sessions", "id", "")>] Sessions of id: string * query: SessionsQuery
-    | [<WireCase("control", "id", "")>] Control of id: string * request: ControlRequest
-    | [<WireCase("settings", "id", "")>] Settings of id: string * request: SettingsRequest
-    | [<WireCase("history", "id", "")>] ReadHistory of id: string * request: HistoryRead
-    | [<WireCase("rename", "id", "")>] Rename of id: string * request: RenameRequest
-    | [<WireCase("profile", "id", "")>] Profile of id: string * request: ProfileRequest
-    | [<WireCase("worktree", "id", "")>] Worktree of id: string * worktree: WorktreeRequest
-    | [<WireCase("group_preset", "id", "")>] GroupPreset of id: string * request: GroupPresetRequest
-    | [<WireCase("group", "id", "")>] Group of id: string * request: GroupRequest
-    | [<WireCase("subscribe", "id", "session_id?")>] Subscribe of id: string * session: string option
-    | [<WireCase("host_status", "id")>] HostStatus of id: string
-    | [<WireCase("delete_session", "id", "session_id", "force=false")>] DeleteSession of
-        id: string *
-        session: string *
-        force: bool
-    | [<WireCase("btw", "id", "session_id", "question")>] Btw of id: string * session: string * question: string
+    | Answer of id: string * session: string * question: string * text: string
+    | QuitAgent of id: string
+    | Message of Message
+    | GetSession of id: string * target: string
+    | Sessions of id: string * query: SessionsQuery
+    | Control of id: string * request: ControlRequest
+    | Settings of id: string * request: SettingsRequest
+    | ReadHistory of id: string * request: HistoryRead
+    | Rename of id: string * request: RenameRequest
+    | Profile of id: string * request: ProfileRequest
+    | Worktree of id: string * worktree: WorktreeRequest
+    | GroupPreset of id: string * request: GroupPresetRequest
+    | Group of id: string * request: GroupRequest
+    | SubscribeSession of id: string * session: string
+    | Subscribe of id: string * session: string option
+    | HostStatus of id: string
+    | DeleteSession of id: string * session: string * force: bool
+    | Btw of id: string * session: string * question: string
 
 module Request =
+    let (|SessionSubscription|_|) =
+        function
+        | Request.Subscribe(id, target) -> Some(id, target)
+        | Request.SubscribeSession(id, session) -> Some(id, Some session)
+        | _ -> None
+
     let (|AnswerPayload|_|) =
         function
         | Request.Answer(_, session, question, text) -> Some(session, question, text)
@@ -133,6 +128,7 @@ module Request =
         function
         | Request.Message message -> message.id
         | Request.Answer(id, _, _, _)
+        | Request.GetSession(id, _)
         | Request.Sessions(id, _)
         | Request.Rename(id, _)
         | Request.Control(id, _)
@@ -142,6 +138,7 @@ module Request =
         | Request.Worktree(id, _)
         | Request.GroupPreset(id, _)
         | Request.Group(id, _)
+        | Request.SubscribeSession(id, _)
         | Request.Subscribe(id, _)
         | Request.Btw(id, _, _)
         | Request.HostStatus id
@@ -149,7 +146,7 @@ module Request =
         | Request.QuitAgent id -> id
 
 /// What kind of failure a `problem` reports. Clients branch on the code; `text` is for people.
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type ProblemCode =
     /// The request could not be decoded or failed validation.
     | InvalidRequest
@@ -166,245 +163,222 @@ type ProblemCode =
     /// An unexpected host fault; the host keeps serving other requests.
     | Internal
 
-    member this.key = WireValues.key this
+    member this.key =
+        match this with
+        | ProblemCode.InvalidRequest -> "invalid_request"
+        | ProblemCode.Refused -> "refused"
+        | ProblemCode.NotFound -> "not_found"
+        | ProblemCode.ActiveSubtree -> "active_subtree"
+        | ProblemCode.TooLarge -> "too_large"
+        | ProblemCode.Unavailable -> "unavailable"
+        | ProblemCode.Internal -> "internal"
 
-    interface IWireValue<ProblemCode> with
-        member this.key = this.key
 
-        static member parse value =
-            WireValues.tryParse<ProblemCode> value
-            |> ResultWorkflow.ofOption "is not a known problem code."
+[<RequireQualifiedAccess>]
+type ProblemOwner =
+    | Request of string
+    | Session of string
+    | Host
+
+module ProblemOwner =
+    let ofRequest =
+        Option.map ProblemOwner.Request >> Option.defaultValue ProblemOwner.Host
 
 type ProtocolProblem =
     {
-        id: string option
-        session: string option
+        owner: ProblemOwner
         code: ProblemCode
         text: string
     }
 
+    member this.id =
+        match this.owner with
+        | ProblemOwner.Request id -> Some id
+        | _ -> None
+
+    member this.session =
+        match this.owner with
+        | ProblemOwner.Session id -> Some id
+        | _ -> None
+
 [<RequireQualifiedAccess>]
-type Notification =
-    | History of id: string * items: HistoryReply
+type AdmissionKind =
+    | Message
+    | Control
+    | Answer
+
+[<RequireQualifiedAccess>]
+type HostReply =
+    | History of id: string * session: string * items: HistoryReply
     | Settings of id: string * items: SettingsSnapshot
     | AvailableModels of id: string * items: AvailableModelsReply
-    | Host of host: HostSnapshot
-    | Accepted of id: string * session: string * input: string * sequence: int64
-    | Session of snapshot: SessionSnapshot
-    /// A stored message: new input, a model turn, a tool result, a summary, or a notice.
-    | Message of message: MessageSnapshot
-    /// A task changed state.
-    | Task of task: TaskSnapshot
-    /// Provisional text of the model step that follows message `after`, replaced by the stored turn.
-    | Delta of session: string * after: string option * reasoning: bool * text: string
-    | TurnFinished of session: string * input: string
-    | Problem of problem: ProtocolProblem
-    | StartupNotice of instance: string * index: int * text: string
+    | Accepted of operation: AdmissionKind * id: string * session: string * input: string * sequence: int64
     | Quitting of id: string
+    | SessionDetail of id: string * detail: SessionDetail
     | Sessions of id: string * items: SessionPage
     | Capabilities of id: string * items: CapabilityPage
-    | ToolCatalogChanged
     | Renamed of id: string * session: string
     | Profile of id: string * items: ProfileReply
     | Worktree of id: string * worktree: WorktreeReply
     | GroupPreset of id: string * items: GroupPresetReply
     | Group of id: string * items: GroupReply
-    | GroupUpdated of snapshot: GroupSnapshot
-    | GroupDeleted of group_id: string
-    | GroupMessage of group_id: string * session_id: string option * handle: string * message: GroupMessage
-    | GroupDelta of group_id: string * session_id: string * handle: string * text: string
     | Subscribed of id: string * session_id: string option
     | Btw of id: string * session: string * answer: string
     | HostStatus of id: string * status: HostStatusSnapshot
     | Deleted of id: string * session_id: string * deleted_count: int
 
+[<RequireQualifiedAccess>]
+type HostEvent =
+    | Host of host: HostSnapshot
+    | SummaryUpdated of SessionListEntry
+    | SessionRemoved of session_id: string
+    | Session of snapshot: SessionDetail
+    | Message of message: MessageSnapshot
+    | Task of task: TaskSnapshot
+    | Delta of session: string * after: string option * reasoning: bool * text: string
+    | TurnFinished of session: string * input: string
+    | StartupNotice of instance: string * index: int * text: string
+    | ToolCatalogChanged
+    | Stopping
+    | GroupUpdated of snapshot: GroupSnapshot
+    | GroupDeleted of group_id: string
+    | GroupMessage of group_id: string * session_id: string option * handle: string * message: GroupMessage
+    | GroupDelta of group_id: string * session_id: string * handle: string * text: string
+
+[<RequireQualifiedAccess>]
+type ServerFrame =
+    | Reply of HostReply
+    | Event of HostEvent
+    | Problem of ProtocolProblem
+
+module SessionTarget =
+    let ofSelector (selector: string) =
+        let hash =
+            Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes("root\n" + selector))
+
+        "s" + Convert.ToHexStringLower(hash).Substring(0, 32)
+
+    let canonicalName (name: string) =
+        let guid =
+            if name.Length = 33 && name[0] = 's' then
+                name.Substring 1
+            else
+                name
+
+        Guid.TryParseExact(guid, "N") |> fst
+
+    let fromName name =
+        if canonicalName name then name else ofSelector name
+
+    let matches name id =
+        id = name || (not (canonicalName name) && id = ofSelector name)
+
 module Response =
     let requestId =
         function
-        | Notification.History(id, _) -> Some id
-        | Notification.Accepted(id, _, _, _) -> Some id
-        | Notification.Settings(id, _) -> Some id
-        | Notification.AvailableModels(id, _) -> Some id
-        | Notification.Sessions(id, _) -> Some id
-        | Notification.Capabilities(id, _) -> Some id
-        | Notification.Renamed(id, _) -> Some id
-        | Notification.Profile(id, _) -> Some id
-        | Notification.Worktree(id, _) -> Some id
-        | Notification.GroupPreset(id, _) -> Some id
-        | Notification.Group(id, _) -> Some id
-        | Notification.Subscribed(id, _) -> Some id
-        | Notification.Btw(id, _, _) -> Some id
-        | Notification.HostStatus(id, _) -> Some id
-        | Notification.Deleted(id, _, _) -> Some id
-        | Notification.Quitting id -> Some id
-        | Notification.Problem { id = Some id } -> Some id
+        | ServerFrame.Reply(HostReply.SessionDetail(id, _)) -> Some id
+        | ServerFrame.Reply(HostReply.History(id, _, _)) -> Some id
+        | ServerFrame.Reply(HostReply.Accepted(_, id, _, _, _)) -> Some id
+        | ServerFrame.Reply(HostReply.Settings(id, _)) -> Some id
+        | ServerFrame.Reply(HostReply.AvailableModels(id, _)) -> Some id
+        | ServerFrame.Reply(HostReply.Sessions(id, _)) -> Some id
+        | ServerFrame.Reply(HostReply.Capabilities(id, _)) -> Some id
+        | ServerFrame.Reply(HostReply.Renamed(id, _)) -> Some id
+        | ServerFrame.Reply(HostReply.Profile(id, _)) -> Some id
+        | ServerFrame.Reply(HostReply.Worktree(id, _)) -> Some id
+        | ServerFrame.Reply(HostReply.GroupPreset(id, _)) -> Some id
+        | ServerFrame.Reply(HostReply.Group(id, _)) -> Some id
+        | ServerFrame.Reply(HostReply.Subscribed(id, _)) -> Some id
+        | ServerFrame.Reply(HostReply.Btw(id, _, _)) -> Some id
+        | ServerFrame.Reply(HostReply.HostStatus(id, _)) -> Some id
+        | ServerFrame.Reply(HostReply.Deleted(id, _, _)) -> Some id
+        | ServerFrame.Reply(HostReply.Quitting id) -> Some id
+        | ServerFrame.Problem { owner = ProblemOwner.Request id } -> Some id
         | _ -> None
+
+    let consistent =
+        function
+        | ServerFrame.Reply(HostReply.History(_, session, HistoryReply.Conversation page)) ->
+            List.forall (fun (row: MessageSnapshot) -> row.session = session) page.messages
+            && List.forall (fun (row: TaskSnapshot) -> row.session = session) page.tasks
+        | ServerFrame.Reply(HostReply.History(_, session, HistoryReply.RequestPreview preview)) ->
+            preview.preview_at_current_head.session = session
+        | ServerFrame.Reply(HostReply.Group(_, GroupReply.History page)) -> GroupHistory.advances 0L page
+        | ServerFrame.Event(HostEvent.GroupMessage(group, session, handle, row)) ->
+            row.group_id = group && row.session_id = session && row.handle = handle
+        | _ -> true
+
+    let mismatch =
+        "Protocol error: the reply operation or target does not match its request."
 
     let matches request notification =
         match requestId notification with
-        | Some id when id = Request.id request ->
+        | Some id when id = Request.id request && consistent notification ->
             match request, notification with
-            | _, Notification.Problem _ -> true
-            | Request.Message _, Notification.Accepted _
-            | Request.Control _, Notification.Accepted _
-            | Request.Settings(_, SettingsRequest.Capabilities _), Notification.Capabilities _
+            | _, ServerFrame.Problem _ -> true
+            | Request.Message message, ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Message, _, target, _, _)) ->
+                match message.target with
+                | MessageTarget.Session id -> id = target
+                | MessageTarget.Selector(selector, _) -> SessionTarget.ofSelector selector = target
+            | Request.Control(_, control), ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Control, _, target, _, _)) ->
+                (match control with
+                 | ControlRequest.Fork(_, selector, _) -> SessionTarget.ofSelector selector = target
+                 | ControlRequest.Cancel(name, _)
+                 | ControlRequest.Close name
+                 | ControlRequest.Compact(name, _)
+                 | ControlRequest.Rewind(name, _)
+                 | ControlRequest.Budget(name, _)
+                 | ControlRequest.Bind(name, _) -> name = target)
+            | Request.Settings(_, SettingsRequest.Capabilities q), ServerFrame.Reply(HostReply.Capabilities(_, page)) ->
+                q.session_id = page.session_id
+            | Request.GetSession(_, target), ServerFrame.Reply(HostReply.SessionDetail(_, detail)) ->
+                target = detail.session
+            | Request.Rename(_, rename), ServerFrame.Reply(HostReply.Renamed(_, target)) -> rename.session_id = target
+            | Request.DeleteSession(_, name, _), ServerFrame.Reply(HostReply.Deleted(_, target, _)) -> name = target
+            | Request.Sessions(_, query), ServerFrame.Reply(HostReply.Sessions(_, page)) ->
+                match query.session_id, page.entries with
+                | None, _
+                | Some _, [] -> true
+                | Some id, [ entry ] -> entry.snapshot.session = id
+                | Some _, _ -> false
             | Request.Settings(_, (SettingsRequest.Get _ | SettingsRequest.Update _ | SettingsRequest.Reload)),
-              Notification.Settings _
-            | Request.Sessions _, Notification.Sessions _
-            | Request.Rename _, Notification.Renamed _
-            | Request.HostStatus _, Notification.HostStatus _
-            | Request.DeleteSession _, Notification.Deleted _
-            | Request.QuitAgent _, Notification.Quitting _ -> true
-            | Request.Settings(_, SettingsRequest.AvailableModels provider), Notification.AvailableModels(_, reply) ->
-                provider = reply.provider
-            | Request.Btw(_, session, _), Notification.Btw(_, target, _) -> target = session
-            | Request.ReadHistory(_, req), Notification.History(_, reply) -> HistoryReply.matches req.view reply
-            | Request.Profile(_, req), Notification.Profile(_, reply) -> ProfileRequest.matches req reply
-            | Request.Worktree(_, req), Notification.Worktree(_, reply) -> WorktreeRequest.matches req reply
-            | Request.GroupPreset(_, req), Notification.GroupPreset(_, reply) -> GroupPresetRequest.matches req reply
-            | Request.Group(_, req), Notification.Group(_, reply) -> GroupRequest.matches req reply
-            | Request.Subscribe(_, target), Notification.Subscribed(_, session) -> target.IsSome = session.IsSome
-            | Request.Answer(_, _, question, _), Notification.Accepted(_, _, input, _) -> question = input
+              ServerFrame.Reply(HostReply.Settings _)
+            | Request.HostStatus _, ServerFrame.Reply(HostReply.HostStatus _)
+            | Request.QuitAgent _, ServerFrame.Reply(HostReply.Quitting _) -> true
+            | Request.Settings(_, SettingsRequest.AvailableModels provider),
+              ServerFrame.Reply(HostReply.AvailableModels(_, reply)) -> provider = reply.provider
+            | Request.Btw(_, session, _), ServerFrame.Reply(HostReply.Btw(_, target, _)) -> target = session
+            | Request.ReadHistory(_, req), ServerFrame.Reply(HostReply.History(_, session, reply)) ->
+                req.session = session && HistoryReply.matches req.view reply
+            | Request.Profile(_, req), ServerFrame.Reply(HostReply.Profile(_, reply)) ->
+                ProfileRequest.matches req reply
+            | Request.Worktree(_, req), ServerFrame.Reply(HostReply.Worktree(_, reply)) ->
+                WorktreeRequest.matches req reply
+            | Request.GroupPreset(_, req), ServerFrame.Reply(HostReply.GroupPreset(_, reply)) ->
+                GroupPresetRequest.matches req reply
+            | Request.Group(_, req), ServerFrame.Reply(HostReply.Group(_, reply)) -> GroupRequest.matches req reply
+            | Request.SubscribeSession(_, id), ServerFrame.Reply(HostReply.Subscribed(_, session)) -> session = Some id
+            | Request.Subscribe(_, target), ServerFrame.Reply(HostReply.Subscribed(_, session)) ->
+                Option.map2 SessionTarget.matches target session = Some true
+                || (target.IsNone && session.IsNone)
+            | Request.Answer(_, name, question, _),
+              ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Answer, _, target, input, _)) ->
+                question = input && name = target
             | _ -> false
         | _ -> false
 
+[<RequireQualifiedAccess>]
+type ClientReadError =
+    | Connection of string
+    | InvalidReply of id: string * reason: string
+
+    member this.text =
+        match this with
+        | ClientReadError.Connection reason
+        | ClientReadError.InvalidReply(_, reason) -> reason
+
 type IClientConnection =
-    abstract Read: CancellationToken -> Task<Result<Notification, string> option>
+    abstract Read: CancellationToken -> Task<Result<ServerFrame, ClientReadError> option>
     abstract Send: Request * CancellationToken -> Task<Result<unit, ProtocolProblem>>
     abstract Reconnect: CancellationToken -> Task<Result<IClientConnection, string>>
     abstract Close: unit -> Task
-
-module Protocol =
-    let private validate request =
-        result {
-            match request with
-            | Request.Message message ->
-                match message.target with
-                | MessageTarget.Selector(selector, setup) ->
-                    let! _ = RequestChecks.identity "$.session" selector
-                    do! SessionSetup.validate setup
-                | MessageTarget.Session session ->
-                    let! _ = RequestChecks.identity "$.session_id" session
-                    ()
-
-                match message.idle_overrides with
-                | Some overrides ->
-                    do! check (message.require_idle = Some true) "$.idle_overrides requires $.require_idle to be true."
-
-                    do!
-                        check
-                            (overrides.max_budget |> Option.forall (fun limit -> limit > 0L))
-                            "$.idle_overrides.max_budget must be positive."
-
-                    let! _ = traverseOption BindingRequest.validate overrides.binding
-                    ()
-                | None -> ()
-
-                return request
-            | Request.Answer(_, session, question, text) ->
-                do! RequestChecks.answer session question text
-                return request
-            | Request.Rename(id, rename) ->
-                let! session = RequestChecks.identity "$.session_id" rename.session_id
-                return Request.Rename(id, { rename with session_id = session })
-            | Request.Subscribe(_, session) ->
-                let! _ = traverseOption (RequestChecks.identity "$.session_id") session
-                return request
-            | Request.DeleteSession(_, session, _) ->
-                let! _ = RequestChecks.identity "$.session_id" session
-                return request
-            | Request.Btw(_, session, question) ->
-                let! _ = RequestChecks.identity "$.session_id" session
-
-                let! _ =
-                    RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes question
-
-                return request
-            | Request.Sessions(id, query) ->
-                let! query = SessionsQuery.validate query
-                return Request.Sessions(id, query)
-            | Request.Control(id, control) ->
-                let! control = ControlRequest.validate control
-                return Request.Control(id, control)
-            | Request.ReadHistory(id, history) ->
-                let! history = HistoryRead.validate history
-                return Request.ReadHistory(id, history)
-            | Request.Settings(id, settings) ->
-                let! settings = SettingsRequest.validate settings
-                return Request.Settings(id, settings)
-            | Request.Profile(id, profile) ->
-                let! profile = ProfileRequest.validate profile
-                return Request.Profile(id, profile)
-            | Request.Worktree(id, req) ->
-                let! req = WorktreeRequest.validate req
-                return Request.Worktree(id, req)
-            | Request.GroupPreset(id, group_preset) ->
-                let! group_preset = GroupPresetRequest.validate group_preset
-                return Request.GroupPreset(id, group_preset)
-            | Request.Group(id, group) ->
-                let! group = GroupRequest.validate group
-                return Request.Group(id, group)
-            | Request.HostStatus _
-            | Request.QuitAgent _ -> return request
-        }
-
-    let private readId =
-        function
-        | ValueSome(value: JsonElement) when value.ValueKind = JsonValueKind.String ->
-            StrictJson.text value
-            |> ofOption "$.id must be valid text."
-            |> Result.bind (RequestChecks.identity "$.id")
-        | ValueSome _ -> Error "$.id has the wrong value type"
-        | ValueNone -> Error "$.id is required"
-
-    let private problem id text =
-        Error
-            {
-                id = id
-                session = None
-                code = ProblemCode.InvalidRequest
-                text = text
-            }
-
-    /// Reads `id` first, so that every later failure names the request it belongs to.
-    let private decodeRoot (root: JsonElement) =
-        if root.ValueKind <> JsonValueKind.Object then
-            problem None "$ must be an object"
-        else
-            match WireContract.collect root with
-            | Ok properties ->
-                let id =
-                    match properties.TryGetValue "id" with
-                    | true, value -> ValueSome value
-                    | false, _ -> ValueNone
-
-                match readId id with
-                | Error text -> problem None text
-                | Ok id ->
-                    match HostJson.decodeProperties<Request> properties |> Result.bind validate with
-                    | Ok request -> Ok request
-                    | Error text -> problem (Some id) text
-            | Error text ->
-                // Collection stops at the first malformed member. The id may occur later in the object.
-                match StrictJson.uniqueProperty "id" root |> Result.bind readId with
-                | Error identityError -> problem None identityError
-                | Ok id -> problem (Some id) text
-
-    let decode maximumBytes (line: string) : Result<Request, ProtocolProblem> =
-        match
-            RequestChecks.parseLine
-                maximumBytes
-                "Input is not valid UTF-8 text."
-                "Input line exceeds its byte limit."
-                line
-        with
-        | Error detail -> problem None detail
-        | Ok document ->
-            use document = document
-            decodeRoot document.RootElement
-
-    let encode (notification: Notification) = HostJson.serialize notification
-
-    let encodeStatus (status: HostStatusSnapshot) = HostJson.serialize status
-
-    let encodeWorktreeReply (reply: WorktreeReply) = HostJson.serialize reply

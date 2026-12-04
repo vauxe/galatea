@@ -685,7 +685,7 @@ let private companionTests =
                         match view.TakeDiscoveryWarningChange() with
                         | Some(CompanionDiscoveryWarning.Show warning) ->
                             Expect.stringContains warning "broken: " "discovery reports its own warning"
-                        | other -> failtestf "Expected a discovery warning, got %A" other
+                        | other -> failtestf "Expected a discovery warning, got %O" other
 
                         let misses = view.CacheMisses
                         let! disabled = renderAsync view interaction snapshot 84 24
@@ -995,7 +995,7 @@ let private companionTests =
                         "recovery between frames also resets deduplication"
                 }
             for mode in CellDisplay.Ordered do
-                testCaseTask $"renders %A{mode} with frosted scrims and caches"
+                testCaseTask $"renders {mode} with frosted scrims and caches"
                 <| fun () ->
                     task {
                         use packs = new Packs()
@@ -1060,7 +1060,7 @@ let private companionTests =
                         match view.TakeDiscoveryWarningChange() with
                         | Some(CompanionDiscoveryWarning.Show warning) ->
                             Expect.stringContains warning "broken: " "the discovery warning stays separate"
-                        | other -> failtestf "Expected a discovery warning, got %A" other
+                        | other -> failtestf "Expected a discovery warning, got %O" other
 
                         Expect.isFalse (view.Poke(40, 12)) "no stale hit frame"
                         Expect.isFalse view.WakeupScheduled "unavailable Chars stops animation"
@@ -1431,7 +1431,7 @@ let private cadenceTests =
                         let first, latest =
                             match List.ofSeq requests with
                             | [ first; latest ] -> first, latest
-                            | other -> failtestf "Expected only the first and newest renders, got %A" other
+                            | other -> failtestf "Expected only the first and newest renders, got %O" other
 
                         Expect.equal latest first "the newest request is structurally equal to the obsolete request"
                         Expect.isFalse (obj.ReferenceEquals(first, latest)) "the requests are distinct instances"
@@ -1789,7 +1789,7 @@ let private pmxTests =
                                 request.State.Yaw = camera.camera.yaw && request.MotionActive))
 
                     let streaming =
-                        receive (Notification.Delta("main", None, false, "new tokens")) draft
+                        receive (ServerFrame.Event(HostEvent.Delta("main", None, false, "new tokens"))) draft
 
                     view.PublishScenario(80, 24, camera, streaming)
 

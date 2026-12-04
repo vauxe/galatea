@@ -77,6 +77,47 @@ let tests =
             testList
                 "integration"
                 [
+                    testCase "a live v1 greeting rejects attachment without launching a second host" (fun () ->
+                        withDirectorySync "discovery-" (fun directory ->
+                            let path = BackendDiscovery.prepareSocket directory |> ok
+
+                            use listener =
+                                new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                            listener.Bind(UnixDomainSocketEndPoint path)
+                            File.SetUnixFileMode(path, owner)
+                            listener.Listen 1
+
+                            let serve =
+                                task {
+                                    use! peer = listener.AcceptAsync()
+                                    use stream = new NetworkStream(peer)
+
+                                    do!
+                                        stream.WriteAsync(
+                                            Encoding.UTF8.GetBytes(
+                                                """{"kind":"host","host":{"instance":"old","mode":{"kind":"shared"}}}"""
+                                                + "\n"
+                                            )
+                                        )
+                                }
+
+                            let result =
+                                SocketClientConnection
+                                    .Connect(directory, Threading.CancellationToken.None)
+                                    .GetAwaiter()
+                                    .GetResult()
+
+                            serve.GetAwaiter().GetResult()
+
+                            match result with
+                            | Error detail ->
+                                Expect.stringContains detail "running host speaks v1" "version-specific diagnosis"
+                            | Ok _ -> failtest "v2 client attached to a v1 host"
+
+                            Expect.isFalse
+                                (File.Exists(BackendDiscovery.supervisorLog directory))
+                                "no background launch"))
                     testCase "socket preparation leaves the stale endpoint in place until publication" (fun () ->
                         withDirectorySync "discovery-" (fun directory ->
                             use _claim = BackendDiscovery.claimSupervisor directory |> ok

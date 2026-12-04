@@ -12,13 +12,13 @@ open Galatea.Protocol
 
 type private AttachmentFailure =
     | ListenerAbsent of string
-    | GreetingInterrupted of endpoint: struct (uint64 * DateTime) * detail: string
+    | GreetingInterrupted of detail: string
     | AttachmentRejected of string
 
     member this.Detail =
         match this with
         | ListenerAbsent detail
-        | GreetingInterrupted(_, detail)
+        | GreetingInterrupted detail
         | AttachmentRejected detail -> detail
 
 type internal SocketClientConnection private (directory, stream: NetworkStream, reader: BoundedLineReader, greeting) =
@@ -36,7 +36,12 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                 let! next = reader.Read cancellation
                 packet <- next
 
-            return packet |> Option.map (Result.bind (ClientProtocol.decode maximumBytes))
+            return
+                packet
+                |> Option.map (
+                    Result.mapError ClientReadError.Connection
+                    >> Result.bind (ClientProtocol.readFrame maximumBytes)
+                )
         }
 
     let lifetime = new CancellationTokenSource()
@@ -44,12 +49,12 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
     let writeGate = AsyncResourceGate(token)
 
     let incoming =
-        Channel.CreateBounded<Notification>(BoundedChannelOptions(8, SingleWriter = true))
+        Channel.CreateBounded<Result<ServerFrame, ClientReadError>>(BoundedChannelOptions(8, SingleWriter = true))
 
     let connectionGate = obj ()
     let mutable disconnected = false
 
-    do incoming.Writer.TryWrite greeting |> ignore
+    do incoming.Writer.TryWrite(Ok greeting) |> ignore
 
     let disconnect () =
         lock connectionGate (fun () ->
@@ -67,8 +72,8 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                     while reading do
                         match! readNotification reader token with
                         | None -> reading <- false
-                        | Some(Ok notification) -> do! incoming.Writer.WriteAsync(notification, token)
-                        | Some(Error detail) -> raise (InvalidDataException detail)
+                        | Some(Error(ClientReadError.Connection detail)) -> raise (InvalidDataException detail)
+                        | Some packet -> do! incoming.Writer.WriteAsync(packet, token)
 
                     incoming.Writer.TryComplete() |> ignore
                 with
@@ -95,28 +100,38 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
             task {
                 try
                     let! notification = incoming.Reader.ReadAsync cancellation
-                    return Some(Ok notification)
+                    return Some notification
                 with :? ChannelClosedException as error ->
                     return
                         error.InnerException
                         |> Option.ofObj
-                        |> Option.map (fun failure -> Error failure.Message)
+                        |> Option.map (fun failure -> Error(ClientReadError.Connection failure.Message))
             }
 
         member _.Send(request, cancellation) =
             task {
-                let encoded = ClientProtocol.encode request
+                let refuse code text =
+                    Error
+                        {
+                            owner = ProblemOwner.Request(Request.id request)
+                            code = code
+                            text = text
+                        }
 
-                if Encoding.UTF8.GetByteCount encoded > maximumBytes then
-                    return
-                        Error
-                            {
-                                id = Some(Request.id request)
-                                session = None
-                                code = ProblemCode.TooLarge
-                                text = "Request exceeds its byte limit."
-                            }
-                else
+                let encoded =
+                    try
+                        let text = ClientProtocol.encode request
+
+                        if Encoding.UTF8.GetByteCount text > maximumBytes then
+                            refuse ProblemCode.TooLarge "Request exceeds its byte limit."
+                        else
+                            Ok text
+                    with :? ArgumentException as error ->
+                        refuse ProblemCode.InvalidRequest error.Message
+
+                match encoded with
+                | Error problem -> return Error problem
+                | Ok encoded ->
                     return!
                         writeGate.Run(
                             cancellation,
@@ -141,14 +156,12 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
 
         member _.Close() = close.Value
 
-    static member private TryAttach(directory, path, retired, cancellation: CancellationToken) =
+    static member private TryAttach(directory, path, cancellation: CancellationToken) =
         task {
             match BackendDiscovery.verifySocket directory path with
             | Error detail -> return Error(AttachmentRejected detail)
             | Ok None -> return Error(ListenerAbsent "The host socket does not exist.")
-            | Ok(Some endpoint) when retired = Some endpoint ->
-                return Error(ListenerAbsent "Waiting for the previous host socket to retire.")
-            | Ok(Some endpoint) ->
+            | Ok(Some _) ->
                 use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
                 timeout.CancelAfter(TimeSpan.FromSeconds 15.)
 
@@ -168,14 +181,13 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                             let reader = BoundedLineReader(stream, maximumBytes)
 
                             match! readNotification reader timeout.Token with
-                            | Some(Ok(Notification.Host _ as greeting)) ->
+                            | Some(Ok(ServerFrame.Event(HostEvent.Host _) as greeting)) ->
                                 let connection = new SocketClientConnection(directory, stream, reader, greeting)
                                 attached <- true
                                 return Ok(connection :> IClientConnection)
-                            | None ->
-                                return
-                                    Error(GreetingInterrupted(endpoint, "The shared host closed before its greeting."))
-                            | Some(Ok(Notification.Problem problem)) -> return Error(AttachmentRejected problem.text)
+                            | None -> return Error(GreetingInterrupted "The shared host closed before its greeting.")
+                            | Some(Ok(ServerFrame.Problem problem)) -> return Error(AttachmentRejected problem.text)
+                            | Some(Error detail) -> return Error(AttachmentRejected detail.text)
                             | Some _ ->
                                 return Error(AttachmentRejected "The shared host did not send a valid host greeting.")
                         finally
@@ -188,13 +200,7 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                 | :? SocketException as failure when not connected && BackendDiscovery.listenerAbsent failure ->
                     return Error(ListenerAbsent("Cannot connect to the shared host. " + failure.Message))
                 | :? SocketException as failure when failure.SocketErrorCode = SocketError.ConnectionReset ->
-                    return
-                        Error(
-                            GreetingInterrupted(
-                                endpoint,
-                                "The shared host closed before its greeting. " + failure.Message
-                            )
-                        )
+                    return Error(GreetingInterrupted("The shared host closed before its greeting. " + failure.Message))
                 | :? SocketException as failure ->
                     return Error(AttachmentRejected("Cannot connect to the shared host. " + failure.Message))
                 | :? IOException as failure when
@@ -202,13 +208,7 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                      | :? SocketException as socket -> socket.SocketErrorCode = SocketError.ConnectionReset
                      | _ -> false)
                     ->
-                    return
-                        Error(
-                            GreetingInterrupted(
-                                endpoint,
-                                "The shared host closed before its greeting. " + failure.Message
-                            )
-                        )
+                    return Error(GreetingInterrupted("The shared host closed before its greeting. " + failure.Message))
                 | :? IOException as failure ->
                     return Error(AttachmentRejected("Cannot connect to the shared host. " + failure.Message))
                 | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
@@ -221,26 +221,33 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
 
     static member Attach(directory, path, cancellation) =
         task {
-            let! outcome = SocketClientConnection.TryAttach(directory, path, None, cancellation)
+            let! outcome = SocketClientConnection.TryAttach(directory, path, cancellation)
             return outcome |> Result.mapError _.Detail
         }
+
+    static member private Discover(directory, path, cancellation) =
+        let rec attempt remaining =
+            task {
+                match! SocketClientConnection.TryAttach(directory, path, cancellation) with
+                | Error(GreetingInterrupted _) when remaining > 0 ->
+                    do! Task.Delay(100, cancellation)
+                    return! attempt (remaining - 1)
+                | result -> return result
+            }
+
+        attempt 5
 
     static member Connect(directory, cancellation) =
         task {
             match BackendDiscovery.socketPath directory with
             | Error detail -> return Error detail
             | Ok path ->
-                let mutable retired = None
-
                 let discover token =
                     task {
-                        match! SocketClientConnection.TryAttach(directory, path, retired, token) with
+                        match! SocketClientConnection.Discover(directory, path, token) with
                         | Ok connection -> return Ok(Some connection)
-                        | Error(AttachmentRejected detail) -> return Error detail
-                        | Error(GreetingInterrupted(endpoint, _)) ->
-                            retired <- Some endpoint
-                            return Ok None
                         | Error(ListenerAbsent _) -> return Ok None
+                        | Error failure -> return Error failure.Detail
                     }
 
                 return! Supervisor.connect directory discover cancellation
@@ -251,8 +258,8 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
             match BackendDiscovery.socketPath directory with
             | Error detail -> return Error detail
             | Ok path ->
-                match! SocketClientConnection.TryAttach(directory, path, None, cancellation) with
+                match! SocketClientConnection.Discover(directory, path, cancellation) with
                 | Ok connection -> return Ok connection
-                | Error(ListenerAbsent _ | GreetingInterrupted _) -> return Error "No background host is running."
-                | Error(AttachmentRejected detail) -> return Error detail
+                | Error(ListenerAbsent _) -> return Error "No background host is running."
+                | Error failure -> return Error failure.Detail
         }

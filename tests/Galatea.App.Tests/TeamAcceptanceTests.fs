@@ -19,10 +19,11 @@ let private call id name arguments : ToolCall =
     {
         id = id
         name = name
-        arguments = HostJson.serialize arguments
+        arguments = TestJson.text arguments
     }
 
-let private shell id command = call id "shell" {| command = command |}
+let private shell id command =
+    call id "shell" (TestJson.objectValue [ "command", box (command) ])
 
 let private withTeamAsync respond body =
     withDirectory "galatea-team-" (fun temp ->
@@ -123,7 +124,7 @@ let private withTeamAsync respond body =
                     let wire =
                         ClientProtocol.encode req
                         |> Protocol.decode 1048576
-                        |> Result.defaultWith (fun err -> failtestf "%A" err)
+                        |> Result.defaultWith (fun err -> failtestf "%O" err)
 
                     let! reply = AgentRequests.handle service wire CancellationToken.None
                     let decoded = Protocol.encode (ok reply) |> ClientProtocol.decode 1048576 |> ok
@@ -169,11 +170,12 @@ let private writers =
                         call
                             name
                             "agent_spawn"
-                            {|
-                                prompt = name
-                                context = "fresh"
-                                workspace = "worktree"
-                            |}
+                            (TestJson.objectValue
+                                [
+                                    "prompt", box (name)
+                                    "context", box ("fresh")
+                                    "workspace", box ("worktree")
+                                ])
                 ]
             | Some("alpha" | "beta" as name) ->
                 [
@@ -186,20 +188,15 @@ let private writers =
                     call
                         "outside"
                         "write"
-                        {|
-                            path = Path.Combine(repo, "outside")
-                            content = "forbidden"
-                        |}
+                        (TestJson.objectValue
+                            [ "path", box (Path.Combine(repo, "outside")); "content", box ("forbidden") ])
                 ]
             | Some "send follow-up" ->
                 [
                     call
                         "send"
                         "agent_send"
-                        {|
-                            session = writerSession
-                            message = "write follow-up"
-                        |}
+                        (TestJson.objectValue [ "session", box (writerSession); "message", box ("write follow-up") ])
                 ]
             | Some "write follow-up" -> [ shell "second-write" "printf tested > follow-up" ]
             | Some "close writer" ->
@@ -207,23 +204,21 @@ let private writers =
                     call
                         "close"
                         "agent_manage"
-                        {|
-                            session = writerSession
-                            action = "close"
-                        |}
+                        (TestJson.objectValue [ "session", box (writerSession); "action", box ("close") ])
                 ]
             | Some "review candidate" ->
                 [
                     call
                         "review"
                         "agent_spawn"
-                        {|
-                            prompt = "inspect"
-                            context = "fresh"
-                            workspace = "readonly_worktree"
-                            worktree_id = reviewId
-                            auto_close = false
-                        |}
+                        (TestJson.objectValue
+                            [
+                                "prompt", box ("inspect")
+                                "context", box ("fresh")
+                                "workspace", box ("readonly_worktree")
+                                "worktree_id", box (reviewId)
+                                "auto_close", box (false)
+                            ])
                 ]
             | Some "inspect" ->
                 reviewerRequests.Enqueue req
@@ -236,27 +231,25 @@ let private writers =
                     call
                         "timeout"
                         "shell"
-                        {|
-                            command = "sleep 5"
-                            timeout_ms = 150
-                        |}
+                        (TestJson.objectValue [ "command", box ("sleep 5"); "timeout_ms", box (150) ])
                 ]
             | Some "inspect facts" ->
                 [
                     call
                         "query"
                         "session_query"
-                        {|
-                            sql =
-                                "SELECT call_id, facts->>'exitCode' AS exit_code, facts->>'timedOut' AS timed_out FROM tasks WHERE call_id IN ('verify','failure','timeout') ORDER BY call_id"
-                        |}
+                        (JsonElement.Parse
+                            """{"sql":"SELECT call_id, facts->>'exitCode' AS exit_code, facts->>'timedOut' AS timed_out FROM tasks WHERE call_id IN ('verify','failure','timeout') ORDER BY call_id"}""")
                     call
                         "writer-query"
                         "session_query"
-                        {|
-                            sql =
-                                ($"SELECT owner_session_id, id, diff_summary FROM worktrees WHERE id = '%s{reviewId}'")
-                        |}
+                        (TestJson.objectValue
+                            [
+                                "sql",
+                                box (
+                                    ($"SELECT owner_session_id, id, diff_summary FROM worktrees WHERE id = '%s{reviewId}'")
+                                )
+                            ])
                 ]
             | _ -> []
 
@@ -312,7 +305,7 @@ let private writers =
                     Expect.equal
                         write.facts
                         (Some(TaskFacts.Shell(Some 0, false)))
-                        ($"sandboxed writer: %A{write.state}")
+                        ($"sandboxed writer: {write.state}")
 
                     Expect.equal (File.ReadAllText(Path.Combine(wt.path, name))) "tested" "sandboxed writer succeeded"
                     child, wt.id, wt.baseCommit, wt.path
@@ -368,8 +361,9 @@ let private writers =
                             )
 
                         match reply with
-                        | Notification.History(_, HistoryReply.Conversation records) -> return records.tasks
-                        | other -> return failtestf "unexpected history %A" other
+                        | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.Conversation records)) ->
+                            return records.tasks
+                        | other -> return failtestf "unexpected history %O" other
                     }
 
                 let! reviews = page child
@@ -381,7 +375,7 @@ let private writers =
                 let! listed = request (Request.Worktree("list", WorktreeRequest.List(None, None)))
 
                 match listed with
-                | Notification.Worktree(_, WorktreeReply.Listed(trees, None)) ->
+                | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Listed(trees, None))) ->
                     let wt = trees |> List.find (fun wt -> wt.id = aid)
 
                     Expect.equal
@@ -390,7 +384,7 @@ let private writers =
                         "writer and reviewer"
 
                     Expect.equal wt.diff_summary (Some diff) "both rounds in wire snapshot"
-                | other -> failtestf "unexpected list %A" other
+                | other -> failtestf "unexpected list %O" other
 
                 match (tasks |> List.find (fun row -> row.callId = "query")).state with
                 | TaskState.Done(Outcome.Returned [ Part.Text text ]) ->
@@ -405,7 +399,7 @@ let private writers =
                         rows
                         [ """["failure",1,0]"""; """["timeout",null,1]"""; """["verify",0,0]""" ]
                         "SQL facts"
-                | other -> failtestf "query failed %A" other
+                | other -> failtestf "query failed %O" other
 
                 match (tasks |> List.find (fun row -> row.callId = "writer-query")).state with
                 | TaskState.Done(Outcome.Returned [ Part.Text text ]) ->
@@ -419,7 +413,7 @@ let private writers =
 
                     Expect.equal (nonNull (row[1].GetString())) aid "SQL Worktree"
                     Expect.stringContains (nonNull (row[2].GetString())) "alpha" "SQL diff"
-                | other -> failtestf "writer query failed %A" other
+                | other -> failtestf "writer query failed %O" other
 
                 let! refused =
                     service.WorktreeRequest(WorktreeRequest.Reclaim aid, CancellationToken.None)
@@ -436,10 +430,10 @@ let private writers =
                 let! reclaimed = request (Request.Worktree("reclaim", WorktreeRequest.Reclaim aid))
 
                 match reclaimed with
-                | Notification.Worktree(_, WorktreeReply.Reclaimed wt) ->
+                | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Reclaimed wt)) ->
                     Expect.equal wt.status WorktreeStatus.Reclaimed "removed checkout"
                     Expect.equal wt.diff_summary (Some diff) "retained diff"
-                | other -> failtestf "unexpected reclaim %A" other
+                | other -> failtestf "unexpected reclaim %O" other
 
                 Expect.isFalse (Directory.Exists aPath) "removed from disk"
                 Expect.equal (store.Path alpha) history "history intact"
@@ -447,8 +441,8 @@ let private writers =
 
 let private onlyGroupMember =
     function
-    | Notification.Group(_, GroupReply.Saved group) -> group.group_id, List.exactlyOne group.members
-    | other -> failtestf "Expected a saved Group, got %A" other
+    | ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved group)) -> group.group_id, List.exactlyOne group.members
+    | other -> failtestf "Expected a saved Group, got %O" other
 
 let private presetEffort =
     testCaseTask "an omitted preset effort inherits the project default and a saved clear survives relaunch"
@@ -479,7 +473,7 @@ let private presetEffort =
 
                 let clear =
                     { BindingRequest.empty with
-                        reasoning_effort = Some None
+                        reasoning_effort = Galatea.Protocol.Change.Clear
                     }
 
                 let! _ =
@@ -559,15 +553,14 @@ let private team =
                     call
                         "spawn"
                         "agent_spawn"
-                        {|
-                            prompt = "private assignment"
-                            context = "fork"
-                            workspace = "none"
-                        |}
+                        (JsonElement.Parse """{"prompt":"private assignment","context":"fork","workspace":"none"}""")
                 ]
             | MessageBody.Input(Source.Peer(PeerOrigin.Session _), [ Part.Text "private assignment" ]) ->
                 helperTools.Enqueue(req.tools |> List.map _.name |> Set.ofList)
-                [ call "nested" "agent_spawn" {| prompt = "grandchild" |} ]
+
+                [
+                    call "nested" "agent_spawn" (TestJson.objectValue [ "prompt", box ("grandchild") ])
+                ]
             | _ -> []
 
         withTeam respond (fun data repo _ store service _ request ->
@@ -581,7 +574,7 @@ let private team =
                         profile = None
                         provider = Some "fake"
                         model = Some(handle + "-model")
-                        reasoning_effort = Some(Some "none")
+                        reasoning_effort = Galatea.Protocol.Change.Set "none"
                     }
 
                 let preset =
@@ -598,29 +591,37 @@ let private team =
                     }
 
                 let! saved = request (Request.GroupPreset("save", GroupPresetRequest.Save preset))
-                Expect.equal saved (Notification.GroupPreset("save", GroupPresetReply.Saved preset)) "preset saved"
+
+                Expect.equal
+                    saved
+                    (ServerFrame.Reply(HostReply.GroupPreset("save", GroupPresetReply.Saved preset)))
+                    "preset saved"
+
                 Expect.isTrue (File.Exists(Path.Combine(data, "groups", "team.json"))) "plain JSON preset on disk"
 
                 let! loaded =
                     request (Request.GroupPreset("get", GroupPresetRequest.Get preset.name))
 
-                Expect.equal loaded (Notification.GroupPreset("get", GroupPresetReply.Found preset)) "preset roundtrip"
+                Expect.equal
+                    loaded
+                    (ServerFrame.Reply(HostReply.GroupPreset("get", GroupPresetReply.Found preset)))
+                    "preset roundtrip"
 
                 let! created =
                     request (Request.Group("create", GroupRequest.CreateFromPreset(preset.name, repo)))
 
                 let group =
                     match created with
-                    | Notification.Group(_, GroupReply.Saved team) -> team
-                    | other -> failtestf "%A" other
+                    | ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved team)) -> team
+                    | other -> failtestf "%O" other
 
                 let! copied =
                     request (Request.GroupPreset("copy", GroupPresetRequest.SaveGroup("from-team", group.group_id)))
 
                 match copied with
-                | Notification.GroupPreset("copy", GroupPresetReply.Saved snapshot) ->
+                | ServerFrame.Reply(HostReply.GroupPreset("copy", GroupPresetReply.Saved snapshot)) ->
                     Expect.equal snapshot { preset with name = "from-team" } "saving the live Group preserves its team"
-                | other -> failtestf "Could not save the live Group: %A" other
+                | other -> failtestf "Could not save the live Group: %O" other
 
 
                 let get handle =
@@ -658,12 +659,12 @@ let private team =
                         )
 
                     match capabilities with
-                    | Notification.Capabilities(_, page) ->
+                    | ServerFrame.Reply(HostReply.Capabilities(_, page)) ->
                         Expect.isFalse
                             (page.entries
                              |> List.exists (fun entry -> Host.AutomaticToolNames.Contains entry.name))
                             "automatic grants are absent from /tools"
-                    | other -> failtestf "Unexpected capability reply %A" other
+                    | other -> failtestf "Unexpected capability reply %O" other
 
                     let offered =
                         service.Host.PreviewRequest(session.id).Value.request.tools |> List.map _.name
@@ -697,7 +698,7 @@ let private team =
 
                     match (store.Tasks helper.id |> List.exactlyOne).state with
                     | TaskState.Done(Outcome.Denied _) -> ()
-                    | state -> failtestf "Expected nested spawn denial, got %A" state
+                    | state -> failtestf "Expected nested spawn denial, got %O" state
             })
 
 let private peerRelay =
@@ -718,11 +719,8 @@ let private peerRelay =
                         call
                             "relay"
                             "group_post"
-                            {|
-                                message = "Continue"
-                                wake = [ next ]
-                                wait = true
-                            |}
+                            (TestJson.objectValue
+                                [ "message", box ("Continue"); "wake", box ([ next ]); "wait", box (true) ])
                 ]
             | _ -> []
 
@@ -742,7 +740,7 @@ let private peerRelay =
                                     workdir = None
                                     provider = None
                                     model = None
-                                    reasoning_effort = None
+                                    reasoning_effort = Galatea.Protocol.Change.Keep
                                 }
                     ]
 
@@ -750,8 +748,8 @@ let private peerRelay =
 
                 let group =
                     match created with
-                    | Notification.Group(_, GroupReply.Saved group) -> group
-                    | other -> failtestf "%A" other
+                    | ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved group)) -> group
+                    | other -> failtestf "%O" other
 
                 groupId <- group.group_id
 
@@ -1009,7 +1007,9 @@ let private peerFiles =
             | MessageBody.Input(Source.Peer _, [ Part.Text timeline ]) when
                 timeline.EndsWith("edit peer", StringComparison.Ordinal)
                 ->
-                [ call "edit-peer" "write" {| path = file; content = "changed" |} ]
+                [
+                    call "edit-peer" "write" (TestJson.objectValue [ "path", box (file); "content", box ("changed") ])
+                ]
             | MessageBody.Input(Source.Peer _, [ Part.Text timeline ]) when
                 timeline.EndsWith("mount foreign", StringComparison.Ordinal)
                 ->
@@ -1019,11 +1019,12 @@ let private peerFiles =
                     call
                         "mount-foreign"
                         "agent_spawn"
-                        {|
-                            prompt = "inspect"
-                            workspace = "readonly_worktree"
-                            worktree_id = writerId
-                        |}
+                        (TestJson.objectValue
+                            [
+                                "prompt", box ("inspect")
+                                "workspace", box ("readonly_worktree")
+                                "worktree_id", box (writerId)
+                            ])
                 ]
             | MessageBody.Input(Source.Peer _, [ Part.Text timeline ]) when
                 timeline.EndsWith("shell peer", StringComparison.Ordinal)
@@ -1032,13 +1033,17 @@ let private peerFiles =
                     call
                         "shell-peer"
                         "shell"
-                        {|
-                            command =
-                                $"test -r '%s{file}' && test ! -w '%s{file}' && test ! -e '%s{privateTree}/baseline'"
-                            network = true
-                        |}
+                        (TestJson.objectValue
+                            [
+                                "command",
+                                box (
+                                    $"test -r '%s{file}' && test ! -w '%s{file}' && test ! -e '%s{privateTree}/baseline'"
+                                )
+                                "network", box (true)
+                            ])
                 ]
-            | MessageBody.Input(Source.Peer _, _) -> [ call "read-peer" "read" {| path = file |} ]
+            | MessageBody.Input(Source.Peer _, _) ->
+                [ call "read-peer" "read" (TestJson.objectValue [ "path", box (file) ]) ]
             | _ -> []
 
         withTeam respond (fun data repo root store service _ _ ->
@@ -1129,7 +1134,7 @@ let private peerFiles =
 
                         match outcome peer "read-peer" with
                         | TaskState.Done(Outcome.Returned _) -> ()
-                        | other -> failtestf "Expected peer read without approval, got %A" other
+                        | other -> failtestf "Expected peer read without approval, got %O" other
                     }
 
                 Expect.equal
@@ -1149,7 +1154,7 @@ let private peerFiles =
 
                 match outcome other "mount-foreign" with
                 | TaskState.Done(Outcome.Failed reason) -> Expect.stringContains reason "worktree" "mount refused"
-                | other -> failtestf "Expected mount refusal, got %A" other
+                | other -> failtestf "Expected mount refusal, got %O" other
 
                 do! readPeer ()
                 wake "root" "shell peer"
@@ -1161,7 +1166,7 @@ let private peerFiles =
                 Expect.equal
                     shellTask.facts
                     (Some(TaskFacts.Shell(Some 0, false)))
-                    ($"OS shell reads only the authorized peer: %A{shellTask.state}")
+                    ($"OS shell reads only the authorized peer: {shellTask.state}")
 
                 host.Close writer.id
                 let! sealedTree = host.AwaitClosedWorktree writer.id
@@ -1179,14 +1184,14 @@ let private peerFiles =
 
                     match outcome s "read-peer" with
                     | TaskState.Done(Outcome.Denied _) -> ()
-                    | other -> failtestf "Expected %s to refuse read, got %A" name other
+                    | other -> failtestf "Expected %s to refuse read, got %O" name other
 
                 wake "root" "edit peer"
                 do! finish ()
 
                 match outcome root "edit-peer" with
                 | TaskState.Done(Outcome.Denied _) -> ()
-                | other -> failtestf "Bypass wrote another checkout: %A" other
+                | other -> failtestf "Bypass wrote another checkout: %O" other
 
                 Expect.equal (File.ReadAllText file) "shared" "owner bytes preserved"
                 wake "other" "read peer"
@@ -1215,12 +1220,8 @@ let private removedRosterTool =
                     call
                         "duplicate"
                         "group_manage"
-                        {|
-                            action = "add"
-                            handle = "lead"
-                            workspace = "worktree"
-                            instructions = "write"
-                        |}
+                        (JsonElement.Parse
+                            """{"action":"add","handle":"lead","workspace":"worktree","instructions":"write"}""")
                 ]
             | _ -> []
 
@@ -1248,7 +1249,7 @@ let private removedRosterTool =
                 match row.state with
                 | TaskState.Done(Outcome.Denied reason) ->
                     Expect.stringContains reason "not available" "unknown tool denied"
-                | other -> failtestf "Unexpected duplicate result %A" other
+                | other -> failtestf "Unexpected duplicate result %O" other
 
                 Expect.isEmpty (store.ListWorktrees()) "no unclaimed registration"
 
@@ -1265,10 +1266,7 @@ let private spawnRollback =
                     call
                         "spawn"
                         "agent_spawn"
-                        {|
-                            prompt = "write"
-                            workspace = "worktree"
-                        |}
+                        (TestJson.objectValue [ "prompt", box ("write"); "workspace", box ("worktree") ])
                 ]
             | _ -> []
 
@@ -1292,7 +1290,7 @@ let private spawnRollback =
                 match (store.Tasks root.id |> List.exactlyOne).state with
                 | TaskState.Done(Outcome.Failed reason) ->
                     Expect.stringContains reason "refused child after checkout" "fault reached after acquisition"
-                | other -> failtestf "Expected child insertion failure, got %A" other
+                | other -> failtestf "Expected child insertion failure, got %O" other
 
                 Expect.isEmpty (store.DirectChildren root.id) "child creation rolled back"
                 Expect.isEmpty (store.ListWorktrees()) "unclaimed registration removed"
@@ -1315,7 +1313,7 @@ let private groupRollback =
                             profile = None
                             provider = None
                             model = None
-                            reasoning_effort = None
+                            reasoning_effort = Galatea.Protocol.Change.Keep
                         }
 
                 let command =
@@ -1451,7 +1449,7 @@ let private pruneMatrix =
                 let! listed = request (Request.Worktree("list", WorktreeRequest.List(None, None)))
 
                 match listed with
-                | Notification.Worktree(_, WorktreeReply.Listed(rows, None)) ->
+                | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Listed(rows, None))) ->
                     Expect.equal rows (rows |> List.sortBy (fun row -> -row.updated_at, row.id)) "stable list order"
 
                     for id, status, ahead, borrowers in
@@ -1468,19 +1466,19 @@ let private pruneMatrix =
                         ] do
                         let row = rows |> List.find (fun row -> row.id = id)
                         Expect.equal (row.status, row.ahead_commits, row.borrowers) (status, ahead, borrowers) id
-                | other -> failtestf "unexpected reply %A" other
+                | other -> failtestf "unexpected reply %O" other
 
                 let prune all reclaimed skipped =
                     task {
                         let! reply = request (Request.Worktree("prune", WorktreeRequest.Prune all))
 
                         match reply with
-                        | Notification.Worktree(_, WorktreeReply.Pruned(removed, kept, [])) ->
+                        | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Pruned(removed, kept, []))) ->
                             Expect.equal
                                 (Set.ofList removed, Set.ofList kept)
                                 (Set.ofList reclaimed, Set.ofList skipped)
                                 "prune selection"
-                        | other -> failtestf "unexpected reply %A" other
+                        | other -> failtestf "unexpected reply %O" other
                     }
 
                 do!
@@ -1508,7 +1506,7 @@ let private childReasoningEffort =
     testCaseTask "spawn can inherit or clear profile effort and bind_model can clear an idle child"
     <| fun () ->
         let mutable childId = ""
-        let clear = JsonSerializer.SerializeToElement(None: string option)
+        let clear = TestJson.element (None: string option)
 
         let respond _ req =
             match prompt req with
@@ -1517,30 +1515,28 @@ let private childReasoningEffort =
                     call
                         "inherit"
                         "agent_spawn"
-                        {|
-                            prompt = "work"
-                            profile = "reviewer"
-                            auto_close = false
-                        |}
+                        (JsonElement.Parse """{"prompt":"work","profile":"reviewer","auto_close":false}""")
                     call
                         "clear"
                         "agent_spawn"
-                        {|
-                            prompt = "work"
-                            profile = "reviewer"
-                            reasoning_effort = clear
-                        |}
+                        (TestJson.objectValue
+                            [
+                                "prompt", box ("work")
+                                "profile", box ("reviewer")
+                                "reasoning_effort", box (clear)
+                            ])
                 ]
             | Some "clear binding" ->
                 [
                     call
                         "bind"
                         "agent_manage"
-                        {|
-                            action = "bind_model"
-                            session = childId
-                            reasoning_effort = clear
-                        |}
+                        (TestJson.objectValue
+                            [
+                                "action", box ("bind_model")
+                                "session", box (childId)
+                                "reasoning_effort", box (clear)
+                            ])
                 ]
             | _ -> []
 
@@ -1585,12 +1581,15 @@ let private unchangedChild =
                     call
                         "start"
                         "agent_spawn"
-                        {|
-                            prompt = "inspect"
-                            workspace = "worktree"
-                        |}
+                        (TestJson.objectValue [ "prompt", box ("inspect"); "workspace", box ("worktree") ])
                 ]
-            | Some "finish" -> [ call "finish" "agent_manage" {| session = sid; action = "close" |} ]
+            | Some "finish" ->
+                [
+                    call
+                        "finish"
+                        "agent_manage"
+                        (TestJson.objectValue [ "session", box (sid); "action", box ("close") ])
+                ]
             | _ -> []
 
         withTeam respond (fun _ _ root store _ send request ->
@@ -1634,12 +1633,12 @@ let private unchangedChild =
                 let! reply = request (Request.Worktree("list", WorktreeRequest.List(None, None)))
 
                 match reply with
-                | Notification.Worktree(_, WorktreeReply.Listed([ row ], None)) ->
+                | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Listed([ row ], None))) ->
                     Expect.equal
                         (row.state, row.status, row.owner_session)
                         (SnapshotWorktreeState.Reclaimed, WorktreeStatus.Reclaimed, Some sid)
                         "historical metadata"
-                | other -> failtestf "unexpected listing %A" other
+                | other -> failtestf "unexpected listing %O" other
             })
 
 let private reclaimBoundaries =
@@ -1730,11 +1729,11 @@ let private reclaimBoundaries =
                 let! pruned = request (Request.Worktree("prune", WorktreeRequest.Prune false))
 
                 match pruned with
-                | Notification.Worktree(_, WorktreeReply.Pruned([], skipped, [ failure ])) ->
+                | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Pruned([], skipped, [ failure ]))) ->
                     Expect.equal skipped [ wt.id ] "foreign skipped"
                     Expect.equal failure.worktree_id locked.id "Git failure retained"
                     Expect.stringContains failure.reason "locked" "physical failure reason"
-                | other -> failtestf "unexpected prune result %A" other
+                | other -> failtestf "unexpected prune result %O" other
 
                 Directory.Move(locked.path, locked.path + "-missing")
                 let! missing, _ = inspect locked
@@ -1852,7 +1851,7 @@ let private worktreePages =
                     let! page = request (Request.Worktree("page", WorktreeRequest.List(cursor, None)))
 
                     match page with
-                    | Notification.Worktree(_, WorktreeReply.Listed(items, next)) ->
+                    | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Listed(items, next))) ->
                         Expect.hasLength items size "default page size"
 
                         for row in items do
@@ -1861,7 +1860,7 @@ let private worktreePages =
 
                         cursor <- next
                         Expect.equal next.IsNone (size = 1) "cursor only while rows remain"
-                    | other -> failtestf "unexpected page %A" other
+                    | other -> failtestf "unexpected page %O" other
 
                 Expect.equal (List.ofSeq rows) ids "every row exactly once"
             })
@@ -2005,12 +2004,12 @@ let private controlledApply =
                     request (Request.Worktree("apply", WorktreeRequest.Apply(wt.id, repo, false)))
 
                 match applied with
-                | Notification.Worktree(_, WorktreeReply.Applied(row, dir, stat)) ->
+                | ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Applied(row, dir, stat))) ->
                     Expect.equal (dir, row.state) (repo, SnapshotWorktreeState.Sealed) "checkout retained"
 
                     for name in [ "committed"; "baseline"; "binary" ] do
                         Expect.stringContains stat name "full stat"
-                | other -> failtestf "unexpected apply reply %A" other
+                | other -> failtestf "unexpected apply reply %O" other
 
                 Expect.equal (File.ReadAllText(target "baseline")) "final" "working copy overrides real staged content"
                 Expect.equal (File.ReadAllText(target "committed")) "child commit" "beyond original base"
@@ -2286,26 +2285,15 @@ let private oneShotApply =
                     call
                         "writer"
                         "agent_spawn"
-                        {|
-                            prompt = "write"
-                            workspace = "worktree"
-                            auto_close = true
-                            wait = true
-                        |}
+                        (JsonElement.Parse """{"prompt":"write","workspace":"worktree","auto_close":true,"wait":true}""")
                 ]
             | Some "write" ->
                 [
-                    call
-                        "edit"
-                        "write"
-                        {|
-                            path = "candidate"
-                            content = "winner"
-                        |}
+                    call "edit" "write" (TestJson.objectValue [ "path", box ("candidate"); "content", box ("winner") ])
                 ]
             | Some "blind review" ->
                 Expect.hasLength req.messages 1 "fresh review"
-                [ call "inspect" "read" {| path = "candidate" |} ]
+                [ call "inspect" "read" (TestJson.objectValue [ "path", box ("candidate") ]) ]
             | Some "reply" ->
                 match spawnReceipt "writer", spawnReceipt "reviewer" with
                 | Some writer, None ->
@@ -2313,24 +2301,26 @@ let private oneShotApply =
                         call
                             "reviewer"
                             "agent_spawn"
-                            {|
-                                prompt = "blind review"
-                                workspace = "readonly_worktree"
-                                context = "fresh"
-                                worktree_id = writer.GetProperty("worktree_id").GetString()
-                                wait = true
-                            |}
+                            (TestJson.objectValue
+                                [
+                                    "prompt", box ("blind review")
+                                    "workspace", box ("readonly_worktree")
+                                    "context", box ("fresh")
+                                    "worktree_id", box (writer.GetProperty("worktree_id").GetString())
+                                    "wait", box (true)
+                                ])
                     ]
                 | Some writer, Some _ ->
                     [
                         call
                             "accept"
                             "agent_manage"
-                            {|
-                                action = "apply"
-                                session = writer.GetProperty("session_id").GetString()
-                                reclaim = true
-                            |}
+                            (TestJson.objectValue
+                                [
+                                    "action", box ("apply")
+                                    "session", box (writer.GetProperty("session_id").GetString())
+                                    "reclaim", box (true)
+                                ])
                     ]
                 | _ -> []
             | _ -> []
@@ -2349,7 +2339,7 @@ let private oneShotApply =
                         match (store.Tasks child |> List.find (fun t -> t.callId = "inspect")).state with
                         | TaskState.Done(Outcome.Returned parts) ->
                             Expect.stringContains (Part.text parts) "winner" "reviewed sealed file"
-                        | other -> failtestf "review failed %A" other
+                        | other -> failtestf "review failed %O" other
 
                 let applied = receipt store root.id "accept"
                 Expect.equal (applied.GetProperty("worktree_state").GetString()) "reclaimed" "applied and reclaimed"

@@ -34,6 +34,8 @@ type internal AgentService
     let profileGate = obj ()
 
     let mutable presentation = Presentation.empty
+    // Creation and fork can still roll back after inserting their root row.
+    let provisionalRoots = System.Collections.Generic.HashSet<SessionId>()
 
     let catalog adapters =
         [
@@ -94,7 +96,27 @@ type internal AgentService
         let folder = store.SessionDirectory id
         fun (FileRef relative) -> BackendFiles.length (Path.Combine(folder, relative))
 
+    let mutable revision = 0L
+
+    let stamp (detail: SessionDetail) =
+        revision <- revision + 1L
+        { detail with revision = revision }
+
     let publishPresentation (notifications, next) =
+        let mutable presented = next.presented
+
+        let notifications =
+            notifications
+            |> List.map (function
+                | ServerFrame.Event(HostEvent.Session detail) ->
+                    let id = SessionId detail.session
+                    let detail = stamp detail
+                    presented <- presented.Add(id, (detail, snd presented[id]))
+                    ServerFrame.Event(HostEvent.Session detail)
+                | frame -> frame)
+
+        let next = { next with presented = presented }
+
         transport.PublishPrepared(fun () ->
             Volatile.Write(&presentation, next)
             notifications)
@@ -431,7 +453,6 @@ type internal AgentService
             session.selector
             (BackendProjection.sessionText session.id)
 
-    let discardNewRoot = fun id -> agent.DiscardNewSession id
 
     let listingFacts stepping =
         let busy = agent.BusyWorktrees
@@ -483,8 +504,11 @@ type internal AgentService
 
         Listing.row snapshot state summary
 
+    let publishedRows read idOf =
+        lock gate (fun () -> read () |> List.filter (fun row -> not (provisionalRoots.Contains(idOf row))))
+
     let snapshotRows includeClosed =
-        store.ListingSummaries(defaultArg includeClosed true)
+        publishedRows (fun () -> store.ListingSummaries(defaultArg includeClosed true)) (fun (s, _, _) -> s.session.id)
         |> listingFacts agent.SteppingSessions
         |> List.map (fun ((summary, _, _, _, _, _) as facts) -> summary.session.id, listingRow facts)
         |> List.sortBy (fun (_, row) -> -row.lastActivity, row.snapshot.session)
@@ -495,7 +519,15 @@ type internal AgentService
                 { presentation with
                     presented =
                         snapshotRows (Some false)
-                        |> List.map (fun (id, row) -> id, (row.snapshot, row.lastActivity))
+                        |> List.map (fun (id, row) ->
+                            id,
+                            (row.snapshot,
+                             {
+                                 snapshot = SessionSummary.ofDetail row.snapshot
+                                 priority = row.priority
+                                 activity = UnicodeText.prefixUtf8Bytes 512L row.activity
+                                 last_activity = row.lastActivity
+                             }))
                         |> Map.ofList
                 }
         // boundary: Release the Host if its initial presentation cannot be read.
@@ -562,7 +594,10 @@ type internal AgentService
 
     let publishSession id =
         lock gate (fun () ->
-            observeSession agent false id
+            (if provisionalRoots.Contains id then
+                 None
+             else
+                 observeSession agent false id)
             |> Option.iter (fun observed ->
                 Presentation.session (observationContext observed) observed presentation
                 |> publishPresentation))
@@ -603,7 +638,8 @@ type internal AgentService
 
             let publishGroup id =
                 agent.GetGroup id
-                |> Option.iter (fun row -> transport.Publish(Notification.GroupUpdated(groupSnapshot row)))
+                |> Option.iter (fun row ->
+                    transport.Publish(ServerFrame.Event(HostEvent.GroupUpdated(groupSnapshot row))))
 
             match event with
             | Event.GroupUpdated id ->
@@ -613,21 +649,21 @@ type internal AgentService
                         (GroupProjection.groupKey id)
                         (List.map (fun (m: GroupMemberRecord) -> m.sessionId) row.members)
 
-                    transport.Publish(Notification.GroupUpdated(groupSnapshot row))
+                    transport.Publish(ServerFrame.Event(HostEvent.GroupUpdated(groupSnapshot row)))
                 | None -> ()
             | Event.GroupDeleted(GroupId id) ->
                 updateMembers id []
-                transport.Publish(Notification.GroupDeleted id)
+                transport.Publish(ServerFrame.Event(HostEvent.GroupDeleted id))
             | Event.GroupMessage row ->
                 let m = GroupProjection.wireMessage row
-                transport.Publish(Notification.GroupMessage(m.group_id, m.session_id, m.handle, m))
+                transport.Publish(ServerFrame.Event(HostEvent.GroupMessage(m.group_id, m.session_id, m.handle, m)))
             | Event.GroupDelta(GroupId id, SessionId sid, handle, text) ->
-                transport.Publish(Notification.GroupDelta(id, sid, handle, text))
+                transport.Publish(ServerFrame.Event(HostEvent.GroupDelta(id, sid, handle, text)))
             | _ ->
                 let id = Presentation.sessionOf event
 
                 let observed =
-                    if Presentation.observes event then
+                    if Presentation.observes event && not (provisionalRoots.Contains id) then
                         observeSession agent false id
                     else
                         None
@@ -744,7 +780,7 @@ type internal AgentService
                                 diff_summary = row.diff_summary |> Option.map (UnicodeText.prefixUtf8Bytes 512L)
                             }
 
-                        bytes <- bytes + (HostJson.serializeToUtf8Bytes row).Length + 1
+                        bytes <- bytes + (JsonCodec.encodeToBytes ProtocolCodecs.worktreeSnapshot row).Length + 1
 
                         if bytes <= ClientLimits.maxReplyUtf8Bytes then
                             rows.Add row
@@ -1018,7 +1054,7 @@ type internal AgentService
         mounts
         |> Option.iter (fun mounts ->
             configuration.MarkMcpLoaded mounts
-            transport.Publish Notification.ToolCatalogChanged)
+            transport.Publish(ServerFrame.Event HostEvent.ToolCatalogChanged))
 
         for session in sessions do
             publishSession session.id
@@ -1110,7 +1146,15 @@ type internal AgentService
                     for group in groups do
                         this.OnEvent(Event.GroupUpdated group)
 
-                    lock gate (fun () -> publishPresentation ([], Presentation.removeSessions deleted presentation))
+                    lock gate (fun () ->
+                        publishPresentation (
+                            deleted
+                            |> List.map (
+                                BackendProjection.sessionText >> HostEvent.SessionRemoved >> ServerFrame.Event
+                            ),
+                            Presentation.removeSessions deleted presentation
+                        ))
+
                     deleted)
 
             match reserve (roots ids) false true with
@@ -1177,12 +1221,27 @@ type internal AgentService
 
     member _.PublishSession id = publishSession id
 
+    member _.CommitNewRootSession id =
+        lock gate (fun () ->
+            provisionalRoots.Remove id |> ignore
+            publishSession id)
+
     member _.ObserveSession id =
         observeSession agent true id
         |> Option.map (fun observed ->
             Listing.row (observed.Snapshot(observationContext observed)) observed.state observed.summary)
 
+    member this.ReadDetail id =
+        lock gate (fun () ->
+            if provisionalRoots.Contains id then
+                None
+            else
+                this.ObserveSession id |> Option.map (fun row -> stamp row.snapshot))
+
     /// The publication owner hands this immutable view to new connections.
+    member _.PublishedDetail id =
+        (Volatile.Read(&presentation)).presented.TryFind(SessionId id) |> Option.map fst
+
     member _.OpenSessionSnapshots() =
         Presentation.openSnapshots (Volatile.Read(&presentation))
 
@@ -1194,7 +1253,16 @@ type internal AgentService
         let stepping = agent.SteppingSessions
 
         let version, index =
-            store.ListingIndex(query.include_ended, query.query.IsSome, query.directory.IsSome)
+            lock gate (fun () ->
+                let version, rows =
+                    store.ListingIndex(
+                        query.include_ended,
+                        query.query.IsSome,
+                        query.directory.IsSome,
+                        ?sessionId = query.session_id
+                    )
+
+                version, rows |> List.filter (fun row -> not (provisionalRoots.Contains row.id)))
 
         let priority =
             function
@@ -1255,7 +1323,15 @@ type internal AgentService
                         taskStates = summary.unfinishedTasks |> List.map (fun task -> task.id, task.state)
                     }
 
-                let summaries = store.ListingSummaries query.include_ended
+                let summaries =
+                    publishedRows
+                        (fun () ->
+                            store.ListingSummaries(
+                                query.include_ended,
+                                ?sessionId = Option.map SessionId query.session_id
+                            ))
+                        (fun (s, _, _) -> s.session.id)
+
                 let stepping = agent.SteppingSessions
                 let! rows, count = select stepping indexOf summaries
                 return Listing.finish (rows |> listingFacts stepping |> List.map listingRow, count)
@@ -1277,7 +1353,8 @@ type internal AgentService
 
             let sessions =
                 [
-                    for summary in store.ObserveSummaries(includeClosed = false) do
+                    for summary in
+                        publishedRows (fun () -> store.ObserveSummaries(includeClosed = false)) (fun s -> s.session.id) do
                         let session = summary.session
                         let id = BackendProjection.sessionText session.id
                         let stepping = agent.IsStepping session.id
@@ -1306,7 +1383,9 @@ type internal AgentService
                                 session = id
                                 selector = defaultArg session.selector id
                                 parent = session.parent |> Option.map BackendProjection.sessionText
-                                title = session.title
+                                title =
+                                    session.title
+                                    |> Option.map (UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes))
                                 workdir = defaultArg session.settings.directory ""
                                 model = session.settings.model
                                 state =
@@ -1361,7 +1440,7 @@ type internal AgentService
             |> instructions settings
             |> String.length
 
-        let publish () = publishSession id
+        let publish () = this.CommitNewRootSession id
 
         let create () =
             lock gate (fun () ->
@@ -1383,24 +1462,28 @@ type internal AgentService
                     | Ok session ->
                         if defaultArg publishImmediately true then
                             publish ()
+                        else
+                            provisionalRoots.Add id |> ignore
 
                         Ok session
                     | Error detail -> Error detail)
 
         create, publish
 
-    member _.DiscardNewRootSession id = discardNewRoot id
+    member _.DiscardNewRootSession id =
+        lock gate (fun () ->
+            agent.DiscardNewSession id
+            provisionalRoots.Remove id |> ignore)
 
     member _.SubscriptionTarget(text: string) =
         match store.Session(SessionId text) with
         | Some session -> session.id
-        | None -> Selectors.session text
+        | None -> SessionId(SessionTarget.fromName text)
 
     member _.FindSession(id: SessionId) = store.Session id
 
     member this.Resolve(text: string) =
-        this.FindSession(this.SubscriptionTarget text)
-        |> ofOption "Session is unavailable."
+        this.FindSession(SessionId text) |> ofOption "Session is unavailable."
 
     member private _.Start() = ready.SetResult()
 

@@ -31,10 +31,10 @@ let private respond (writer: ClientConnectionFixture) kind id (value: string) ca
             send
                 writer
                 ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
-                      Notification.Settings(id, SettingsFixtures.snapshot document.RootElement)
+                      ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.snapshot document.RootElement))
                   else
                       (if kind = "history" then
-                           HistoryResponseFixtures.notification (id, document.RootElement)
+                           HistoryResponseFixtures.notification "s" (id, document.RootElement)
                        else
                            QueryResponseFixtures.notification (kind, id, document.RootElement))))
                 cancellation
@@ -57,13 +57,13 @@ let private next
             let! request = read reader cancellation
 
             match request with
-            | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
+            | SettingsRequest(id, body) when ClientJson.text "kind" body = "get" ->
                 do! respond writer "settings" id settings cancellation
                 return! loop ()
             | HistoryRequest(id, _) ->
                 do! respond writer "history" id """{"entries":[]}""" cancellation
                 return! loop ()
-            | other -> return failtestf "Expected workspace %s, got %A. Screen:\n%s" expected other presentation.Screen
+            | other -> return failtestf "Expected workspace %s, got %O. Screen:\n%s" expected other presentation.Screen
         }
 
     loop ()
@@ -98,7 +98,7 @@ let private waitSize (presentation: TestPresentation) columns rows (cancellation
 let private rowOf (presentation: TestPresentation) (marker: string) =
     presentation.Screen.Split('\n')
     |> Array.tryFindIndex (fun row -> row.Contains(marker, StringComparison.Ordinal))
-    |> Option.defaultWith (fun () -> failtestf "Missing %A. Screen:\n%s" marker presentation.Screen)
+    |> Option.defaultWith (fun () -> failtestf "Missing %O. Screen:\n%s" marker presentation.Screen)
 
 let private waitUntil
     (presentation: TestPresentation)
@@ -113,7 +113,7 @@ let private waitUntil
         while not (check ()) do
             if elapsed.Elapsed >= limit then
                 failtestf
-                    "Expected %s. Focus=%A metric=%A editor=%A. Screen:\n%s"
+                    "Expected %s. Focus=%O metric=%O editor=%O. Screen:\n%s"
                     description
                     presentation.FocusedRegion
                     (presentation.FocusedNode |> Option.map _.MetricName)
@@ -159,7 +159,9 @@ let tests =
                                     (WorkspaceSnapshot.directory session.workspace |> Option.get)
                                     session.selector
                                 |> update (
-                                    ClientEvent.Received(Notification.Session { session with todos = Some items })
+                                    ClientEvent.Received(
+                                        ServerFrame.Event(HostEvent.Session { session with todos = Some items })
+                                    )
                                 )
                                 |> update (ClientEvent.Act(ClientAction.TypeComposerText "preserved draft"))
 
@@ -240,7 +242,11 @@ let tests =
 
                                             app.Post(fun () ->
                                                 state <-
-                                                    update (ClientEvent.Received(Notification.Session session)) state
+                                                    update
+                                                        (ClientEvent.Received(
+                                                            ServerFrame.Event(HostEvent.Session session)
+                                                        ))
+                                                        state
 
                                                 app.Invalidate())
 
@@ -260,7 +266,7 @@ let tests =
                             let token = deadline.Token
                             let initial = ClientState.create (Path.GetTempPath()) "main"
 
-                            let session: SessionSnapshot =
+                            let session: SessionDetail =
                                 {
                                     group_id = None
                                     session = "s"
@@ -285,6 +291,7 @@ let tests =
                                     workspace = WorkspaceSnapshot.Dir(initial.workdir, SnapshotAccess.ReadWrite)
                                     head = None
                                     budget_limit = None
+                                    revision = 0L
                                     instance = "fixture"
                                     tokens_charged = 0L
                                     context =
@@ -297,7 +304,7 @@ let tests =
                             let state =
                                 ClientTransition.update
                                     0L
-                                    (ClientEvent.Received(Notification.Session session))
+                                    (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
                                     { initial with connected = true }
                                 |> fst
 

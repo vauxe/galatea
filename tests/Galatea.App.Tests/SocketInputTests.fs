@@ -94,21 +94,23 @@ let private post stream reader id raw =
         return reply.Value
     }
 
-let private kind (item: JsonElement) =
-    item.GetProperty("kind").GetString() |> nonNull
+let private kind (item: JsonElement) = TestJson.operation item
 
 let private greeting instance =
-    Notification.Host
-        {
-            instance = instance
-            mode = HostMode.Shared
-        }
+    ServerFrame.Event(
+        HostEvent.Host
+            {
+                instance = instance
+                mode = HostMode.Shared
+            }
+    )
 
 let private handlers instance request =
     {
         request = request
         failed = ignore
         stop = ignore
+        sessionDetail = fun _ -> None
         snapshots = fun () -> [ greeting instance ]
     }
 
@@ -143,7 +145,7 @@ let private subscriptionHandoff socket =
                         created_at = 0L
                     }
 
-                Notification.GroupMessage(group, None, "user", message)
+                ServerFrame.Event(HostEvent.GroupMessage(group, None, "user", message))
 
             let connection =
                 TaskCompletionSource<IClientConnection>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -171,26 +173,27 @@ let private subscriptionHandoff socket =
                                     transport.Publish(posted group)
 
                                     transport.Publish(
-                                        Notification.GroupUpdated
-                                            { captured with
-                                                title = "updated"
-                                                latest_seq = 1L
-                                            }
+                                        ServerFrame.Event(
+                                            HostEvent.GroupUpdated
+                                                { captured with
+                                                    title = "updated"
+                                                    latest_seq = 1L
+                                                }
+                                        )
                                     )
 
-                                    transport.Publish(Notification.GroupDeleted group)),
+                                    transport.Publish(ServerFrame.Event(HostEvent.GroupDeleted group))),
                                 cancellation
                             )
 
-                        return Notification.Group(id, GroupReply.Subscribed(Some captured))
+                        return ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed(Some captured)))
                     | Request.Group(id, GroupRequest.Subscribe None) ->
-                        return Notification.Group(id, GroupReply.Subscribed None)
+                        return ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed None))
                     | _ ->
                         return
-                            Notification.Problem
+                            ServerFrame.Problem
                                 {
-                                    id = Some(Request.id request)
-                                    session = None
+                                    owner = ProblemOwner.Request(Request.id request)
                                     code = ProblemCode.Refused
                                     text = "missing Group"
                                 }
@@ -232,14 +235,16 @@ let private subscriptionHandoff socket =
 
                     for expected in
                         [
-                            Notification.Group("sub", GroupReply.Subscribed(Some(snapshot group)))
+                            ServerFrame.Reply(HostReply.Group("sub", GroupReply.Subscribed(Some(snapshot group))))
                             posted group
-                            Notification.GroupUpdated
-                                { snapshot group with
-                                    title = "updated"
-                                    latest_seq = 1L
-                                }
-                            Notification.GroupDeleted group
+                            ServerFrame.Event(
+                                HostEvent.GroupUpdated
+                                    { snapshot group with
+                                        title = "updated"
+                                        latest_seq = 1L
+                                    }
+                            )
+                            ServerFrame.Event(HostEvent.GroupDeleted group)
                         ] do
                         let mutable actual = None
 
@@ -247,7 +252,7 @@ let private subscriptionHandoff socket =
                             let! item = read ()
 
                             match item with
-                            | Notification.Host _ -> ()
+                            | ServerFrame.Event(HostEvent.Host _) -> ()
                             | other -> actual <- Some other
 
                         Expect.equal
@@ -265,12 +270,12 @@ let private subscriptionHandoff socket =
                     for group in [ "first"; "second"; "missing" ] do
                         transport.Publish(posted group)
 
-                    transport.Publish(Notification.GroupDeleted "cached-group")
+                    transport.Publish(ServerFrame.Event(HostEvent.GroupDeleted "cached-group"))
                     let! deleted = read ()
 
                     Expect.equal
                         deleted
-                        (Notification.GroupDeleted "cached-group")
+                        (ServerFrame.Event(HostEvent.GroupDeleted "cached-group"))
                         "unsubscribed workspaces invalidate deleted groups"
 
 
@@ -406,30 +411,53 @@ let private integration =
                         do! send stream "" stop.Token
 
                         let! invalid =
-                            post stream reader "bad" """{"kind":"sessions","id":"bad","unknown":true}"""
+                            post
+                                stream
+                                reader
+                                "bad"
+                                """{"v":2,"type":"request","id":"bad","op":"session.list","args":{"unknown":true,"include_ended":false,"attention_only":false}}"""
 
-                        Expect.equal (kind invalid) "problem" "an invalid request receives a problem"
+                        Expect.equal (kind invalid) "error" "an invalid request receives a problem"
 
                         Expect.equal
-                            (invalid.GetProperty("problem").GetProperty("code").GetString())
+                            (invalid.GetProperty("error").GetProperty("code").GetString())
                             "invalid_request"
                             "invalid request code"
 
                         let text = String.replicate 1024 "界"
 
                         let packet =
-                            JsonSerializer.Serialize
-                                {|
-                                    kind = "message"
-                                    id = "unicode"
-                                    session = "s"
-                                    workdir = root
-                                    context_only = true
-                                    text = text
-                                |}
+                            TestJson.text (
+                                TestJson.objectValue
+                                    [
+                                        "v", box (2)
+                                        "type", box ("request")
+                                        "id", box ("unicode")
+                                        "op", box ("session.message")
+                                        "args",
+                                        box (
+                                            (TestJson.objectValue
+                                                [
+                                                    "context_only", box (true)
+                                                    "text", box (text)
+                                                    "attachments", box ([])
+                                                    "target",
+                                                    box (
+                                                        (TestJson.objectValue
+                                                            [
+                                                                "kind", box ("selector")
+                                                                "selector", box ("s")
+                                                                "setup",
+                                                                box ((TestJson.objectValue [ "workdir", box (root) ]))
+                                                            ])
+                                                    )
+                                                ])
+                                        )
+                                    ]
+                            )
 
                         let! accepted = post stream reader "unicode" packet
-                        Expect.equal (kind accepted) "accepted" "Unicode request is decoded as UTF-8"
+                        Expect.equal (kind accepted) "session.message" "Unicode request is decoded as UTF-8"
                         do! send stream (String.replicate (ClientLimits.maxObjectUtf8Bytes + 1) "a") stop.Token
 
                         let mutable eof = false
@@ -441,7 +469,7 @@ let private integration =
                             | Some line ->
                                 let item = parseJson (ok line)
 
-                                if kind item = "problem" then
+                                if kind item = "host.error" then
                                     refused <- true
 
                         Expect.isTrue refused "overflow receives a problem before closure"
@@ -572,10 +600,12 @@ let private integration =
                                         let title () =
                                             task {
                                                 match! read () with
-                                                | Notification.Session snapshot when snapshot.session = id ->
-                                                    return snapshot.title
+                                                | ServerFrame.Event(HostEvent.SummaryUpdated entry) when
+                                                    entry.snapshot.session = id
+                                                    ->
+                                                    return entry.snapshot.title
                                                 | notification ->
-                                                    return failtestf "Expected Session snapshot, got %A" notification
+                                                    return failtestf "Expected Session snapshot, got %O" notification
                                             }
 
                                         let! initial = title ()
@@ -583,10 +613,12 @@ let private integration =
 
                                         Expect.equal
                                             notice
-                                            (Notification.StartupNotice(
-                                                transport.Instance,
-                                                0,
-                                                List.exactlyOne service.Notices
+                                            (ServerFrame.Event(
+                                                HostEvent.StartupNotice(
+                                                    transport.Instance,
+                                                    0,
+                                                    List.exactlyOne service.Notices
+                                                )
                                             ))
                                             "the startup notice belongs to the initial handshake"
 
@@ -600,7 +632,9 @@ let private integration =
                                         Expect.equal live (Some "after") "the live Rename follows the snapshot"
 
                                         let marker =
-                                            Notification.StartupNotice(transport.Instance, 1, "after Rename")
+                                            ServerFrame.Event(
+                                                HostEvent.StartupNotice(transport.Instance, 1, "after Rename")
+                                            )
 
                                         transport.Publish marker
                                         let! next = read ()
@@ -619,8 +653,11 @@ let private integration =
                         use _claim = BackendDiscovery.claimSupervisor directory |> ok
                         use stop = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
                         use transport = SocketInput.create directory 1 ignore
-                        let initial = Notification.StartupNotice(transport.Instance, 0, "snapshot")
-                        let live = Notification.StartupNotice(transport.Instance, 1, "live")
+
+                        let initial =
+                            ServerFrame.Event(HostEvent.StartupNotice(transport.Instance, 0, "snapshot"))
+
+                        let live = ServerFrame.Event(HostEvent.StartupNotice(transport.Instance, 1, "live"))
                         let handler = handlers transport.Instance (fun _ _ -> Task.FromResult live)
 
                         let server =
@@ -673,12 +710,12 @@ let private integration =
                                         match
                                             ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes rejection |> ok
                                         with
-                                        | Notification.Problem problem ->
+                                        | ServerFrame.Problem problem ->
                                             Expect.equal
                                                 problem.code
                                                 ProblemCode.Unavailable
                                                 "capacity is an explicit handshake refusal"
-                                        | other -> failtestf "Expected rejection, got %A" other
+                                        | other -> failtestf "Expected rejection, got %O" other
 
                                         let! excess = extraReader.Read stop.Token
                                         Expect.isNone excess "excess connection is closed"
@@ -722,7 +759,7 @@ let private integration =
                                     match request with
                                     | Request.QuitAgent id ->
                                         stop.Cancel()
-                                        return Notification.Quitting id
+                                        return ServerFrame.Reply(HostReply.Quitting id)
                                     | _ ->
                                         entered.SetResult()
                                         do! Task.Delay(Timeout.Infinite, cancellation)
@@ -735,22 +772,41 @@ let private integration =
                         use! stream = connectSocket (sharedSocketPath directory) deadline.Token
                         let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
                         let! _ = receive reader deadline.Token
-                        do! send stream """{"kind":"sessions","id":"pending"}""" deadline.Token
+
+                        do!
+                            send
+                                stream
+                                """{"v":2,"type":"request","id":"pending","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
+                                deadline.Token
+
                         do! entered.Task.WaitAsync deadline.Token
-                        do! send stream """{"kind":"quit_agent","id":"quit"}""" deadline.Token
+
+                        do!
+                            send
+                                stream
+                                """{"v":2,"type":"request","id":"quit","op":"host.quit","args":{}}"""
+                                deadline.Token
+
                         let! a = receive reader deadline.Token
                         let! b = receive reader deadline.Token
 
+                        let! stopping = receive reader deadline.Token
+
                         let replies =
-                            [ a; b ]
+                            [ a; b; stopping ]
                             |> List.map (ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes >> ok)
 
-                        Expect.contains replies (Notification.Quitting "quit") "quit reply reaches its requester"
+                        Expect.contains
+                            replies
+                            (ServerFrame.Reply(HostReply.Quitting "quit"))
+                            "quit reply reaches its requester"
+
+                        Expect.contains replies (ServerFrame.Event HostEvent.Stopping) "shutdown is announced"
 
                         Expect.isTrue
                             (replies
                              |> List.exists (function
-                                 | Notification.Problem problem ->
+                                 | ServerFrame.Problem problem ->
                                      problem.id = Some "pending" && problem.code = ProblemCode.Unavailable
                                  | _ -> false))
                             "host shutdown answers the interrupted request"
@@ -770,7 +826,7 @@ let private integration =
                         let mutable failure = None
 
                         let handler =
-                            handlers transport.Instance (fun _ _ -> Task.FromException<Notification>(fault))
+                            handlers transport.Instance (fun _ _ -> Task.FromException<ServerFrame>(fault))
 
                         let server =
                             transport.Run(
@@ -783,8 +839,15 @@ let private integration =
                         let path = sharedSocketPath directory
                         use! stream = connectSocket path stop.Token
                         let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
-                        let! reply = post stream reader "fault" """{"kind":"sessions","id":"fault"}"""
-                        Expect.equal (kind reply) "problem" "a fault is correlated to the request"
+
+                        let! reply =
+                            post
+                                stream
+                                reader
+                                "fault"
+                                """{"v":2,"type":"request","id":"fault","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
+
+                        Expect.equal (kind reply) "error" "a fault is correlated to the request"
 
                         do!
                             throwsTask<SqliteException>
@@ -806,21 +869,47 @@ let private integration =
                         let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
 
                         let message =
-                            JsonSerializer.Serialize
-                                {|
-                                    kind = "message"
-                                    id = "first"
-                                    session = "main"
-                                    workdir = root
-                                    text = "saved context"
-                                    context_only = true
-                                |}
+                            TestJson.text (
+                                TestJson.objectValue
+                                    [
+                                        "v", box (2)
+                                        "type", box ("request")
+                                        "id", box ("first")
+                                        "op", box ("session.message")
+                                        "args",
+                                        box (
+                                            (TestJson.objectValue
+                                                [
+                                                    "text", box ("saved context")
+                                                    "context_only", box (true)
+                                                    "attachments", box ([])
+                                                    "target",
+                                                    box (
+                                                        (TestJson.objectValue
+                                                            [
+                                                                "kind", box ("selector")
+                                                                "selector", box ("main")
+                                                                "setup",
+                                                                box ((TestJson.objectValue [ "workdir", box (root) ]))
+                                                            ])
+                                                    )
+                                                ])
+                                        )
+                                    ]
+                            )
 
                         let! added = post stream reader "first" message
-                        Expect.equal (kind added) "accepted" "the host admits the Session"
-                        let session = added.GetProperty("session").GetString() |> nonNull
-                        let! reply = post stream reader "quit" """{"kind":"quit_agent","id":"quit"}"""
-                        Expect.equal (kind reply) "quitting" "the host acknowledges shutdown"
+                        Expect.equal (kind added) "session.message" "the host admits the Session"
+                        let session = (TestJson.payload added).GetProperty("session").GetString() |> nonNull
+
+                        let! reply =
+                            post
+                                stream
+                                reader
+                                "quit"
+                                """{"v":2,"type":"request","id":"quit","op":"host.quit","args":{}}"""
+
+                        Expect.equal (kind reply) "host.quit" "the host acknowledges shutdown"
                         let! outcome = server.WaitAsync stop.Token
                         Expect.isOk outcome "quit stops the host"
                         Expect.isFalse (File.Exists path) "shutdown unlinks the socket"
@@ -857,11 +946,11 @@ let private integration =
                                                     writer
                                                     writerReader
                                                     "still-live"
-                                                    """{"kind":"sessions","id":"still-live"}"""
+                                                    """{"v":2,"type":"request","id":"still-live","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
 
                                             Expect.equal
                                                 (kind reply)
-                                                "sessions"
+                                                "session.list"
                                                 "the original writer stays connected"
                                         })
                                     (fun () -> task { do! connection.Close() })
@@ -931,36 +1020,75 @@ let private integration =
                                                 writer
                                                 writerReader
                                                 id
-                                                (JsonSerializer.Serialize(
+                                                (TestJson.text (
                                                     if id = "first" then
-                                                        {|
-                                                            kind = "message"
-                                                            id = id
-                                                            session = "main"
-                                                            workdir = root
-                                                            text = text
-                                                        |}
-                                                        |> HostJson.serializeToNode
+                                                        (TestJson.objectValue
+                                                            [
+                                                                "v", box (2)
+                                                                "type", box ("request")
+                                                                "id", box (id)
+                                                                "op", box ("session.message")
+                                                                "args",
+                                                                box (
+                                                                    (TestJson.objectValue
+                                                                        [
+                                                                            "text", box (text)
+                                                                            "attachments", box ([])
+                                                                            "context_only", box (false)
+                                                                            "target",
+                                                                            box (
+                                                                                (TestJson.objectValue
+                                                                                    [
+                                                                                        "kind", box ("selector")
+                                                                                        "selector", box ("main")
+                                                                                        "setup",
+                                                                                        box (
+                                                                                            (TestJson.objectValue
+                                                                                                [
+                                                                                                    "workdir",
+                                                                                                    box (root)
+                                                                                                ])
+                                                                                        )
+                                                                                    ])
+                                                                            )
+                                                                        ])
+                                                                )
+                                                            ])
+                                                        |> TestJson.node
                                                     else
                                                         // Context-only input accumulates without starting steps,
                                                         // so history grows by pages while the client is away.
-                                                        {|
-                                                            kind = "message"
-                                                            id = id
-                                                            session = "main"
-                                                            text = text
-                                                            context_only = true
-                                                        |}
-                                                        |> HostJson.serializeToNode
+                                                        (TestJson.objectValue
+                                                            [
+                                                                "v", box (2)
+                                                                "type", box ("request")
+                                                                "id", box (id)
+                                                                "op", box ("session.message")
+                                                                "args",
+                                                                box (
+                                                                    (TestJson.objectValue
+                                                                        [
+                                                                            "text", box (text)
+                                                                            "context_only", box (true)
+                                                                            "attachments", box ([])
+                                                                            "target",
+                                                                            box (
+                                                                                (JsonElement.Parse
+                                                                                    """{"kind":"selector","selector":"main","setup":{}}""")
+                                                                            )
+                                                                        ])
+                                                                )
+                                                            ])
+                                                        |> TestJson.node
                                                 ))
 
 
                                         Expect.equal
                                             (kind receipt)
-                                            "accepted"
+                                            "session.message"
                                             ("writer admission succeeds: " + receipt.GetRawText())
 
-                                        return receipt.GetProperty("sequence").GetInt64()
+                                        return (TestJson.payload receipt).GetProperty("sequence").GetInt64()
                                     }
 
                                 return!
@@ -984,7 +1112,8 @@ let private integration =
                                                         |> Option.defaultWith (fun () -> failtest "connection ended")
                                                         |> ok
                                                     with
-                                                    | Notification.Subscribed("sub", Some _) -> subscribed <- true
+                                                    | ServerFrame.Reply(HostReply.Subscribed("sub", Some _)) ->
+                                                        subscribed <- true
                                                     | other -> do! apply (ClientEvent.Received other)
 
                                                 let! awaited25 = submit "first" "message from another window"
@@ -1096,7 +1225,7 @@ let private integration =
 
                                     started.SetResult()
                                     do! finish.Task
-                                    return Notification.Quitting(Request.id request)
+                                    return ServerFrame.Reply(HostReply.Quitting(Request.id request))
                                 })
 
                         let server = transport.Run(handler, stop.Token)
@@ -1274,9 +1403,13 @@ let private integration =
                                                 stream
                                                 reader
                                                 "turn"
-                                                """{"kind":"message","id":"turn","session_id":"drain","text":"finish after disconnect"}"""
+                                                """{"v":2,"type":"request","id":"turn","op":"session.message","args":{"text":"finish after disconnect","attachments":[],"context_only":false,"target":{"kind":"session","id":"drain"}}}"""
 
-                                        Expect.equal (kind reply) "accepted" "work is admitted before detaching"
+                                        Expect.equal
+                                            (kind reply)
+                                            "session.message"
+                                            "work is admitted before detaching"
+
                                         do! started.Task.WaitAsync stop.Token
                                         stream.Dispose()
                                         Expect.isFalse server.IsCompleted "active work keeps the detached host alive"
@@ -1293,7 +1426,7 @@ let private integration =
                                                 turn.parts
                                                 [ Part.Text "finish after disconnect" ]
                                                 "the step commits before host retirement"
-                                        | other -> failtestf "Expected a stored assistant response, got %A" other
+                                        | other -> failtestf "Expected a stored assistant response, got %O" other
                                     })
                                 (fun () ->
                                     task {

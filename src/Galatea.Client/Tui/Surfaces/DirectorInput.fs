@@ -6,7 +6,7 @@ type internal DirectorInput =
     {
         surface: ActiveSurface
         transitionMs: int64
-        session: SessionSnapshot option
+        session: SessionDetail option
         sessionRefreshed: bool
         signals: DirectorSignals
         transportConnected: bool
@@ -82,7 +82,7 @@ module internal DirectorInput =
             else
                 ClientState.conversation snapshot)
 
-    let private sending (session: SessionSnapshot option) (snapshot: ClientSnapshot) =
+    let private sending (session: SessionDetail option) (snapshot: ClientSnapshot) =
         snapshot.pending
         |> Map.exists (fun _ pending ->
             match pending.request with

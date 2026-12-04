@@ -37,7 +37,7 @@ module internal GroupPresets =
                 workspace = workspace
                 provider = provider
                 model = model
-                reasoning_effort = reasoning_effort
+                reasoning_effort = Change.ofOverride reasoning_effort
             })
         |> JsonCodec.req "handle" JsonCodec.string (fun (value: GroupPresetMember) -> value.handle)
         |> JsonCodec.opt "role_prompt" JsonCodec.string _.role_prompt
@@ -46,7 +46,10 @@ module internal GroupPresets =
         |> JsonCodec.req "workspace" workspace _.workspace
         |> JsonCodec.opt "provider" JsonCodec.string _.provider
         |> JsonCodec.opt "model" JsonCodec.string _.model
-        |> JsonCodec.opt "reasoning_effort" (JsonCodec.option JsonCodec.string) _.reasoning_effort
+        |> JsonCodec.opt
+            "reasoning_effort"
+            (JsonCodec.option JsonCodec.string)
+            (_.reasoning_effort >> Change.toOverride)
         |> JsonCodec.objectCodec
 
     let private presetFile: JsonCodec.Codec<GroupPreset> =
@@ -126,7 +129,7 @@ module internal GroupPresets =
                                     None
                                 else
                                     Some settings.model
-                            reasoning_effort = Some settings.effort
+                            reasoning_effort = Change.replace settings.effort
                             is_coordinator = member_.isCoordinator
                             workspace = BackendProjection.groupWorkspace settings.workspace
                         }

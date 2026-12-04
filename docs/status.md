@@ -2,11 +2,12 @@
 
 This page records compatibility baselines, known limits, and verification boundaries. Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and the subsystem documents.
 
+Protocol v2 changes the shared-host connection and stream-JSON format. Clients and hosts must use the same wire version. SQLite retains its version 1 storage baseline.
+
 ## Compatibility
 
 - `galatea.sqlite` uses SQLite `user_version` 1 as the unified single-database store (combining Sessions, messages, tasks with structured facts, managed worktrees, and Groups). Opening a data directory that still contains legacy `agent.sqlite` or `channels.sqlite` without `galatea.sqlite` is refused so legacy Session files are never overwritten or deleted; back up or move legacy directories before starting fresh. Unknown future schema versions are rejected.
 - Legacy inline provider configurations must be converted to named `providers` entries.
-- The unpublished client protocol is unversioned; host and terminal client ship together and decode JSON strictly.
 
 ## Agent core
 

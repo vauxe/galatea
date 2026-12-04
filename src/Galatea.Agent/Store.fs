@@ -457,6 +457,13 @@ type Store
     member internal _.ReviewMount(reader, id) =
         read (fun tx -> sessionIn tx reader |> Option.bind (fun session -> reviewMount tx session id))
 
+    member internal _.ConnectionHandles =
+        [|
+            writeConnection.Handle
+            readConnection.Handle
+            observationConnection.Handle
+        |]
+
     member internal _.ReadTransaction action = read action
 
     member internal _.WriteTransaction action = writeResult action
@@ -1489,24 +1496,57 @@ type Store
             |> readSummaries tx
             |> List.map fst)
 
-    member internal _.ListingSummaries(includeClosed) =
-        read (fun tx -> listDetails tx (if includeClosed then "" else "WHERE closed=0") [])
+    member internal _.ListingSummaries(includeClosed, ?sessionId: SessionId) =
+        read (fun tx ->
+            match sessionId with
+            | Some(SessionId id) ->
+                let predicate =
+                    if includeClosed then
+                        "WHERE id=@id"
+                    else
+                        "WHERE id=@id AND closed=0"
 
-    member internal _.ListingIndex(includeClosed, search, directoryFilter) =
+                listDetails tx predicate [ "@id", box id ]
+            | None -> listDetails tx (if includeClosed then "" else "WHERE closed=0") [])
+
+    member internal _.ListingIndex(includeClosed, search, directoryFilter, ?sessionId: string) =
         read (fun tx ->
             let version = dataVersion tx
             let workspace = if search || directoryFilter then "settings" else "NULL"
             let preview = if search then previewColumn else "NULL"
-            let predicate = if includeClosed then "" else " WHERE closed=0"
+
+            let filters =
+                [
+                    if not includeClosed then
+                        "closed=0"
+                    if sessionId.IsSome then
+                        "sessions.id=@id"
+                ]
+
+            let predicate =
+                if filters.IsEmpty then
+                    ""
+                else
+                    " WHERE " + String.concat " AND " filters
+
+            let taskFilter = if sessionId.IsSome then " AND session_id=@id" else ""
 
             let rows =
                 query
                     tx
-                    ("WITH unfinished AS (SELECT session_id,json_group_array(json_array(id,json(state))) AS states FROM tasks WHERE done=0 GROUP BY session_id) "
+                    ("WITH unfinished AS (SELECT session_id,json_group_array(json_array(id,json(state))) AS states FROM tasks WHERE done=0"
+                     + taskFilter
+                     + " GROUP BY session_id) "
                      + $"SELECT sessions.id,selector,title,last_activity_at,closed,%s{workspace},%s{preview},coalesce(states,'[]') "
                      + "FROM sessions LEFT JOIN unfinished ON unfinished.session_id=sessions.id"
                      + predicate)
-                    (if search then [ "@parts", box inputPartsPath ] else [])
+                    [
+                        if search then
+                            "@parts", box inputPartsPath
+                        match sessionId with
+                        | Some id -> "@id", box id
+                        | None -> ()
+                    ]
                     (fun r ->
                         {
                             id = SessionId(r.GetString 0)

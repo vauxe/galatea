@@ -130,7 +130,7 @@ module internal Supervisor =
 
                     return outcome.Value
                 with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
-                    return Error $"The background host did not start within %.0f{startupLimit.TotalSeconds} seconds."
+                    return Error $"The background host did not start within {startupLimit.TotalSeconds:F0} seconds."
             finally
                 child |> Option.iter (fst >> release)
         }

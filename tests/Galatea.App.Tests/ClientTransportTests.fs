@@ -8,7 +8,6 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
-open Microsoft.FSharp.Reflection
 open Galatea.App.Common
 open Galatea.Protocol
 open Galatea.Tui
@@ -18,7 +17,7 @@ open Galatea.App.Transport
 let private ok =
     function
     | Ok value -> value
-    | Error error -> failtestf "%A" error
+    | Error error -> failtestf "%O" error
 
 let private temporary action =
     task {
@@ -36,7 +35,12 @@ let private temporary action =
 let private kind (item: JsonElement) =
     match ClientJson.assistantReply item with
     | Some _ -> "reply"
-    | None -> item.GetProperty("kind").GetString() |> nonNull
+    | None when
+        TestJson.operation item = "session.message"
+        && ClientJson.text "type" item = "event"
+        ->
+        "stored-message"
+    | None -> TestJson.operation item
 
 let private requestId = ClientJson.notificationId
 
@@ -71,7 +75,7 @@ let private saw kindValue items =
 
 let private query id items =
     items
-    |> List.exists (fun item -> kind item = "sessions" && requestId item = Some id)
+    |> List.exists (fun item -> kind item = "session.list" && requestId item = Some id)
 
 let private waitBackend (server: Task<Result<unit, string>>) path =
     task {
@@ -99,32 +103,37 @@ let tests =
                     testCase "protocol validates identity and fields"
                     <| fun () ->
                         Expect.equal
-                            (Protocol.decode 1024 "{\"kind\":\"message\",\"id\":\"a\",\"id\":\"b\"}")
+                            (Protocol.decode
+                                1024
+                                "{\"v\":2,\"type\":\"request\",\"id\":\"a\",\"op\":\"session.message\",\"args\":{\"attachments\":[],\"context_only\":false,\"target\":{}},\"id\":\"b\"}")
                             (Error
                                 {
-                                    id = None
-                                    session = None
+                                    owner = ProblemOwner.Host
                                     code = ProblemCode.InvalidRequest
                                     text = "$.id is repeated"
                                 })
                             "duplicate properties are rejected"
 
-                        let missing = Protocol.decode 1024 "{\"kind\":\"message\",\"id\":\"a\"}"
+                        let missing =
+                            Protocol.decode
+                                1024
+                                "{\"v\":2,\"type\":\"request\",\"id\":\"a\",\"op\":\"session.message\",\"args\":{\"attachments\":[],\"context_only\":false,\"target\":{\"kind\":\"session\",\"id\":\"s\"}}}"
 
                         match missing with
                         | Error problem ->
                             Expect.equal problem.id (Some "a") "valid request id correlates the error"
-                            Expect.equal problem.text "$.text is required" "the missing member is named by path"
+                            Expect.equal problem.text "$.args.text is required" "the missing member is named by path"
                         | _ -> failtest "Missing fields were accepted"
 
                         Expect.equal
-                            (Protocol.decode 1024 "{\"kind\":\"sessions\",\"id\":\"a\",\"extra\":0}")
+                            (Protocol.decode
+                                1024
+                                "{\"v\":2,\"type\":\"request\",\"id\":\"a\",\"op\":\"session.list\",\"args\":{\"extra\":0,\"include_ended\":false,\"attention_only\":false}}")
                             (Error
                                 {
-                                    id = Some "a"
-                                    session = None
+                                    owner = ProblemOwner.Request "a"
                                     code = ProblemCode.InvalidRequest
-                                    text = "$.extra is not a known field"
+                                    text = "$.args.extra is not a known field"
                                 })
                             "unknown fields are rejected"
                     testCaseTask "escaped 1000-model discovery fits one transport frame and decodes intact"
@@ -149,12 +158,14 @@ let tests =
                             Expect.isLessThan bounded.Length models.Length "byte bound takes effect before count"
 
                             let note =
-                                Notification.AvailableModels(
-                                    "request",
-                                    {
-                                        provider = Some "openai"
-                                        models = bounded
-                                    }
+                                ServerFrame.Reply(
+                                    HostReply.AvailableModels(
+                                        "request",
+                                        {
+                                            provider = Some "openai"
+                                            models = bounded
+                                        }
+                                    )
                                 )
 
                             let line = NotificationLine.encode note
@@ -202,12 +213,12 @@ let tests =
                     testCase "record identities keep their wire shape and reject empty values"
                     <| fun () ->
                         let identity = RecordId.create "native:opaque:尾"
-                        let encoded = JsonSerializer.Serialize identity
+                        let encoded = TestJson.text identity
                         use wire = JsonDocument.Parse encoded
                         Expect.equal (wire.RootElement.GetString()) identity.value "identity remains a JSON string"
 
                         Expect.equal
-                            (JsonSerializer.Deserialize(encoded, typeof<RecordId>) |> unbox<RecordId>)
+                            (TestJson.decode ProtocolCodecs.recordId wire.RootElement |> ok)
                             identity
                             "opaque material survives"
 
@@ -239,14 +250,37 @@ let tests =
                                 "an empty held identity is a bug"
 
                             let packet =
-                                JsonSerializer.Serialize
-                                    {|
-                                        kind = "history"
-                                        id = "read"
-                                        session_id = "main"
-                                        view = "record_text"
-                                        record = value
-                                    |}
+                                TestJson.text (
+                                    TestJson.objectValue
+                                        [
+                                            "v", box (2)
+                                            "type", box ("request")
+                                            "id", box ("read")
+                                            "op", box ("session.history")
+                                            "args",
+                                            box (
+                                                (TestJson.objectValue
+                                                    [
+                                                        "session", box ("main")
+                                                        "view",
+                                                        box (
+                                                            (TestJson.objectValue
+                                                                [
+                                                                    "kind", box ("record_text")
+                                                                    "record", box (value)
+                                                                    "field",
+                                                                    box (TestJson.objectValue [ "kind", box "text" ])
+                                                                    "range",
+                                                                    box (
+                                                                        (JsonElement.Parse
+                                                                            """{"offset":0,"maximum_bytes":32768}""")
+                                                                    )
+                                                                ])
+                                                        )
+                                                    ])
+                                            )
+                                        ]
+                                )
 
                             Expect.isError (Protocol.decode 4096 packet) "invalid source cannot enter backend handling"
 
@@ -267,7 +301,7 @@ let tests =
                                     entries = [ entry ]
                                 }
 
-                            let json = HostJson.serializeToElement page
+                            let json = TestJson.element page
 
                             Expect.equal
                                 ((json.GetProperty("entries")[0]).GetProperty("selected").GetBoolean())
@@ -275,7 +309,7 @@ let tests =
                                 "wire uses a boolean"
 
                             Expect.equal
-                                (HostJson.decode<CapabilityPage> json |> ok)
+                                ((TestJson.decode ProtocolCodecs.capabilityPage) json |> ok)
                                 page
                                 "tool entry survives decoding"
 
@@ -283,7 +317,7 @@ let tests =
                             use json =
                                 JsonDocument.Parse("""{"session_id":"main","entries":[""" + entries + "]}")
 
-                            HostJson.decode<CapabilityPage> json.RootElement
+                            (TestJson.decode ProtocolCodecs.capabilityPage) json.RootElement
 
                         for entry in
                             [
@@ -322,37 +356,69 @@ let tests =
                             let wire = ClientProtocol.encode request
                             use json = JsonDocument.Parse wire
 
-                            Expect.equal
-                                (json.RootElement.GetProperty("field").GetString())
-                                field.key
-                                "stable selector encoding"
+                            let selector =
+                                json.RootElement.GetProperty("args").GetProperty("view").GetProperty "field"
+
+                            match field with
+                            | RecordField.Part index ->
+                                Expect.equal (selector.GetProperty("kind").GetString()) "part" "indexed field"
+                                Expect.equal (selector.GetProperty("index").GetInt32()) index "part index"
+                            | _ -> Expect.equal (selector.GetProperty("kind").GetString()) field.key "simple field"
 
                             Expect.equal (Protocol.decode 4096 wire |> ok) request "selector identity survives decoding"
 
-                        for field in [ "output"; "part:-1"; "part:no"; "unknown" ] do
+                        for field in
+                            [
+                                """{"kind":"output"}"""
+                                """{"kind":"part","index":-1}"""
+                                """{"kind":"part","index":"no"}"""
+                                """{"kind":"unknown"}"""
+                                "\"part:0\""
+                            ] do
                             let wire =
-                                JsonSerializer.Serialize
-                                    {|
-                                        kind = "history"
-                                        id = "read"
-                                        session_id = "main"
-                                        view = "record_text"
-                                        record = "record"
-                                        field = field
-                                    |}
+                                TestJson.text (
+                                    TestJson.objectValue
+                                        [
+                                            "v", box (2)
+                                            "type", box ("request")
+                                            "id", box ("read")
+                                            "op", box ("session.history")
+                                            "args",
+                                            box (
+                                                (TestJson.objectValue
+                                                    [
+                                                        "session", box ("main")
+                                                        "view",
+                                                        box (
+                                                            (TestJson.objectValue
+                                                                [
+                                                                    "kind", box ("record_text")
+                                                                    "record", box ("record")
+                                                                    "field", box (JsonElement.Parse(field: string))
+                                                                    "range",
+                                                                    box (
+                                                                        (JsonElement.Parse
+                                                                            """{"offset":0,"maximum_bytes":32768}""")
+                                                                    )
+                                                                ])
+                                                        )
+                                                    ])
+                                            )
+                                        ]
+                                )
 
                             Expect.isError (Protocol.decode 4096 wire) "invalid selector rejected at boundary"
 
                     testCase "result replacement has no wire control"
                     <| fun () ->
                         let raw =
-                            """{"kind":"control","id":"old-resolution","session":"main","control":"resolve","call":"call_old","resolution":"returned","text":"claimed success"}"""
+                            """{"v":2,"type":"request","id":"old-resolution","op":"session.control","args":{"session":"main","call":"call_old","resolution":"returned","text":"claimed success","kind":"resolve"}}"""
 
                         Expect.isError (Protocol.decode 4096 raw) "original uncertainty cannot be overwritten"
                     testCase "history read contracts retain large offsets and reject malformed ranges"
                     <| fun () ->
                         let wire =
-                            """{"kind":"history","id":"read","view":"record_text","session_id":"session","record":"item","field":"text","offset":4294967296,"maximum_bytes":4096}"""
+                            """{"v":2,"type":"request","id":"read","op":"session.history","args":{"session":"session","view":{"kind":"record_text","record":"item","field":{"kind":"text"},"range":{"offset":4294967296,"maximum_bytes":4096}}}}"""
 
                         let decoded = Protocol.decode 4096 wire |> ok
 
@@ -405,11 +471,11 @@ let tests =
                         for invalid in
                             [
                                 """{"kind":"recall","id":"old","session":"main"}"""
-                                """{"kind":"history","id":"old","session_id":"s"}"""
-                                """{"kind":"history","id":"old","session_id":"s","view":"conversation","max_bytes":12}"""
-                                """{"kind":"history","id":"old","session_id":"s","view":"conversation","record":"m"}"""
-                                """{"kind":"history","id":"old","session_id":"s","view":"conversation","page_size":33}"""
-                                """{"kind":"history","id":"old","session_id":"s","session":"main","view":"conversation"}"""
+                                """{"v":2,"type":"request","id":"old","op":"session.history","args":{"session":"s"}}"""
+                                """{"v":2,"type":"request","id":"old","op":"session.history","args":{"session":"s","view":{"kind":"conversation","conversation_query":{"max_bytes":12,"page_size":30}}}}"""
+                                """{"v":2,"type":"request","id":"old","op":"session.history","args":{"session":"s","view":{"kind":"conversation","conversation_query":{"record":"m","page_size":30}}}}"""
+                                """{"v":2,"type":"request","id":"old","op":"session.history","args":{"session":"s","view":{"kind":"conversation","conversation_query":{"page_size":33}}}}"""
+                                """{"v":2,"type":"request","id":"old","op":"session.history","args":{"session":"s","view":{"kind":"conversation","conversation_query":{"page_size":30,"unused":false}}}}"""
                             ] do
                             match Protocol.decode 4096 invalid with
                             | Error error -> Expect.equal error.id (Some "old") "rejection retains request identity"
@@ -417,29 +483,15 @@ let tests =
 
                     testCase "provider kinds round trip and share the protocol key set"
                     <| fun () ->
-                        let cases target =
-                            FSharpType.GetUnionCases target
-                            |> Array.map (fun case -> FSharpValue.MakeUnion(case, [||]) |> nonNull)
-
-                        let providerKeys =
-                            cases typeof<Galatea.App.Common.ProviderKind>
-                            |> Array.map (fun value ->
-                                let kind = value :?> Galatea.App.Common.ProviderKind
-
-                                Expect.equal
-                                    (Galatea.App.Common.ProviderKind.tryParse kind.key)
-                                    (Ok kind)
-                                    $"provider kind {kind.key} round trips"
-
-                                kind.key)
-                            |> Set.ofArray
-
-                        let protocolKeys =
-                            cases typeof<Galatea.App.Common.ProviderKind>
-                            |> Array.map (fun value -> (value :?> Galatea.App.Common.ProviderKind).key)
-                            |> Set.ofArray
-
-                        Expect.equal providerKeys protocolKeys "the provider and protocol unions expose the same keys"
+                        for kind, key in
+                            [
+                                ProviderKind.Anthropic, "anthropic"
+                                ProviderKind.OpenAi, "openai"
+                                ProviderKind.OpenAiCompat, "openai-compat"
+                                ProviderKind.ChatGpt, "chatgpt"
+                            ] do
+                            Expect.equal kind.key key "wire spelling"
+                            Expect.equal (ProviderKind.tryParse key) (Ok kind) "provider parser"
 
                     testCase "provider kind failures agree across parser configuration editor and wire"
                     <| fun () ->
@@ -458,10 +510,16 @@ let tests =
 
                             Expect.equal
                                 (Config.parse (
-                                    JsonSerializer.Serialize
-                                        {|
-                                            providers = Map.ofList [ "custom", {| kind = value |} ]
-                                        |}
+                                    TestJson.text (
+                                        TestJson.objectValue
+                                            [
+                                                "providers",
+                                                box (
+                                                    Map.ofList
+                                                        [ "custom", (TestJson.objectValue [ "kind", box (value) ]) ]
+                                                )
+                                            ]
+                                    )
                                  )
                                  |> Result.map ignore)
                                 (Error "$.providers.custom.kind must be a known model dialect.")
@@ -483,7 +541,7 @@ let tests =
 
                     testCase "workspace decoding rejects ambiguous targets and invalid operation fields"
                     <| fun () ->
-                        let directory = JsonSerializer.Serialize(Path.GetFullPath ".")
+                        let directory = TestJson.text (Path.GetFullPath ".")
 
                         let prefix operation =
                             "{\"kind\":\"workspace\",\"id\":\"invalid\",\"operation\":\""
@@ -525,7 +583,8 @@ let tests =
 
                     testCase "the obsolete goal control is unsupported"
                     <| fun () ->
-                        let wire = """{"kind":"control","id":"goal","control":"goal","session":"main"}"""
+                        let wire =
+                            """{"v":2,"type":"request","id":"goal","op":"session.control","args":{"session":"main","kind":"goal"}}"""
 
                         match Protocol.decode 4096 wire with
                         | Error problem ->
@@ -538,27 +597,26 @@ let tests =
 
                             Expect.stringStarts
                                 problem.text
-                                "$.control must be one of: "
+                                "$.args.kind is not a known case"
                                 "the control tag is unsupported"
                         | Ok _ -> failtest "The obsolete goal control was accepted"
 
                     testCase "active controls reject unknown fields"
                     <| fun () ->
                         let wire =
-                            """{"kind":"control","id":"cancel","control":"cancel","session":"main","extra":0}"""
+                            """{"v":2,"type":"request","id":"cancel","op":"session.control","args":{"session":"main","extra":0,"kind":"cancel"}}"""
 
                         match Protocol.decode 4096 wire with
                         | Error problem ->
                             Expect.equal
                                 problem.text
-                                "$.extra is not a known field"
+                                "$.args.extra is not a known field"
                                 "the control rejects the extra field"
                         | Ok _ -> failtest "The active control accepted an unknown field"
 
                     testCase "wire requests reject duplicate headers and unsupported fields"
                     <| fun () ->
-                        let directory =
-                            JsonSerializer.Serialize(Galatea.App.TestPaths.absolutePath "/project")
+                        let directory = TestJson.text (Galatea.App.TestPaths.absolutePath "/project")
 
                         for field in [ "kind"; "id"; "operation"; "control"; "path" ] do
                             let wire =
@@ -575,7 +633,7 @@ let tests =
                     testCase "message targets and first binding survive client codec round-trip"
                     <| fun () ->
                         let raw =
-                            """{"kind":"message","id":"one","session_id":"session-123","text":"context","context_only":true}"""
+                            """{"v":2,"type":"request","id":"one","op":"session.message","args":{"text":"context","context_only":true,"attachments":[],"target":{"kind":"session","id":"session-123"}}}"""
 
                         let request = Protocol.decode 1_048_576 raw |> ok
                         let again = ClientProtocol.encode request |> Protocol.decode 1_048_576 |> ok
@@ -590,18 +648,20 @@ let tests =
                         Expect.isError
                             (Protocol.decode
                                 1_048_576
-                                """{"kind":"message","id":"two","session":"root","session_id":"child","text":"x"}""")
+                                """{"v":2,"type":"request","id":"two","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"root","setup":{},"id":"child"}}}""")
                             "mutually exclusive targets are enforced"
 
                     testCase "host instance and launch mode are explicit and strictly decoded"
                     <| fun () ->
                         for mode in [ HostMode.Standalone; HostMode.Shared ] do
                             let value =
-                                Notification.Host
-                                    {
-                                        instance = "host-instance"
-                                        mode = mode
-                                    }
+                                ServerFrame.Event(
+                                    HostEvent.Host
+                                        {
+                                            instance = "host-instance"
+                                            mode = mode
+                                        }
+                                )
 
                             let decoded = Protocol.encode value |> ClientProtocol.decode 4096 |> ok
                             Expect.equal decoded value "the transport preserves ownership mode"
@@ -609,13 +669,13 @@ let tests =
 
                         for raw in
                             [
-                                """{"kind":"host","host":{"instance":"a"}}"""
-                                """{"kind":"host","host":{"mode":{"kind":"shared"}}}"""
-                                """{"kind":"host","host":{"instance":"a","mode":{"kind":"other"}}}"""
-                                """{"kind":"host","host":{"instance":1,"mode":{"kind":"shared"}}}"""
-                                """{"kind":"host","host":{"instance":"a","mode":false}}"""
-                                """{"kind":"host","host":{"instance":"a","mode":{"kind":"shared"},"mode":{"kind":"standalone"}}}"""
-                                """{"kind":"host","host":{"instance":"a","mode":{"kind":"shared"},"extra":true}}"""
+                                """{"v":2,"type":"event","event":"host.hello","data":{"instance":"a"}}"""
+                                """{"v":2,"type":"event","event":"host.hello","data":{"mode":{"kind":"shared"}}}"""
+                                """{"v":2,"type":"event","event":"host.hello","data":{"instance":"a","mode":{"kind":"other"}}}"""
+                                """{"v":2,"type":"event","event":"host.hello","data":{"instance":1,"mode":{"kind":"shared"}}}"""
+                                """{"v":2,"type":"event","event":"host.hello","data":{"instance":"a","mode":false}}"""
+                                """{"v":2,"type":"event","event":"host.hello","data":{"instance":"a","mode":{"kind":"shared"},"mode":{"kind":"standalone"}}}"""
+                                """{"v":2,"type":"event","event":"host.hello","data":{"instance":"a","mode":{"kind":"shared"},"extra":true}}"""
                             ] do
                             Expect.isError (ClientProtocol.decode 4096 raw) "rejects invalid host metadata"
 
@@ -630,8 +690,8 @@ let tests =
                                 Request.Subscribe("s", Some "new-root")
                                 Request.Subscribe("u", None)
                                 Request.HostStatus "h"
-                                Request.DeleteSession("d", "root", false)
-                                Request.DeleteSession("f", "root", true)
+                                Request.DeleteSession("d", SessionTarget.ofSelector "root", false)
+                                Request.DeleteSession("f", SessionTarget.ofSelector "root", true)
                             ]
 
                         for request in requests do
@@ -639,31 +699,32 @@ let tests =
 
                         for line in
                             [
-                                """{"kind":"subscribe","id":"u"}"""
-                                """{"kind":"subscribe","id":"u","session_id":null}"""
+                                """{"v":2,"type":"request","id":"u","op":"session.subscribe","args":{}}"""
+                                """{"v":2,"type":"request","id":"u","op":"session.subscribe","args":{}}"""
                             ] do
                             Expect.equal (decode line) (Ok(Request.Subscribe("u", None))) "absent or null unsubscribes"
 
                         Expect.equal
-                            (decode """{"kind":"delete_session","id":"d","session_id":"root"}""")
+                            (decode
+                                """{"v":2,"type":"request","id":"d","op":"session.delete","args":{"session_id":"root","force":false}}""")
                             (Ok(Request.DeleteSession("d", "root", false)))
                             "force defaults to false"
 
                         for invalid in
                             [
-                                """{"kind":"subscribe","id":"bad","session_id":" "}"""
-                                """{"kind":"subscribe","id":"bad","session_id":1}"""
-                                """{"kind":"subscribe","id":"bad","session_id":null,"session_id":"root"}"""
-                                """{"kind":"host_status","id":"bad","unknown":false}"""
-                                """{"kind":"delete_session","id":"bad","force":true}"""
-                                """{"kind":"delete_session","id":"bad","session_id":"root","force":null}"""
-                                """{"kind":"delete_session","id":"bad","session_id":"root","force":"true"}"""
+                                """{"v":2,"type":"request","id":"bad","op":"session.subscribe","args":{"session_id":" "}}"""
+                                """{"v":2,"type":"request","id":"bad","op":"session.subscribe","args":{"session_id":1}}"""
+                                """{"v":2,"type":"request","id":"bad","op":"session.subscribe","args":{"session":"root"}}"""
+                                """{"v":2,"type":"request","id":"bad","op":"host.status","args":{"unknown":false}}"""
+                                """{"v":2,"type":"request","id":"bad","op":"session.delete","args":{"force":true}}"""
+                                """{"v":2,"type":"request","id":"bad","op":"session.delete","args":{"session_id":"root","force":null}}"""
+                                """{"v":2,"type":"request","id":"bad","op":"session.delete","args":{"session_id":"root","force":"true"}}"""
                             ] do
                             match decode invalid with
                             | Error problem ->
                                 Expect.equal problem.id (Some "bad") "invalid requests retain their ID"
                                 Expect.equal problem.code ProblemCode.InvalidRequest "strict failure"
-                            | Ok request -> failtestf "Unexpected valid request: %A" request
+                            | Ok request -> failtestf "Unexpected valid request: %O" request
 
                         let status =
                             {
@@ -706,13 +767,30 @@ let tests =
                                     ]
                             }
 
+                        let encodeTitle title =
+                            let row =
+                                { status.sessions.Head with
+                                    title = Some title
+                                }
+
+                            Protocol.encode (
+                                ServerFrame.Reply(HostReply.HostStatus("h", { status with sessions = [ row ] }))
+                            )
+
+                        let boundary = String.replicate 128 "🌊"
+                        Expect.isOk (notification (encodeTitle boundary)) "512-byte title"
+
+                        Expect.throwsT<ArgumentException>
+                            (fun () -> encodeTitle (boundary + "x") |> ignore)
+                            "513-byte title"
+
                         let replies =
                             [
-                                Notification.Subscribed("s", Some "canonical")
-                                Notification.Subscribed("u", None)
-                                Notification.HostStatus("h", status)
-                                Notification.Deleted("d", "canonical", 2)
-                                Notification.Deleted("f", "canonical", 3)
+                                ServerFrame.Reply(HostReply.Subscribed("s", Some(SessionTarget.ofSelector "new-root")))
+                                ServerFrame.Reply(HostReply.Subscribed("u", None))
+                                ServerFrame.Reply(HostReply.HostStatus("h", status))
+                                ServerFrame.Reply(HostReply.Deleted("d", SessionTarget.ofSelector "root", 2))
+                                ServerFrame.Reply(HostReply.Deleted("f", SessionTarget.ofSelector "root", 3))
                             ]
 
                         for request, reply in List.zip requests replies do
@@ -722,8 +800,8 @@ let tests =
                         use subscribed = JsonDocument.Parse(Protocol.encode replies.Head)
 
                         Expect.equal
-                            (subscribed.RootElement.GetProperty("session_id").GetString())
-                            "canonical"
+                            (subscribed.RootElement.GetProperty("result").GetProperty("session_id").GetString())
+                            (SessionTarget.ofSelector "new-root")
                             "canonical wire ID"
 
                         Expect.isFalse
@@ -732,17 +810,17 @@ let tests =
 
                         for invalid in
                             [
-                                """{"kind":"subscribed","id":"bad","session_id":null}"""
-                                """{"kind":"subscribed","id":"bad","session":"root"}"""
-                                """{"kind":"host_status","id":"bad","status":{"pid":321}}"""
-                                """{"kind":"deleted","id":"bad","session_id":"root","deleted_count":"2"}"""
-                                """{"kind":"deleted","id":"bad","session_id":"root","deleted_count":2,"extra":0}"""
+                                """{"v":2,"type":"reply","id":"bad","result":{"op":"session.subscribe","session_id":null}}"""
+                                """{"v":2,"type":"reply","id":"bad","result":{"op":"session.subscribe","session":"root"}}"""
+                                """{"v":2,"type":"reply","id":"bad","result":{"op":"host.status","status":{"pid":321}}}"""
+                                """{"v":2,"type":"reply","id":"bad","result":{"op":"session.delete","session_id":"root","deleted_count":"2"}}"""
+                                """{"v":2,"type":"reply","id":"bad","result":{"op":"session.delete","session_id":"root","deleted_count":2,"extra":0}}"""
                             ] do
                             match notification invalid with
-                            | Ok(Notification.Problem problem) ->
+                            | Ok(ServerFrame.Problem problem) ->
                                 Expect.equal problem.id (Some "bad") "invalid responses retain their ID"
                                 Expect.equal problem.code ProblemCode.InvalidRequest "strict failure"
-                            | other -> failtestf "Expected invalid response, got %A" other
+                            | other -> failtestf "Expected invalid response, got %O" other
 
                     testCase "quit agent is a strict host request with a correlated shutdown receipt"
                     <| fun () ->
@@ -753,7 +831,7 @@ let tests =
                             request
                             "typed host action"
 
-                        let notification = Notification.Quitting "stop-host"
+                        let notification = ServerFrame.Reply(HostReply.Quitting "stop-host")
 
                         Expect.equal
                             (Protocol.encode notification |> ClientProtocol.decode 4096 |> ok)
@@ -768,23 +846,31 @@ let tests =
 
                         for raw in
                             [
-                                """{"kind":"quit_agent","id":"x","session_id":"s"}"""
-                                """{"kind":"quit_agent","id":""}"""
-                                """{"kind":"quit_agent","id":"x","id":"y"}"""
+                                """{"v":2,"type":"request","id":"x","op":"host.quit","args":{"session_id":"s"}}"""
+                                """{"v":2,"type":"request","id":"","op":"host.quit","args":{}}"""
+                                """{"v":2,"type":"request","id":"x","op":"host.quit","args":{},"id":"y"}"""
                             ] do
                             Expect.isError
                                 (Protocol.decode 4096 raw)
                                 "host action has no Session target or ambiguous identity"
 
-                        Expect.isError
-                            (ClientProtocol.decode 4096 """{"kind":"quitting","id":"x","complete":true}""")
-                            "receipt never claims completed cleanup"
+                        match
+                            ClientProtocol.decode
+                                4096
+                                """{"v":2,"type":"reply","id":"x","result":{"op":"host.quit","complete":true}}"""
+                        with
+                        | Ok(ServerFrame.Problem error) ->
+                            Expect.equal
+                                (error.id, error.code)
+                                (Some "x", ProblemCode.InvalidRequest)
+                                "strict correlated rejection"
+                        | other -> failtestf "Unexpected shutdown receipt %O" other
 
                     testCase "typed query notifications cross the client codec"
                     <| fun () ->
                         let entry: Galatea.Protocol.SessionListEntry =
                             {
-                                snapshot = QueryResponseFixtures.snapshot "s"
+                                snapshot = QueryResponseFixtures.snapshot "s" |> SessionSummary.ofDetail
                                 activity = "Idle"
                                 priority = 2L
                                 last_activity = 0L
@@ -792,23 +878,29 @@ let tests =
 
                         for value in
                             [
-                                Notification.Sessions(
-                                    "query-id",
-                                    {
-                                        entries = [ entry ]
-                                        cursor = Some "next"
-                                    }
+                                ServerFrame.Reply(
+                                    HostReply.Sessions(
+                                        "query-id",
+                                        {
+                                            entries = [ entry ]
+                                            cursor = Some "next"
+                                        }
+                                    )
                                 )
-                                Notification.Session
-                                    { entry.snapshot with
-                                        context =
-                                            {
-                                                estimated_tokens = None
-                                                window_tokens = 0L
-                                            }
-                                    }
-                                Notification.Capabilities("query-id", QueryResponseFixtures.capabilities "s")
-                                Notification.Renamed("query-id", "s")
+                                ServerFrame.Event(
+                                    HostEvent.Session
+                                        { QueryResponseFixtures.snapshot "s" with
+                                            context =
+                                                {
+                                                    estimated_tokens = None
+                                                    window_tokens = 0L
+                                                }
+                                        }
+                                )
+                                ServerFrame.Reply(
+                                    HostReply.Capabilities("query-id", QueryResponseFixtures.capabilities "s")
+                                )
+                                ServerFrame.Reply(HostReply.Renamed("query-id", "s"))
                             ] do
                             Expect.equal
                                 (Protocol.encode value |> ClientProtocol.decode 1_048_576 |> ok)
@@ -819,64 +911,104 @@ let tests =
                     <| fun () ->
                         let entry: Galatea.Protocol.SessionListEntry =
                             {
-                                snapshot = QueryResponseFixtures.snapshot "s"
+                                snapshot = QueryResponseFixtures.snapshot "s" |> SessionSummary.ofDetail
                                 activity = "Idle"
                                 priority = 2L
                                 last_activity = 0L
                             }
 
                         let page entries =
-                            (HostJson.serialize ({ entries = entries; cursor = None }: SessionPage))
+                            (TestJson.text ({ entries = entries; cursor = None }: SessionPage))
 
-                        let payload = page [ entry ]
+                        let missing field =
+                            let root = System.Text.Json.Nodes.JsonNode.Parse(page [ entry ]) |> nonNull
+
+                            let snapshot =
+                                ((nonNull root["entries"]).AsArray()[0] |> nonNull)["summary"] |> nonNull
+
+                            Expect.isTrue (snapshot.AsObject().Remove field) "removed a required summary field"
+                            root.ToJsonString()
 
                         for kind, body in
                             [
-                                "sessions", payload.Replace("\"stepping\":false,", "")
-                                "sessions", payload.Replace("\"root\":\"s\",", "")
-                                "sessions", payload.Replace("\"window_tokens\":1000", "\"window_tokens\":null")
-                                "sessions", "{\"entries\":null}"
-                                "settings", "{\"entries\":[]}"
-                                "capabilities", "{\"entries\":null}"
+                                "session.list", missing "selector"
+                                "session.list", missing "workspace"
+                                "session.list", missing "state"
+                                "session.list", """{"entries":null}"""
+                                "settings", """{"entries":[]}"""
+                                "settings.capabilities", """{"entries":null}"""
                             ] do
                             let wire =
-                                "{\"kind\":\"" + kind + "\",\"id\":\"request-id\",\"items\":" + body + "}"
+                                sprintf
+                                    """{"v":2,"type":"reply","id":"request-id","result":{"op":"%s","items":%s}}"""
+                                    kind
+                                    body
 
                             match ClientProtocol.decode 1_048_576 wire |> ok with
-                            | Notification.Problem problem ->
+                            | ServerFrame.Problem problem ->
                                 Expect.equal problem.id (Some "request-id") "invalid payload remains correlated"
-                            | reply -> failtestf "malformed %s response accepted: %A" kind reply
+                            | reply -> failtestf "malformed %s response accepted: %O" kind reply
 
-                    testCase "rename receipts match a root selector by request ID"
+                    testCase "rename receipts match the canonical root ID and request ID"
                     <| fun () ->
-                        let request = Request.Rename("rename", { session_id = "main"; title = "Title" })
+                        let request =
+                            Request.Rename(
+                                "rename",
+                                {
+                                    session_id = SessionTarget.ofSelector "main"
+                                    title = "Title"
+                                }
+                            )
 
                         Expect.isFalse
-                            (Response.matches request (Notification.Renamed("other", "session-id")))
+                            (Response.matches request (ServerFrame.Reply(HostReply.Renamed("other", "session-id"))))
                             "another request cannot acknowledge this rename"
-
-                        Expect.isTrue
-                            (Response.matches request (Notification.Renamed("rename", "session-id")))
-                            "the receipt carries the canonical Session ID"
-
-                    testCase "answer receipts match the question when the request uses a root selector"
-                    <| fun () ->
-                        let request = Request.Answer("answer", "main", "turn/question", "Yes")
 
                         Expect.isTrue
                             (Response.matches
                                 request
-                                (Notification.Accepted("answer", "session-id", "turn/question", 1L)))
+                                (ServerFrame.Reply(HostReply.Renamed("rename", SessionTarget.ofSelector "main"))))
+                            "the receipt carries the canonical Session ID"
+
+                    testCase "answer receipts match the question and canonical root ID"
+                    <| fun () ->
+                        let request =
+                            Request.Answer("answer", SessionTarget.ofSelector "main", "turn/question", "Yes")
+
+                        Expect.isTrue
+                            (Response.matches
+                                request
+                                (ServerFrame.Reply(
+                                    HostReply.Accepted(
+                                        AdmissionKind.Answer,
+                                        "answer",
+                                        SessionTarget.ofSelector "main",
+                                        "turn/question",
+                                        1L
+                                    )
+                                )))
                             "the receipt carries the canonical Session ID and the answered question"
 
                         Expect.isFalse
-                            (Response.matches request (Notification.Accepted("answer", "main", "turn/other", 1L)))
+                            (Response.matches
+                                request
+                                (ServerFrame.Reply(
+                                    HostReply.Accepted(
+                                        AdmissionKind.Answer,
+                                        "answer",
+                                        SessionTarget.ofSelector "main",
+                                        "turn/other",
+                                        1L
+                                    )
+                                )))
                             "a receipt for another question cannot acknowledge the answer"
 
                         Expect.isFalse
                             (Response.matches
                                 request
-                                (Notification.Accepted("other", "session-id", "turn/question", 1L)))
+                                (ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Answer, "other", "session-id", "turn/question", 1L)
+                                )))
                             "another request cannot acknowledge this answer"
 
                     testCase "obsolete initialization messages are rejected"
@@ -895,7 +1027,13 @@ let tests =
                             use output = new StringWriter()
                             use writer = new ClientOutput(output, 2_000_000L, ignore, CancellationToken.None)
                             let payload = String.replicate 1_100_000 "x"
-                            writer.Send(NotificationLine.encode (Notification.Renamed("large-query", payload)))
+
+                            writer.Send(
+                                NotificationLine.encode (
+                                    ServerFrame.Reply(HostReply.Btw("large-query", "session", payload))
+                                )
+                            )
+
                             do! writer.Complete()
                             let line = output.ToString().Trim()
 
@@ -905,9 +1043,9 @@ let tests =
                                 "fallback fits the client decoder"
 
                             match ClientProtocol.decode 1_048_576 line with
-                            | Ok(Notification.Problem problem) ->
+                            | Ok(ServerFrame.Problem problem) ->
                                 Expect.equal problem.id (Some "large-query") "the error remains correlated"
-                            | other -> failtestf "expected a correlated output-size problem: %A" other
+                            | other -> failtestf "expected a correlated output-size problem: %O" other
                         }
 
                     testCaseTask "a blocked writer cannot hold execution producers or grow its output queue"
@@ -939,10 +1077,9 @@ let tests =
                                 )
 
                             let notification =
-                                Notification.Problem
+                                ServerFrame.Problem
                                     {
-                                        id = None
-                                        session = None
+                                        owner = ProblemOwner.Host
                                         code = ProblemCode.Refused
                                         text = String.replicate 700 "x"
                                     }
@@ -1011,27 +1148,30 @@ let tests =
                                                         let! admitted =
                                                             sendAndReceive
                                                                 "seed"
-                                                                ("{\"kind\":\"message\",\"id\":\"seed\",\"session\":\"archived\",\"text\":\"saved context\",\"context_only\":true,\"workdir\":"
-                                                                 + JsonSerializer.Serialize(root)
-                                                                 + "}")
-                                                                "accepted"
+                                                                ("""{"v":2,"type":"request","id":"seed","op":"session.message","args":{"text":"saved context","context_only":true,"attachments":[],"target":{"kind":"selector","selector":"archived","setup":{"workdir":"""
+                                                                 + TestJson.text (root)
+                                                                 + "}}}}")
+                                                                "session.message"
 
-                                                        let session = admitted.GetProperty("session").GetString()
+                                                        let session =
+                                                            (TestJson.payload admitted)
+                                                                .GetProperty("session")
+                                                                .GetString()
 
                                                         let control id name extra =
                                                             task {
                                                                 let! _ =
                                                                     sendAndReceive
                                                                         id
-                                                                        ("{\"kind\":\"control\",\"id\":"
-                                                                         + JsonSerializer.Serialize(id)
-                                                                         + ",\"session\":"
-                                                                         + JsonSerializer.Serialize(session)
-                                                                         + ",\"control\":"
-                                                                         + JsonSerializer.Serialize(name)
+                                                                        ("{\"v\":2,\"type\":\"request\",\"op\":\"session.control\",\"id\":"
+                                                                         + TestJson.text (id)
+                                                                         + ",\"args\":{\"session\":"
+                                                                         + TestJson.text (session)
+                                                                         + ",\"kind\":"
+                                                                         + TestJson.text (name)
                                                                          + extra
-                                                                         + "}")
-                                                                        "accepted"
+                                                                         + "}}")
+                                                                        "session.control"
 
                                                                 return ()
                                                             }
@@ -1045,17 +1185,19 @@ let tests =
                                                                 let! awaited32 =
                                                                     sendAndReceive
                                                                         id
-                                                                        ("{\"kind\":\"sessions\",\"id\":"
-                                                                         + JsonSerializer.Serialize(id)
-                                                                         + ",\"session_id\":"
-                                                                         + JsonSerializer.Serialize(session)
+                                                                        ("{\"v\":2,\"type\":\"request\",\"op\":\"session.list\",\"id\":"
+                                                                         + TestJson.text (id)
+                                                                         + ",\"args\":{\"attention_only\":false,\"session_id\":"
+                                                                         + TestJson.text (session)
                                                                          + ",\"include_ended\":"
                                                                          + (if includeEnded then "true" else "false")
-                                                                         + "}")
-                                                                        "sessions"
+                                                                         + "}}")
+                                                                        "session.list"
 
                                                                 return
-                                                                    awaited32 |> fun item -> item.GetProperty("items")
+                                                                    awaited32
+                                                                    |> fun item ->
+                                                                        (TestJson.payload item).GetProperty("items")
                                                             }
 
                                                         let! awaited33 = lookup "without-ended" false
@@ -1077,7 +1219,18 @@ let tests =
                                                             (fst (result.TryGetProperty "cursor"))
                                                             "no extra page"
 
-                                                        let snapshot = (entries[0]).GetProperty "snapshot"
+                                                        let snapshot = (entries[0]).GetProperty "summary"
+
+                                                        let! detailReply =
+                                                            sendAndReceive
+                                                                "detail"
+                                                                (ClientProtocol.encode (
+                                                                    Request.GetSession("detail", nonNull session)
+                                                                ))
+                                                                "session.get"
+
+                                                        let detail =
+                                                            (TestJson.payload detailReply).GetProperty "detail"
 
                                                         Expect.equal
                                                             (snapshot.GetProperty("session").GetString())
@@ -1098,12 +1251,12 @@ let tests =
                                                             "retained binding determines the directory"
 
                                                         Expect.equal
-                                                            (snapshot.GetProperty("budget_limit").GetInt64())
+                                                            (detail.GetProperty("budget_limit").GetInt64())
                                                             1200L
                                                             "retained budget is available"
 
                                                         Expect.equal
-                                                            (snapshot
+                                                            (detail
                                                                 .GetProperty("binding")
                                                                 .GetProperty("tools")
                                                                 .ValueKind)
@@ -1114,12 +1267,12 @@ let tests =
                                                         let! missing =
                                                             sendAndReceive
                                                                 "missing-id"
-                                                                "{\"kind\":\"sessions\",\"id\":\"missing-id\",\"session_id\":\"missing\",\"include_ended\":true}"
-                                                                "sessions"
+                                                                "{\"v\":2,\"type\":\"request\",\"id\":\"missing-id\",\"op\":\"session.list\",\"args\":{\"session_id\":\"missing\",\"include_ended\":true,\"attention_only\":false}}"
+                                                                "session.list"
 
                                                         return
                                                             Expect.equal
-                                                                (missing
+                                                                ((TestJson.payload missing)
                                                                     .GetProperty("items")
                                                                     .GetProperty("entries")
                                                                     .GetArrayLength())
@@ -1166,9 +1319,9 @@ let tests =
                                                             "the host socket is owner-only"
 
                                                         let message =
-                                                            "{\"kind\":\"message\",\"id\":\"message-one\",\"session\":\"main\",\"text\":\"hello from A\",\"workdir\":"
-                                                            + JsonSerializer.Serialize(root)
-                                                            + "}"
+                                                            "{\"v\":2,\"type\":\"request\",\"id\":\"message-one\",\"op\":\"session.message\",\"args\":{\"text\":\"hello from A\",\"attachments\":[],\"context_only\":false,\"target\":{\"kind\":\"selector\",\"selector\":\"main\",\"setup\":{\"workdir\":"
+                                                            + TestJson.text (root)
+                                                            + "}}}}"
 
                                                         let! accepted =
                                                             task {
@@ -1182,34 +1335,36 @@ let tests =
                                                                 do!
                                                                     send
                                                                         first
-                                                                        """{"kind":"subscribe","id":"a-sub","session_id":"main"}"""
+                                                                        """{"v":2,"type":"request","id":"a-sub","op":"session.subscribe","args":{"session_id":"main"}}"""
 
                                                                 do!
                                                                     send
                                                                         second
-                                                                        """{"kind":"subscribe","id":"b-sub","session_id":"main"}"""
+                                                                        """{"v":2,"type":"request","id":"b-sub","op":"session.subscribe","args":{"session_id":"main"}}"""
 
                                                                 let! _ =
                                                                     receive readerB (fun items ->
                                                                         items
                                                                         |> List.exists (fun item ->
-                                                                            kind item = "subscribed"
+                                                                            kind item = "session.subscribe"
                                                                             && requestId item = Some "b-sub"))
 
                                                                 do! send first message
 
                                                                 let! receivedA =
                                                                     receive readerA (fun items ->
-                                                                        saw "accepted" items && saw "reply" items)
+                                                                        saw "session.message" items
+                                                                        && saw "reply" items)
 
                                                                 let accepted =
                                                                     receivedA
-                                                                    |> List.find (fun item -> kind item = "accepted")
+                                                                    |> List.find (fun item ->
+                                                                        kind item = "session.message")
 
                                                                 do!
                                                                     send
                                                                         second
-                                                                        """{"kind":"sessions","id":"query-b"}"""
+                                                                        """{"v":2,"type":"request","id":"query-b","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
 
 
                                                                 let! receivedB =
@@ -1220,7 +1375,7 @@ let tests =
                                                                 Expect.isFalse
                                                                     (receivedB
                                                                      |> List.exists (fun item ->
-                                                                         kind item = "accepted"))
+                                                                         kind item = "session.message"))
                                                                     "A's receipt is private to A"
 
                                                                 let _, effects =
@@ -1257,11 +1412,11 @@ let tests =
 
                                                                 Expect.equal
                                                                     (kind listed)
-                                                                    "sessions"
+                                                                    "session.list"
                                                                     "the actual TUI opening request is accepted by the backend"
 
                                                                 Expect.equal
-                                                                    (listed
+                                                                    ((TestJson.payload listed)
                                                                         .GetProperty("items")
                                                                         .GetProperty("entries")
                                                                         .GetArrayLength())
@@ -1293,11 +1448,13 @@ let tests =
                                                         let reader = BoundedLineReader(reopened, 16_777_216)
 
                                                         let! initial =
-                                                            receive reader (fun items -> saw "session" items)
+                                                            receive reader (fun items -> saw "session.updated" items)
 
                                                         Expect.equal
-                                                            ((initial |> List.find (fun item -> kind item = "session"))
-                                                                .GetProperty("snapshot")
+                                                            ((initial
+                                                              |> List.find (fun item -> kind item = "session.updated"))
+                                                                .GetProperty("data")
+                                                                .GetProperty("summary")
                                                                 .GetProperty("selector")
                                                                 .GetString())
                                                             "main"
@@ -1308,12 +1465,13 @@ let tests =
                                                         do!
                                                             send
                                                                 reopened
-                                                                """{"kind":"sessions","id":"after-redelivery"}"""
+                                                                """{"v":2,"type":"request","id":"after-redelivery","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
 
                                                         let! repeated = receive reader (query "after-redelivery")
 
                                                         let receipt =
-                                                            repeated |> List.find (fun item -> kind item = "accepted")
+                                                            repeated
+                                                            |> List.find (fun item -> kind item = "session.message")
 
                                                         Expect.equal
                                                             (receipt.GetRawText())
@@ -1371,30 +1529,66 @@ let tests =
                                                         do!
                                                             send
                                                                 client
-                                                                """{"kind":"subscribe","id":"sub","session_id":"one"}"""
+                                                                """{"v":2,"type":"request","id":"sub","op":"session.subscribe","args":{"session_id":"one"}}"""
 
                                                         do!
                                                             send
                                                                 client
-                                                                (JsonSerializer.Serialize
-                                                                    {|
-                                                                        kind = "message"
-                                                                        id = "context"
-                                                                        session = "one"
-                                                                        text = "shell output"
-                                                                        context_only = true
-                                                                        workdir = root
-                                                                    |})
+                                                                (TestJson.text (
+                                                                    TestJson.objectValue
+                                                                        [
+                                                                            "v", box (2)
+                                                                            "type", box ("request")
+                                                                            "id", box ("context")
+                                                                            "op", box ("session.message")
+                                                                            "args",
+                                                                            box (
+                                                                                (TestJson.objectValue
+                                                                                    [
+                                                                                        "text", box ("shell output")
+                                                                                        "context_only", box (true)
+                                                                                        "attachments", box ([])
+                                                                                        "target",
+                                                                                        box (
+                                                                                            (TestJson.objectValue
+                                                                                                [
+                                                                                                    "kind",
+                                                                                                    box ("selector")
+                                                                                                    "selector",
+                                                                                                    box ("one")
+                                                                                                    "setup",
+                                                                                                    box (
+                                                                                                        (TestJson
+                                                                                                            .objectValue
+                                                                                                            [
+                                                                                                                "workdir",
+                                                                                                                box (
+                                                                                                                    root
+                                                                                                                )
+                                                                                                            ])
+                                                                                                    )
+                                                                                                ])
+                                                                                        )
+                                                                                    ])
+                                                                            )
+                                                                        ]
+                                                                ))
 
-                                                        let! awaited56 = receive reader (saw "accepted")
+                                                        let! awaited56 = receive reader (saw "session.message")
 
                                                         let accepted =
                                                             awaited56
-                                                            |> List.find (fun item -> kind item = "accepted")
+                                                            |> List.find (fun item -> kind item = "session.message")
 
-                                                        let sessionId = accepted.GetProperty("session").GetString()
+                                                        let sessionId =
+                                                            (TestJson.payload accepted)
+                                                                .GetProperty("session")
+                                                                .GetString()
 
-                                                        do! send client """{"kind":"sessions","id":"state"}"""
+                                                        do!
+                                                            send
+                                                                client
+                                                                """{"v":2,"type":"request","id":"state","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
 
                                                         let! awaited58 = receive reader (query "state")
 
@@ -1402,11 +1596,11 @@ let tests =
                                                             awaited58
                                                             |> List.find (fun item -> requestId item = Some "state")
                                                             |> fun item ->
-                                                                item
+                                                                (TestJson.payload item)
                                                                     .GetProperty("items")
                                                                     .GetProperty("entries")
                                                                     .EnumerateArray()
-                                                                |> Seq.map (fun entry -> entry.GetProperty "snapshot")
+                                                                |> Seq.map (fun entry -> entry.GetProperty "summary")
                                                                 |> Seq.toList
 
                                                         let state =
@@ -1423,18 +1617,39 @@ let tests =
                                                         do!
                                                             send
                                                                 client
-                                                                (JsonSerializer.Serialize
-                                                                    {|
-                                                                        kind = "message"
-                                                                        id = "guidance"
-                                                                        session_id = sessionId
-                                                                        text = "hello"
-                                                                    |})
+                                                                (TestJson.text (
+                                                                    TestJson.objectValue
+                                                                        [
+                                                                            "v", box (2)
+                                                                            "type", box ("request")
+                                                                            "id", box ("guidance")
+                                                                            "op", box ("session.message")
+                                                                            "args",
+                                                                            box (
+                                                                                (TestJson.objectValue
+                                                                                    [
+                                                                                        "text", box ("hello")
+                                                                                        "attachments", box ([])
+                                                                                        "context_only", box (false)
+                                                                                        "target",
+                                                                                        box (
+                                                                                            (TestJson.objectValue
+                                                                                                [
+                                                                                                    "kind",
+                                                                                                    box ("session")
+                                                                                                    "id",
+                                                                                                    box (sessionId)
+                                                                                                ])
+                                                                                        )
+                                                                                    ])
+                                                                            )
+                                                                        ]
+                                                                ))
 
 
                                                         let! events =
                                                             receive reader (fun items ->
-                                                                saw "accepted" items && saw "reply" items)
+                                                                saw "session.message" items && saw "reply" items)
 
                                                         let reply =
                                                             events |> List.find (fun item -> kind item = "reply")
@@ -1442,33 +1657,47 @@ let tests =
                                                         let expected =
                                                             "stream:"
                                                             + reply
-                                                                .GetProperty("message")
+                                                                .GetProperty("data")
                                                                 .GetProperty("parent")
                                                                 .GetString()
 
                                                         do!
                                                             send
                                                                 client
-                                                                (JsonSerializer.Serialize
-                                                                    {|
-                                                                        kind = "history"
-                                                                        id = "history"
-                                                                        view = "conversation"
-                                                                        session_id = sessionId
-                                                                    |})
+                                                                (TestJson.text (
+                                                                    TestJson.objectValue
+                                                                        [
+                                                                            "v", box (2)
+                                                                            "type", box ("request")
+                                                                            "id", box ("history")
+                                                                            "op", box ("session.history")
+                                                                            "args",
+                                                                            box (
+                                                                                (TestJson.objectValue
+                                                                                    [
+                                                                                        "session", box (sessionId)
+                                                                                        "view",
+                                                                                        box (
+                                                                                            (JsonElement.Parse
+                                                                                                """{"kind":"conversation","conversation_query":{"page_size":30}}""")
+                                                                                        )
+                                                                                    ])
+                                                                            )
+                                                                        ]
+                                                                ))
 
 
                                                         let! awaited62 =
                                                             receive reader (fun items ->
                                                                 items
                                                                 |> List.exists (fun item ->
-                                                                    kind item = "history"
+                                                                    kind item = "session.history"
                                                                     && requestId item = Some "history"))
 
                                                         let history =
                                                             awaited62
                                                             |> List.find (fun item ->
-                                                                kind item = "history"
+                                                                kind item = "session.history"
                                                                 && requestId item = Some "history")
                                                             |> fun item ->
                                                                 match
@@ -1476,14 +1705,15 @@ let tests =
                                                                         16_777_216
                                                                         (item.GetRawText())
                                                                 with
-                                                                | Ok(Notification.History(_,
-                                                                                          HistoryReply.Conversation page)) ->
+                                                                | Ok(ServerFrame.Reply(HostReply.History(_,
+                                                                                                         _,
+                                                                                                         HistoryReply.Conversation page))) ->
                                                                     Galatea.Tui.RecordProjection.items
                                                                         page.messages
                                                                         page.tasks
                                                                 | other ->
                                                                     failtestf
-                                                                        "expected a conversation page, got %A"
+                                                                        "expected a conversation page, got %O"
                                                                         other
 
                                                         Expect.isTrue
@@ -1544,26 +1774,29 @@ let tests =
                                                         let body = String.replicate 18_000 "界"
 
                                                         let message id target =
-                                                            let fields =
+                                                            let destination =
                                                                 match target with
                                                                 | None ->
-                                                                    [
-                                                                        "session", JsonFixture.value "large"
-                                                                        "workdir", JsonFixture.value root
-                                                                    ]
-                                                                | Some session ->
-                                                                    [ "session_id", JsonFixture.value session ]
+                                                                    MessageTarget.Selector(
+                                                                        "large",
+                                                                        { SessionSetup.empty with
+                                                                            workdir = Some root
+                                                                        }
+                                                                    )
+                                                                | Some session -> MessageTarget.Session session
 
-                                                            JsonFixture.objectValue (
-                                                                [
-                                                                    "kind", JsonFixture.value "message"
-                                                                    "id", JsonFixture.value id
-                                                                    "text", JsonFixture.value body
-                                                                    "context_only", JsonFixture.boolean true
-                                                                ]
-                                                                @ fields
+                                                            ClientProtocol.encode (
+                                                                Request.Message
+                                                                    {
+                                                                        id = id
+                                                                        target = destination
+                                                                        text = body
+                                                                        attachments = []
+                                                                        context_only = true
+                                                                        require_idle = None
+                                                                        idle_overrides = None
+                                                                    }
                                                             )
-                                                            |> _.GetRawText()
 
                                                         do! send client (message "large-0" None)
 
@@ -1571,22 +1804,24 @@ let tests =
                                                             receive reader (fun items ->
                                                                 items
                                                                 |> List.exists (fun item ->
-                                                                    kind item = "accepted"
+                                                                    kind item = "session.message"
                                                                     && requestId item = Some "large-0"))
 
                                                         let first =
                                                             awaited67
                                                             |> List.find (fun item ->
-                                                                kind item = "accepted"
+                                                                kind item = "session.message"
                                                                 && requestId item = Some "large-0")
 
                                                         let session =
-                                                            first.GetProperty("session").GetString()
+                                                            (TestJson.payload first)
+                                                                .GetProperty("session")
+                                                                .GetString()
                                                             |> Option.ofObj
                                                             |> Option.defaultValue ""
 
                                                         let firstInput =
-                                                            first.GetProperty("input").GetString()
+                                                            (TestJson.payload first).GetProperty("input").GetString()
                                                             |> Option.ofObj
                                                             |> Option.defaultValue ""
 
@@ -1601,7 +1836,7 @@ let tests =
                                                             receive reader (fun items ->
                                                                 items
                                                                 |> List.filter (fun item ->
-                                                                    kind item = "accepted"
+                                                                    kind item = "session.message"
                                                                     && requestId item
                                                                        |> Option.exists (
                                                                            _.StartsWith(
@@ -1623,36 +1858,36 @@ let tests =
                                                             pageNumber <- pageNumber + 1
                                                             let id = "page-" + string pageNumber
 
-                                                            let fields =
-                                                                [
-                                                                    "kind", JsonFixture.value "history"
-                                                                    "id", JsonFixture.value id
-                                                                    "view", JsonFixture.value "conversation"
-                                                                    "session_id", JsonFixture.value session
-                                                                    "page_size", JsonFixture.integer 20L
-                                                                ]
-                                                                @ (cursor
-                                                                   |> Option.map (fun value ->
-                                                                       [ "cursor", JsonFixture.value value ])
-                                                                   |> Option.defaultValue [])
-
                                                             do!
                                                                 send
                                                                     client
-                                                                    (JsonFixture.objectValue fields |> _.GetRawText())
-
+                                                                    (ClientProtocol.encode (
+                                                                        Request.ReadHistory(
+                                                                            id,
+                                                                            {
+                                                                                session = session
+                                                                                view =
+                                                                                    HistoryReadView.Conversation
+                                                                                        { ConversationQuery.empty with
+                                                                                            cursor = cursor
+                                                                                            pageSize = 20
+                                                                                        }
+                                                                            }
+                                                                        )
+                                                                    ))
 
                                                             let! awaited71 =
                                                                 receive reader (fun items ->
                                                                     items
                                                                     |> List.exists (fun item ->
-                                                                        kind item = "history"
+                                                                        kind item = "session.history"
                                                                         && requestId item = Some id))
 
                                                             let reply =
                                                                 awaited71
                                                                 |> List.find (fun item ->
-                                                                    kind item = "history" && requestId item = Some id)
+                                                                    kind item = "session.history"
+                                                                    && requestId item = Some id)
 
                                                             Expect.isLessThan
                                                                 (Encoding.UTF8.GetByteCount(reply.GetRawText()))
@@ -1660,7 +1895,10 @@ let tests =
                                                                 "notification fits client line limit"
 
                                                             let payload =
-                                                                reply.GetProperty("items").GetProperty "page"
+                                                                (TestJson.payload reply)
+                                                                    .GetProperty("items")
+                                                                    .GetProperty
+                                                                    "page"
 
                                                             for item in
                                                                 payload.GetProperty("messages").EnumerateArray() do
@@ -1695,16 +1933,24 @@ let tests =
                                                         do!
                                                             send
                                                                 client
-                                                                (JsonFixture.objectValue
-                                                                    [
-                                                                        "kind", JsonFixture.value "history"
-                                                                        "id", JsonFixture.value "anchored"
-                                                                        "view", JsonFixture.value "conversation"
-                                                                        "session_id", JsonFixture.value session
-                                                                        "around", JsonFixture.value firstInput
-                                                                        "page_size", JsonFixture.integer 20L
-                                                                    ]
-                                                                 |> _.GetRawText())
+                                                                (ClientProtocol.encode (
+                                                                    Request.ReadHistory(
+                                                                        "anchored",
+                                                                        {
+                                                                            session = session
+                                                                            view =
+                                                                                HistoryReadView.Conversation
+                                                                                    { ConversationQuery.empty with
+                                                                                        around =
+                                                                                            Some(
+                                                                                                RecordId.create
+                                                                                                    firstInput
+                                                                                            )
+                                                                                        pageSize = 20
+                                                                                    }
+                                                                        }
+                                                                    )
+                                                                ))
 
 
                                                         let! awaited73 =
@@ -1718,7 +1964,10 @@ let tests =
                                                             |> List.find (fun item ->
                                                                 requestId item = Some "anchored")
                                                             |> fun item ->
-                                                                item.GetProperty("items").GetProperty "page"
+                                                                (TestJson.payload item)
+                                                                    .GetProperty("items")
+                                                                    .GetProperty
+                                                                    "page"
 
                                                         Expect.isTrue
                                                             (ClientJson.array "messages" anchored
@@ -1734,32 +1983,42 @@ let tests =
                                                         do!
                                                             send
                                                                 client
-                                                                (JsonFixture.objectValue
-                                                                    [
-                                                                        "kind", JsonFixture.value "history"
-                                                                        "id", JsonFixture.value "chunk"
-                                                                        "view", JsonFixture.value "record_text"
-                                                                        "session_id", JsonFixture.value session
-                                                                        "record", JsonFixture.value firstInput
-                                                                        "maximum_bytes", JsonFixture.integer 16_384L
-                                                                    ]
-                                                                 |> _.GetRawText())
+                                                                (ClientProtocol.encode (
+                                                                    Request.ReadHistory(
+                                                                        "chunk",
+                                                                        {
+                                                                            session = session
+                                                                            view =
+                                                                                HistoryReadView.RecordText(
+                                                                                    RecordId.create firstInput,
+                                                                                    RecordField.Text,
+                                                                                    {
+                                                                                        offset = 0L
+                                                                                        maximumBytes = 16384
+                                                                                    }
+                                                                                )
+                                                                        }
+                                                                    )
+                                                                ))
 
 
                                                         let! awaited75 =
                                                             receive reader (fun items ->
                                                                 items
                                                                 |> List.exists (fun item ->
-                                                                    kind item = "history"
+                                                                    kind item = "session.history"
                                                                     && requestId item = Some "chunk"))
 
                                                         let chunk =
                                                             awaited75
                                                             |> List.find (fun item ->
-                                                                kind item = "history"
+                                                                kind item = "session.history"
                                                                 && requestId item = Some "chunk")
                                                             |> fun item ->
-                                                                item.GetProperty("items").GetProperty "slice"
+                                                                (TestJson.payload item)
+                                                                    .GetProperty("items")
+                                                                    .GetProperty
+                                                                    "slice"
 
                                                         let offset = chunk.GetProperty("range_end").GetInt64()
 
@@ -1795,7 +2054,10 @@ let tests =
                                                             |> List.find (fun item ->
                                                                 requestId item = Some "next-chunk")
                                                             |> fun item ->
-                                                                item.GetProperty("items").GetProperty "slice"
+                                                                (TestJson.payload item)
+                                                                    .GetProperty("items")
+                                                                    .GetProperty
+                                                                    "slice"
 
                                                         Expect.equal
                                                             (continuation.GetProperty("range_start").GetInt64())
@@ -1851,7 +2113,7 @@ let tests =
                                                 let reader =
                                                     BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
 
-                                                let! _ = receive reader (saw "host")
+                                                let! _ = receive reader (saw "host.hello")
                                                 return ()
                                             })
                                         (fun () ->

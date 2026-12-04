@@ -58,7 +58,7 @@ module BottomChrome =
             | Some _ -> TerminalTheme.foreground palette.Gauge
             | _ -> secondary
 
-        let pctText = ratioOpt |> Option.map (fun r -> sprintf "%3.0f%%" (r * 100.0))
+        let pctText = ratioOpt |> Option.map (fun r -> $"{(r * 100.0), 3:F0}%%")
 
         let contextTokens =
             session
@@ -82,9 +82,9 @@ module BottomChrome =
 
                 match budget with
                 | Some(spent, limit) ->
-                    Some(sprintf "%6s/%6s tok" (ClientChrome.formatTokens spent) (ClientChrome.formatTokens limit))
+                    Some($"{(ClientChrome.formatTokens spent), 6}/{(ClientChrome.formatTokens limit), 6} tok")
                 | None when value.tokens_charged > 0L ->
-                    Some(sprintf "%6s tok" (ClientChrome.formatTokens value.tokens_charged))
+                    Some($"{(ClientChrome.formatTokens value.tokens_charged), 6} tok")
                 | None -> None)
 
         let modelText =
@@ -132,7 +132,13 @@ module BottomChrome =
         let supportingParts =
             [
                 if activeChildren > 0 then
-                    accent, sprintf "◈ %d %s" activeChildren (if activeChildren = 1 then "subagent" else "subagents")
+                    accent,
+                    System.String.Format(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        "◈ {0} {1}",
+                        (activeChildren),
+                        ((if activeChildren = 1 then "subagent" else "subagents"))
+                    )
                 match ClientChrome.historyProgress state with
                 | Some(failed, label, _) -> (if failed then attention else secondary), label
                 | None -> ()
@@ -1014,7 +1020,7 @@ module BottomChrome =
                                         if pending > 0 then
                                             yield
                                                 "group:answer",
-                                                sprintf "Answer (%d)" pending,
+                                                $"Answer ({pending})",
                                                 ClientAction.OpenPanel PanelKind.Question
                                     ]
 

@@ -32,7 +32,7 @@ let private binding model effort workdir tools : Request =
             {
                 provider = None
                 model = model
-                reasoning_effort = effort
+                reasoning_effort = Change.ofOverride effort
                 workdir = workdir
                 tools = tools
                 permission_mode = None
@@ -89,7 +89,7 @@ let private requests: (string * Request) list =
                     workdir = Some directory
                     provider = Some "provider"
                     model = Some "model"
-                    reasoning_effort = Some(Some "high")
+                    reasoning_effort = Galatea.Protocol.Change.Set "high"
                     instructions = Some "附加指令"
                 }
             ))
@@ -99,7 +99,7 @@ let private requests: (string * Request) list =
             (MessageTarget.Selector(
                 "main",
                 { SessionSetup.empty with
-                    reasoning_effort = Some None
+                    reasoning_effort = Galatea.Protocol.Change.Clear
                 }
             ))
             id
@@ -116,7 +116,7 @@ let private requests: (string * Request) list =
                                 Some
                                     { BindingRequest.empty with
                                         model = Some "new-model"
-                                        reasoning_effort = Some(Some "low")
+                                        reasoning_effort = Galatea.Protocol.Change.Set "low"
                                     }
                             max_budget = Some 70L
                         }
@@ -207,7 +207,7 @@ let private requests: (string * Request) list =
 let private problem raw =
     match Protocol.decode 65_536 raw with
     | Error problem -> problem
-    | Ok request -> failtestf "Expected a refusal, decoded %A" request
+    | Ok request -> failtestf "Expected a refusal, decoded %O" request
 
 let private refuses (id: string option) (expected: string) raw =
     let found = problem raw
@@ -223,7 +223,7 @@ let tests =
                 for name, request in requests do
                     match ClientProtocol.encode request |> Protocol.decode 65_536 with
                     | Ok decoded -> Expect.equal decoded request name
-                    | Error found -> failtestf "%s: %A" name found
+                    | Error found -> failtestf "%s: %O" name found
 
             testCase "draft capability queries omit the session ID and validate identity"
             <| fun () ->
@@ -246,37 +246,40 @@ let tests =
 
                 refuses
                     (Some "tools")
-                    "$.session_id must be nonempty and at most 256 UTF-8 bytes."
-                    """{"kind":"settings","operation":"capabilities","id":"tools","session_id":"  "}"""
+                    "$.args.capability_query.session_id must contain a non-whitespace character."
+                    """{"v":2,"type":"request","id":"tools","op":"settings","args":{"kind":"capabilities","capability_query":{"session_id":"  ","page_size":30,"query":""}}}"""
 
                 refuses
                     (Some "tools")
-                    "$.profile is only available for drafts."
-                    """{"kind":"settings","operation":"capabilities","id":"tools","session_id":"s","profile":"reviewer"}"""
+                    "$.args.capability_query cannot contain both session_id and profile."
+                    """{"v":2,"type":"request","id":"tools","op":"settings","args":{"kind":"capabilities","capability_query":{"session_id":"s","profile":"reviewer","page_size":30,"query":""}}}"""
 
             testCase "a missing member names its path and keeps the request id"
             <| fun () ->
-                refuses (Some "m") "$.text is required" """{"kind":"message","id":"m","session":"main"}"""
+                refuses
+                    (Some "m")
+                    "$.args.text is required"
+                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
 
                 refuses
                     (Some "a")
-                    "$.question_id is required"
-                    """{"kind":"answer","id":"a","session_id":"s","text":"x"}"""
+                    "$.args.question is required"
+                    """{"v":2,"type":"request","id":"a","op":"session.answer","args":{"text":"x","session":"s"}}"""
 
                 refuses
                     (Some "c")
-                    "$.tokens is required"
-                    """{"kind":"control","id":"c","control":"budget","session":"s"}"""
+                    "$.args.tokens is required"
+                    """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","kind":"budget"}}"""
 
                 refuses
                     (Some "h")
-                    "$.view must be one of: input_draft, context, request_preview, record_text, conversation"
-                    """{"kind":"history","id":"h","view":"content_bytes","session_id":"s"}"""
+                    "$.args.view.kind is not a known case"
+                    """{"v":2,"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"content_bytes"}}}"""
 
                 refuses
                     (Some "s")
-                    "$.expected_version is required"
-                    """{"kind":"settings","id":"s","operation":"update","values":{"model":"m"}}"""
+                    "$.args.expected_version is required"
+                    """{"v":2,"type":"request","id":"s","op":"settings","args":{"kind":"update","sections":[{"kind":"hooks"}]}}"""
 
             testCase "cancel omits the optional receipt or validates its identity"
             <| fun () ->
@@ -288,81 +291,91 @@ let tests =
 
                 refuses
                     (Some "c")
-                    "$.input must be nonempty and at most 256 UTF-8 bytes."
-                    """{"kind":"control","id":"c","control":"cancel","session":"s","input":" "}"""
+                    "$.args.input must contain a non-whitespace character."
+                    """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","input":" ","kind":"cancel"}}"""
 
                 refuses
                     (Some "c")
-                    "$.input cannot be null"
-                    """{"kind":"control","id":"c","control":"cancel","session":"s","input":null}"""
+                    "$.args.input has the wrong value type"
+                    """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","input":null,"kind":"cancel"}}"""
 
             testCase "rewind refuses the retired file controls"
             <| fun () ->
                 refuses
                     (Some "c")
-                    "$.mode is not a known field"
-                    """{"kind":"control","id":"c","control":"rewind","session":"s","before_input":"i","mode":"force_files"}"""
+                    "$.args.mode is not a known field"
+                    """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","before_input":"i","mode":"force_files","kind":"rewind"}}"""
 
                 refuses
                     (Some "h")
-                    "$.view must be one of: input_draft, context, request_preview, record_text, conversation"
-                    """{"kind":"history","id":"h","view":"rewind_preview","session_id":"s","before_input":"i"}"""
+                    "$.args.view.kind is not a known case"
+                    """{"v":2,"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"rewind_preview","before_input":"i"}}}"""
 
             testCase "an unknown member names its path and keeps the request id"
             <| fun () ->
-                refuses (Some "q") "$.extra is not a known field" """{"kind":"quit_agent","id":"q","extra":1}"""
-                refuses (Some "s") "$.extra is not a known field" """{"kind":"sessions","id":"s","extra":0}"""
-
                 refuses
-                    (Some "h")
-                    "$.through is not a known field"
-                    """{"kind":"history","id":"h","session_id":"s","view":"conversation","through":9}"""
-
-                refuses
-                    (Some "c")
-                    "$.objective is not a known field"
-                    """{"kind":"control","id":"c","control":"cancel","session":"s","objective":"x"}"""
+                    (Some "q")
+                    "$.args.extra is not a known field"
+                    """{"v":2,"type":"request","id":"q","op":"host.quit","args":{"extra":1}}"""
 
                 refuses
                     (Some "s")
-                    "$.values.unknown is not a known section."
-                    """{"kind":"settings","id":"s","operation":"update","expected_version":"v","values":{"unknown":1}}"""
+                    "$.args.extra is not a known field"
+                    """{"v":2,"type":"request","id":"s","op":"session.list","args":{"extra":0,"include_ended":false,"attention_only":false}}"""
+
+                refuses
+                    (Some "h")
+                    "$.args.view.conversation_query.through is not a known field"
+                    """{"v":2,"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"conversation","conversation_query":{"through":9,"page_size":30}}}}"""
+
+                refuses
+                    (Some "c")
+                    "$.args.objective is not a known field"
+                    """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","objective":"x","kind":"cancel"}}"""
+
+                refuses
+                    (Some "s")
+                    "$.args.sections[0].kind is not a known case"
+                    """{"v":2,"type":"request","id":"s","op":"settings","args":{"expected_version":"v","kind":"update","sections":[{"kind":"unknown","unknown_dto":1}]}}"""
 
             testCase "an explicit null names its path and keeps the request id"
             <| fun () ->
                 refuses
                     (Some "m")
-                    "$.text cannot be null"
-                    """{"kind":"message","id":"m","session":"main","text":null}"""
+                    "$.args.text has the wrong value type"
+                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":null,"attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
 
-                refuses (Some "s") "$.page_size cannot be null" """{"kind":"sessions","id":"s","page_size":null}"""
+                refuses
+                    (Some "s")
+                    "$.args.page_size has the wrong value type"
+                    """{"v":2,"type":"request","id":"s","op":"session.list","args":{"page_size":null,"include_ended":false,"attention_only":false}}"""
 
                 refuses
                     (Some "m")
-                    "$.context_only cannot be null"
-                    """{"kind":"message","id":"m","session":"main","text":"x","context_only":null}"""
+                    "$.args.context_only has the wrong value type"
+                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","context_only":null,"attachments":[],"target":{"kind":"selector","selector":"main","setup":{}}}}"""
 
                 refuses
                     (Some "c")
-                    "$.tools cannot be null"
-                    """{"kind":"control","id":"c","control":"bind","session":"s","tools":null}"""
+                    "$.args.change.tools must be an array"
+                    """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","kind":"bind","change":{"tools":null}}}"""
 
             testCase "an explicit null on an optional text member is refused with its path"
             <| fun () ->
                 refuses
                     (Some "m")
-                    "$.workdir cannot be null"
-                    """{"kind":"message","id":"m","session":"main","text":"x","workdir":null}"""
+                    "$.args.target.setup.workdir has the wrong value type"
+                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":null}}}}"""
 
                 refuses
                     (Some "h")
-                    "$.query cannot be null"
-                    """{"kind":"history","id":"h","view":"conversation","session_id":"s","query":null}"""
+                    "$.args.view.conversation_query.query has the wrong value type"
+                    """{"v":2,"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"conversation","conversation_query":{"query":null,"page_size":30}}}}"""
 
                 refuses
                     (Some "s")
-                    "$.workdir cannot be null"
-                    """{"kind":"settings","id":"s","operation":"get","workdir":null}"""
+                    "$.args.workdir has the wrong value type"
+                    """{"v":2,"type":"request","id":"s","op":"settings","args":{"workdir":null,"kind":"get"}}"""
 
             testCase "encoders omit absent optional members"
             <| fun () ->
@@ -376,28 +389,29 @@ let tests =
                          ))
                         (name + " writes no null")
 
-            testCase "a bind keeps absent, null, and text reasoning efforts apart"
+            testCase "a bind keeps omission, clear, and set apart"
             <| fun () ->
                 let decode (effort: string) =
                     Protocol.decode
                         4096
-                        ("{\"kind\":\"control\",\"id\":\"c\",\"control\":\"bind\",\"session\":\"s\""
+                        ("""{"v":2,"type":"request","id":"c","op":"session.control","args":{"kind":"bind","session":"s","change":{"""
                          + effort
-                         + "}")
+                         + "}}}")
 
                 Expect.equal (decode "") (Ok(binding None None None None)) "absent leaves the effort"
 
                 Expect.equal
-                    (decode ",\"reasoning_effort\":null")
+                    (decode """"reasoning_effort":{"action":"clear"}""")
                     (Ok(binding None (Some None) None None))
-                    "null clears"
+                    "clear removes effort"
 
                 Expect.equal
-                    (decode ",\"reasoning_effort\":\"low\"")
+                    (decode """"reasoning_effort":{"action":"set","value":"low"}""")
                     (Ok(binding None (Some(Some "low")) None None))
-                    "text sets"
+                    "set chooses effort"
 
-                Expect.isError (decode ",\"reasoning_effort\":3") "other types are refused"
+                Expect.isError (decode """"reasoning_effort":null""") "an implicit clear is refused"
+                Expect.isError (decode """"reasoning_effort":3""") "other types are refused"
 
                 for patch in [ None; Some None; Some(Some "low") ] do
                     let request = binding None patch None None
@@ -414,19 +428,26 @@ let tests =
                                         binding =
                                             Some
                                                 { BindingRequest.empty with
-                                                    reasoning_effort = Some None
+                                                    reasoning_effort = Galatea.Protocol.Change.Clear
                                                 }
                                         max_budget = None
                                     }
                         })
 
                 let encoded = ClientProtocol.encode idle
-                Expect.stringContains encoded "\"reasoning_effort\":null" "idle binding can explicitly clear the effort"
+
+                Expect.stringContains
+                    encoded
+                    """"reasoning_effort":{"action":"clear"}"""
+                    "idle binding can explicitly clear the effort"
+
                 Expect.equal (Protocol.decode 4096 encoded) (Ok idle) "an explicit clear survives round-trip"
 
             testCase "wire framing counts actual UTF-8 bytes at the limit"
             <| fun () ->
-                let raw = """{"kind":"message","id":"m","session":"main","text":"界🐱"}"""
+                let raw =
+                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"界🐱","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
+
                 let size = System.Text.Encoding.UTF8.GetByteCount raw
 
                 Expect.isOk (Protocol.decode size raw) "the exact byte limit is accepted"
@@ -441,105 +462,132 @@ let tests =
 
             testCase "the request id is read first and only a valid id correlates"
             <| fun () ->
-                refuses None "$.id is required" """{"kind":"quit_agent"}"""
-                refuses None "$.id has the wrong value type" """{"kind":"quit_agent","id":3}"""
+                refuses None "$.id is required" """{"v":2,"type":"request","op":"host.quit","args":{}}"""
 
-                refuses None "$.id must be nonempty and at most 256 UTF-8 bytes." """{"kind":"quit_agent","id":" "}"""
+                refuses
+                    None
+                    "$.id has the wrong value type"
+                    """{"v":2,"type":"request","id":3,"op":"host.quit","args":{}}"""
 
-                refuses (Some "x") "$.kind is required" """{"id":"x"}"""
+                refuses
+                    None
+                    "$.id must be nonempty and at most 256 UTF-8 bytes."
+                    """{"v":2,"type":"request","id":" ","op":"host.quit","args":{}}"""
 
                 refuses
                     (Some "x")
-                    "$.kind must be one of: answer, quit_agent, message, sessions, control, settings, history, rename, profile, worktree, group_preset, group, subscribe, host_status, delete_session, btw"
-                    """{"kind":"nope","id":"x"}"""
+                    "$.op is required and must be a unique string"
+                    """{"v":2,"type":"request","id":"x","args":{}}"""
 
                 refuses
                     (Some "x")
-                    "$.text is repeated"
-                    """{"kind":"message","id":"x","session":"main","text":"a","text":"b"}"""
+                    "$.op is not a known case"
+                    """{"v":2,"type":"request","id":"x","op":"nope","args":{}}"""
 
-                refuses None "$.id is repeated" """{"kind":"quit_agent","id":"x","id":"y"}"""
+                refuses
+                    (Some "x")
+                    "$.args.text is repeated"
+                    """{"v":2,"type":"request","id":"x","op":"session.message","args":{"text":"a","text":"b","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
+
+                refuses
+                    None
+                    "$.id is repeated"
+                    """{"v":2,"type":"request","id":"x","op":"host.quit","args":{},"id":"y"}"""
+
                 refuses None "$ must be an object" "[1]"
 
             testCase "escaped duplicate names retain id-first correlation"
             <| fun () ->
-                refuses None "$.id is repeated" """{"kind":"quit_agent","id":"1","\u0069d":"2"}"""
+                refuses
+                    None
+                    "$.id is repeated"
+                    """{"v":2,"type":"request","id":"1","op":"host.quit","args":{},"\u0069d":"2"}"""
 
                 refuses
                     (Some "m")
-                    "$.text is repeated"
-                    """{"kind":"message","text":"a","\u0074ext":"b","session":"main","id":"m"}"""
+                    "$.args.text is repeated"
+                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"a","\u0074ext":"b","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
 
-                refuses None "$.id is required" """{"kind":"message","text":"a","\u0074ext":"b","session":"main"}"""
+                refuses
+                    None
+                    "$.id is required"
+                    """{"v":2,"type":"request","op":"session.message","args":{"text":"a","\u0074ext":"b","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
 
                 refuses
                     (Some "s")
-                    "$.values.model is repeated"
-                    """{"kind":"settings","id":"s","operation":"update","expected_version":"v","values":{"model":{},"\u006dodel":{}}}"""
+                    "$.args.sections[0].kind is repeated"
+                    """{"v":2,"type":"request","id":"s","op":"settings","args":{"kind":"update","expected_version":"v","sections":[{"kind":"model","\u006bind":"model"}]}}"""
 
-            testCase "flattened message target fields are selected strictly"
+            testCase "message target variants are closed"
             <| fun () ->
                 refuses
                     (Some "m")
-                    "$ requires exactly one of session and session_id."
-                    """{"kind":"message","id":"m","text":"x","session":"main","session_id":"s"}"""
+                    "$.args.target.id is not a known field"
+                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{},"id":"s"}}}"""
 
                 refuses
                     (Some "m")
-                    "$.workdir is not a known field"
-                    """{"kind":"message","id":"m","text":"x","session_id":"s","workdir":"/tmp"}"""
+                    "$.args.workdir is not a known field"
+                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","workdir":"/tmp","attachments":[],"context_only":false,"target":{"kind":"session","id":"s"}}}"""
 
                 refuses
                     (Some "m")
-                    "$.session cannot be null"
-                    """{"kind":"message","id":"m","text":"x","session":null}"""
+                    "$.args.target.selector has the wrong value type"
+                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":null,"setup":{}}}}"""
 
             testCase "surrogate escapes are refused in wire property names and values"
             <| fun () ->
-                refuses None "$.id must be valid text." """{"kind":"quit_agent","id":"\uD800"}"""
-                refuses (Some "m") "$ is not valid JSON" """{"kind":"quit_agent","\uD800":0,"id":"m"}"""
+                refuses
+                    None
+                    "$.id must be valid text."
+                    """{"v":2,"type":"request","id":"\uD800","op":"host.quit","args":{}}"""
 
                 refuses
                     (Some "m")
-                    "$.text has the wrong value type"
-                    """{"kind":"message","id":"m","text":"\uDC00","session":"main"}"""
+                    "$.args contains an invalid property name"
+                    """{"v":2,"type":"request","id":"m","op":"host.quit","args":{"\uD800":0}}"""
+
+                refuses
+                    (Some "m")
+                    "$.args.text has the wrong value type"
+                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"\uDC00","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
 
             testCase "message idle overrides require an idle flag and a positive budget"
             <| fun () ->
                 for field in [ ""; """"require_idle":false,""" ] do
                     refuses
                         (Some "m")
-                        "$.idle_overrides requires $.require_idle to be true."
-                        ("""{"kind":"message","id":"m","session_id":"s","text":"x","""
+                        "$.args idle_overrides requires require_idle to be true."
+                        ("""{"v":2,"type":"request","id":"m","op":"session.message","args":{"target":{"kind":"session","id":"s"},"text":"x","context_only":false,"attachments":[],"""
                          + field
-                         + """"idle_overrides":{"max_budget":70}}""")
+                         + """"idle_overrides":{"max_budget":70}}}""")
 
                 refuses
                     (Some "m")
-                    "$.idle_overrides.max_budget must be positive."
-                    """{"kind":"message","id":"m","session_id":"s","text":"x","require_idle":true,"idle_overrides":{"max_budget":0}}"""
+                    "$.args.idle_overrides.max_budget is outside the allowed range"
+                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","require_idle":true,"idle_overrides":{"max_budget":0},"attachments":[],"context_only":false,"target":{"kind":"session","id":"s"}}}"""
 
             testCase "semantic rules keep their path messages"
             <| fun () ->
                 refuses
                     (Some "a")
-                    "$.text must be nonempty and fit the message limit."
-                    """{"kind":"answer","id":"a","session_id":"s","question_id":"q","text":" "}"""
+                    "$.args.text must contain a non-whitespace character."
+                    """{"v":2,"type":"request","id":"a","op":"session.answer","args":{"text":" ","session":"s","question":"q"}}"""
 
                 refuses
                     (Some "m")
-                    "$ requires exactly one of session and session_id."
-                    """{"kind":"message","id":"m","text":"x"}"""
+                    "$.args.target.kind is required"
+                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{}}}"""
 
                 refuses
                     (Some "m")
-                    "$.capture is not a known field"
-                    """{"kind":"message","id":"m","session":"main","text":"x","capture":{}}"""
+                    "$.args.capture is not a known field"
+                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","capture":{},"attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
 
                 refuses
                     (Some "h")
-                    "$.page_size is outside its supported range."
-                    """{"kind":"history","id":"h","view":"conversation","session_id":"s","page_size":33}"""
+                    "$.args.view.conversation_query.page_size is outside the allowed range"
+                    """{"v":2,"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"conversation","conversation_query":{"page_size":33}}}}"""
 
             testCase "focus and side question accept exact UTF-8 bounds and refuse malformed payloads"
             <| fun () ->
@@ -550,8 +598,9 @@ let tests =
                         ClientLimits.maxQuestionUtf8Bytes, fun text -> Request.Btw("b", "s", text)
                     ] do
                     let decode text =
-                        request text
+                        request "TOKEN"
                         |> ClientProtocol.encode
+                        |> fun wire -> wire.Replace(TestJson.text "TOKEN", TestJson.text text)
                         |> Protocol.decode ClientLimits.maxObjectUtf8Bytes
 
                     let exact = String('é', limit / 2)
@@ -560,8 +609,9 @@ let tests =
                     Expect.isError (decode "  ") "blank argument"
 
                 let decodeSession identity =
-                    Request.Btw("b", identity, "why")
+                    Request.Btw("b", "TOKEN", "why")
                     |> ClientProtocol.encode
+                    |> fun wire -> wire.Replace(TestJson.text "TOKEN", TestJson.text identity)
                     |> Protocol.decode ClientLimits.maxObjectUtf8Bytes
 
                 let session = String('é', 128)
@@ -571,8 +621,8 @@ let tests =
 
                 for line in
                     [
-                        """{"kind":"control","control":"compact","id":"c","session":"s","focus":null}"""
-                        """{"kind":"btw","id":"b","session_id":"s","question":"why","extra":true}"""
+                        """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","focus":null,"kind":"compact"}}"""
+                        """{"v":2,"type":"request","id":"b","op":"session.btw","args":{"session_id":"s","question":"why","extra":true}}"""
                     ] do
                     Expect.isError (Protocol.decode ClientLimits.maxObjectUtf8Bytes line) "strict request"
 
@@ -584,11 +634,12 @@ let tests =
                             "main",
                             { SessionSetup.empty with
                                 workdir = Some directory
-                                instructions = Some instructions
+                                instructions = Some "TOKEN"
                             }
                         ))
                         id
                     |> ClientProtocol.encode
+                    |> fun wire -> wire.Replace(TestJson.text "TOKEN", TestJson.text instructions)
 
                 let maximum = String('界', ClientLimits.maxInstructionsUtf8Bytes / 3) + "a"
                 Expect.isOk (Protocol.decode ClientLimits.maxObjectUtf8Bytes (encode maximum)) "64 KiB exactly"
@@ -599,30 +650,43 @@ let tests =
 
                 for invalid in
                     [
-                        """{"kind":"message","id":"m","session":"main","text":"x","instructions":"\uD800"}"""
-                        """{"kind":"message","id":"m","session":"main","text":"x","instructions":null}"""
-                        """{"kind":"message","id":"m","session_id":"persisted","text":"x","instructions":"new"}"""
+                        """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"instructions":"\uD800"}}}}"""
+                        """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"instructions":null}}}}"""
+                        """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","instructions":"new","attachments":[],"context_only":false,"target":{"kind":"session","id":"persisted"}}}"""
                     ] do
                     Expect.isError (Protocol.decode ClientLimits.maxObjectUtf8Bytes invalid) invalid
 
             testCase "selector and bind requests reject blank model and effort overrides"
             <| fun () ->
                 for name in [ "provider"; "model"; "reasoning_effort" ] do
-                    let value = JsonSerializer.Serialize(" \t ")
-                    let field = JsonSerializer.Serialize name + ":" + value
-                    let error = "$." + name + " must be nonempty and at most 256 UTF-8 bytes."
+                    let value = TestJson.text (" \t ")
+
+                    let field =
+                        TestJson.text name
+                        + ":"
+                        + (if name = "reasoning_effort" then
+                               """{"action":"set","value":""" + value + "}"
+                           else
+                               value)
+
+                    let fieldPath = if name = "reasoning_effort" then name + ".value" else name
+
+                    let error path =
+                        path + fieldPath + " must contain a non-whitespace character."
 
                     refuses
                         (Some "m")
-                        error
-                        ("""{"kind":"message","id":"m","session":"main","text":"hello",""" + field + "}")
+                        (error "$.args.target.setup.")
+                        ("""{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"hello","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"""
+                         + field
+                         + "}}}}")
 
                     refuses
                         (Some "b")
-                        error
-                        ("""{"kind":"control","id":"b","control":"bind","session":"main","""
+                        (error "$.args.change.")
+                        ("""{"v":2,"type":"request","id":"b","op":"session.control","args":{"kind":"bind","session":"main","change":{"""
                          + field
-                         + "}")
+                         + "}}}")
 
             testCase "strict JSON text refuses unpaired UTF-16 surrogate escapes"
             <| fun () ->
@@ -660,11 +724,10 @@ let tests =
             testCase "line limits and invalid text refuse before decoding"
             <| fun () ->
                 Expect.equal
-                    (Protocol.decode 8 """{"kind":"quit_agent","id":"q"}""")
+                    (Protocol.decode 8 """{"v":2,"type":"request","id":"q","op":"host.quit","args":{}}""")
                     (Error
                         {
-                            id = None
-                            session = None
+                            owner = ProblemOwner.Host
                             code = ProblemCode.InvalidRequest
                             text = "Input line exceeds its byte limit."
                         })

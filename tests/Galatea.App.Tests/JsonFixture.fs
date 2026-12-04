@@ -4,10 +4,10 @@ open System.Text.Json
 open System.Text.Json.Nodes
 
 module JsonFixture =
-    let value (text: string) = JsonSerializer.SerializeToElement text
-    let boolean (value: bool) = JsonSerializer.SerializeToElement value
-    let integer (value: int64) = JsonSerializer.SerializeToElement value
-    let empty = JsonSerializer.SerializeToElement {| |}
+    let value (text: string) = TestJson.element text
+    let boolean (value: bool) = TestJson.element value
+    let integer (value: int64) = TestJson.element value
+    let empty = TestJson.element (TestJson.objectValue [])
 
     let objectValue (fields: (string * JsonElement) list) =
         let result = JsonObject()
@@ -15,7 +15,7 @@ module JsonFixture =
         for name, value in fields do
             result[name] <- JsonNode.Parse(value.GetRawText())
 
-        JsonSerializer.SerializeToElement result
+        TestJson.element result
 
     /// Adds the members every client request carries, unless the fixture already wrote them.
     let withRequestHead (kind: string) (extra: (string * string) list) (element: JsonElement) =
@@ -25,7 +25,7 @@ module JsonFixture =
             if not (result.ContainsKey name) then
                 result[name] <- JsonValue.Create text
 
-        JsonSerializer.SerializeToElement result
+        TestJson.element result
 
 namespace Galatea.Tui
 
@@ -63,24 +63,19 @@ module ClientJson =
         | _ -> []
 
     let notificationId (item: JsonElement) =
-        let body =
-            if text "kind" item = "problem" then
-                item.GetProperty "problem"
-            else
-                item
-
-        match field "id" body with
-        | Some id -> id.GetString() |> Option.ofObj
-        | None -> None
+        if text "type" item = "reply" then
+            text "id" item |> Some
+        else
+            None
 
     /// The Session and text of a raw `message` notification that stores a model turn.
     let assistantReply (item: JsonElement) =
-        if text "kind" item <> "message" then
+        if TestJson.operation item <> "session.message" then
             None
         else
-            match HostJson.decode<Notification> item with
-            | Ok(Notification.Message {
-                                          session = session
-                                          body = MessageContent.Assistant(content, _, _)
-                                      }) -> Some(session, RecordProjection.textOf content.parts)
+            match (TestJson.decode FrameCodec.server) item with
+            | Ok(ServerFrame.Event(HostEvent.Message {
+                                                         session = session
+                                                         body = MessageContent.Assistant(content, _, _)
+                                                     })) -> Some(session, RecordProjection.textOf content.parts)
             | _ -> None

@@ -552,7 +552,7 @@ module internal PanelWidgets =
 
         let count =
             counts
-            |> Option.map (fun (shown, total) -> sprintf " (%d/%d)" shown total)
+            |> Option.map (fun (shown, total) -> $" ({shown}/{total})")
             |> Option.defaultValue ""
 
         let editing = frame.state.focusOrigin.key = Some(entryKey frame.panel field)

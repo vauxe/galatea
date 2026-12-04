@@ -114,7 +114,7 @@ module TextureImage =
         let info = info.Value
 
         if info.Width < 1 || info.Height < 1 || info.Width > limit || info.Height > limit then
-            invalidOp (sprintf "Texture dimensions exceed %d by %d." limit limit)
+            invalidOp ($"Texture dimensions exceed {limit} by {limit}.")
 
         budget.Reserve(int64 info.Width * int64 info.Height)
         input.Position <- 0L

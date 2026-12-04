@@ -12,17 +12,24 @@ let private wait (work: Task<'a>) =
 
 let private handlers snapshots failed =
     {
-        request = fun request _ -> Task.FromResult(Notification.Accepted(Request.id request, "session", "input", 1L))
+        request =
+            fun request _ ->
+                Task.FromResult(
+                    ServerFrame.Reply(
+                        HostReply.Accepted(AdmissionKind.Message, Request.id request, "session", "input", 1L)
+                    )
+                )
         failed = failed
+        sessionDetail = fun _ -> None
         snapshots = fun () -> snapshots
         stop = ignore
     }
 
 /// The problem code the host fault policy gives one handler outcome.
-let private codeOf (handle: Request -> CancellationToken -> Task<Result<Notification, string>>) =
+let private codeOf (handle: Request -> CancellationToken -> Task<Result<ServerFrame, string>>) =
     task {
         match! ClientHandlers.respond handle (Request.QuitAgent "q") CancellationToken.None with
-        | Notification.Problem problem -> return Some problem.code
+        | ServerFrame.Problem problem -> return Some problem.code
         | _ -> return None
     }
 
@@ -37,7 +44,7 @@ let tests =
 
                     let! faulted =
                         codeOf (fun _ _ ->
-                            Task.FromException<Result<Notification, string>>(InvalidOperationException "bug"))
+                            Task.FromException<Result<ServerFrame, string>>(InvalidOperationException "bug"))
 
                     Expect.equal refused (Some ProblemCode.Refused) "an expected refusal"
                     Expect.equal faulted (Some ProblemCode.Internal) "an unexpected fault"
@@ -45,9 +52,9 @@ let tests =
             testCaseTask "standalone delivers only the selected Session details and always delivers host markers"
             <| fun () ->
                 task {
-                    let first = Notification.Delta("first", None, false, "first")
-                    let second = Notification.Delta("second", None, false, "second")
-                    let marker = Notification.StartupNotice("instance", 0, "marker")
+                    let first = ServerFrame.Event(HostEvent.Delta("first", None, false, "first"))
+                    let second = ServerFrame.Event(HostEvent.Delta("second", None, false, "second"))
+                    let marker = ServerFrame.Event(HostEvent.StartupNotice("instance", 0, "marker"))
 
                     let current =
                         { handlers [] raise with
@@ -55,8 +62,8 @@ let tests =
                                 fun request _ ->
                                     match request with
                                     | Request.Subscribe(id, target) ->
-                                        Task.FromResult(Notification.Subscribed(id, target))
-                                    | _ -> failtestf "Unexpected request %A" request
+                                        Task.FromResult(ServerFrame.Reply(HostReply.Subscribed(id, target)))
+                                    | _ -> failtestf "Unexpected request %O" request
                         }
 
                     let connection =
@@ -93,7 +100,7 @@ let tests =
                         transport.Publish second
                         transport.Publish first
                         transport.Publish marker
-                        do! expect (Notification.Subscribed("subscribe", Some "first"))
+                        do! expect (ServerFrame.Reply(HostReply.Subscribed("subscribe", Some "first")))
                         do! expect first
                         do! expect marker
 
@@ -101,7 +108,7 @@ let tests =
                         Expect.isOk result "unsubscribe sent"
                         transport.Publish first
                         transport.Publish marker
-                        do! expect (Notification.Subscribed("unsubscribe", None))
+                        do! expect (ServerFrame.Reply(HostReply.Subscribed("unsubscribe", None)))
                         do! expect marker
                     finally
                         finished.SetResult(Ok())
@@ -146,11 +153,21 @@ let tests =
                                         match request with
                                         | Request.QuitAgent id ->
                                             released.TrySetResult() |> ignore
-                                            return Notification.Quitting id
+                                            return ServerFrame.Reply(HostReply.Quitting id)
                                         | _ ->
                                             entered.TrySetResult() |> ignore
                                             do! released.Task.WaitAsync(TimeSpan.FromSeconds 3., cancellation)
-                                            return Notification.Accepted(Request.id request, "session", "entry", 1L)
+
+                                            return
+                                                ServerFrame.Reply(
+                                                    HostReply.Accepted(
+                                                        AdmissionKind.Message,
+                                                        Request.id request,
+                                                        "session",
+                                                        "entry",
+                                                        1L
+                                                    )
+                                                )
                                     }
                         }
 
@@ -229,10 +246,9 @@ let tests =
                     let mutable reported: exn option = None
 
                     let notice =
-                        Notification.Problem
+                        ServerFrame.Problem
                             {
-                                id = None
-                                session = None
+                                owner = ProblemOwner.Host
                                 code = ProblemCode.Refused
                                 text = "unread"
                             }

@@ -515,15 +515,18 @@ module internal BackendProjection =
         (state: SessionState)
         stepping
         (summary: SessionSummaryRecord)
-        : SessionSnapshot =
+        : SessionDetail =
         let session = summary.session
 
         {
+            revision = 0L
             instance = instance
             session = sessionText session.id
             group_id = group |> Option.map (fun (GroupId id) -> id)
             selector = session.selector |> Option.defaultValue (sessionText session.id)
-            title = session.title
+            title =
+                session.title
+                |> Option.map (UnicodeText.prefixUtf8Bytes SessionDetail.maxTitleBytes)
             preview = preview summary.firstUserParts
             parent = session.parent |> Option.map sessionText
             root = sessionText session.root
@@ -684,7 +687,8 @@ module internal BackendProjection =
             invalid
 
     let private fits (page: ConversationPage) =
-        (HostJson.serializeToUtf8Bytes page).Length <= ClientLimits.maxReplyUtf8Bytes
+        (JsonCodec.encodeToBytes ProtocolCodecs.conversationPage page).Length
+        <= ClientLimits.maxReplyUtf8Bytes
 
     let private searchable (stored: StoredMessage) =
         match stored.message.body with

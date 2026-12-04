@@ -16,12 +16,12 @@ open Galatea.App.Transport
 let private ok =
     function
     | Ok value -> value
-    | Error error -> failtestf "%A" error
+    | Error error -> failtestf "%O" error
 
 let private exchange (connection: IClientConnection) maximumBytes json (cancellation: CancellationToken) =
     task {
         match Protocol.decode maximumBytes json with
-        | Error problem -> return Ok(Protocol.encode (Notification.Problem problem))
+        | Error problem -> return Ok(Protocol.encode (ServerFrame.Problem problem))
         | Ok request ->
             use stop = CancellationTokenSource.CreateLinkedTokenSource cancellation
             let sending = connection.Send(request, cancellation)
@@ -35,16 +35,16 @@ let private exchange (connection: IClientConnection) maximumBytes json (cancella
 
                         match notification with
                         | None -> answer <- Some(Error "Disconnected before response.")
-                        | Some(Error detail) -> answer <- Some(Error detail)
+                        | Some(Error detail) -> answer <- Some(Error detail.text)
                         | Some(Ok notification) ->
                             let id =
                                 match notification with
-                                | Notification.Accepted(id, _, _, _)
-                                | Notification.Sessions(id, _)
-                                | Notification.Capabilities(id, _)
-                                | Notification.Renamed(id, _)
-                                | Notification.History(id, _) -> Some id
-                                | Notification.Problem problem -> problem.id
+                                | ServerFrame.Reply(HostReply.Accepted(_, id, _, _, _))
+                                | ServerFrame.Reply(HostReply.Sessions(id, _))
+                                | ServerFrame.Reply(HostReply.Capabilities(id, _))
+                                | ServerFrame.Reply(HostReply.Renamed(id, _))
+                                | ServerFrame.Reply(HostReply.History(id, _, _)) -> Some id
+                                | ServerFrame.Problem problem -> problem.id
                                 | _ -> None
 
                             if id = Some(Request.id request) then
@@ -57,7 +57,7 @@ let private exchange (connection: IClientConnection) maximumBytes json (cancella
                 let! sent = sending
 
                 match sent with
-                | Error problem -> return Ok(Protocol.encode (Notification.Problem problem))
+                | Error problem -> return Ok(Protocol.encode (ServerFrame.Problem problem))
                 | Ok() -> return! receiving
             finally
                 stop.Cancel()
@@ -88,6 +88,7 @@ let private session =
         workspace = WorkspaceSnapshot.Dir("/tmp", SnapshotAccess.ReadWrite)
         head = None
         budget_limit = Some 100L
+        revision = 0L
         instance = "fixture"
         tokens_charged = 3L
         context =
@@ -180,17 +181,19 @@ let tests =
 
                             let updated =
                                 initial
-                                |> receive (Notification.Session session)
-                                |> receive (Notification.Delta("s", Some "input", false, "working"))
+                                |> receive (ServerFrame.Event(HostEvent.Session session))
+                                |> receive (ServerFrame.Event(HostEvent.Delta("s", Some "input", false, "working")))
                                 |> receive (
-                                    Notification.Message(
-                                        HistoryResponseFixtures.assistant
-                                            "s"
-                                            "a1"
-                                            (Some "input")
-                                            2L
-                                            ""
-                                            [ HistoryResponseFixtures.call "c1" name "{}" ]
+                                    ServerFrame.Event(
+                                        HostEvent.Message(
+                                            HistoryResponseFixtures.assistant
+                                                "s"
+                                                "a1"
+                                                (Some "input")
+                                                2L
+                                                ""
+                                                [ HistoryResponseFixtures.call "c1" name "{}" ]
+                                        )
                                     )
                                 )
 
@@ -208,10 +211,12 @@ let tests =
                         let bound, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Session
-                                        { session with
-                                            selector = "random-selector"
-                                        }
+                                    ServerFrame.Event(
+                                        HostEvent.Session
+                                            { session with
+                                                selector = "random-selector"
+                                            }
+                                    )
                                 ))
                                 initial
 
@@ -239,10 +244,12 @@ let tests =
                         | Ok(Request.Rename(decodedId, decodedBody)) ->
                             Expect.equal decodedId id "request ID survives wire"
                             Expect.equal decodedBody.title "中文标题 🌟" "wire keeps Unicode"
-                        | other -> failtestf "Unexpected decoded request: %A" other
+                        | other -> failtestf "Unexpected decoded request: %O" other
 
                         let confirmed, receiptEffects =
-                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Renamed(id, "s"))) pending
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(ServerFrame.Reply(HostReply.Renamed(id, "s"))))
+                                pending
 
                         Expect.isFalse (confirmed.pending.ContainsKey id) "receipt clears pending request"
                         Expect.equal confirmed.notice (Some "Session renamed.") "receipt is visible"
@@ -257,11 +264,13 @@ let tests =
                         let refreshed, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Session
-                                        { session with
-                                            selector = "random-selector"
-                                            title = Some "中文标题 🌟"
-                                        }
+                                    ServerFrame.Event(
+                                        HostEvent.Session
+                                            { session with
+                                                selector = "random-selector"
+                                                title = Some "中文标题 🌟"
+                                            }
+                                    )
                                 ))
                                 confirmed
 
@@ -275,7 +284,9 @@ let tests =
 
                         let bound, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Session { session with title = Some "Before" }))
+                                (ClientEvent.Received(
+                                    ServerFrame.Event(HostEvent.Session { session with title = Some "Before" })
+                                ))
                                 initial
 
                         let pending, effects = rename "After" bound
@@ -289,10 +300,9 @@ let tests =
                         let refused, retry =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some id
-                                            session = None
+                                            owner = ProblemOwner.Request id
                                             code = ProblemCode.Refused
                                             text = "rename refused"
                                         }
@@ -336,12 +346,10 @@ let tests =
                             "empty values are generic"
 
                         let listed =
-                            HostJson.serializeToElement
-                                {|
-                                    title = "日程"
-                                    preview = "Other"
-                                    selector = "random"
-                                |}
+                            TestJson.element (
+                                TestJson.objectValue
+                                    [ "title", box ("日程"); "preview", box ("Other"); "selector", box ("random") ]
+                            )
 
                         Expect.equal
                             (SessionDisplay.listed (QueryResponseFixtures.entry listed))
@@ -369,12 +377,27 @@ let tests =
 
                         let admitted, effects =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Accepted("one", "s", "input", 1L)))
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(
+                                        HostReply.Accepted(
+                                            AdmissionKind.Message,
+                                            "one",
+                                            (SessionTarget.ofSelector "main"),
+                                            "input",
+                                            1L
+                                        )
+                                    )
+                                ))
                                 second
 
                         let sent = sentMessage effects
                         Expect.equal sent.id "two" "same message identity"
-                        Expect.equal (Message.sessionId sent) (Some "s") "explicit Session identity after admission"
+
+                        Expect.equal
+                            (Message.sessionId sent)
+                            (Some(SessionTarget.ofSelector "main"))
+                            "explicit Session identity after admission"
+
                         Expect.isNone (Message.workdir sent) "creation-only workdir is omitted"
                         Expect.isEmpty admitted.conversations["main"].queued "queue drained once"
 
@@ -406,10 +429,9 @@ let tests =
                         let refused, effects =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some "one"
-                                            session = None
+                                            owner = ProblemOwner.Request "one"
                                             code = ProblemCode.Refused
                                             text = "refused"
                                         }
@@ -436,7 +458,9 @@ let tests =
 
                         let _, late =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Accepted("one", "s", "i", 1L)))
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Message, "one", "s", "i", 1L))
+                                ))
                                 refused
 
                         Expect.isEmpty late "stale receipt has no effect"
@@ -479,7 +503,7 @@ let tests =
 
                         let bound, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Session running))
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session running)))
                                 (ClientState.create "/tmp" "main")
 
                         let pending, effects =
@@ -503,7 +527,17 @@ let tests =
 
                         let accepted, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Accepted("while-running", "s", "next-input", 2L)))
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(
+                                        HostReply.Accepted(
+                                            AdmissionKind.Message,
+                                            "while-running",
+                                            "s",
+                                            "next-input",
+                                            2L
+                                        )
+                                    )
+                                ))
                                 pending
 
                         Expect.isFalse
@@ -530,7 +564,7 @@ let tests =
                                 (target, id, directory, command, share)
                                 ("main", "run", "/tmp", "printf done", true)
                                 "one noninteractive shell effect"
-                        | other -> failtestf "Expected one shell effect, got %A" other
+                        | other -> failtestf "Expected one shell effect, got %O" other
 
                         Expect.equal (ClientState.conversation running).shellRunning (Some "run") "command is active"
 
@@ -598,12 +632,14 @@ let tests =
                         let initial = ClientState.create "/tmp" "main"
 
                         let bound, _ =
-                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                                initial
 
                         let request, effects = act (ClientAction.LoadHistory(None, None)) bound
                         let payload = sentHistoryRead effects
-                        Expect.equal (ClientJson.text "session_id" payload) "s" "recall targets explicit Session"
-                        Expect.isNone (ClientJson.field "session" payload) "recall does not send selector field"
+                        Expect.equal (ClientJson.text "session" payload) "s" "recall targets explicit Session"
+                        Expect.isNone (ClientJson.field "selector" payload) "recall does not send selector field"
                         use page = JsonDocument.Parse "{\"entries\":[],\"cursor\":\"older\"}"
 
                         let firstId =
@@ -614,7 +650,9 @@ let tests =
 
                         let loaded, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(HistoryResponseFixtures.notification (firstId, page.RootElement)))
+                                (ClientEvent.Received(
+                                    HistoryResponseFixtures.notification "s" (firstId, page.RootElement)
+                                ))
                                 request
 
                         let refresh, effects = act (ClientAction.LoadHistory(None, None)) loaded
@@ -630,7 +668,7 @@ let tests =
                         let refreshed, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    HistoryResponseFixtures.notification (refreshId, newest.RootElement)
+                                    HistoryResponseFixtures.notification "s" (refreshId, newest.RootElement)
                                 ))
                                 refresh
 
@@ -649,7 +687,9 @@ let tests =
 
                         let exhausted, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(HistoryResponseFixtures.notification (pageId, newest.RootElement)))
+                                (ClientEvent.Received(
+                                    HistoryResponseFixtures.notification "s" (pageId, newest.RootElement)
+                                ))
                                 paging
 
                         Expect.isNone
@@ -663,7 +703,9 @@ let tests =
                         Expect.equal (ClientState.conversation changed).effort (Some "high") "local choice remains"
 
                         let bound, _ =
-                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) changed
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                                changed
 
                         let _, effects = act (ClientAction.SetBinding(Some "/other", None, None)) bound
 
@@ -674,13 +716,19 @@ let tests =
                                 | _ -> None)
 
                         Expect.isNone (ClientJson.field "reasoning_effort" payload) "omitted override stays omitted"
-                        Expect.equal (ClientJson.text "workdir" payload) "/other" "directory updated"
+
+                        Expect.equal
+                            (ClientJson.text "workdir" (payload.GetProperty "change"))
+                            "/other"
+                            "directory updated"
                     testCase "detail queries use session_id while settings are untargeted"
                     <| fun _ ->
                         let initial = ClientState.create "/tmp" "main"
 
                         let bound, _ =
-                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                                initial
 
                         let _, effects = act (ClientAction.OpenPanel PanelKind.Settings) bound
 
@@ -693,7 +741,7 @@ let tests =
                         Expect.isNone (ClientJson.field "session_id" payload) "settings query has no Session target"
 
                         let _, effects = act (ClientAction.LoadHistory(None, None)) bound
-                        Expect.equal (ClientJson.text "session_id" (sentHistoryRead effects)) "s" "detail uses ID"
+                        Expect.equal (ClientJson.text "session" (sentHistoryRead effects)) "s" "detail uses ID"
                     testCase "permission mode cycles Auto, Ask, and Plan without entering Bypass"
                     <| fun () ->
                         for current, expected in
@@ -713,7 +761,7 @@ let tests =
 
                             let bound, _ =
                                 (ClientTransition.update 0L)
-                                    (ClientEvent.Received(Notification.Session snapshot))
+                                    (ClientEvent.Received(ServerFrame.Event(HostEvent.Session snapshot)))
                                     (ClientState.create "/tmp" "main")
 
                             let _, effects = act ClientAction.CyclePermissionMode bound
@@ -728,7 +776,7 @@ let tests =
                                 Expect.equal owner "s" "the selected Session is bound"
                                 Expect.equal change.permission_mode (Some expected) "next mode"
                                 Expect.isNone change.model "only the mode changes"
-                            | other -> failtestf "expected a bind control, got %A" other
+                            | other -> failtestf "expected a bind control, got %O" other
 
                     testCase "/plan toggles draft and bound Session modes back to Ask"
                     <| fun () ->
@@ -745,7 +793,10 @@ let tests =
                             "draft returns to Ask"
 
                         let bound, _ =
-                            ClientTransition.update 0L (ClientEvent.Received(Notification.Session session)) draft
+                            ClientTransition.update
+                                0L
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                                draft
 
                         let entering, effects = act ClientAction.TogglePlanMode bound
 
@@ -767,7 +818,10 @@ let tests =
                             }
 
                         let plan, _ =
-                            ClientTransition.update 0L (ClientEvent.Received(Notification.Session snapshot)) entering
+                            ClientTransition.update
+                                0L
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session snapshot)))
+                                entering
 
                         let _, effects = act ClientAction.TogglePlanMode plan
                         Expect.equal (binding effects) SessionPermissionMode.Ask "bound Session returns to Ask"
@@ -775,7 +829,10 @@ let tests =
                     testCase "/plan exits an explicit or configured Bypass through Auto"
                     <| fun () ->
                         let receive snapshot state =
-                            ClientTransition.update 0L (ClientEvent.Received(Notification.Session snapshot)) state
+                            ClientTransition.update
+                                0L
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session snapshot)))
+                                state
                             |> fst
 
                         let withMode mode =
@@ -814,7 +871,8 @@ let tests =
                             ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
                         let bound =
-                            ClientState.create "/tmp" "main" |> receive (Notification.Session session)
+                            ClientState.create "/tmp" "main"
+                            |> receive (ServerFrame.Event(HostEvent.Session session))
 
                         let typed, _ =
                             act
@@ -840,7 +898,7 @@ let tests =
                                     }
                             }
 
-                        let observed = requesting |> receive (Notification.Session snapshot)
+                        let observed = requesting |> receive (ServerFrame.Event(HostEvent.Session snapshot))
                         Expect.isTrue (observed.pending.ContainsKey id) "binding awaits acceptance"
 
                         Expect.equal
@@ -850,7 +908,11 @@ let tests =
 
                         let accepted =
                             observed
-                            |> receive (Notification.Accepted(id, session.session, "control-" + id, 0L))
+                            |> receive (
+                                ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Control, id, session.session, "control-" + id, 0L)
+                                )
+                            )
 
                         Expect.isFalse (accepted.pending.ContainsKey id) "acceptance removes the pending binding"
 
@@ -868,7 +930,7 @@ let tests =
                     <| fun () ->
                         let bound, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Session session))
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
                                 (ClientState.create "/tmp" "main")
 
                         let picker =
@@ -897,7 +959,11 @@ let tests =
                             | Request.Control(_, ControlRequest.Bind(owner, change)) ->
                                 Expect.equal owner "s" "control uses the established Session identity"
                                 Expect.equal change.model model "unrelated model choice is omitted"
-                                Expect.equal change.reasoning_effort effort "clear remains distinct from omission"
+
+                                Expect.equal
+                                    change.reasoning_effort
+                                    (Change.ofOverride effort)
+                                    "clear remains distinct from omission"
 
                                 Expect.equal
                                     (request
@@ -911,7 +977,7 @@ let tests =
                     <| fun _ ->
                         let bound, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Session session))
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
                                 (ClientState.create "/tmp" "main")
 
                         let opened, _ = act (ClientAction.OpenPanel PanelKind.Settings) bound
@@ -937,7 +1003,11 @@ let tests =
 
                         let accepted, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Accepted(id, "s", "control-input", 9L)))
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(
+                                        HostReply.Accepted(AdmissionKind.Control, id, "s", "control-input", 9L)
+                                    )
+                                ))
                                 requesting
 
                         Expect.isNone accepted.panel.Value.request "admission clears the pending indicator"
@@ -966,7 +1036,9 @@ let tests =
                         let learned, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Settings(id, SettingsFixtures.snapshot response.RootElement)
+                                    ServerFrame.Reply(
+                                        HostReply.Settings(id, SettingsFixtures.snapshot response.RootElement)
+                                    )
                                 ))
                                 awaiting
 
@@ -1013,9 +1085,13 @@ let tests =
                         let loaded, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Settings(
-                                        id,
-                                        SettingsFixtures.snapshot (projectDefaults "/project" "project-model" "high")
+                                    ServerFrame.Reply(
+                                        HostReply.Settings(
+                                            id,
+                                            SettingsFixtures.snapshot (
+                                                projectDefaults "/project" "project-model" "high"
+                                            )
+                                        )
                                     )
                                 ))
                                 loading
@@ -1058,9 +1134,11 @@ let tests =
                         let loaded, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Settings(
-                                        id,
-                                        SettingsFixtures.snapshot (projectDefaults "/first" "first-model" "medium")
+                                    ServerFrame.Reply(
+                                        HostReply.Settings(
+                                            id,
+                                            SettingsFixtures.snapshot (projectDefaults "/first" "first-model" "medium")
+                                        )
                                     )
                                 ))
                                 loading
@@ -1090,9 +1168,11 @@ let tests =
                         let refreshed, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Settings(
-                                        id,
-                                        SettingsFixtures.snapshot (projectDefaults "/second" "second-model" "high")
+                                    ServerFrame.Reply(
+                                        HostReply.Settings(
+                                            id,
+                                            SettingsFixtures.snapshot (projectDefaults "/second" "second-model" "high")
+                                        )
                                     )
                                 ))
                                 moved
@@ -1150,7 +1230,7 @@ let tests =
                         | MessageTarget.Selector(_, setup) ->
                             Expect.equal
                                 setup.reasoning_effort
-                                (Some None)
+                                (Galatea.Protocol.Change.Clear)
                                 "explicit null suppresses inheritance at admission"
                         | _ -> failtest "Expected draft selector"
                     testCase "late defaults stay with their originating draft and latest directory query"
@@ -1168,9 +1248,11 @@ let tests =
                         let latest, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Settings(
-                                        latestId,
-                                        SettingsFixtures.snapshot (projectDefaults "/first" "latest-model" "high")
+                                    ServerFrame.Reply(
+                                        HostReply.Settings(
+                                            latestId,
+                                            SettingsFixtures.snapshot (projectDefaults "/first" "latest-model" "high")
+                                        )
                                     )
                                 ))
                                 back
@@ -1178,9 +1260,11 @@ let tests =
                         let stale, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Settings(
-                                        firstId,
-                                        SettingsFixtures.snapshot (projectDefaults "/first" "old-model" "low")
+                                    ServerFrame.Reply(
+                                        HostReply.Settings(
+                                            firstId,
+                                            SettingsFixtures.snapshot (projectDefaults "/first" "old-model" "low")
+                                        )
                                     )
                                 ))
                                 latest
@@ -1200,9 +1284,11 @@ let tests =
                         let received, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Settings(
-                                        id,
-                                        SettingsFixtures.snapshot (projectDefaults "/first" "main-model" "medium")
+                                    ServerFrame.Reply(
+                                        HostReply.Settings(
+                                            id,
+                                            SettingsFixtures.snapshot (projectDefaults "/first" "main-model" "medium")
+                                        )
                                     )
                                 ))
                                 other
@@ -1225,14 +1311,18 @@ let tests =
                         let id, _ = sentSettings effects
 
                         let bound, _ =
-                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) loading
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                                loading
 
                         let after, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Settings(
-                                        id,
-                                        SettingsFixtures.snapshot (projectDefaults "/tmp" "project-model" "low")
+                                    ServerFrame.Reply(
+                                        HostReply.Settings(
+                                            id,
+                                            SettingsFixtures.snapshot (projectDefaults "/tmp" "project-model" "low")
+                                        )
                                     )
                                 ))
                                 bound
@@ -1258,9 +1348,13 @@ let tests =
                         let loaded, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Settings(
-                                        id,
-                                        SettingsFixtures.snapshot (projectDefaults "/project" "project-model" "high")
+                                    ServerFrame.Reply(
+                                        HostReply.Settings(
+                                            id,
+                                            SettingsFixtures.snapshot (
+                                                projectDefaults "/project" "project-model" "high"
+                                            )
+                                        )
                                     )
                                 ))
                                 loading
@@ -1276,10 +1370,9 @@ let tests =
                         let failed, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some id
-                                            session = None
+                                            owner = ProblemOwner.Request id
                                             code = ProblemCode.Refused
                                             text = "Invalid project configuration."
                                         }
@@ -1302,7 +1395,9 @@ let tests =
                         let initial = ClientState.create "/tmp" "main"
 
                         let bound, _ =
-                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                                initial
 
                         let loading, effects =
                             ClientTransition.update 0L ClientEvent.LoadConfiguration bound
@@ -1318,7 +1413,9 @@ let tests =
                         let loaded, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Settings(id, SettingsFixtures.snapshot response.RootElement)
+                                    ServerFrame.Reply(
+                                        HostReply.Settings(id, SettingsFixtures.snapshot response.RootElement)
+                                    )
                                 ))
                                 loading
 
@@ -1336,7 +1433,9 @@ let tests =
                         let initial = ClientState.create "/tmp" "main"
 
                         let bound, _ =
-                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                                initial
 
                         let loading, effects =
                             act
@@ -1361,11 +1460,15 @@ let tests =
                         let initial = ClientState.create "/tmp" "main"
 
                         let bound, _ =
-                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                                initial
 
                         let streamed, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Delta("s", Some "turn", false, "partial")))
+                                (ClientEvent.Received(
+                                    ServerFrame.Event(HostEvent.Delta("s", Some "turn", false, "partial"))
+                                ))
                                 bound
 
                         let settled, _ =
@@ -1380,12 +1483,14 @@ let tests =
                     <| fun _ ->
                         let bound, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Session session))
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
                                 (ClientState.create "/tmp" "main")
 
                         let streamed, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Delta("s", Some "turn", true, "Visible summary")))
+                                (ClientEvent.Received(
+                                    ServerFrame.Event(HostEvent.Delta("s", Some "turn", true, "Visible summary"))
+                                ))
                                 bound
 
                         let expanded, effects =
@@ -1403,7 +1508,9 @@ let tests =
                         let initial = ClientState.create "/tmp" "main"
 
                         let bound, _ =
-                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                                initial
 
                         let result =
                             {
@@ -1459,7 +1566,11 @@ let tests =
 
                         let admitted, effects =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Accepted(renamed.id, "s", "input-id", 2L)))
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(
+                                        HostReply.Accepted(AdmissionKind.Message, renamed.id, "s", "input-id", 2L)
+                                    )
+                                ))
                                 sharing
 
                         Expect.equal admitted.conversations["main"].items.Count 1 "admission updates same row"
@@ -1485,7 +1596,9 @@ let tests =
 
                         let retained, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(HistoryResponseFixtures.notification (recallId, page.RootElement)))
+                                (ClientEvent.Received(
+                                    HistoryResponseFixtures.notification "s" (recallId, page.RootElement)
+                                ))
                                 admitted
 
                         Expect.equal retained.conversations["main"].items.Count 1 "history merges into the same row"
@@ -1509,7 +1622,7 @@ let tests =
                     <| fun _ ->
                         let bound, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Session session))
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
                                 (ClientState.create "/tmp" "main")
 
                         let result =
@@ -1620,7 +1733,9 @@ let tests =
                         let initial = ClientState.create "/tmp" "main"
 
                         let bound, _ =
-                            (ClientTransition.update 0L) (ClientEvent.Received(Notification.Session session)) initial
+                            (ClientTransition.update 0L)
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                                initial
 
                         let loading, effects = act (ClientAction.LoadHistory(None, None)) bound
 
@@ -1637,7 +1752,7 @@ let tests =
                         let listed, background =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    HistoryResponseFixtures.notification (historyId, page.RootElement)
+                                    HistoryResponseFixtures.notification "s" (historyId, page.RootElement)
                                 ))
                                 loading
 
@@ -1667,7 +1782,7 @@ let tests =
                         let _, referenceEffects = act ClientAction.CopyLatest referenced
 
                         Expect.equal
-                            (ClientJson.text "view" (sentHistoryRead referenceEffects))
+                            (ClientJson.text "kind" ((sentHistoryRead referenceEffects).GetProperty("view")))
                             "record_text"
                             "an exact record containing references still requires source loading"
 
@@ -1691,18 +1806,27 @@ let tests =
                                 | _ -> None)
 
                         Expect.isEmpty effects "copy reuses the transcript's in-flight read"
-                        Expect.equal (ClientJson.text "record" firstBody) "m-turn" "the read names the stored message"
+
+                        Expect.equal
+                            (ClientJson.text "record" (firstBody.GetProperty("view")))
+                            "m-turn"
+                            "the read names the stored message"
+
                         Expect.isFalse (fst (firstBody.TryGetProperty "entry")) "display identity stays client-side"
-                        Expect.equal (ClientJson.number "maximum_bytes" firstBody) 16384L "backend chunk bound"
+
+                        Expect.equal
+                            (ClientJson.number "maximum_bytes" (firstBody.GetProperty("view").GetProperty("range")))
+                            16384L
+                            "backend chunk bound"
 
                         use chunk1 =
                             JsonDocument.Parse
-                                "{\"record\":\"m-turn\",\"field\":\"text\",\"range_start\":0,\"range_end\":3,\"total_bytes\":8,\"complete\":false,\"text\":\"界\"}"
+                                "{\"record\":\"m-turn\",\"field\":{\"kind\":\"text\"},\"range_start\":0,\"range_end\":3,\"total_bytes\":8,\"complete\":false,\"text\":\"界\"}"
 
                         let partial, effects =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    HistoryResponseFixtures.notification (firstId, chunk1.RootElement)
+                                    HistoryResponseFixtures.notification "s" (firstId, chunk1.RootElement)
                                 ))
                                 requesting
 
@@ -1712,7 +1836,10 @@ let tests =
                                 | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
                                 | _ -> None)
 
-                        Expect.equal (ClientJson.number "offset" secondBody) 3L "next chunk starts at byte boundary"
+                        Expect.equal
+                            (ClientJson.number "offset" (secondBody.GetProperty("view").GetProperty("range")))
+                            3L
+                            "next chunk starts at byte boundary"
 
                         Expect.equal
                             partial.conversations["main"].items["stream:turn"].text
@@ -1721,12 +1848,12 @@ let tests =
 
                         use chunk2 =
                             JsonDocument.Parse
-                                "{\"record\":\"m-turn\",\"field\":\"text\",\"range_start\":3,\"range_end\":8,\"total_bytes\":8,\"complete\":true,\"text\":\" done\"}"
+                                "{\"record\":\"m-turn\",\"field\":{\"kind\":\"text\"},\"range_start\":3,\"range_end\":8,\"total_bytes\":8,\"complete\":true,\"text\":\" done\"}"
 
                         let loaded, copied =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    HistoryResponseFixtures.notification (secondId, chunk2.RootElement)
+                                    HistoryResponseFixtures.notification "s" (secondId, chunk2.RootElement)
                                 ))
                                 partial
 
@@ -1746,7 +1873,7 @@ let tests =
                         let _, duplicate =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    HistoryResponseFixtures.notification (secondId, chunk2.RootElement)
+                                    HistoryResponseFixtures.notification "s" (secondId, chunk2.RootElement)
                                 ))
                                 loaded
 
@@ -1758,7 +1885,7 @@ let tests =
                             ClientTransition.update
                                 0L
                                 (ClientEvent.Received(
-                                    HistoryResponseFixtures.notification (secondId, chunk2.RootElement)
+                                    HistoryResponseFixtures.notification "s" (secondId, chunk2.RootElement)
                                 ))
                                 switched
 
@@ -1775,10 +1902,9 @@ let tests =
                         let failed, failedEffects =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some secondId
-                                            session = None
+                                            owner = ProblemOwner.Request secondId
                                             code = ProblemCode.Refused
                                             text = "Content is unavailable."
                                         }
@@ -1795,7 +1921,7 @@ let tests =
                         let _, late =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    HistoryResponseFixtures.notification (secondId, chunk2.RootElement)
+                                    HistoryResponseFixtures.notification "s" (secondId, chunk2.RootElement)
                                 ))
                                 disconnected
 
@@ -1807,7 +1933,7 @@ let tests =
                         let _, lateCopy =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    HistoryResponseFixtures.notification (secondId, chunk2.RootElement)
+                                    HistoryResponseFixtures.notification "s" (secondId, chunk2.RootElement)
                                 ))
                                 replaced
 
@@ -1858,7 +1984,7 @@ let tests =
 
                                     if host.IsCompleted then
                                         let! awaited2 = host
-                                        failtestf "Host exited before clients connected: %A" (awaited2)
+                                        failtestf "Host exited before clients connected: %O" (awaited2)
 
                                     let firstConnection =
                                         Task.Run<Result<IClientConnection, string>>(fun () ->
@@ -1880,21 +2006,21 @@ let tests =
                                         exchange
                                             client
                                             1024
-                                            ("{\"kind\":\"message\",\"id\":\"one\",\"session\":\"main\",\"text\":\"hello\",\"attachments\":[\"attachment.txt\"],\"workdir\":"
-                                             + JsonSerializer.Serialize(root)
-                                             + "}")
+                                            ("{\"v\":2,\"type\":\"request\",\"op\":\"session.message\",\"id\":\"one\",\"args\":{\"text\":\"hello\",\"attachments\":[\"attachment.txt\"],\"context_only\":false,\"target\":{\"kind\":\"selector\",\"selector\":\"main\",\"setup\":{\"workdir\":"
+                                             + TestJson.text (root)
+                                             + "}}}}")
                                             timeout.Token
 
                                     let! awaited4 = response
                                     use receipt = JsonDocument.Parse(awaited4 |> ok)
 
                                     Expect.equal
-                                        (receipt.RootElement.GetProperty("kind").GetString())
-                                        "accepted"
+                                        (TestJson.operation receipt.RootElement)
+                                        "session.message"
                                         "durable admission"
 
                                     let admittedSession =
-                                        receipt.RootElement.GetProperty("session").GetString()
+                                        (TestJson.payload receipt.RootElement).GetProperty("session").GetString()
                                         |> Option.ofObj
                                         |> Option.defaultWith (fun () ->
                                             failtest "Admission did not return a Session ID.")
@@ -1904,12 +2030,14 @@ let tests =
                                     let bound, _ =
                                         (ClientTransition.update 0L)
                                             (ClientEvent.Received(
-                                                Notification.Session
-                                                    { session with
-                                                        session = admittedSession
-                                                        workspace =
-                                                            WorkspaceSnapshot.Dir(root, SnapshotAccess.ReadWrite)
-                                                    }
+                                                ServerFrame.Event(
+                                                    HostEvent.Session
+                                                        { session with
+                                                            session = admittedSession
+                                                            workspace =
+                                                                WorkspaceSnapshot.Dir(root, SnapshotAccess.ReadWrite)
+                                                        }
+                                                )
                                             ))
                                             ui
 
@@ -1935,31 +2063,41 @@ let tests =
                                             "follow-up targets admitted Session"
 
                                         Expect.isNone (Message.workdir value) "follow-up omits creation-only directory"
-                                    | other -> failtestf "Expected a message, got %A" other
+                                    | other -> failtestf "Expected a message, got %O" other
 
                                     let second = exchange client 1024 (ClientProtocol.encode message) timeout.Token
                                     let! awaited5 = second
                                     use secondReceipt = JsonDocument.Parse(awaited5 |> ok)
 
                                     Expect.equal
-                                        (secondReceipt.RootElement.GetProperty("kind").GetString())
-                                        "accepted"
+                                        (TestJson.operation secondReceipt.RootElement)
+                                        "session.message"
                                         "second message omits creation-only workdir"
 
                                     let history =
                                         exchange
                                             client
                                             1_048_576
-                                            ("{\"kind\":\"history\",\"id\":\"wire-history\",\"view\":\"conversation\",\"session_id\":"
-                                             + JsonSerializer.Serialize(admittedSession)
-                                             + ",\"page_size\":32}")
+                                            (ClientProtocol.encode (
+                                                Request.ReadHistory(
+                                                    "wire-history",
+                                                    {
+                                                        session = admittedSession
+                                                        view =
+                                                            HistoryReadView.Conversation
+                                                                { ConversationQuery.empty with
+                                                                    pageSize = 32
+                                                                }
+                                                    }
+                                                )
+                                            ))
                                             timeout.Token
 
                                     let! awaited6 = history
                                     use page = JsonDocument.Parse(awaited6 |> ok)
 
                                     let entries =
-                                        page.RootElement
+                                        (TestJson.payload page.RootElement)
                                             .GetProperty("items")
                                             .GetProperty("page")
                                             .GetProperty("messages")
@@ -1988,14 +2126,14 @@ let tests =
                                         (exchange
                                             otherClient
                                             1024
-                                            "{\"kind\":\"sessions\",\"id\":\"still-connected\"}"
+                                            "{\"v\":2,\"type\":\"request\",\"id\":\"still-connected\",\"op\":\"session.list\",\"args\":{\"include_ended\":false,\"attention_only\":false}}"
                                             timeout.Token)
 
                                     let stillConnected = awaited8 |> ok |> ClientProtocol.decode 1_048_576 |> ok
 
                                     match stillConnected with
-                                    | Notification.Sessions("still-connected", _) -> ()
-                                    | other -> failtestf "Remaining client lost the shared host: %A" other
+                                    | ServerFrame.Reply(HostReply.Sessions("still-connected", _)) -> ()
+                                    | other -> failtestf "Remaining client lost the shared host: %O" other
 
                                     do! otherClient.Close().WaitAsync(timeout.Token)
                                     Expect.isFalse host.IsCompleted "last client exit keeps the shared host running"
@@ -2012,14 +2150,16 @@ let tests =
                                                         let! awaited11 = observer.Read(timeout.Token)
 
                                                         match awaited11 with
-                                                        | Some(Ok(Notification.Session snapshot)) when
+                                                        | Some(Ok(ServerFrame.Event(HostEvent.SummaryUpdated {
+                                                                                                                 snapshot = snapshot
+                                                                                                             }))) when
                                                             snapshot.session = admittedSession
                                                             ->
                                                             idle <- snapshot.state = SessionRunState.Idle
-                                                        | Some(Ok(Notification.Problem problem)) ->
-                                                            failtestf "%A" problem
+                                                        | Some(Ok(ServerFrame.Problem problem)) ->
+                                                            failtestf "%O" problem
                                                         | Some(Ok _) -> ()
-                                                        | Some(Error detail) -> failtest detail
+                                                        | Some(Error detail) -> failtest detail.text
                                                         | None ->
                                                             failtest
                                                                 "Host disconnected before admitted work completed."
@@ -2130,17 +2270,18 @@ let tests =
                                                                 exchange
                                                                     client
                                                                     1024
-                                                                    "{\"kind\":\"sessions\",\"id\":\"mine\"}"
+                                                                    "{\"v\":2,\"type\":\"request\",\"id\":\"mine\",\"op\":\"session.list\",\"args\":{\"include_ended\":false,\"attention_only\":false}}"
                                                                     timeout.Token
 
                                                             let response = awaited16 |> ok
 
                                                             match ClientProtocol.decode 1048576 response |> ok with
-                                                            | Notification.Sessions("mine", _) -> return ()
+                                                            | ServerFrame.Reply(HostReply.Sessions("mine", _)) ->
+                                                                return ()
                                                             | value ->
                                                                 return
                                                                     failtestf
-                                                                        "Expected a correlated sessions response, got %A"
+                                                                        "Expected a correlated sessions response, got %O"
                                                                         value
                                                         })
                                                     (fun () -> task { return! client.Close() }))

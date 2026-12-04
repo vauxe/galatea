@@ -28,7 +28,7 @@ module internal SetupCommand =
 
     let private settingsReply =
         Result.bind (function
-            | Notification.Settings(_, settings) -> Ok settings
+            | ServerFrame.Reply(HostReply.Settings(_, settings)) -> Ok settings
             | _ -> Error "Expected a settings reply.")
 
     let private getSettings connection cancellation =
@@ -79,7 +79,7 @@ module internal SetupCommand =
                             Request.Settings(CliRequest.id (), SettingsRequest.Update(version, sections))
 
                         match! CliRequest.exchangeTracked connection cancellation cancellation ignore request with
-                        | Ok(Notification.Settings(_, settings)) -> return Ok(Ok settings)
+                        | Ok(ServerFrame.Reply(HostReply.Settings(_, settings))) -> return Ok(Ok settings)
                         | Ok _ -> return Ok(Error(SaveFailure.Uncertain "Expected a settings reply."))
                         | Error(CliRequest.ExchangeError.HostProblem problem) when
                             problem.text = ClientSettings.conflict
@@ -222,7 +222,8 @@ module internal SetupCommand =
                                 return
                                     reply
                                     |> Result.bind (function
-                                        | Notification.AvailableModels(_, available) -> Ok available.models
+                                        | ServerFrame.Reply(HostReply.AvailableModels(_, available)) ->
+                                            Ok available.models
                                         | _ -> Error "Expected a model list.")
                             })
                 | LocalRegistration custom ->

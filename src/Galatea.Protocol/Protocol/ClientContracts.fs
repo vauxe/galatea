@@ -146,21 +146,20 @@ module internal RequestChecks =
         | Some number when number < 0L -> Error(path + " must be nonnegative.")
         | _ -> Ok value
 
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type HostTaskState =
     | Pending
     | Running
     | WaitingForPermission
     | WaitingForAnswer
 
-    member this.key = WireValues.key this
+    member this.key =
+        match this with
+        | HostTaskState.Pending -> "pending"
+        | HostTaskState.Running -> "running"
+        | HostTaskState.WaitingForPermission -> "waiting_for_permission"
+        | HostTaskState.WaitingForAnswer -> "waiting_for_answer"
 
-    interface IWireValue<HostTaskState> with
-        member this.key = this.key
-
-        static member parse value =
-            WireValues.tryParse<HostTaskState> value
-            |> ResultWorkflow.ofOption "is not a known HostTaskState."
 
 type HostTaskStatus =
     {
@@ -204,16 +203,13 @@ type HostStatusSnapshot =
     }
 
 /// Stable filters for an authorized, paged Session listing.
-[<WireContract("", "kind", "id")>]
 type SessionsQuery =
     {
         session_id: string option
         query: string option
         directory: string option
         state: SessionRunState option
-        [<WireField("include_ended=false!")>]
         include_ended: bool
-        [<WireField("attention_only=false!")>]
         attention_only: bool
         cursor: string option
         page_size: int option
@@ -242,8 +238,6 @@ module SessionsQuery =
             return query
         }
 
-    let decode root =
-        HostJson.decode<SessionsQuery> root |> Result.bind validate
 
 type ToolSummary =
     {
@@ -253,23 +247,14 @@ type ToolSummary =
     }
 
 /// Byte ranges and history queries are decoded before client or backend state handling.
-[<WireContract("")>]
-type HistoryRange =
-    {
-        [<WireField("offset=0")>]
-        offset: int64
-        [<WireField("maximum_bytes=16384")>]
-        maximumBytes: int
-    }
+type HistoryRange = { offset: int64; maximumBytes: int }
 
-[<WireContract("")>]
 type ConversationQuery =
     {
         query: string option
         around: RecordId option
         cursor: string option
         after: int64 option
-        [<WireField("page_size=20")>]
         pageSize: int
     }
 
@@ -283,23 +268,17 @@ module ConversationQuery =
             pageSize = 20
         }
 
-[<RequireQualifiedAccess; WireContract("view", "kind", "id", "session_id")>]
+[<RequireQualifiedAccess>]
 type HistoryReadView =
-    | [<WireCase("input_draft", "record")>] InputDraft of RecordId
+    | InputDraft of RecordId
     | Context
-    | [<WireCase("request_preview", "offset")>] RequestPreview of offset: int
-    | [<WireCase("record_text", "record", "field=\"text\"", "")>] RecordText of
-        record: RecordId *
-        field: RecordField *
-        range: HistoryRange
-    | [<WireCase("conversation", "")>] Conversation of ConversationQuery
+    | RequestPreview of offset: int
+    | RecordText of record: RecordId * field: RecordField * range: HistoryRange
+    | Conversation of ConversationQuery
 
-[<WireContract("", "kind", "id")>]
 type HistoryRead =
     {
-        [<WireField("session_id")>]
         session: string
-        [<WireField("")>]
         view: HistoryReadView
     }
 
@@ -335,15 +314,41 @@ module HistoryRead =
             return request
         }
 
-    let decode root =
-        HostJson.decode<HistoryRead> root |> Result.bind validate
 
-[<WireContract("")>]
+[<RequireQualifiedAccess>]
+type Change<'T> =
+    | Keep
+    | Clear
+    | Set of 'T
+
+module Change =
+    let apply current =
+        function
+        | Change.Keep -> current
+        | Change.Clear -> None
+        | Change.Set value -> Some value
+
+    let replace =
+        function
+        | None -> Change.Clear
+        | Some value -> Change.Set value
+
+    let ofOverride =
+        function
+        | None -> Change.Keep
+        | Some value -> replace value
+
+    let toOverride =
+        function
+        | Change.Keep -> None
+        | Change.Clear -> Some None
+        | Change.Set value -> Some(Some value)
+
 type BindingRequest =
     {
         provider: string option
         model: string option
-        reasoning_effort: WirePatch<string>
+        reasoning_effort: Change<string>
         workdir: string option
         tools: string list option
         permission_mode: SessionPermissionMode option
@@ -354,34 +359,30 @@ module BindingRequest =
         {
             provider = None
             model = None
-            reasoning_effort = None
+            reasoning_effort = Change.Keep
             workdir = None
             tools = None
             permission_mode = None
         }
 
     let internal validate change =
-        RequestChecks.modelOptions change.provider change.model (Option.flatten change.reasoning_effort)
+        RequestChecks.modelOptions change.provider change.model (Change.apply None change.reasoning_effort)
 
-[<WireContract("")>]
 type IdleOverrides =
     {
         binding: BindingRequest option
         max_budget: int64 option
     }
 
-[<RequireQualifiedAccess; WireContract("control", "kind", "id")>]
+[<RequireQualifiedAccess>]
 type ControlRequest =
     | Cancel of session: string * input: string option
     | Close of session: string
     | Compact of session: string * focus: string option
-    | [<WireCase("rewind", "session", "before_input")>] Rewind of session: string * beforeInput: string
-    | [<WireCase("fork", "session", "selector", "before_input")>] Fork of
-        session: string *
-        selector: string *
-        beforeInput: string option
+    | Rewind of session: string * beforeInput: string
+    | Fork of session: string * selector: string * beforeInput: string option
     | Budget of session: string * tokens: int64
-    | [<WireCase("bind", "session", "")>] Bind of session: string * change: BindingRequest
+    | Bind of session: string * change: BindingRequest
 
 module ControlRequest =
     let validate request =
@@ -400,6 +401,3 @@ module ControlRequest =
 
             return request
         }
-
-    let decode root =
-        HostJson.decode<ControlRequest> root |> Result.bind validate

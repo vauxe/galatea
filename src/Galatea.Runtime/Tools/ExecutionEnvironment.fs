@@ -119,7 +119,7 @@ module internal ExecutionEnvironment =
             let restore =
                 [
                     for name, alias, _ in environment do
-                        yield sprintf "export %s=\"$%s\"" name alias
+                        yield $"export {name}=\"${alias}\""
                         yield "unset " + alias
                     yield "exec \"$@\""
                 ]

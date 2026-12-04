@@ -67,9 +67,14 @@ let private existingTests =
                     let state =
                         groupsWith [ visible ]
                         |> apply (ClientAction.Group(GroupAction.Open "group"))
+                        |> ClientRequests.registerSubscription (
+                            Request.Group("runtime", GroupRequest.Subscribe(Some "group"))
+                        )
                         |> ClientTransition.update
                             0L
-                            (ClientEvent.Received(Notification.Group("runtime", GroupReply.Subscribed(Some visible))))
+                            (ClientEvent.Received(
+                                ServerFrame.Reply(HostReply.Group("runtime", GroupReply.Subscribed(Some visible)))
+                            ))
                         |> fst
 
                     let screen, tree = frame 140 40 ignore state
@@ -369,7 +374,7 @@ let private existingTests =
                         PanelKind.Profiles, profiles, "", FormField.ProfileFilter
                     ] do
                     testCase (
-                        sprintf "%A opens on list and inline filter keeps rows stable through clear and close" kind
+                        sprintf "%O opens on list and inline filter keeps rows stable through clear and close" kind
                     )
                     <| fun () ->
                         let state = create ()
@@ -429,7 +434,7 @@ let private existingTests =
                         PanelKind.Hub, sessions, FormField.HubQuery, ClientAction.SearchSessions None
                         PanelKind.Tools, tools, FormField.CapabilityQuery, ClientAction.SearchCapabilities
                     ] do
-                    testCase (sprintf "%A Enter submits inline search and returns to list" kind)
+                    testCase (sprintf "%O Enter submits inline search and returns to list" kind)
                     <| fun () ->
                         let state =
                             create () |> apply (ClientAction.FocusPanelFilter field) |> set field "read"
@@ -450,10 +455,33 @@ let private existingTests =
                 <| fun () ->
                     let states =
                         [
-                            for kind in FSharp.Reflection.FSharpType.GetUnionCases typeof<PanelKind> do
-                                let value =
-                                    FSharp.Reflection.FSharpValue.MakeUnion(kind, [||]) |> nonNull :?> PanelKind
-
+                            for value in
+                                [
+                                    PanelKind.Settings
+                                    PanelKind.SettingsDetail
+                                    PanelKind.Profiles
+                                    PanelKind.GroupEditor
+                                    PanelKind.ProfileDetail
+                                    PanelKind.ModelPicker
+                                    PanelKind.ChoicePicker
+                                    PanelKind.BackdropDim
+                                    PanelKind.PathPicker
+                                    PanelKind.Hub
+                                    PanelKind.Search
+                                    PanelKind.Status
+                                    PanelKind.Context
+                                    PanelKind.Question
+                                    PanelKind.Tools
+                                    PanelKind.Call
+                                    PanelKind.Item
+                                    PanelKind.Diagnostics
+                                    PanelKind.Btw
+                                    PanelKind.Notice
+                                    PanelKind.Rename
+                                    PanelKind.Close
+                                    PanelKind.Leave
+                                    PanelKind.Rewind
+                                ] do
                                 match PanelRouter.tryCreate value "" with
                                 | Some state -> yield PanelRouter.openPanel state (initial ())
                                 | None -> ()

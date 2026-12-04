@@ -323,29 +323,35 @@ type internal AvatarView
                 if isParked request then
                     "parked (0 fps)"
                 else
-                    sprintf "%d fps" renderFps
+                    $"{renderFps} fps"
+
+            let device = if renderer.IsSoftware then "CPU" else "GPU"
+
+            let composition =
+                match state.Composition with
+                | Composition.Full -> "Full"
+                | Composition.UpperBody -> "UpperBody"
+                | Composition.Close -> "Close"
+
+            let action =
+                match state.Action with
+                | Action.Idle -> "Idle"
+                | Action.Wave -> "Wave"
+                | Action.Nod -> "Nod"
+                | Action.Dance -> "Dance"
+
+            let expression =
+                match state.Expression with
+                | Expression.Neutral -> "Neutral"
+                | Expression.Happy -> "Happy"
+                | Expression.Surprise -> "Surprise"
+                | Expression.Shy -> "Shy"
+                | Expression.Troubled -> "Troubled"
 
             let details =
                 [
-                    sprintf "%s %s / %.1f ms" (if renderer.IsSoftware then "CPU" else "GPU") rate renderMs
-                    sprintf
-                        "%s / %.0f%% · %s / %s"
-                        (match state.Composition with
-                         | Composition.Full -> "Full"
-                         | Composition.UpperBody -> "UpperBody"
-                         | Composition.Close -> "Close")
-                        (state.Zoom * 100.f)
-                        (match state.Action with
-                         | Action.Idle -> "Idle"
-                         | Action.Wave -> "Wave"
-                         | Action.Nod -> "Nod"
-                         | Action.Dance -> "Dance")
-                        (match state.Expression with
-                         | Expression.Neutral -> "Neutral"
-                         | Expression.Happy -> "Happy"
-                         | Expression.Surprise -> "Surprise"
-                         | Expression.Shy -> "Shy"
-                         | Expression.Troubled -> "Troubled")
+                    $"{device} {rate} / {renderMs:F1} ms"
+                    $"{composition} / {state.Zoom * 100.f:F0}%% · {action} / {expression}"
                     renderer.Description
                     "Drag orbit · Right-drag pan · Wheel zoom"
                 ]

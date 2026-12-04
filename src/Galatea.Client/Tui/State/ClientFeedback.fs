@@ -64,6 +64,7 @@ type ClientOperation =
         match request with
         | Request.Message _ -> ClientOperation.Message
         | Request.Answer _ -> ClientOperation.Answer
+        | Request.GetSession _ -> ClientOperation.SessionMetadata
         | Request.Sessions _ -> ClientOperation.Sessions
         | Request.Rename _ -> ClientOperation.Rename
         | Request.Btw _ -> ClientOperation.Btw
@@ -79,6 +80,7 @@ type ClientOperation =
         | Request.Group(_, GroupRequest.History _) -> ClientOperation.GroupHistory
         | Request.Group(_, GroupRequest.Post _) -> ClientOperation.GroupPost
         | Request.Group _ -> ClientOperation.GroupManagement
+        | Request.SubscribeSession _
         | Request.Subscribe _
         | Request.QuitAgent _ -> ClientOperation.Control
 
@@ -238,7 +240,7 @@ module ClientFeedback =
     let confirm text feedback = confirmation true text feedback
 
     let permissionMode (mode: SessionPermissionMode) feedback =
-        confirmation false (sprintf "Permission mode: %s." mode.key) feedback
+        confirmation false ($"Permission mode: {mode.key}.") feedback
 
     let confirmationId feedback =
         feedback.progress

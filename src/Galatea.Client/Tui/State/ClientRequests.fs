@@ -6,15 +6,42 @@ open Galatea.Protocol
 
 /// Request identity, response ownership, supersession, and admission to the transport.
 module internal ClientRequests =
-    let accepts event (state: ClientSnapshot) =
+    let correlate event (state: ClientSnapshot) =
         match event with
-        | ClientEvent.Received notification ->
-            match Response.requestId notification with
+        | ClientEvent.Received frame ->
+            match Response.requestId frame with
+            | None -> if Response.consistent frame then Some event else None
             | Some id ->
-                state.pending.TryFind id
-                |> Option.forall (fun pending -> Response.matches pending.request notification)
-            | None -> true
-        | _ -> true
+                match state.pending.TryFind id with
+                | None -> None
+                | Some owner when Response.matches owner.request frame -> Some event
+                | Some _ -> Some(ClientEvent.InvalidReply(id, Response.mismatch))
+        | ClientEvent.InvalidReply(id, _) when not (state.pending.ContainsKey id) -> None
+        | _ -> Some event
+
+    let registerSubscription request (state: ClientSnapshot) =
+        let sameStream previous =
+            match request, previous with
+            | Request.SessionSubscription _, Request.SessionSubscription _
+            | Request.Group(_, GroupRequest.Subscribe _), Request.Group(_, GroupRequest.Subscribe _) -> true
+            | _ -> false
+
+        let pending =
+            state.pending |> Map.filter (fun _ owner -> not (sameStream owner.request))
+
+        let owner =
+            {
+                request = request
+                target = state.active.target
+                panelScope = None
+                current = true
+                context = RequestContext.Default
+                unconfirmed = false
+            }
+
+        { state with
+            pending = pending.Add(Request.id request, owner)
+        }
 
     let localOwner target action = FeedbackOwner.Local(target, action)
 

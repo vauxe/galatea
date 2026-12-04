@@ -149,11 +149,11 @@ type Screen(width: int, height: int) =
         let columns = TextWidth.cluster text start length
 
         if columns = 0 then
-            failtestf "renderer emitted a zero-width cluster %A" (text.Substring(start, length))
+            failtestf "renderer emitted a zero-width cluster %O" (text.Substring(start, length))
 
         if row < 0 || row >= height || column < 0 || column + columns > width then
             failtestf
-                "printing %A at (%d, %d) would wrap or leave the screen"
+                "printing %O at (%d, %d) would wrap or leave the screen"
                 (text.Substring(start, length))
                 column
                 row
@@ -166,7 +166,7 @@ type Screen(width: int, height: int) =
             joinable <> ""
             && StringInfo.GetNextTextElementLength(joinable + printed, 0) > joinable.Length
         then
-            failtestf "printing %A right after %A would join them into one character" printed joinable
+            failtestf "printing %O right after %O would join them into one character" printed joinable
 
         breakWide column row
 
@@ -273,7 +273,7 @@ type Screen(width: int, height: int) =
 
                 if actual <> expected then
                     failtestf
-                        "%s: cell (%d, %d) shows %A, expected %A\nscreen: %A\nframe:  %A"
+                        "%s: cell (%d, %d) shows %O, expected %O\nscreen: %O\nframe:  %O"
                         message
                         x
                         y

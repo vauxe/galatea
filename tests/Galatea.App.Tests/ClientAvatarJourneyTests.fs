@@ -18,7 +18,7 @@ open Galatea.App.TerminalInteractionTests
 open Galatea.App.ClientAvatarFixture
 
 let private parkedPmx display =
-    testCaseTask (sprintf "%A settled sleep parks after acceptance, refreshes once, and wakes on input" display)
+    testCaseTask (sprintf "%O settled sleep parks after acceptance, refreshes once, and wakes on input" display)
     <| fun () ->
         task {
             use settledFrames = new SemaphoreSlim(0)
@@ -854,10 +854,10 @@ let private journeys =
                             | Request.Settings(id, SettingsRequest.Get _) ->
                                 do!
                                     peer.Notify(
-                                        Notification.Settings(id, SettingsFixtures.unconfigured),
+                                        ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.unconfigured)),
                                         cancellation.Token
                                     )
-                            | other -> failtestf "Expected startup settings request, got %A" other
+                            | other -> failtestf "Expected startup settings request, got %O" other
 
                             let setupHint = "! No model configured · Enter or /setup"
                             do! presentation.WaitFor(setupHint, cancellation.Token)
@@ -952,7 +952,7 @@ let private journeys =
                             let expectedBackdrop =
                                 match (TerminalTheme.createForBackground (Some background)).RecessedWell with
                                 | Rgb(r, g, b) -> Nullable(TestColor.FromRgb(r, g, b))
-                                | color -> failtestf "Expected a light RGB backdrop, got %A" color
+                                | color -> failtestf "Expected a light RGB backdrop, got %O" color
 
                             Expect.equal
                                 braille.Background

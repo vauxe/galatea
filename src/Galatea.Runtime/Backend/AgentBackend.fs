@@ -20,12 +20,12 @@ open Galatea.App.Common.ResultWorkflow
 module internal AgentRequests =
     let private text = BackendProjection.sessionText
 
-    let private accepted id (session: SessionId) input sequence =
-        Notification.Accepted(id, text session, input, sequence)
+    let private accepted kind id (session: SessionId) input sequence =
+        ServerFrame.Reply(HostReply.Accepted(kind, id, text session, input, sequence))
 
     let private acknowledge (service: AgentService) id (session: Session) =
         service.PublishSession session.id
-        accepted id session.id ("control-" + id) (service.Store.LatestSequence session.id)
+        accepted AdmissionKind.Control id session.id ("control-" + id) (service.Store.LatestSequence session.id)
 
     let private usable (session: Session) =
         check (not session.closed) "The Session is closed."
@@ -59,7 +59,7 @@ module internal AgentRequests =
             let model = choose setup.model _.model
 
             let effort =
-                setup.reasoning_effort
+                Change.toOverride setup.reasoning_effort
                 |> Option.orElseWith (fun () -> profile |> Option.bind _.reasoning_effort |> Option.map Some)
 
             let! selected =
@@ -166,6 +166,41 @@ module internal AgentRequests =
                 return prepare id spec.handle spec.is_coordinator defaults workspace
         }
 
+    // These bytes form part of the persisted schema-v1 idempotency key.
+    let private digestOverrides (overrides: IdleOverrides) =
+        JsonCodec.writeString JsonCodec.compact (fun writer ->
+            writer.WriteStartObject()
+
+            overrides.binding
+            |> Option.iter (fun binding ->
+                writer.WriteStartObject "binding"
+
+                let text (key: string) =
+                    Option.iter (fun (value: string) -> writer.WriteString(key, value))
+
+                text "provider" binding.provider
+                text "model" binding.model
+
+                Change.toOverride binding.reasoning_effort
+                |> Option.iter (function
+                    | Some value -> writer.WriteString("reasoning_effort", value)
+                    | None -> writer.WriteNull "reasoning_effort")
+
+                text "workdir" binding.workdir
+
+                binding.tools
+                |> Option.iter (fun tools ->
+                    writer.WritePropertyName "tools"
+                    JsonCodec.encode (JsonCodec.list JsonCodec.string) writer tools)
+
+                text "permission_mode" (binding.permission_mode |> Option.map _.key)
+                writer.WriteEndObject())
+
+            overrides.max_budget
+            |> Option.iter (fun budget -> writer.WriteNumber("max_budget", budget))
+
+            writer.WriteEndObject())
+
     /// Hash length-prefixed fields with distinct tags for options and target cases.
     let requestDigest (request: Galatea.Protocol.Message) =
         use hash = IncrementalHash.CreateHash HashAlgorithmName.SHA256
@@ -194,8 +229,8 @@ module internal AgentRequests =
             optional stringValue setup.model
             // Keep existing request digests for omissions and values. Explicit null has its own tag.
             match setup.reasoning_effort with
-            | Some None -> number 2
-            | effort -> optional stringValue (Option.flatten effort)
+            | Change.Clear -> number 2
+            | effort -> optional stringValue (Change.apply None effort)
 
             optional stringValue setup.provider
             optional stringValue setup.instructions
@@ -228,16 +263,16 @@ module internal AgentRequests =
 
             match request.idle_overrides with
             | Some overrides when overrides.binding.IsSome || overrides.max_budget.IsSome ->
-                stringValue (HostJson.serialize overrides)
+                stringValue (digestOverrides overrides)
             | _ -> ()
 
         Convert.ToHexStringLower(hash.GetHashAndReset())
 
     /// The Session a message names, without checking whether it may receive input.
-    let private namedSession (service: AgentService) (request: Galatea.Protocol.Message) =
+    let private namedSession (request: Galatea.Protocol.Message) =
         match request.target with
-        | MessageTarget.Session id -> service.Resolve id |> Result.toOption |> Option.map _.id
-        | MessageTarget.Selector(selector, _) -> Some(Selectors.session selector)
+        | MessageTarget.Session id -> SessionId id
+        | MessageTarget.Selector(selector, _) -> Selectors.session selector
 
     let private prepareBinding (service: AgentService) (session: Session) (change: BindingRequest) =
         result {
@@ -283,7 +318,7 @@ module internal AgentRequests =
                                 profile
                                 selection
                                 change.model
-                                change.reasoning_effort
+                                (Change.toOverride change.reasoning_effort)
 
                         match selected with
                         | None -> return updated
@@ -332,7 +367,10 @@ module internal AgentRequests =
 
             let! workdir, binding, newRoot, create =
                 match request.target with
-                | MessageTarget.Session id -> service.Resolve id |> Result.bind existing
+                | MessageTarget.Session id ->
+                    service.FindSession(SessionId id)
+                    |> ofOption "Session ID is unavailable."
+                    |> Result.bind existing
                 | MessageTarget.Selector(selector, setup) ->
                     let id = Selectors.session selector
 
@@ -416,8 +454,17 @@ module internal AgentRequests =
                     | None -> reason
                     | Some error -> reason + " Attachment cleanup failed: " + error.Message)
 
-            service.PublishSession session.id
-            return accepted request.id session.id (BackendProjection.messageText stored.message.id) stored.sequence
+            match newRoot with
+            | Some id -> service.CommitNewRootSession id
+            | None -> service.PublishSession session.id
+
+            return
+                accepted
+                    AdmissionKind.Message
+                    request.id
+                    session.id
+                    (BackendProjection.messageText stored.message.id)
+                    stored.sequence
         }
 
     /// Redelivery is decided before any state check, so an accepted request keeps its receipt
@@ -435,20 +482,27 @@ module internal AgentRequests =
 
         let digest = requestDigest request
 
+        let target = namedSession request
+
         let replay () =
             match
-                namedSession service request
-                |> Option.bind (fun id -> service.Store.Received(id, request.id) |> Option.map (fun found -> id, found))
+                service.Store.Received(target, request.id)
+                |> Option.map (fun found -> target, found)
             with
             | Some(id, (stored, recorded)) when recorded = Some digest ->
-                Some(Ok(accepted request.id id (BackendProjection.messageText stored.message.id) stored.sequence))
+                Some(
+                    Ok(
+                        accepted
+                            AdmissionKind.Message
+                            request.id
+                            id
+                            (BackendProjection.messageText stored.message.id)
+                            stored.sequence
+                    )
+                )
             | Some _ -> Some(Error "This request ID was already used for different content.")
             | None -> None
 
-        let target =
-            match request.target with
-            | MessageTarget.Session id -> service.SubscriptionTarget id
-            | MessageTarget.Selector(name, _) -> Selectors.session name
 
         service.ChangeSessions(
             [ target ],
@@ -551,7 +605,7 @@ module internal AgentRequests =
             do! service.Answer(task, approval)
 
             service.PublishSession session.id
-            return accepted id session.id question position
+            return accepted AdmissionKind.Answer id session.id question position
         }
 
     let private rename (service: AgentService) id (request: RenameRequest) =
@@ -568,22 +622,16 @@ module internal AgentRequests =
             |> ignore
 
             service.PublishSession session.id
-            return Notification.Renamed(id, text session.id)
+            return ServerFrame.Reply(HostReply.Renamed(id, text session.id))
         }
 
     let private sessions (service: AgentService) id (query: SessionsQuery) =
-        let page =
-            match query.session_id with
-            | Some id -> service.ObserveSession(SessionId id) |> Option.toList |> Listing.page query
-            | None -> service.SessionPage query
-
-        match page with
-        | Ok page -> Notification.Sessions(id, page)
+        match service.SessionPage query with
+        | Ok page -> ServerFrame.Reply(HostReply.Sessions(id, page))
         | Error reason ->
-            Notification.Problem
+            ServerFrame.Problem
                 {
-                    id = Some id
-                    session = query.session_id
+                    owner = ProblemOwner.Request id
                     code = ProblemCode.InvalidRequest
                     text = reason
                 }
@@ -592,7 +640,8 @@ module internal AgentRequests =
         result {
             let! session = service.Resolve request.session
 
-            let reply value = Notification.History(id, value)
+            let reply value =
+                ServerFrame.Reply(HostReply.History(id, text session.id, value))
 
             match request.view with
             | HistoryReadView.RequestPreview offset ->
@@ -615,10 +664,9 @@ module internal AgentRequests =
                 | Ok page -> return reply (HistoryReply.Conversation page)
                 | Error(code, reason) ->
                     return
-                        Notification.Problem
+                        ServerFrame.Problem
                             {
-                                id = Some id
-                                session = Some(text session.id)
+                                owner = ProblemOwner.Request id
                                 code = code
                                 text = reason
                             }
@@ -709,7 +757,7 @@ module internal AgentRequests =
             (cancellation: CancellationToken).ThrowIfCancellationRequested()
 
             match! service.DeleteSession(target, force) with
-            | Ok(session, count) -> return Ok(Notification.Deleted(id, text session, count))
+            | Ok(session, count) -> return Ok(ServerFrame.Reply(HostReply.Deleted(id, text session, count)))
             | Error refusal ->
                 let code, detail =
                     match refusal with
@@ -726,10 +774,9 @@ module internal AgentRequests =
 
                 return
                     Ok(
-                        Notification.Problem
+                        ServerFrame.Problem
                             {
-                                id = Some id
-                                session = None
+                                owner = ProblemOwner.Request id
                                 code = code
                                 text = detail
                             }
@@ -738,7 +785,7 @@ module internal AgentRequests =
 
     /// Storage and filesystem work stays off the client loop.
     let private dispatch (service: AgentService) request (cancellation: CancellationToken) =
-        let runSync (run: unit -> Result<Notification, string>) =
+        let runSync (run: unit -> Result<ServerFrame, string>) =
             Task.Run(
                 (fun () ->
                     cancellation.ThrowIfCancellationRequested()
@@ -746,14 +793,17 @@ module internal AgentRequests =
                 cancellation
             )
 
-        let runAsync (run: unit -> Task<Result<Notification, string>>) =
-            Task.Run<Result<Notification, string>>(run, cancellation)
+        let runAsync (run: unit -> Task<Result<ServerFrame, string>>) =
+            Task.Run<Result<ServerFrame, string>>(run, cancellation)
 
         let settings id run =
             runAsync (fun () ->
                 task {
                     let! outcome = run ()
-                    return outcome |> Result.map (fun output -> Notification.Settings(id, output))
+
+                    return
+                        outcome
+                        |> Result.map (fun output -> ServerFrame.Reply(HostReply.Settings(id, output)))
                 })
 
         match request with
@@ -765,7 +815,7 @@ module internal AgentRequests =
                 |> Result.bind (fun (source, action) ->
                     let keys =
                         [
-                            yield service.SubscriptionTarget source
+                            yield SessionId source
                             match action with
                             | ControlAction.Fork(selector, _) -> yield Selectors.session selector
                             | _ -> ()
@@ -778,38 +828,54 @@ module internal AgentRequests =
                     | _ -> service.ChangeSessions(keys, run)))
         | Request.Rename(id, request) ->
             runSync (fun () ->
-                service.ChangeSessions(
-                    [ service.SubscriptionTarget request.session_id ],
-                    fun () -> rename service id request
-                ))
+                service.ChangeSessions([ SessionId request.session_id ], fun () -> rename service id request))
+        | Request.GetSession(id, target) ->
+            runSync (fun () ->
+                match service.ReadDetail(SessionId target) with
+                | Some detail -> Ok(ServerFrame.Reply(HostReply.SessionDetail(id, detail)))
+                | None ->
+                    Ok(
+                        ServerFrame.Problem
+                            {
+                                owner = ProblemOwner.Request id
+                                code = ProblemCode.NotFound
+                                text = "Session is unavailable."
+                            }
+                    ))
         | Request.Sessions(id, query) -> runSync (fun () -> Ok(sessions service id query))
+        | Request.SubscribeSession(id, session) ->
+            runSync (fun () -> Ok(ServerFrame.Reply(HostReply.Subscribed(id, Some session))))
         | Request.Subscribe(id, target) ->
             runSync (fun () ->
-                Ok(Notification.Subscribed(id, target |> Option.map (service.SubscriptionTarget >> text))))
+                let resolved = target |> Option.map service.SubscriptionTarget
+                Ok(ServerFrame.Reply(HostReply.Subscribed(id, resolved |> Option.map text))))
         | Request.Worktree(id, request) ->
             runAsync (fun () ->
                 task {
                     let! reply = service.WorktreeRequest(request, cancellation)
-                    return Result.map (fun value -> Notification.Worktree(id, value)) reply
+                    return Result.map (fun value -> ServerFrame.Reply(HostReply.Worktree(id, value))) reply
                 })
         | Request.GroupPreset(id, request) ->
             runSync (fun () ->
                 service.GroupPresetRequest request
-                |> Result.map (fun reply -> Notification.GroupPreset(id, reply)))
+                |> Result.map (fun reply -> ServerFrame.Reply(HostReply.GroupPreset(id, reply))))
         | Request.Profile(id, request) ->
             runSync (fun () ->
                 service.ProfileRequest request
-                |> Result.map (fun reply -> Notification.Profile(id, reply)))
+                |> Result.map (fun reply -> ServerFrame.Reply(HostReply.Profile(id, reply))))
         | Request.Group(id, request) ->
             runAsync (fun () ->
                 task {
                     let! reply = service.GroupRequest(id, request, prepareMember service, cancellation)
-                    return reply |> Result.map (fun result -> Notification.Group(id, result))
+
+                    return
+                        reply
+                        |> Result.map (fun result -> ServerFrame.Reply(HostReply.Group(id, result)))
                 })
         | Request.HostStatus id ->
             runSync (fun () ->
                 service.HostStatus cancellation
-                |> Result.map (fun status -> Notification.HostStatus(id, status)))
+                |> Result.map (fun status -> ServerFrame.Reply(HostReply.HostStatus(id, status))))
         | Request.ReadHistory(id, request) -> runSync (fun () -> history service id request)
         | Request.Settings(id, SettingsRequest.Capabilities query) ->
             runSync (fun () ->
@@ -826,11 +892,11 @@ module internal AgentRequests =
                 | None ->
                     service.DraftToolCatalog query.profile
                     |> Result.bind (fun (catalog, selected) -> Capabilities.page catalog selected query)
-                |> Result.map (fun page -> Notification.Capabilities(id, page)))
+                |> Result.map (fun page -> ServerFrame.Reply(HostReply.Capabilities(id, page))))
         | Request.Settings(id, SettingsRequest.Get workdir) ->
             runSync (fun () ->
                 service.Configuration.Get workdir
-                |> Result.map (fun output -> Notification.Settings(id, output)))
+                |> Result.map (fun output -> ServerFrame.Reply(HostReply.Settings(id, output))))
         | Request.Settings(id, SettingsRequest.Update(expected, edits)) ->
             settings id (fun () -> service.UpdateSettings(expected, edits, cancellation))
         | Request.Settings(id, SettingsRequest.Reload) -> settings id (fun () -> service.ReloadSettings cancellation)
@@ -842,35 +908,40 @@ module internal AgentRequests =
                     return
                         models
                         |> Result.map (fun models ->
-                            Notification.AvailableModels(id, { provider = provider; models = models }))
+                            ServerFrame.Reply(HostReply.AvailableModels(id, { provider = provider; models = models })))
                 })
         | Request.Btw(id, session, question) ->
             let completion = service.SideQuestion(session, question, cancellation)
 
             task {
                 let! answer = completion
-                return answer |> Result.map (fun text -> Notification.Btw(id, session, text))
+
+                return
+                    answer
+                    |> Result.map (fun text -> ServerFrame.Reply(HostReply.Btw(id, session, text)))
             }
         | Request.DeleteSession(id, target, force) ->
             runAsync (fun () -> deleteSession service id target force cancellation)
         | Request.QuitAgent id ->
             cancellation.ThrowIfCancellationRequested()
-            Task.FromResult(Ok(Notification.Quitting id))
+            Task.FromResult(Ok(ServerFrame.Reply(HostReply.Quitting id)))
 
     let handle (service: AgentService) request cancellation =
         service.UseRequest(cancellation, dispatch service request)
 
     let snapshots (service: AgentService) mode () =
         [
-            Notification.Host
-                {
-                    instance = service.Context.instance
-                    mode = mode
-                }
+            ServerFrame.Event(
+                HostEvent.Host
+                    {
+                        instance = service.Context.instance
+                        mode = mode
+                    }
+            )
             yield! service.OpenSessionSnapshots()
             for index, notice in List.indexed service.Notices do
                 if not (String.IsNullOrWhiteSpace notice) then
-                    Notification.StartupNotice(service.Context.instance, index, notice)
+                    ServerFrame.Event(HostEvent.StartupNotice(service.Context.instance, index, notice))
         ]
 
 /// Entry points with the shape of `AgentHost`; the caller supplies the model and the tools.
@@ -972,6 +1043,7 @@ module internal AgentBackend =
                                     request = ClientHandlers.respond (AgentRequests.handle service)
                                     failed = fun _ -> shutdown.Cancel()
                                     stop = shutdown.Cancel
+                                    sessionDetail = service.PublishedDetail
                                     snapshots = AgentRequests.snapshots service transport.Mode
                                 }
 

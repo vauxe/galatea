@@ -35,7 +35,7 @@ module internal ClientShell =
                 if result.interrupted then
                     Some "Interrupted"
                 else
-                    result.exitCode |> Option.map (sprintf "Exit %d"))
+                    result.exitCode |> Option.map ((fun value1 -> $"Exit {value1}")))
 
         // The model's sourced execution record and the displayed output have
         // different purposes. Keep exact boundaries so reopening can project

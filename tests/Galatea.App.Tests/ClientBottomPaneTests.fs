@@ -483,10 +483,12 @@ let private todoTests =
     let stateWith items =
         ClientViewTestFixture.ready ()
         |> ClientViewTestFixture.note (
-            Notification.Session
-                { ClientViewTestFixture.session with
-                    todos = Some items
-                }
+            ServerFrame.Event(
+                HostEvent.Session
+                    { ClientViewTestFixture.session with
+                        todos = Some items
+                    }
+            )
         )
 
     let visible tree =

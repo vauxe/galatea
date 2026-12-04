@@ -1,10 +1,9 @@
 namespace Galatea.Avatar
 
-#nowarn "9"
-
 open System
 open System.Numerics
-open Microsoft.FSharp.NativeInterop
+open System.Runtime.CompilerServices
+open System.Runtime.InteropServices
 
 module internal GlyphFitter =
     let srgbToLinear value =
@@ -84,6 +83,13 @@ module internal GlyphFitter =
         elif delta < 0.f then -lightness / delta
         else Single.PositiveInfinity
 
+    [<Literal>]
+    let private maxCuts = 8
+
+    [<Struct; InlineArray(maxCuts)>]
+    type private GamutCuts =
+        val mutable first: float32
+
     let private addCut (cuts: Span<float32>) (count: byref<int>) extent fraction =
         if fraction > 0.f && fraction < 1.f then
             cuts[count] <- fraction * extent
@@ -120,7 +126,8 @@ module internal GlyphFitter =
         let d0 = p1 - p0
         let d1 = p2 - p1
         let d2 = p3 - p2
-        let cuts = Span<float32>(NativePtr.toVoidPtr (NativePtr.stackalloc<float32> 8), 8)
+        let mutable storage = GamutCuts()
+        let cuts = MemoryMarshal.CreateSpan(&storage.first, maxCuts)
         cuts[0] <- 0.f
         cuts[1] <- extent
         let mutable count = 2

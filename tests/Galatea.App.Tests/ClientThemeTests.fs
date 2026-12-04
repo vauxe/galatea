@@ -33,7 +33,7 @@ let private readable foreground background =
         Expect.isGreaterThanOrEqual
             (TerminalTheme.contrast (convert foreground) (convert background))
             4.5
-            (sprintf "%A on %A" foreground background)
+            (sprintf "%O on %O" foreground background)
 
 let private textRoles (p: TerminalPalette) =
     [
@@ -244,7 +244,7 @@ let private finishThemeSave expected (pending: ClientSnapshot, effects) =
 
         Expect.isEmpty effects "theme save leaves the avatar alone"
         saved
-    | _ -> failtestf "Expected one preference save, got %A" effects
+    | _ -> failtestf "Expected one preference save, got %O" effects
 
 let private unknownTheme =
     "Unknown theme. Choose auto, dark, light, or place VS Code theme JSON files in <GALATEA_HOME>/themes/."
@@ -846,7 +846,8 @@ let tests =
                     ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
                 let session =
-                    landing |> receive (Notification.Session(QueryResponseFixtures.snapshot "main"))
+                    landing
+                    |> receive (ServerFrame.Event(HostEvent.Session(QueryResponseFixtures.snapshot "main")))
 
                 let snapshot =
                     {
@@ -863,7 +864,8 @@ let tests =
                     { session with
                         active = ActiveSurface.Group "g"
                     }
-                    |> receive (Notification.Group("runtime", GroupReply.Subscribed(Some snapshot)))
+                    |> ClientRequests.registerSubscription (Request.Group("runtime", GroupRequest.Subscribe(Some "g")))
+                    |> receive (ServerFrame.Reply(HostReply.Group("runtime", GroupReply.Subscribed(Some snapshot))))
 
                 Expect.isSome group.activeGroup "group composer is active"
 
@@ -1879,7 +1881,7 @@ let tests =
                 let session id parent =
                     {
                         snapshot =
-                            { QueryResponseFixtures.snapshot id with
+                            { SessionSummary.ofDetail (QueryResponseFixtures.snapshot id) with
                                 parent = parent
                                 title = Some id
                             }

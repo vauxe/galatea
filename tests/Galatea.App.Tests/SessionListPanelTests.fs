@@ -22,19 +22,21 @@ let rec private pageActions =
     | action -> [ action ]
 
 let private item id parent selector activity priority lastActivity =
-    HostJson.serializeToElement
-        {|
-            session = id
-            parent = parent
-            selector = selector
-            title = selector
-            preview = ""
-            state = "idle"
-            activity = activity
-            priority = priority
-            last_activity = lastActivity
-            workspace = WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite)
-        |}
+    TestJson.element (
+        TestJson.objectValue
+            [
+                "session", box (id)
+                "parent", box (parent)
+                "selector", box (selector)
+                "title", box (selector)
+                "preview", box ("")
+                "state", box ("idle")
+                "activity", box (activity)
+                "priority", box (priority)
+                "last_activity", box (lastActivity)
+                "workspace", box (WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite))
+            ]
+    )
 
     |> QueryResponseFixtures.entry
 
@@ -63,6 +65,7 @@ let private snapshot id state =
         workspace = WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite)
         head = None
         budget_limit = None
+        revision = 0L
         instance = "fixture"
         tokens_charged = 0L
         context =
@@ -311,16 +314,16 @@ let private existingTests =
                         }
 
                     let interactionValues (interaction: TerminalInteractionState) =
-                        {|
-                            editors =
-                                interaction.editors
-                                |> Map.map (fun _ editor -> editor.Text, editor.Cursor, editor.Anchor)
-                            readers =
-                                interaction.readers
-                                |> Map.map (fun _ reader ->
-                                    reader.Top, reader.HorizontalOffset, reader.Follow, reader.Cursor, reader.Selection)
-                            terminal = interaction.terminal
-                        |}
+                        let editors =
+                            interaction.editors
+                            |> Map.map (fun _ editor -> editor.Text, editor.Cursor, editor.Anchor)
+
+                        let readers =
+                            interaction.readers
+                            |> Map.map (fun _ reader ->
+                                reader.Top, reader.HorizontalOffset, reader.Follow, reader.Cursor, reader.Selection)
+
+                        editors, readers, interaction.terminal
 
                     let before = interactionValues initial.interaction
                     let mutable dispatched = []
@@ -378,7 +381,7 @@ let private existingTests =
                             Expect.equal
                                 (interactionValues snapshot.interaction)
                                 before
-                                $"Rendering %A{name} at %d{width}x%d{height} preserves interaction state"
+                                $"Rendering {name} at %d{width}x%d{height} preserves interaction state"
 
                     Expect.isEmpty dispatched "rendering never performs an interaction transition"
                 testCase "editor and reader snapshots remain owned by their original session"
@@ -410,50 +413,55 @@ let private existingTests =
                 <| fun () ->
                     let entries =
                         [
-                            HostJson.serializeToElement
-                                {|
-                                    session = "one"
-                                    selector = "random-one"
-                                    title = "会议计划"
-                                    preview = "Other"
-                                    parent = None
-                                    activity = "Idle"
-                                    priority = 2
-                                    last_activity = 3L
-                                    workspace =
-                                        WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite)
-                                |}
-                            HostJson.serializeToElement
-                                {|
-                                    session = "two"
-                                    selector = "random-two"
-                                    title = ""
-                                    preview = "Inspect the logs"
-                                    parent = None
-                                    activity = "Idle"
-                                    priority = 2
-                                    last_activity = 2L
-                                    workspace =
-                                        WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite)
-                                |}
-                            HostJson.serializeToElement
-                                {|
-                                    session = "three"
-                                    selector = "random-three"
-                                    title = ""
-                                    preview = ""
-                                    parent = None
-                                    activity = "Idle"
-                                    priority = 2
-                                    last_activity = 1L
-                                    workspace =
-                                        WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite)
-                                |}
+                            TestJson.element (
+                                TestJson.objectValue
+                                    [
+                                        "session", box ("one")
+                                        "selector", box ("random-one")
+                                        "title", box ("会议计划")
+                                        "preview", box ("Other")
+                                        "parent", box (None)
+                                        "activity", box ("Idle")
+                                        "priority", box (2)
+                                        "last_activity", box (3L)
+                                        "workspace",
+                                        box (WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite))
+                                    ]
+                            )
+                            TestJson.element (
+                                TestJson.objectValue
+                                    [
+                                        "session", box ("two")
+                                        "selector", box ("random-two")
+                                        "title", box ("")
+                                        "preview", box ("Inspect the logs")
+                                        "parent", box (None)
+                                        "activity", box ("Idle")
+                                        "priority", box (2)
+                                        "last_activity", box (2L)
+                                        "workspace",
+                                        box (WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite))
+                                    ]
+                            )
+                            TestJson.element (
+                                TestJson.objectValue
+                                    [
+                                        "session", box ("three")
+                                        "selector", box ("random-three")
+                                        "title", box ("")
+                                        "preview", box ("")
+                                        "parent", box (None)
+                                        "activity", box ("Idle")
+                                        "priority", box (2)
+                                        "last_activity", box (1L)
+                                        "workspace",
+                                        box (WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite))
+                                    ]
+                            )
                         ]
                         |> List.map QueryResponseFixtures.entry
 
-                    let rows =
-                        HubRows.rows (ClientState.create (absolutePath "/project") "draft") entries Set.empty
+                    let rows = HubRows.rows HubModel.Empty entries Set.empty
 
                     Expect.equal (rows |> List.map _.id) [ "one"; "two"; "three" ] "IDs remain routing keys"
                     Expect.stringContains rows[0].label "会议计划" "title wins"
@@ -464,17 +472,20 @@ let private existingTests =
                         (rows |> List.exists (fun row -> row.label.Contains "random-"))
                         "selectors are hidden"
 
+                    let page =
+                        HubModel.accept SessionsQuery.empty { entries = entries; cursor = None } HubModel.Empty
+
+                    let previous = entries.Head
+
                     let renamed =
-                        { ClientState.create (absolutePath "/project") "draft" with
-                            sessions =
-                                Map.ofList
-                                    [
-                                        "one",
-                                        { snapshot "one" SessionRunState.Idle with
-                                            title = Some "新标题"
-                                        }
-                                    ]
-                        }
+                        HubModel.updateSummary
+                            { previous with
+                                snapshot =
+                                    { previous.snapshot with
+                                        title = Some "新标题"
+                                    }
+                            }
+                            page
 
                     let refreshed = HubRows.rows renamed entries Set.empty
                     Expect.stringContains refreshed[0].label "新标题" "live Session update overrides loaded panel row"
@@ -489,8 +500,7 @@ let private existingTests =
                             item "root-c" None "Project C" "Idle" 2 30L
                         ]
 
-                    let initial =
-                        HubRows.rows (ClientState.create (absolutePath "/project") "draft") loaded Set.empty
+                    let initial = HubRows.rows HubModel.Empty loaded Set.empty
 
                     Expect.equal
                         (initial |> List.map _.id)
@@ -499,11 +509,7 @@ let private existingTests =
 
                     Expect.stringStarts initial[2].label "▸ Project A" "a parent offers a disclosure"
 
-                    let expanded =
-                        HubRows.rows
-                            (ClientState.create (absolutePath "/project") "draft")
-                            loaded
-                            (Set.singleton "root-a")
+                    let expanded = HubRows.rows HubModel.Empty loaded (Set.singleton "root-a")
 
                     Expect.equal
                         (expanded |> List.map _.id)
@@ -512,32 +518,23 @@ let private existingTests =
 
                     Expect.stringStarts expanded[3].label " ╰─ Inspect" "child label shows nesting"
 
+                    let page =
+                        HubModel.accept SessionsQuery.empty { entries = loaded; cursor = None } HubModel.Empty
+
+                    let child = loaded[1]
+
                     let live =
-                        { ClientState.create (absolutePath "/project") "draft" with
-                            sessions =
-                                Map.ofList
-                                    [
-                                        "child-a",
-                                        { snapshot "child-a" SessionRunState.Waiting with
-                                            parent = Some "root-a"
-                                        }
-                                    ]
-                            records =
-                                Map.ofList
-                                    [
-                                        "child-a",
-                                        SessionRecords.addTasks
-                                            [
-                                                HistoryResponseFixtures.task
-                                                    "child-a"
-                                                    "call-a"
-                                                    "call-a"
-                                                    "shell"
-                                                    TaskRunState.Waiting
-                                            ]
-                                            SessionRecords.empty
-                                    ]
-                        }
+                        HubModel.updateSummary
+                            { child with
+                                snapshot =
+                                    { child.snapshot with
+                                        title = None
+                                        state = SessionRunState.Waiting
+                                    }
+                                priority = 0L
+                                activity = "Needs resolution: shell"
+                            }
+                            page
 
                     let updated = HubRows.rows live loaded (Set.singleton "root-a")
 
@@ -563,7 +560,7 @@ let private existingTests =
 
                         {
                             snapshot =
-                                { stored.snapshot with
+                                { QueryResponseFixtures.snapshot id with
                                     workspace = WorkspaceSnapshot.Dir(absolutePath directory, SnapshotAccess.ReadWrite)
                                 }
                             activity = stored.activity
@@ -590,6 +587,61 @@ let private existingTests =
 
                         Expect.isNone page.cursor "the unmatched row does not count toward paging"
                     | Error reason -> failtest reason
+
+                testCase "an oversized single row advances its cursor and preserves server search membership"
+                <| fun () ->
+                    let query =
+                        { SessionsQuery.empty with
+                            page_size = Some 1
+                            query = Some "needle"
+                        }
+
+                    let row id path : Galatea.App.Backend.SessionRow =
+                        {
+                            snapshot =
+                                { QueryResponseFixtures.snapshot id with
+                                    title = Some(String('x', 600) + "needle")
+                                    workspace = WorkspaceSnapshot.Dir(path, SnapshotAccess.ReadWrite)
+                                }
+                            priority = 1L
+                            activity = ""
+                            lastActivity = 0L
+                            closed = false
+                        }
+
+                    let rows = [ row "a" (String('<', 180000)); row "b" "/project" ]
+
+                    let read q =
+                        Galatea.App.Backend.Listing.page q rows |> Result.defaultWith failtest
+
+                    let first = read query
+
+                    Expect.isLessThan
+                        (System.Text.Encoding.UTF8.GetByteCount(
+                            Protocol.encode (ServerFrame.Reply(HostReply.Sessions("id", first)))
+                        ))
+                        ClientLimits.maxObjectUtf8Bytes
+                        "full wire frame fits"
+
+                    let entry = List.exactlyOne first.entries
+                    Expect.equal entry.snapshot.workspace WorkspaceSnapshot.None "an abbreviated path cannot be applied"
+
+                    let hub =
+                        HubModel.accept
+                            query
+                            first
+                            { HubModel.Empty with
+                                filter = TextEditor "needle"
+                            }
+
+                    Expect.isTrue
+                        (HubActions.canOpenSession "a" hub)
+                        "server hit beyond title preview remains selectable"
+
+                    Expect.isTrue (HubModel.needsRefresh entry hub) "summary changes re-run the server filter"
+                    Expect.isSome first.cursor "oversized row advances"
+                    let rest = read { query with cursor = first.cursor }
+                    Expect.equal (rest.entries |> List.map _.snapshot.session) [ "b" ] "next matching row reachable"
 
                 testCase "host keyset keeps the boundary when earlier Sessions disappear or move"
                 <| fun () ->
@@ -644,7 +696,7 @@ let private existingTests =
                             (Galatea.App.Backend.Listing.page { query with cursor = Some cursor } rows)
                             ("reject malformed cursor " + cursor)
 
-                testCase "host splits a count-bounded page of escaped todos by reply bytes"
+                testCase "list pages bound titles and exclude todos while retaining byte-budget and cursor guarantees"
                 <| fun () ->
                     let todos =
                         List.replicate
@@ -654,6 +706,7 @@ let private existingTests =
                                 status = "pending"
                             }
 
+                    let title = Some(String('<', 1_048_576))
                     let ids = [ for index in 1..100 -> $"session-%03d{index}" ]
 
                     let row id : Galatea.App.Backend.SessionRow =
@@ -661,6 +714,8 @@ let private existingTests =
                             snapshot =
                                 { snapshot id SessionRunState.Idle with
                                     todos = Some todos
+                                    title = title
+                                    workspace = WorkspaceSnapshot.Dir(String('x', 13000), SnapshotAccess.ReadWrite)
                                 }
                             activity = "Idle"
                             priority = 2L
@@ -683,14 +738,24 @@ let private existingTests =
                         Expect.isNonEmpty page.entries "every cursor makes progress"
 
                         Expect.isLessThanOrEqual
-                            (HostJson.serializeToUtf8Bytes page).Length
+                            (TestJson.bytes page).Length
                             ClientLimits.maxReplyUtf8Bytes
                             "page fits the reply budget"
 
                         use document =
-                            JsonDocument.Parse(NotificationLine.encode (Notification.Sessions("req", page)))
+                            JsonDocument.Parse(
+                                NotificationLine.encode (ServerFrame.Reply(HostReply.Sessions("req", page)))
+                            )
 
-                        Expect.equal (document.RootElement.GetProperty("kind").GetString()) "sessions" "wire reply kind"
+                        Expect.equal (TestJson.operation document.RootElement) "session.list" "wire reply kind"
+
+                        for entry in page.entries do
+                            Expect.equal entry.snapshot.title.Value.Length 512 "bounded title"
+
+                        Expect.isFalse
+                            (document.RootElement.GetRawText().Contains("\"todos\""))
+                            "details stay out of the page"
+
                         page
 
                     let first = read None
@@ -716,7 +781,7 @@ let private existingTests =
                         }
 
                     Expect.isGreaterThan
-                        (HostJson.serializeToUtf8Bytes larger).Length
+                        (TestJson.bytes larger).Length
                         ClientLimits.maxReplyUtf8Bytes
                         "one more row would exceed the budget"
 
@@ -736,7 +801,7 @@ let private existingTests =
 
                     let loaded, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Sessions(firstId, first)))
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(firstId, first))))
                             opened
 
                     Expect.equal loaded.panel.Value.sessionRows.Count 1 "first page is reconciled"
@@ -749,7 +814,7 @@ let private existingTests =
 
                     let appended, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Sessions(secondId, second)))
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(secondId, second))))
                             pending
 
                     Expect.equal
@@ -759,7 +824,7 @@ let private existingTests =
 
                     let duplicate, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Sessions(secondId, second)))
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(secondId, second))))
                             appended
 
                     Expect.equal duplicate.panel appended.panel "duplicate reply is inert"
@@ -788,7 +853,7 @@ let private existingTests =
 
                     let received, _ =
                         (ClientTransition.update 0L)
-                            (ClientEvent.Received(Notification.Sessions(requestId, response)))
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(requestId, response))))
                             switched
 
                     Expect.equal received.selected "b" "late query does not change selection"
@@ -885,10 +950,12 @@ let private existingTests =
                         let bound, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Session
-                                        { snapshot "s" SessionRunState.Idle with
-                                            selector = "draft"
-                                        }
+                                    ServerFrame.Event(
+                                        HostEvent.Session
+                                            { snapshot "s" SessionRunState.Idle with
+                                                selector = "draft"
+                                            }
+                                    )
                                 ))
                                 (ClientState.create (absolutePath "/project") "draft")
 
@@ -976,20 +1043,22 @@ let private existingTests =
                 <| fun () ->
                     task {
                         let entry id preview activity =
-                            HostJson.serializeToElement
-                                {|
-                                    session = id
-                                    parent = (None: string option)
-                                    selector = "Shared work"
-                                    title = "Shared work"
-                                    preview = preview
-                                    state = "idle"
-                                    activity = activity
-                                    priority = 2
-                                    last_activity = if id = "first" then 20L else 10L
-                                    workspace =
-                                        WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite)
-                                |}
+                            TestJson.element (
+                                TestJson.objectValue
+                                    [
+                                        "session", box (id)
+                                        "parent", box ((None: string option))
+                                        "selector", box ("Shared work")
+                                        "title", box ("Shared work")
+                                        "preview", box (preview)
+                                        "state", box ("idle")
+                                        "activity", box (activity)
+                                        "priority", box (2)
+                                        "last_activity", box (if id = "first" then 20L else 10L)
+                                        "workspace",
+                                        box (WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite))
+                                    ]
+                            )
                             |> QueryResponseFixtures.entry
 
                         let entries =
@@ -1244,7 +1313,7 @@ module private PanelInteraction =
 
         ClientTransition.update
             0L
-            (ClientEvent.Received(Notification.Group(request, GroupReply.Listed(groups, None))))
+            (ClientEvent.Received(ServerFrame.Reply(HostReply.Group(request, GroupReply.Listed(groups, None)))))
             state
         |> fst
 
@@ -1273,7 +1342,7 @@ module private PanelInteraction =
                                                 entries =
                                                     [
                                                         {
-                                                            snapshot = root
+                                                            snapshot = root |> SessionSummary.ofDetail
                                                             activity = ""
                                                             priority = 2L
                                                             last_activity = 0L
@@ -1306,14 +1375,20 @@ module private PanelInteraction =
                             SnapshotAccess.ReadWrite
                         )
 
-                    let update state status =
+                    let update (state: ClientSnapshot) status =
                         ClientTransition.update
                             0L
                             (ClientEvent.Received(
-                                Notification.Session
-                                    { root with
-                                        workspace = workspace status
-                                    }
+                                ServerFrame.Event(
+                                    HostEvent.SummaryUpdated
+                                        { state.panel.Value.sessionRows["root"] with
+                                            snapshot =
+                                                SessionSummary.ofDetail
+                                                    { root with
+                                                        workspace = workspace status
+                                                    }
+                                        }
+                                )
                             ))
                             state
                         |> fst
@@ -1366,10 +1441,9 @@ module private PanelInteraction =
                         ClientTransition.update
                             0L
                             (ClientEvent.Received(
-                                Notification.Problem
+                                ServerFrame.Problem
                                     {
-                                        id = Some id
-                                        session = None
+                                        owner = ProblemOwner.Request id
                                         code = ProblemCode.Refused
                                         text = "busy checkout"
                                     }
@@ -1403,7 +1477,7 @@ module private PanelInteraction =
                     let completed, _ =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(Notification.Worktree(id, WorktreeReply.Reclaimed wt)))
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Worktree(id, WorktreeReply.Reclaimed wt))))
                             pending
 
                     Expect.isNone completed.panel.Value.sessions.Value.confirmation "confirmation cleared"
@@ -1464,6 +1538,21 @@ module private PanelInteraction =
                                     )
                         }
 
+
+                    let sealedState =
+                        let row = initial.panel.Value.sessionRows["root"]
+
+                        let update =
+                            { row with
+                                snapshot = SessionSummary.ofDetail sealedState.sessions["root"]
+                            }
+
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.SummaryUpdated update)))
+                            sealedState
+                        |> fst
+
                     let wt =
                         {
                             id = "wt"
@@ -1489,7 +1578,10 @@ module private PanelInteraction =
                             "Close this session and any open descendants",
                             HubConfirmation.CloseSession "root",
                             (fun id -> Request.Control(id, ControlRequest.Close "root")),
-                            (fun id -> Notification.Accepted(id, "root", "control", 0L)),
+                            (fun id ->
+                                ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Control, id, "root", "control-" + id, 0L)
+                                )),
                             "Session closed. History is kept."
                             "m",
                             sealedState,
@@ -1497,7 +1589,10 @@ module private PanelInteraction =
                             "Apply sealed worktree changes to /repo?",
                             HubConfirmation.ApplyWorktree("root", "wt", dir),
                             (fun id -> Request.Worktree(id, WorktreeRequest.Apply("wt", dir, false))),
-                            (fun id -> Notification.Worktree(id, WorktreeReply.Applied(wt, dir, "1 file changed"))),
+                            (fun id ->
+                                ServerFrame.Reply(
+                                    HostReply.Worktree(id, WorktreeReply.Applied(wt, dir, "1 file changed"))
+                                )),
                             "Applied worktree wt to /repo."
                         ]
 
@@ -1510,6 +1605,34 @@ module private PanelInteraction =
                             confirming.panel.Value.sessions.Value.confirmation
                             (Some confirmation)
                             "action and target"
+
+                        if key = "m" then
+                            let browser = confirming.panel.Value.sessions.Value
+
+                            let parentRow =
+                                { confirming.panel.Value.sessionRows["root"] with
+                                    snapshot = SessionSummary.ofDetail parent
+                                }
+
+                            let unavailable =
+                                { parentRow with
+                                    snapshot =
+                                        { parentRow.snapshot with
+                                            workspace = WorkspaceSnapshot.None
+                                        }
+                                }
+
+                            let changed, _ =
+                                ClientTransition.update
+                                    0L
+                                    (ClientEvent.Received(ServerFrame.Event(HostEvent.SummaryUpdated unavailable)))
+                                    confirming
+
+                            let cancelled, effects = HubActions.act DetailAction.AcceptHubConfirmation changed
+                            Expect.isSome browser.confirmation "confirmation was open"
+                            Expect.isEmpty effects "stale path never sent"
+                            Expect.isNone cancelled.panel.Value.sessions.Value.confirmation "confirmation cancelled"
+                            Expect.isSome cancelled.panel.Value.notice "eligibility change reported"
 
                         Expect.stringContains (frame 140 40 ignore confirming |> fst) warning "confirmation warning"
 
@@ -1528,10 +1651,9 @@ module private PanelInteraction =
                         for reply, status in
                             [
                                 accepted id, PanelNotice.Info notice
-                                Notification.Problem
+                                ServerFrame.Problem
                                     {
-                                        id = Some id
-                                        session = None
+                                        owner = ProblemOwner.Request id
                                         code = ProblemCode.Refused
                                         text = "refused"
                                     },
@@ -1547,6 +1669,43 @@ module private PanelInteraction =
                                 focused.interaction.terminal.FocusedKey
                                 (panelKey HubModel.listKey focused)
                                 "list focus"
+                testCase "Hub keeps a live workspace change when an older list reply arrives"
+                <| fun () ->
+                    let initial = workspace []
+                    let row = initial.panel.Value.sessionRows["root"]
+                    let waiting, effects = HubActions.search None initial
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
+                            | _ -> None)
+
+                    let changed =
+                        { row with
+                            snapshot =
+                                { row.snapshot with
+                                    workspace = WorkspaceSnapshot.Dir("/new", SnapshotAccess.ReadWrite)
+                                }
+                        }
+
+                    let live, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.SummaryUpdated changed)))
+                            waiting
+
+                    let received, _ =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(id, panelResponse [ row ]))))
+                            live
+
+                    Expect.equal
+                        received.panel.Value.sessionRows["root"].snapshot.workspace
+                        changed.snapshot.workspace
+                        "newer live workspace survives paging"
+
                 testCase "Hub d confirms session deletion"
                 <| fun () ->
                     let deleted, _ = invoke "d" (main PanelKind.Hub) (sessions ())

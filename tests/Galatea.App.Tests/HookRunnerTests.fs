@@ -138,7 +138,7 @@ let tests =
 
                             match outcome with
                             | HookOutcome.Block reason -> Expect.stringContains reason "setsid" "operator diagnostic"
-                            | other -> failtestf "blocking hook was bypassed: %A" other
+                            | other -> failtestf "blocking hook was bypassed: %O" other
 
                             Expect.sequenceEqual tried [ "/usr/bin/setsid"; "/bin/setsid" ] "trusted candidates"
                         })
@@ -167,7 +167,7 @@ let tests =
                                         Expect.stringStarts pipe "pipe:[" "kernel pipe identity"
                                         owned.Add pipe
                                     | _ -> failtestf "incomplete hook output: %s" text
-                                | other -> failtestf "expected captured pipe identity, got %A" other
+                                | other -> failtestf "expected captured pipe identity, got %O" other
 
                             let live =
                                 Directory.GetFiles "/proc/self/fd"

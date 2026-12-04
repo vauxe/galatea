@@ -86,130 +86,7 @@ type ProviderProfile =
 module Config =
     open ResultWorkflow
 
-    let private providerFile: JsonCodec.Codec<ProviderDto> =
-        JsonCodec.record (fun kind base_url key_env key_file auth_file ->
-            {
-                kind = kind
-                base_url = base_url
-                key_env = key_env
-                key_file = key_file
-                auth_file = auth_file
-            })
-        |> JsonCodec.req "kind" JsonCodec.string (fun (value: ProviderDto) -> value.kind)
-        |> JsonCodec.opt "base_url" JsonCodec.string _.base_url
-        |> JsonCodec.opt "key_env" JsonCodec.string _.key_env
-        |> JsonCodec.opt "key_file" JsonCodec.string _.key_file
-        |> JsonCodec.opt "auth_file" JsonCodec.string _.auth_file
-        |> JsonCodec.objectCodec
-
-    let private modelFile: JsonCodec.Codec<ModelDto> =
-        JsonCodec.record (fun provider model max_tokens context_window reasoning_effort reasoning_summary ->
-            {
-                provider = provider
-                model = model
-                max_tokens = max_tokens
-                context_window = context_window
-                reasoning_effort = reasoning_effort
-                reasoning_summary = reasoning_summary
-            })
-        |> JsonCodec.req "provider" JsonCodec.string (fun (value: ModelDto) -> value.provider)
-        |> JsonCodec.req "model" JsonCodec.string _.model
-        |> JsonCodec.opt "max_tokens" JsonCodec.int64 _.max_tokens
-        |> JsonCodec.opt "context_window" JsonCodec.int64 _.context_window
-        |> JsonCodec.opt "reasoning_effort" JsonCodec.string _.reasoning_effort
-        |> JsonCodec.opt "reasoning_summary" JsonCodec.string _.reasoning_summary
-        |> JsonCodec.objectCodec
-
-    let private authFile: JsonCodec.Codec<McpAuthDto> =
-        JsonCodec.record (fun env file -> { env = env; file = file })
-        |> JsonCodec.opt "env" JsonCodec.string (fun (value: McpAuthDto) -> value.env)
-        |> JsonCodec.opt "file" JsonCodec.string _.file
-        |> JsonCodec.objectCodec
-
-    let private mountFile: JsonCodec.Codec<McpMountDto> =
-        JsonCodec.record (fun prefix required auth command args env url ->
-            {
-                prefix = prefix
-                required = required
-                auth = auth
-                command = command
-                args = args
-                env = env
-                url = url
-            })
-        |> JsonCodec.req "prefix" JsonCodec.string (fun (value: McpMountDto) -> value.prefix)
-        |> JsonCodec.opt "required" JsonCodec.bool _.required
-        |> JsonCodec.opt "auth" authFile _.auth
-        |> JsonCodec.opt "command" JsonCodec.string _.command
-        |> JsonCodec.opt "args" (JsonCodec.list JsonCodec.string) _.args
-        |> JsonCodec.opt "env" (JsonCodec.list JsonCodec.string) _.env
-        |> JsonCodec.opt "url" JsonCodec.string _.url
-        |> JsonCodec.objectCodec
-
-    let private permissionFile: JsonCodec.Codec<PermissionsDto> =
-        JsonCodec.record (fun mode allow_unsandboxed allow ask deny ->
-            {
-                mode = mode
-                allow_unsandboxed = allow_unsandboxed
-                allow = allow
-                ask = ask
-                deny = deny
-            })
-        |> JsonCodec.opt "mode" JsonCodec.string (fun (value: PermissionsDto) -> value.mode)
-        |> JsonCodec.opt "allow_unsandboxed" JsonCodec.bool _.allow_unsandboxed
-        |> JsonCodec.opt "allow" (JsonCodec.list JsonCodec.string) _.allow
-        |> JsonCodec.opt "ask" (JsonCodec.list JsonCodec.string) _.ask
-        |> JsonCodec.opt "deny" (JsonCodec.list JsonCodec.string) _.deny
-        |> JsonCodec.objectCodec
-
-    let private hookFile: JsonCodec.Codec<HookCommandDto> =
-        JsonCodec.record (fun matcher command timeout_ms ->
-            {
-                matcher = matcher
-                command = command
-                timeout_ms = timeout_ms
-            })
-        |> JsonCodec.opt "matcher" JsonCodec.string (fun (value: HookCommandDto) -> value.matcher)
-        |> JsonCodec.req "command" JsonCodec.string _.command
-        |> JsonCodec.opt "timeout_ms" JsonCodec.int64 _.timeout_ms
-        |> JsonCodec.objectCodec
-
-    let private hooksFile: JsonCodec.Codec<HooksDto> =
-        JsonCodec.record (fun pre_tool_use post_tool_use stop ->
-            {
-                pre_tool_use = pre_tool_use
-                post_tool_use = post_tool_use
-                stop = stop
-            })
-        |> JsonCodec.opt "pre_tool_use" (JsonCodec.list hookFile) (fun (value: HooksDto) -> value.pre_tool_use)
-        |> JsonCodec.opt "post_tool_use" (JsonCodec.list hookFile) _.post_tool_use
-        |> JsonCodec.opt "stop" (JsonCodec.list hookFile) _.stop
-        |> JsonCodec.objectCodec
-
-    let private shellFile: JsonCodec.Codec<ShellDto> =
-        JsonCodec.record (fun pass_env -> { pass_env = pass_env })
-        |> JsonCodec.opt "pass_env" (JsonCodec.list JsonCodec.string) (fun (value: ShellDto) -> value.pass_env)
-        |> JsonCodec.objectCodec
-
-    let internal documentFile: JsonCodec.Codec<ConfigDto> =
-        JsonCodec.record (fun providers model classifier_model shell mcp permissions hooks ->
-            {
-                providers = providers
-                model = model
-                classifier_model = classifier_model
-                shell = shell
-                mcp = mcp
-                permissions = permissions
-                hooks = hooks
-            })
-        |> JsonCodec.opt "providers" (JsonCodec.map providerFile) (fun (value: ConfigDto) -> value.providers)
-        |> JsonCodec.opt "model" modelFile _.model
-        |> JsonCodec.opt "classifier_model" modelFile _.classifier_model
-        |> JsonCodec.opt "shell" shellFile _.shell
-        |> JsonCodec.opt "mcp" (JsonCodec.list mountFile) _.mcp
-        |> JsonCodec.opt "permissions" permissionFile _.permissions
-        |> JsonCodec.opt "hooks" hooksFile _.hooks
-        |> JsonCodec.objectCodec
+    let internal documentFile = ProtocolCodecs.configDto
 
     let private projectFile: JsonCodec.Codec<ProjectConfigDto> =
         JsonCodec.record (fun provider model effort ->
@@ -234,7 +111,7 @@ module Config =
                 reasoning_summary = reasoning_summary
             })
         |> JsonCodec.req "name" JsonCodec.string (fun (value: ProviderProfile) -> value.name)
-        |> JsonCodec.req "definition" providerFile _.definition
+        |> JsonCodec.req "definition" ProtocolCodecs.providerDto _.definition
         |> JsonCodec.req "max_tokens" JsonCodec.int64 _.max_tokens
         |> JsonCodec.req "context_window" JsonCodec.int64 _.context_window
         |> JsonCodec.opt "context_window_auto" JsonCodec.bool _.context_window_auto

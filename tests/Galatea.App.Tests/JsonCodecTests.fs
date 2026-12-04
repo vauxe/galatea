@@ -395,13 +395,25 @@ let tests =
                                             workspace = GroupWorkspace.None
                                             provider = None
                                             model = None
-                                            reasoning_effort = effort
+                                            reasoning_effort = Change.ofOverride effort
                                         }
                                     ]
                             }
 
                         let path = Path.Combine(root, "groups", "fixture.json")
-                        let legacy = HostJson.serialize preset
+
+                        let tail =
+                            match effort with
+                            | None -> ""
+                            | Some None -> ""","reasoning_effort":null"""
+                            | Some(Some value) -> ""","reasoning_effort":""" + TestJson.text value
+
+                        let legacy =
+                            """{"name":"fixture","title":"\u7EC4","members":[{"handle":"lead","role_prompt":"plan","is_coordinator":true,"workspace":"none" """
+                                .TrimEnd()
+                            + tail
+                            + "}]}"
+
                         Directory.CreateDirectory(Path.GetDirectoryName(path) |> nonNull) |> ignore
                         File.WriteAllText(path, legacy)
                         Expect.equal (Backend.GroupPresets.get root preset.name) (Ok preset) "read legacy file"
@@ -420,13 +432,24 @@ let tests =
                     let config = Galatea.App.Config.parse raw |> Result.defaultWith failtest
                     let snapshot = Galatea.App.Config.snapshotModel config.model |> Option.get
 
-                    let profile =
-                        StrictJson.decode<ProviderProfile> snapshot |> Result.defaultWith failtest
+                    let model = config.model.Value
 
-                    Expect.equal snapshot (HostJson.serialize profile) "legacy byte ordering and omissions"
+                    let expected =
+                        """{"name":"p","definition":{"kind":"openai","base_url":"https://api.openai.com/v1","key_env":"KEY"},"max_tokens":"""
+                        + string model.maxOutputTokens
+                        + ""","context_window":"""
+                        + string model.contextWindow
+                        + (if window = "" then
+                               ""","context_window_auto":true}"""
+                           else
+                               "}")
+
+                    Expect.equal snapshot expected "legacy byte ordering and omissions"
             testCase "shell diagnostics keep the legacy option, union and tuple representation"
             <| fun () ->
-                let options = JsonSerializerOptions(WriteIndented = true, NewLine = "\n")
+                let pretty (raw: string) =
+                    let value = JsonElement.Parse(raw)
+                    C.writeString C.indented value.WriteTo
 
                 for shell in
                     [
@@ -452,16 +475,21 @@ let tests =
 
                     Expect.equal
                         (Galatea.Tui.ItemPanel.metadataText value)
-                        (JsonSerializer.Serialize(value, options))
+                        (let body =
+                            match shell with
+                            | None -> "null"
+                            | Some(Galatea.Tui.ShellMetadata.Running _) -> """{"$type":"Running","command":"ls"}"""
+                            | Some(Galatea.Tui.ShellMetadata.Completed _) ->
+                                """{"$type":"Completed","Item":{"command":"ls","outcome":null,"warnings":["x"],"outputRange":{"Item1":3,"Item2":5}}}"""
+                            | Some(Galatea.Tui.ShellMetadata.Retained None) ->
+                                """{"$type":"Retained","outputRange":null}"""
+                            | Some(Galatea.Tui.ShellMetadata.Retained(Some _)) ->
+                                """{"$type":"Retained","outputRange":{"Item1":1,"Item2":2}}"""
+
+                         pretty ("""{"starts_turn":false,"awaiting_approval":false,"shell":""" + body + "}"))
                         "pretty JSON"
             testCase "configuration file bytes match the existing disk writer"
             <| fun () ->
-                let options =
-                    JsonSerializerOptions(
-                        WriteIndented = true,
-                        DefaultIgnoreCondition = Serialization.JsonIgnoreCondition.WhenWritingNull
-                    )
-
                 let doc: ConfigDto =
                     {
                         providers =
@@ -534,7 +562,11 @@ let tests =
 
                 Expect.equal
                     bytes
-                    (JsonSerializer.SerializeToUtf8Bytes(doc, options))
+                    (let expected =
+                        JsonElement.Parse
+                            """{"providers":{"模型":{"kind":"openai","key_env":"K"}},"model":{"provider":"模型","model":"🌊","max_tokens":8,"context_window":32,"reasoning_summary":"auto"},"shell":{"pass_env":[]},"mcp":[{"prefix":"tool","required":false,"auth":{"env":"A"},"url":"https://example.test"}],"permissions":{"mode":"ask","allow_unsandboxed":false,"allow":[]},"hooks":{"pre_tool_use":[{"command":"x","timeout_ms":12}],"stop":[]}}"""
+
+                     C.writeBytes C.indented expected.WriteTo)
                     "including ordering, escaping and omission"
 
                 Expect.equal

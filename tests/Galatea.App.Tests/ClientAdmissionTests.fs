@@ -36,6 +36,23 @@ let tests =
             testList
                 "unit"
                 [
+                    testCase "a wrong message receipt keeps the unknown write retryable with its original ID"
+                    <| fun () ->
+                        let initial = ClientState.create "/project" "main"
+
+                        let submitted, _ =
+                            ClientDrafts.beginMessage "main" "m" "hello" MessageOrigin.Composer initial
+
+                        let unknown, _ =
+                            ClientTransition.update
+                                0L
+                                (ClientEvent.Received(ServerFrame.Reply(HostReply.Renamed("m", "s"))))
+                                submitted
+
+                        Expect.isTrue (ClientState.admissionUnknown "m" unknown) "unknown admission"
+                        let _, retry = apply (ClientAction.RetryPending "m") unknown
+                        Expect.equal retry [ ClientEffect.Send submitted.pending["m"].request ] "same request and ID"
+
                     testCase "queued messages retain their attachment files"
                     <| fun () ->
                         let initial = ClientState.create "/project" "main"
@@ -127,7 +144,15 @@ let tests =
                             ClientTransition.update
                                 0L
                                 (ClientEvent.Received(
-                                    Notification.Accepted("shell-looking-id", "session", "input:raw", 1L)
+                                    ServerFrame.Reply(
+                                        HostReply.Accepted(
+                                            AdmissionKind.Message,
+                                            "shell-looking-id",
+                                            SessionTarget.ofSelector "main",
+                                            "input:raw",
+                                            1L
+                                        )
+                                    )
                                 ))
                                 queued
 
@@ -145,10 +170,9 @@ let tests =
                             ClientTransition.update
                                 0L
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some "shell-looking-id"
-                                            session = None
+                                            owner = ProblemOwner.Request "shell-looking-id"
                                             code = ProblemCode.Refused
                                             text = "refused"
                                         }
@@ -397,7 +421,11 @@ let tests =
 
                         let confirmed, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Accepted("1", "session", "input", 1L)))
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(
+                                        HostReply.Accepted(AdmissionKind.Message, "1", "session", "input", 1L)
+                                    )
+                                ))
                                 refused
 
                         let admitted, effects =
@@ -424,10 +452,9 @@ let tests =
                         let rejected, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some "1"
-                                            session = None
+                                            owner = ProblemOwner.Request "1"
                                             code = ProblemCode.Refused
                                             text = "creation refused"
                                         }
@@ -485,10 +512,9 @@ let tests =
                             |> ClientTransition.update
                                 0L
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some "request"
-                                            session = None
+                                            owner = ProblemOwner.Request "request"
                                             code = ProblemCode.Refused
                                             text = "refused"
                                         }
@@ -535,10 +561,9 @@ let tests =
                             ClientTransition.update
                                 0L
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some "request"
-                                            session = None
+                                            owner = ProblemOwner.Request "request"
                                             code = ProblemCode.Refused
                                             text = "refused"
                                         }
@@ -578,7 +603,17 @@ let tests =
                         let accepted, _ =
                             ClientTransition.update
                                 0L
-                                (ClientEvent.Received(Notification.Accepted("request", "session", "input", 1L)))
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(
+                                        HostReply.Accepted(
+                                            AdmissionKind.Message,
+                                            "request",
+                                            SessionTarget.ofSelector "main",
+                                            "input",
+                                            1L
+                                        )
+                                    )
+                                ))
                                 disconnected
 
                         Expect.isEmpty accepted.recoveredDrafts "accepted prompts no longer need recovery"
@@ -637,7 +672,11 @@ let tests =
 
                         let accepted, _ =
                             (ClientTransition.update 0L)
-                                (ClientEvent.Received(Notification.Accepted("request", "session", "input", 1L)))
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(
+                                        HostReply.Accepted(AdmissionKind.Message, "request", "session", "input", 1L)
+                                    )
+                                ))
                                 again
 
                         Expect.equal
@@ -650,10 +689,9 @@ let tests =
                         let refused, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some "request"
-                                            session = None
+                                            owner = ProblemOwner.Request "request"
                                             code = ProblemCode.Refused
                                             text = "refused"
                                         }

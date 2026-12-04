@@ -101,7 +101,7 @@ let private hiddenInputTests =
                                 | KeyInput press -> bindings.TryFind press |> Option.iter (fun run -> run ())
                                 | TextInput text -> Expect.isTrue (bindings.Text.Value text) "stage consumes text"
                                 | Paste text -> Expect.isTrue (bindings.Paste.Value text) "stage consumes paste"
-                                | _ -> failtestf "Unexpected input %A" event
+                                | _ -> failtestf "Unexpected input %O" event
 
                             List.ofSeq actions
 
@@ -559,7 +559,7 @@ let private hintTests =
                     for event in decoder.Feed([| 0x09uy |].AsSpan()) do
                         match event with
                         | KeyInput press -> bindings.TryFind press |> Option.iter (fun run -> run ())
-                        | _ -> failtestf "Unexpected Tab event %A" event
+                        | _ -> failtestf "Unexpected Tab event %O" event
 
                     Expect.sequenceEqual actions (candidate |> Option.map (fun _ -> next) |> Option.toList) "Tab action"
         ]

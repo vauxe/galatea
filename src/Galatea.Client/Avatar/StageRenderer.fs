@@ -83,7 +83,9 @@ module StageRenderer =
         member _.CaptureFrame(state, columns, rows, ?cancellationToken: CancellationToken) =
             gpu.CaptureFrame(state, (fun () -> prepare state), columns, rows, ?cancellationToken = cancellationToken)
 
-        member internal _.RenderGraphicsFrame
+        /// Passes packed samples to the encoder for the duration of the call. The returned frame owns
+        /// the encoder's rented byte array and returns it to ArrayPool<byte>.Shared on disposal.
+        member _.RenderGraphicsFrame
             (
                 state,
                 columns,

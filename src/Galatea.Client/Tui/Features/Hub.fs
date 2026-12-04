@@ -18,61 +18,7 @@ type SessionListRow =
     override this.ToString() = this.label
 
 module HubRows =
-    let rows (state: ClientSnapshot) (loaded: SessionListEntry list) (expanded: Set<string>) =
-        let latestItems =
-            state.conversations
-            |> Map.fold
-                (fun activity _ conversation ->
-                    match conversation.session with
-                    | None -> activity
-                    | Some session ->
-                        let latest =
-                            conversation.items
-                            |> Map.fold
-                                (fun latest _ item -> max latest (item.recordPosition |> Option.defaultValue 0L))
-                                0L
-
-                        activity
-                        |> Map.change session (fun prior -> Some(max latest (Option.defaultValue 0L prior))))
-                Map.empty
-
-        let liveEntry (item: SessionListEntry) =
-            let id = item.snapshot.session
-
-            match state.sessions |> Map.tryFind id with
-            | None -> item
-            | Some snapshot ->
-                let sessionCalls = ClientState.activeCalls id state
-
-                let active =
-                    sessionCalls
-                    |> Seq.filter (fun call -> call.state = CallRunState.Blocked || call.state = CallRunState.Running)
-                    |> Seq.sortBy (fun call -> (if call.state = CallRunState.Blocked then 0 else 1), -call.sequence)
-                    |> Seq.tryHead
-
-                let priority, activity =
-                    match active with
-                    | Some call when call.state = CallRunState.Blocked -> 0L, "Needs resolution: " + call.target.name
-                    | _ when snapshot.state = SessionRunState.Waiting -> 0L, "Waiting for you"
-                    | _ when snapshot.state = SessionRunState.Closed -> 2L, "Closed"
-                    | Some call -> 1L, "Running " + call.target.name
-                    | _ when snapshot.state = SessionRunState.Running -> 1L, "Running"
-                    | _ -> 2L, "Idle"
-
-                let lastActivity =
-                    sessionCalls
-                    |> List.fold
-                        (fun latest call -> max latest call.sequence)
-                        (max (item.last_activity) (latestItems.TryFind id |> Option.defaultValue 0L))
-
-                {
-                    snapshot = snapshot
-                    priority = priority
-                    activity = activity
-                    last_activity = lastActivity
-                }
-
-        // Keep the accepted page's order stable while live updates revise row labels.
+    let rows (browser: HubModel) (loaded: SessionListEntry list) (expanded: Set<string>) =
         let entries = loaded
 
         let order (item: SessionListEntry) =
@@ -143,8 +89,8 @@ module HubRows =
                 (item, "", false) :: visibleChildren Set.empty "" id
             else
                 [ item, "", false ])
-        |> List.map (fun (item, guides, isLast) -> liveEntry item, guides, isLast)
         |> List.map (fun (item, guides, isLast) ->
+            let item = HubModel.current item browser
             let id = item.snapshot.session
             let parent = item.snapshot.parent |> Option.defaultValue ""
 
@@ -215,9 +161,9 @@ module internal Hub =
         | HubRowId.NewGroup -> "new-group"
 
 
-    let private attentionDestination (state: ClientSnapshot) (sessionRows: SessionListEntry list) id =
-        let snapshot = state.sessions.TryFind id
-        let listed = sessionRows |> List.tryFind (fun entry -> entry.snapshot.session = id)
+    let private attentionDestination (state: ClientSnapshot) (panel: ClientPanel) id =
+        let snapshot = HubActions.session id panel state
+        let listed = panel.sessionRows.TryFind id
         let blocked = ClientState.blockedCalls id state |> List.tryHead |> Option.map _.call
 
         if
@@ -234,14 +180,14 @@ module internal Hub =
             None
 
     let private groupLabel (group: GroupSummary) =
-        let label = sprintf "%s · %d members" group.title group.handles.Length
+        let label = $"{group.title} · {group.handles.Length} members"
         if group.archived then label + " · Archived" else label
 
-    let private sessionEntries query state (panel: ClientPanel) =
+    let private sessionEntries query browser (panel: ClientPanel) =
         panel.sessionPage
         |> Option.map _.entries
         |> Option.defaultValue []
-        |> List.filter (fun entry -> HubActions.sessionSearchMatches query entry state)
+        |> List.filter (fun entry -> HubActions.sessionSearchMatches query entry browser)
 
     let private view (frame: PanelRenderFrame) (browser: HubModel) =
         let state = frame.state
@@ -256,8 +202,8 @@ module internal Hub =
 
         let cursor = HubModel.cursor panel.request.IsSome browser
 
-        let sessionRows = sessionEntries query state panel
-        let values = HubRows.rows state sessionRows browser.expandedSessions
+        let sessionRows = sessionEntries query browser panel
+        let values = HubRows.rows browser sessionRows browser.expandedSessions
         let sessions = values |> List.map (fun row -> row.id, row) |> Map.ofList
 
         let groupRows =
@@ -379,12 +325,11 @@ module internal Hub =
             | _ -> ()
 
         let attention id =
-            attentionDestination state sessionRows id
+            attentionDestination state panel id
             |> Option.iter (fun destination -> dispatch (ClientAction.VisitSession(id, destination)))
 
         let followUp id =
-            state.sessions.TryFind id
-            |> Option.orElseWith (fun () -> panel.sessionRows.TryFind id |> Option.map _.snapshot)
+            HubActions.session id panel state
             |> Option.bind (fun session ->
                 match session.state, session.parent with
                 | SessionRunState.Closed, Some parent ->
@@ -437,7 +382,7 @@ module internal Hub =
                                     renderButton frame "detail:reclaim" "Reclaim worktree…" (fun () ->
                                         dispatch (ClientAction.Detail(DetailAction.ConfirmWorktreeReclaim id)))
 
-                            if (attentionDestination state sessionRows id).IsSome then
+                            if (attentionDestination state panel id).IsSome then
                                 yield renderButton frame "visit-attention" "Inspect attention" (fun () -> attention id)
 
                         | _ -> ()
@@ -473,9 +418,8 @@ module internal Hub =
                             "Stop the active descendants and permanently delete this entire subtree?"
 
                     let name =
-                        state.sessions.TryFind id
-                        |> Option.orElseWith (fun () -> panel.sessionRows.TryFind id |> Option.map _.snapshot)
-                        |> Option.map SessionDisplay.snapshot
+                        HubActions.session id panel state
+                        |> Option.map (fun s -> SessionDisplay.name s.title s.preview)
                         |> Option.defaultValue id
 
                     yield mutedNote frame (name + " · " + warning)
@@ -673,7 +617,7 @@ module internal Hub =
                 (if frame.panel.request.IsSome then
                      None
                  else
-                     Some(sprintf "%d items" count))
+                     Some($"{count} items"))
                 None
                 FormField.HubQuery
                 "/ search"

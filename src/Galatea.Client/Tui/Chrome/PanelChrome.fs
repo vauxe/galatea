@@ -161,11 +161,11 @@ module internal PanelChrome =
 
                 let arranged = UiLayout.arrange view focused content bounds bounds
                 let top = arranged.Bounds.Y - arranged.Children.Head.Bounds.Y
-                sprintf "%d–%d/%d" (top + 1) (min total (top + bodyHeight)) total
+                $"{(top + 1)}–{(min total (top + bodyHeight))}/{total}"
             else
                 fst metadata
                 |> List.tryHead
-                |> Option.map (fun (first, last, count) -> sprintf "%d–%d/%d" first last count)
+                |> Option.map (fun (first, last, count) -> $"{first}–{last}/{count}")
                 |> Option.defaultValue ""
 
         let keybar =

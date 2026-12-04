@@ -542,7 +542,7 @@ module internal ClientGroups =
         | Ok GroupDispatch.NoteOnly -> "→ note"
         | Ok GroupDispatch.Coordinator -> "→ @" + (view.snapshot.members |> List.find _.is_coordinator).handle
         | Ok(GroupDispatch.All order) ->
-            sprintf "→ @all (%d) · %s" (view.snapshot.members |> List.filter eligible |> List.length) order.key
+            $"→ @all ({(view.snapshot.members |> List.filter eligible |> List.length)}) · {order.key}"
         | Ok(GroupDispatch.Handles(names, order)) -> "→ @" + String.concat ", @" names + " · " + order.key
 
     let toggleOrder (state: ClientSnapshot) =
@@ -871,7 +871,7 @@ module internal ClientGroups =
 
     let receive notification (state: ClientSnapshot) =
         match notification with
-        | Notification.Group(_, GroupReply.Subscribed(Some snapshot)) when
+        | ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed(Some snapshot))) when
             desiredGroupSubscription state = Some snapshot.group_id
             ->
             let cid = snapshot.group_id
@@ -881,6 +881,7 @@ module internal ClientGroups =
                     snapshot
                     { state with
                         subscribedGroup = Some cid
+                        pending = state.pending.Remove id
                     }
 
             match next.panel with
@@ -888,14 +889,20 @@ module internal ClientGroups =
                        state = PanelPage.GroupEditor(GroupDetail.Loading group)
                    } when group = cid -> show cid next |> catchUp cid
             | _ -> catchUp cid next
-        | Notification.Group(_, GroupReply.Subscribed None) when (desiredGroupSubscription state).IsNone ->
-            { state with subscribedGroup = None }, []
-        | Notification.Group(id, response) -> reply id response state
-        | Notification.GroupUpdated snapshot when state.groups.ContainsKey snapshot.group_id ->
+        | ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed None)) when
+            (desiredGroupSubscription state).IsNone
+            ->
+            { state with
+                subscribedGroup = None
+                pending = state.pending.Remove id
+            },
+            []
+        | ServerFrame.Reply(HostReply.Group(id, response)) -> reply id response state
+        | ServerFrame.Event(HostEvent.GroupUpdated snapshot) when state.groups.ContainsKey snapshot.group_id ->
             applySnapshot snapshot state, []
-        | Notification.GroupDeleted cid -> delete cid state |> closeDeletedDetail cid, []
-        | Notification.GroupMessage(cid, _, _, message) -> receiveMessage cid message state, []
-        | Notification.GroupDelta(cid, sid, handle, text) -> receiveDelta cid sid handle text state, []
+        | ServerFrame.Event(HostEvent.GroupDeleted cid) -> delete cid state |> closeDeletedDetail cid, []
+        | ServerFrame.Event(HostEvent.GroupMessage(cid, _, _, message)) -> receiveMessage cid message state, []
+        | ServerFrame.Event(HostEvent.GroupDelta(cid, sid, handle, text)) -> receiveDelta cid sid handle text state, []
         | _ -> state, []
 
     let settleAnswer cid sid question (state: ClientSnapshot) =

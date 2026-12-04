@@ -60,11 +60,11 @@ let config () =
             request = None
         })
 
-let withSession (snapshot: SessionSnapshot) =
+let withSession (snapshot: SessionDetail) =
     { ClientState.create "/project" snapshot.session with
         conversationDefaults = Some settings
     }
-    |> receive (Notification.Session snapshot)
+    |> receive (ServerFrame.Event(HostEvent.Session snapshot))
     |> fst
 
 let session () =
@@ -104,10 +104,9 @@ let defaultSave effects =
 
 let refuse id reason state =
     receive
-        (Notification.Problem
+        (ServerFrame.Problem
             {
-                id = Some id
-                session = None
+                owner = ProblemOwner.Request id
                 code = ProblemCode.Refused
                 text = reason
             })

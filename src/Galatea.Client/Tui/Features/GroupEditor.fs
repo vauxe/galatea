@@ -149,11 +149,12 @@ module internal GroupEditor =
 
     let private sessionLabel (frame: PanelRenderFrame) (editor: GroupEditorModel) id =
         frame.state.sessions.TryFind id
+        |> Option.map SessionSummary.ofDetail
         |> Option.orElseWith (fun () ->
             editor.candidates
             |> List.tryFind (fun row -> row.snapshot.session = id)
             |> Option.map _.snapshot)
-        |> Option.map SessionDisplay.snapshot
+        |> Option.map (fun s -> SessionDisplay.name s.title s.preview)
         |> Option.defaultValue id
 
     let private editorView (frame: PanelRenderFrame) (editor: GroupEditorModel) =
@@ -348,9 +349,7 @@ module internal GroupEditor =
                 if active = 0 then
                     ""
                 else
-                    sprintf
-                        " %d member session(s) have active worktrees and will remain open after deleting the group."
-                        active
+                    $" {active} member session(s) have active worktrees and will remain open after deleting the group."
 
             PanelContent.build {
                 yield

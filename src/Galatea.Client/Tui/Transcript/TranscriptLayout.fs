@@ -95,7 +95,7 @@ module internal TranscriptLayout =
                 if hidden = 0 then
                     ""
                 else
-                    let count = sprintf " … %d" hidden
+                    let count = $" … {hidden}"
 
                     if width - TextWidth.measure count >= minimum then count
                     elif width > minimum then "…"

@@ -116,10 +116,12 @@ let discover repo (projects: string list) =
             if code <> 0 then
                 failwithf "Test discovery failed for %s (exit %d)." project code
 
+            use document = JsonDocument.Parse(File.ReadAllText log)
+
             let kinds =
-                JsonSerializer.Deserialize<string[]>(File.ReadAllText log)
-                |> nonNull
-                |> Set.ofArray
+                document.RootElement.EnumerateArray()
+                |> Seq.map (fun value -> value.GetString() |> nonNull)
+                |> Set.ofSeq
 
             if Set.isEmpty kinds then
                 failwithf "No test kinds were discovered for %s." project

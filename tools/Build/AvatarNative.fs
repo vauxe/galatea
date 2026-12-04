@@ -82,20 +82,18 @@ let build repo =
     // ZipFile rejects entries that would escape the destination directory.
     zip.ExtractToDirectory(native, true)
 
-    File.WriteAllText(
-        Path.Combine(dependencies, "wgpu-artifact.json"),
-        JsonSerializer.Serialize(
-            {|
-                version = version
-                platform = platform
-                architecture = architecture
-                url = url
-                sha256 = expected
-            |},
-            JsonSerializerOptions(WriteIndented = true)
-        )
-        + Environment.NewLine
-    )
+    do
+        use file = File.Create(Path.Combine(dependencies, "wgpu-artifact.json"))
+        use writer = new Utf8JsonWriter(file, JsonWriterOptions(Indented = true))
+        writer.WriteStartObject()
+        writer.WriteString("version", version)
+        writer.WriteString("platform", platform)
+        writer.WriteString("architecture", architecture)
+        writer.WriteString("url", url)
+        writer.WriteString("sha256", expected)
+        writer.WriteEndObject()
+        writer.Flush()
+        file.WriteByte 10uy
 
     let run command arguments =
         TestProcess.runCommand repo command arguments

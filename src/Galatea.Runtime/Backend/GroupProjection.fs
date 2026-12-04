@@ -71,7 +71,7 @@ module internal GroupListing =
                                 handles = List.skip skipped row.handles
                             }
 
-                    let size = (HostJson.serializeToUtf8Bytes row).Length + 1
+                    let size = (JsonCodec.encodeToBytes ProtocolCodecs.groupSummary row).Length + 1
 
                     let cursor (index: int) =
                         Some(string<int> index + ":" + row.group_id)
@@ -82,13 +82,14 @@ module internal GroupListing =
                         GroupReply.Listed(List.rev acc, cursor skipped)
                     else
                         // A single group's handles can themselves span several frames.
-                        let header = (HostJson.serializeToUtf8Bytes { row with handles = [] }).Length
+                        let header =
+                            (JsonCodec.encodeToBytes ProtocolCodecs.groupSummary { row with handles = [] }).Length
 
                         let rec prefix left taken rest =
                             match rest with
                             | [] -> List.rev taken
                             | handle :: tail ->
-                                let cost = (HostJson.serializeToUtf8Bytes handle).Length + 1
+                                let cost = (JsonCodec.encodeToBytes JsonCodec.string handle).Length + 1
 
                                 if cost > left then
                                     List.rev taken

@@ -26,19 +26,16 @@ type ContextSnapshot =
         window_tokens: int64
     }
 
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type QuestionKind =
     | Prompt
     | Approval
 
-    member this.key = WireValues.key this
+    member this.key =
+        match this with
+        | QuestionKind.Prompt -> "prompt"
+        | QuestionKind.Approval -> "approval"
 
-    interface IWireValue<QuestionKind> with
-        member this.key = this.key
-
-        static member parse value =
-            WireValues.tryParse<QuestionKind> value
-            |> ResultWorkflow.ofOption "is not a known QuestionKind."
 
 type QuestionSnapshot =
     {
@@ -93,21 +90,18 @@ module internal TodoItemSnapshot =
 
             (if failed > 0 then "✗" else "–"), counts, None
 
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type SnapshotAccess =
     | ReadOnly
     | ReadWrite
 
-    member this.key = WireValues.key this
+    member this.key =
+        match this with
+        | SnapshotAccess.ReadOnly -> "read_only"
+        | SnapshotAccess.ReadWrite -> "read_write"
 
-    interface IWireValue<SnapshotAccess> with
-        member this.key = this.key
 
-        static member parse value =
-            WireValues.tryParse<SnapshotAccess> value
-            |> ResultWorkflow.ofOption "Unknown SnapshotAccess."
-
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type SnapshotWorktreeState =
     | Creating
     | Active
@@ -115,14 +109,14 @@ type SnapshotWorktreeState =
     | ReclaimPending
     | Reclaimed
 
-    member this.key = WireValues.key this
+    member this.key =
+        match this with
+        | SnapshotWorktreeState.Creating -> "creating"
+        | SnapshotWorktreeState.Active -> "active"
+        | SnapshotWorktreeState.Sealed -> "sealed"
+        | SnapshotWorktreeState.ReclaimPending -> "reclaim_pending"
+        | SnapshotWorktreeState.Reclaimed -> "reclaimed"
 
-    interface IWireValue<SnapshotWorktreeState> with
-        member this.key = this.key
-
-        static member parse value =
-            WireValues.tryParse<SnapshotWorktreeState> value
-            |> ResultWorkflow.ofOption "Unknown SnapshotWorktreeState."
 
 /// One Session as the host reports it: its settings, derived state, spend, and the message at its head.
 /// Budgets belong to the root Session; a child charges its root.
@@ -146,8 +140,9 @@ module WorkspaceSnapshot =
         | WorkspaceSnapshot.Dir(path, _)
         | WorkspaceSnapshot.Worktree(path, _, _, _, _, _, _) -> Some path
 
-type SessionSnapshot =
+type SessionDetail =
     {
+        revision: int64
         instance: string
         session: string
         group_id: string option
@@ -170,8 +165,62 @@ type SessionSnapshot =
         context: ContextSnapshot
     }
 
-module SessionSnapshot =
-    let matchesQuery (query: string) (snapshot: SessionSnapshot) =
+module SessionDetail =
+    let maxTitleBytes = 4096L
+
+    let matchesQuery (query: string) (snapshot: SessionDetail) =
+        [
+            defaultArg snapshot.title ""
+            snapshot.preview
+            snapshot.session
+            snapshot.selector
+            yield! WorkspaceSnapshot.directory snapshot.workspace |> Option.toList
+        ]
+        |> List.exists (fun value -> value.Contains(query, StringComparison.OrdinalIgnoreCase))
+
+type SessionSummary =
+    {
+        session: string
+        group_id: string option
+        selector: string
+        title: string option
+        preview: string
+        parent: string option
+        state: SessionRunState
+        workspace: WorkspaceSnapshot
+    }
+
+module SessionSummary =
+    [<Literal>]
+    let maxDisplayBytes = 512
+
+    let ofDetail (detail: SessionDetail) =
+        let workspace =
+            match detail.workspace with
+            | WorkspaceSnapshot.Worktree(path, id, repo, commit, state, diff, access) ->
+                WorkspaceSnapshot.Worktree(
+                    path,
+                    id,
+                    repo,
+                    commit,
+                    state,
+                    Option.map (UnicodeText.prefixUtf8Bytes 256L) diff,
+                    access
+                )
+            | value -> value
+
+        {
+            session = detail.session
+            group_id = detail.group_id
+            selector = detail.selector
+            title = Option.map (UnicodeText.prefixUtf8Bytes (int64 maxDisplayBytes)) detail.title
+            preview = UnicodeText.prefixUtf8Bytes (int64 maxDisplayBytes) detail.preview
+            parent = detail.parent
+            state = detail.state
+            workspace = workspace
+        }
+
+    let matchesQuery (query: string) (snapshot: SessionSummary) =
         [
             defaultArg snapshot.title ""
             snapshot.preview
@@ -184,7 +233,7 @@ module SessionSnapshot =
 /// The accepted list ordering remains stable while later Session snapshots update its display.
 type SessionListEntry =
     {
-        snapshot: SessionSnapshot
+        snapshot: SessionSummary
         activity: string
         priority: int64
         last_activity: int64

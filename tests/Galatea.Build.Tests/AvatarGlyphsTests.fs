@@ -31,22 +31,28 @@ let private withSource action =
         if File.Exists path then
             File.Delete path
 
-let private writeSource path width height attribution (glyphs: GlyphAtlas.Glyph array) =
-    let value =
-        {|
-            width = width
-            height = height
-            source = attribution
-            glyphs =
-                glyphs
-                |> Array.map (fun g ->
-                    {|
-                        codepoint = sprintf "%04X" g.Codepoint
-                        coverage = g.Coverage |> Array.map int
-                    |})
-        |}
+let private writeSource path (width: int) (height: int) (attribution: string) (glyphs: GlyphAtlas.Glyph array) =
+    use stream = File.Create path
+    use writer = new Utf8JsonWriter(stream)
+    writer.WriteStartObject()
+    writer.WriteNumber("width", width)
+    writer.WriteNumber("height", height)
+    writer.WriteString("source", attribution)
+    writer.WriteStartArray "glyphs"
 
-    File.WriteAllText(path, JsonSerializer.Serialize value)
+    for glyph in glyphs do
+        writer.WriteStartObject()
+        writer.WriteString("codepoint", glyph.Codepoint.ToString("X4"))
+        writer.WriteStartArray "coverage"
+
+        for pixel in glyph.Coverage do
+            writer.WriteNumberValue(int pixel)
+
+        writer.WriteEndArray()
+        writer.WriteEndObject()
+
+    writer.WriteEndArray()
+    writer.WriteEndObject()
 
 let private expectRejected path message =
     Expect.throws (fun () -> AvatarGlyphs.compile path |> ignore) message

@@ -643,7 +643,7 @@ module FrameOutput =
 
         if options.ColorDepth <> Palette16 && previousCursorColor <> next.CursorColor then
             match next.CursorColor, previousCursorColor with
-            | Rgb(r, g, b), _ -> output.Append(sprintf "\u001b]12;#%02X%02X%02X\u001b\\" r g b) |> ignore
+            | Rgb(r, g, b), _ -> output.Append($"\u001b]12;#{r:X2}{g:X2}{b:X2}\u001b\\") |> ignore
             | Default, Rgb _ -> output.Append("\u001b]112\u001b\\") |> ignore
             | _ -> ()
 

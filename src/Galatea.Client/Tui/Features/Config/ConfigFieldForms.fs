@@ -115,7 +115,7 @@ module internal DetailForms =
         function
         | None -> "Default"
         | Some [] -> "Chat only"
-        | Some tools -> sprintf "%d selected" (List.length tools)
+        | Some tools -> $"{(List.length tools)} selected"
 
     let tools field read =
         match ToolsMode.read (read (field ToolSelectionField.Mode)) with

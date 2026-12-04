@@ -12,7 +12,7 @@ open Galatea.App.Transport
 module internal RequestFixtures =
     let private wireBody request =
         use json = JsonDocument.Parse(ClientProtocol.encode request)
-        json.RootElement.Clone()
+        json.RootElement.GetProperty("args").Clone()
 
     let (|ControlRequest|_|) =
         function
@@ -50,7 +50,7 @@ module internal BackendFixture =
                             match! connection.Read stop.Token with
                             | Some(Ok notification) -> notifications.Add(Protocol.encode notification)
                             | Some(Error reason) ->
-                                result <- Error reason
+                                result <- Error reason.text
                                 reading <- false
                             | None -> reading <- false
                     with :? System.OperationCanceledException when stop.IsCancellationRequested ->

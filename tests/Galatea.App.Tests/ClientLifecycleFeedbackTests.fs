@@ -26,10 +26,9 @@ let private requestId effects =
 
 let private refuse id state =
     receive
-        (Notification.Problem
+        (ServerFrame.Problem
             {
-                id = Some id
-                session = None
+                owner = ProblemOwner.Request id
                 code = ProblemCode.Refused
                 text = "read failed"
             })
@@ -77,18 +76,24 @@ let tests =
             testCase "compaction survives admission and confirms the summary in either event order"
             <| fun () ->
                 let waiting, effects = act (ClientAction.CompactContext None) (initial ())
-                let accepted = receive (Notification.Accepted(requestId effects, "root", "", 0L))
+
+                let accepted =
+                    receive (
+                        ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Control, requestId effects, "root", "", 0L))
+                    )
 
                 let summary =
                     receive (
-                        Notification.Message
-                            {
-                                id = "summary"
-                                session = "root"
-                                parent = None
-                                sequence = 1L
-                                body = MessageContent.Summary { text = "compressed"; complete = true }
-                            }
+                        ServerFrame.Event(
+                            HostEvent.Message
+                                {
+                                    id = "summary"
+                                    session = "root"
+                                    parent = None
+                                    sequence = 1L
+                                    body = MessageContent.Summary { text = "compressed"; complete = true }
+                                }
+                        )
                     )
 
                 for state in [ waiting; accepted waiting ] do
@@ -101,25 +106,29 @@ let tests =
                 let admitted = accepted waiting
 
                 let notice session text =
-                    Notification.Message
-                        {
-                            id = "notice"
-                            session = session
-                            parent = None
-                            sequence = 2L
-                            body = MessageContent.Notice { text = text; complete = true }
-                        }
+                    ServerFrame.Event(
+                        HostEvent.Message
+                            {
+                                id = "notice"
+                                session = session
+                                parent = None
+                                sequence = 2L
+                                body = MessageContent.Notice { text = text; complete = true }
+                            }
+                    )
 
                 let terminal =
                     [
                         receive (notice "root" "Compaction interrupted.") admitted
                         receive (notice "root" "Compaction failed: context unavailable") admitted
-                        receive (Notification.Session root) admitted
+                        receive (ServerFrame.Event(HostEvent.Session root)) admitted
                         receive
-                            (Notification.Session
-                                { root with
-                                    state = SessionRunState.Closed
-                                })
+                            (ServerFrame.Event(
+                                HostEvent.Session
+                                    { root with
+                                        state = SessionRunState.Closed
+                                    }
+                            ))
                             admitted
                         refuse (requestId effects) waiting
                         event (ClientEvent.Disconnected "closed") admitted
@@ -281,10 +290,12 @@ let tests =
 
                 let waiting =
                     receive
-                        (Notification.Session
-                            { failed.sessions["main"] with
-                                state = SessionRunState.Waiting
-                            })
+                        (ServerFrame.Event(
+                            HostEvent.Session
+                                { failed.sessions["main"] with
+                                    state = SessionRunState.Waiting
+                                }
+                        ))
                         failed
 
                 shows "Waiting for your input" waiting
@@ -292,8 +303,10 @@ let tests =
                 let blocked =
                     { failed with sessions = Map.empty }
                     |> receive (
-                        Notification.Task(
-                            HistoryResponseFixtures.task "main" "tool" "call" "shell" TaskRunState.Waiting
+                        ServerFrame.Event(
+                            HostEvent.Task(
+                                HistoryResponseFixtures.task "main" "tool" "call" "shell" TaskRunState.Waiting
+                            )
                         )
                     )
 
@@ -348,15 +361,18 @@ let tests =
                 let cursor = Some "alpha-cursor"
 
                 let page id cursor =
-                    Notification.History(
-                        id,
-                        HistoryReply.Conversation
-                            {
-                                messages = []
-                                tasks = []
-                                cursor = cursor
-                                snapshot = None
-                            }
+                    ServerFrame.Reply(
+                        HostReply.History(
+                            id,
+                            "root",
+                            HistoryReply.Conversation
+                                {
+                                    messages = []
+                                    tasks = []
+                                    cursor = cursor
+                                    snapshot = None
+                                }
+                        )
                     )
 
                 let alpha = receive (page (requestId first) cursor) reading
@@ -387,7 +403,7 @@ let tests =
                         (query.query, query.cursor)
                         (Some "beta", betaCursor)
                         "cursor continues its submitted query"
-                | _ -> failtestf "Expected next search page, got %A" more
+                | _ -> failtestf "Expected next search page, got %O" more
 
             testCase "covered loading profile reissues its read after disconnect and reconnect"
             <| fun () ->
@@ -470,14 +486,16 @@ let tests =
                     ]
                     |> List.map (fun snapshot ->
                         {
-                            snapshot = snapshot
+                            snapshot = snapshot |> SessionSummary.ofDetail
                             activity = ""
                             priority = 0L
                             last_activity = 0L
                         })
 
                 let loaded =
-                    receive (Notification.Sessions(requestId effects, { entries = entries; cursor = None })) loading
+                    receive
+                        (ServerFrame.Reply(HostReply.Sessions(requestId effects, { entries = entries; cursor = None })))
+                        loading
 
                 match loaded.panel.Value.state with
                 | PanelPage.GroupEditor(GroupDetail.Edit local) ->
@@ -496,7 +514,9 @@ let tests =
                 let retrying, effects = listPresets failed
 
                 let loaded =
-                    receive (Notification.GroupPreset(requestId effects, GroupPresetReply.Listed [ "team" ])) retrying
+                    receive
+                        (ServerFrame.Reply(HostReply.GroupPreset(requestId effects, GroupPresetReply.Listed [ "team" ])))
+                        retrying
 
                 Expect.isFalse
                     (loaded.feedback.conditions.ContainsKey owner)
@@ -528,7 +548,7 @@ let tests =
                         | _ -> None)
 
                 let loaded =
-                    receive (Notification.Sessions(id, { entries = []; cursor = None })) online
+                    receive (ServerFrame.Reply(HostReply.Sessions(id, { entries = []; cursor = None }))) online
 
                 match loaded.panel.Value.state with
                 | PanelPage.GroupEditor(GroupDetail.Edit local) ->
@@ -561,11 +581,13 @@ let tests =
                 let asked =
                     initial ()
                     |> receive (
-                        Notification.Session
-                            { root with
-                                state = SessionRunState.Waiting
-                                question = Some question
-                            }
+                        ServerFrame.Event(
+                            HostEvent.Session
+                                { root with
+                                    state = SessionRunState.Waiting
+                                    question = Some question
+                                }
+                        )
                     )
                     |> openPanel PanelKind.Question
 

@@ -70,14 +70,14 @@ let listenHttp () =
 let ok =
     function
     | Ok value -> value
-    | Error error -> failtestf "%A" error
+    | Error error -> failtestf "%O" error
 
 let requireOk label =
     function
     | Ok value -> value
-    | Error error -> failtestf "%s failed: %A" label error
+    | Error error -> failtestf "%s failed: %O" label error
 
-let json (value: 'T) = JsonSerializer.Serialize value
+let json (value: 'T) = TestJson.text value
 
 let parseJson (raw: string) =
     use doc = JsonDocument.Parse raw

@@ -340,10 +340,10 @@ module McpToolAdapters =
             || invalid.Message.StartsWith("MCP discovery ", StringComparison.Ordinal)
             ->
             invalid.Message
-        | :? HttpIOException as http -> $"MCP HTTP transport failed (%O{http.HttpRequestError})."
+        | :? HttpIOException as http -> $"MCP HTTP transport failed ({http.HttpRequestError})."
         | :? OperationCanceledException
         | :? TimeoutException -> "MCP request timed out or the connection closed."
-        | :? Sockets.SocketException as socket -> $"MCP socket failed (%O{socket.SocketErrorCode})."
+        | :? Sockets.SocketException as socket -> $"MCP socket failed ({socket.SocketErrorCode})."
         | :? System.ComponentModel.Win32Exception -> "The MCP server process could not be started or stopped."
         | :? McpProtocolException -> "The MCP server rejected the protocol request."
         | _ ->
@@ -352,7 +352,7 @@ module McpToolAdapters =
                 | null -> "The MCP connection closed or returned an invalid response."
                 | :? HttpRequestException as http when http.StatusCode.HasValue ->
                     $"MCP HTTP request failed with status %d{int http.StatusCode.Value}."
-                | :? HttpRequestException as http -> $"MCP HTTP transport failed (%O{http.HttpRequestError})."
+                | :? HttpRequestException as http -> $"MCP HTTP transport failed ({http.HttpRequestError})."
                 | other -> transportReason other.InnerException
 
             transportReason failure

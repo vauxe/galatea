@@ -253,13 +253,9 @@ module internal ClientDrafts =
                     localFeedback
                         ClientOperation.Message
                         (if contextOnly then
-                             sprintf
-                                 "Shell output exceeds the %d-byte message limit and remains local."
-                                 ClientLimits.maxMessageUtf8Bytes
+                             $"Shell output exceeds the {ClientLimits.maxMessageUtf8Bytes}-byte message limit and remains local."
                          else
-                             sprintf
-                                 "Message exceeds the %d-byte UTF-8 limit. Shorten it or reference a file with @path; the draft was kept."
-                                 ClientLimits.maxMessageUtf8Bytes)
+                             $"Message exceeds the {ClientLimits.maxMessageUtf8Bytes}-byte UTF-8 limit. Shorten it or reference a file with @path; the draft was kept.")
                         state
             },
             []
@@ -306,7 +302,7 @@ module internal ClientDrafts =
                                     workdir = Some view.workdir |> Option.filter ((<>) "")
                                     provider = view.providerChoice.explicitValue
                                     model = view.modelChoice.explicitValue
-                                    reasoning_effort = view.effortChoice.patch
+                                    reasoning_effort = Change.ofOverride view.effortChoice.patch
                                     profile = view.setup.profile
                                     raw_prompt = view.setup.rawPrompt
                                     tools = view.setup.tools

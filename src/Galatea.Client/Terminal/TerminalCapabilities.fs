@@ -297,12 +297,10 @@ module TerminalCapabilities =
     let private ownedModes = [ 1049; 25; 1000; 1002; 1003; 1006; 2004; 1004; 2026 ]
 
     let private setMode mode enabled =
-        sprintf "\u001b[?%d%c" mode (if enabled then 'h' else 'l')
+        $"\u001b[?{mode}{(if enabled then 'h' else 'l')}"
 
     let internal saveModes =
-        ownedModes
-        |> List.map (fun mode -> sprintf "\u001b[?%ds" mode)
-        |> String.concat ""
+        ownedModes |> List.map (fun mode -> $"\u001b[?{mode}s") |> String.concat ""
 
     let internal enterModes (originalModes: Dictionary<int, ModeSetting>) =
         ownedModes
@@ -324,7 +322,7 @@ module TerminalCapabilities =
             | true, ModeSetting.Disabled -> setMode mode false
             | true, ModeSetting.PermanentlyEnabled
             | true, ModeSetting.PermanentlyDisabled -> ""
-            | _ -> setMode mode (mode = 25) + sprintf "\u001b[?%dr" mode
+            | _ -> setMode mode (mode = 25) + $"\u001b[?{mode}r"
 
         "\u0018\u001b\\\u001b[?2026l"
         + (if colorUpdates then "\u001b[?2031l" else "")
@@ -337,9 +335,7 @@ module TerminalCapabilities =
         "\u001b[?u"
         + colorQueries
         + "\u001b[?2031$p"
-        + (ownedModes
-           |> List.map (fun mode -> sprintf "\u001b[?%d$p" mode)
-           |> String.concat "")
+        + (ownedModes |> List.map (fun mode -> $"\u001b[?{mode}$p") |> String.concat "")
         + "\u001b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u001b\\"
         + cellPixelQuery
         + "\u001b[>0q\u001b[c"

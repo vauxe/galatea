@@ -459,7 +459,7 @@ let tests =
 
                         match Permissions.decide PermissionMode.Bypass denied directory target with
                         | Decision.Deny _ -> ()
-                        | decision -> failtestf "Deny must take precedence over bypass: %A" decision
+                        | decision -> failtestf "Deny must take precedence over bypass: %O" decision
 
                     testCase "URL parsing accepts canonical IP literals and rejects ambiguous authorities"
                     <| fun () ->
@@ -627,7 +627,7 @@ let tests =
 
                                 match decide { rules with deny = [ matching ] } with
                                 | Decision.Deny _ -> ()
-                                | other -> failtestf "expected Deny for %s, got %A" suffix other
+                                | other -> failtestf "expected Deny for %s, got %O" suffix other
 
                     testCase "deny and ask see commands behind shell syntax in every mode"
                     <| fun () ->
@@ -830,7 +830,7 @@ let tests =
 
                         match Permissions.decide PermissionMode.Bypass rules directory (shell "ls; rm -rf x") with
                         | Decision.Deny _ -> ()
-                        | other -> failtestf "expected Deny, got %A" other
+                        | other -> failtestf "expected Deny, got %O" other
 
                     testCase "mode defaults follow the working directory"
                     <| fun () ->

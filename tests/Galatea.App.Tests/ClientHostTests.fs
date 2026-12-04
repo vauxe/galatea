@@ -122,7 +122,9 @@ let tests =
 
                                             do!
                                                 peer.Notify(
-                                                    Notification.Delta("main", Some "turn", false, "alpha beta")
+                                                    ServerFrame.Event(
+                                                        HostEvent.Delta("main", Some "turn", false, "alpha beta")
+                                                    )
                                                 )
 
                                             let! x, y =
@@ -219,10 +221,9 @@ let tests =
 
                                             do!
                                                 peer.Notify(
-                                                    Notification.Problem
+                                                    ServerFrame.Problem
                                                         {
-                                                            id = None
-                                                            session = None
+                                                            owner = ProblemOwner.Host
                                                             code = ProblemCode.Refused
                                                             text = "notice while blocked"
                                                         }
@@ -282,7 +283,7 @@ let tests =
                                             while (terminal.FocusedEditor |> Option.map fst) <> Some "" do
                                                 if timer.Elapsed >= TimeSpan.FromSeconds 5. then
                                                     failtestf
-                                                        "Expected submitted draft to clear; focused editor=%A"
+                                                        "Expected submitted draft to clear; focused editor=%O"
                                                         terminal.FocusedEditor
 
                                                 do! Task.Delay(20, lifetime.Token)
@@ -321,7 +322,21 @@ let tests =
                                                 running.IsCompleted
                                                 "writing alone does not confirm admission"
 
-                                            do! peer.Notify(Notification.Accepted(message.id, "session", "input", 1L))
+                                            do!
+                                                peer.Notify(
+                                                    ServerFrame.Reply(
+                                                        HostReply.Accepted(
+                                                            AdmissionKind.Message,
+                                                            message.id,
+                                                            (match message.target with
+                                                             | MessageTarget.Selector(s, _) ->
+                                                                 SessionTarget.ofSelector s
+                                                             | MessageTarget.Session s -> s),
+                                                            "input",
+                                                            1L
+                                                        )
+                                                    )
+                                                )
 
                                             return! running.WaitAsync(TimeSpan.FromSeconds 5.)
                                         })

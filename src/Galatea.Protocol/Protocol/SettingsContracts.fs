@@ -78,15 +78,15 @@ type ConfigDto =
         hooks: HooksDto option
     }
 
-[<RequireQualifiedAccess; WireContract("")>]
+[<RequireQualifiedAccess>]
 type ConfigurationSection =
-    | [<WireCase("", "providers?")>] Providers of Map<string, ProviderDto> option
-    | [<WireCase("", "model?")>] Model of ModelDto option
-    | [<WireCase("", "classifier_model?")>] ClassifierModel of ModelDto option
-    | [<WireCase("", "permissions?")>] Permissions of PermissionsDto option
-    | [<WireCase("", "shell?")>] Shell of ShellDto option
-    | [<WireCase("", "mcp?")>] Mcp of McpMountDto list option
-    | [<WireCase("", "hooks?")>] Hooks of HooksDto option
+    | Providers of Map<string, ProviderDto> option
+    | Model of ModelDto option
+    | ClassifierModel of ModelDto option
+    | Permissions of PermissionsDto option
+    | Shell of ShellDto option
+    | Mcp of McpMountDto list option
+    | Hooks of HooksDto option
 
 module ConfigurationSection =
     let key =
@@ -116,26 +116,21 @@ module SettingsOperation =
         | SettingsOperation.Capabilities -> "capabilities"
         | SettingsOperation.AvailableModels -> "available_models"
 
-[<WireContract("")>]
 type CapabilityQuery =
     {
         session_id: string option
         profile: string option
-        [<WireField("query=\"\"")>]
         query: string
         cursor: string option
-        [<WireField("page_size=30")>]
         page_size: int
     }
 
-[<RequireQualifiedAccess; WireContract("operation", "kind", "id")>]
+[<RequireQualifiedAccess>]
 type SettingsRequest =
     | Get of workdir: string option
-    | [<WireCase("update", "expected_version", "values*")>] Update of
-        expectedVersion: string *
-        sections: ConfigurationSection list
+    | Update of expectedVersion: string * sections: ConfigurationSection list
     | Reload
-    | [<WireCase("capabilities", "")>] Capabilities of CapabilityQuery
+    | Capabilities of CapabilityQuery
     | AvailableModels of provider: string option
 
 module SettingsRequest =
@@ -154,7 +149,7 @@ module SettingsRequest =
                 do! check (not (RequestChecks.isBlank expected)) "$.expected_version must not be empty."
                 do! check (not sections.IsEmpty) "$.values must contain at least one section."
             | SettingsRequest.Capabilities query ->
-                do! check (query.query.Length <= 256) "$.query is too long."
+                do! check (UnicodeText.scalarCount query.query <= 256) "$.query is too long."
                 let! _ = RequestChecks.size "$.page_size" 30 100 (Some(int64 query.page_size))
                 let! _ = traverseOption (RequestChecks.identity "$.session_id") query.session_id
                 let! _ = traverseOption (RequestChecks.profileName "$.profile") query.profile
@@ -171,8 +166,6 @@ module SettingsRequest =
             return request
         }
 
-    let decode root =
-        HostJson.decode<SettingsRequest> root |> Result.bind validate
 
 type ProviderSettings =
     {

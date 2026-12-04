@@ -947,6 +947,8 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
 
     new(store, config) = new Host(store, config, TimeSpan.FromSeconds 5.)
 
+    member internal _.Runtime = runtime
+
     member this.CreateGroup(id, title, members: GroupMemberEdit list) =
         this.CreatePreparedGroup(id, title, fun () -> members)
 

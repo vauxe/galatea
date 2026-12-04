@@ -104,8 +104,7 @@ module internal Question =
                             ]
 
                 let choices =
-                    question.options
-                    |> List.mapi (fun index option -> sprintf "%d. %s" (index + 1) option)
+                    question.options |> List.mapi (fun index option -> $"{(index + 1)}. {option}")
 
                 let includeChoicesInBody =
                     not active
@@ -262,7 +261,7 @@ module internal Question =
                     let digits =
                         match min 9 q.options.Length with
                         | 1 -> "1 choose"
-                        | count -> sprintf "1–%d choose" count
+                        | count -> $"1–{count} choose"
 
                     "↑↓ select · " + digits + " · Enter confirm · Esc dismiss"
                 | _ -> "↑↓ select · Enter submit · Esc dismiss"
@@ -283,7 +282,7 @@ module internal Question =
             | Some(sid, handle, _) ->
                 let waiting = QuestionActions.questions state
                 let index = waiting |> List.findIndex (fun (id, _, _) -> id = sid)
-                sprintf "@%s · %d/%d" handle (index + 1) waiting.Length
+                $"@{handle} · {(index + 1)}/{waiting.Length}"
             | None ->
                 match question with
                 | Some question when QuestionSnapshot.isApproval question ->

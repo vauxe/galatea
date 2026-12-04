@@ -56,7 +56,7 @@ let unconfigured =
 /// Construct complete display fixtures from explicit overrides.
 /// Boundary-validation tests must call the production decoder directly.
 let snapshot (overrides: JsonElement) =
-    let root = HostJson.serializeToNode defaults |> Option.ofObj |> Option.get
+    let root = TestJson.node defaults |> Option.ofObj |> Option.get
 
     let rec merge (target: JsonObject) (value: JsonElement) =
         for field in value.EnumerateObject() do
@@ -68,7 +68,7 @@ let snapshot (overrides: JsonElement) =
     merge (root.AsObject()) overrides
 
     let snapshot =
-        HostJson.decode<SettingsSnapshot>(JsonSerializer.SerializeToElement root)
+        (TestJson.decode ProtocolCodecs.settingsSnapshot) (TestJson.element root)
         |> Result.defaultWith failwith
 
     let model =
@@ -93,7 +93,7 @@ let snapshot (overrides: JsonElement) =
 
 let json (overrides: string) =
     use document = JsonDocument.Parse overrides
-    HostJson.serialize (snapshot document.RootElement)
+    TestJson.text (snapshot document.RootElement)
 
 let internal update (snapshot: SettingsSnapshot) sections =
     SettingsRequest.Update(snapshot.version, sections)

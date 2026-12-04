@@ -204,7 +204,7 @@ module internal ClientRuntimeEvents =
                                              (Some pending.target)
                                              "Connection dropped before the group post was confirmed."
                                              feedback
-                                     | _, RequestContext.SessionMetadata when pending.current ->
+                                     | _, RequestContext.SessionMetadata _ when pending.current ->
                                          ClientFeedback.report
                                              (requestOwner pending)
                                              id
@@ -304,6 +304,7 @@ module internal ClientRuntimeEvents =
                 reconnecting = false
                 connected = true
                 liveSessions = Set.empty
+                confirmedSessions = Set.empty
                 sessionInstance = None
                 host = None
                 metadataRefresh =

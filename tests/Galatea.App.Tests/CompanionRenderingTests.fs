@@ -258,7 +258,7 @@ let private encoderAlgorithmTests =
                 let words = pixel dark bitmap
                 Expect.sequenceEqual words[20..23] [| 0x20u; 0x12161fu; 0x12161fu; 0u |] "both halves cut out"
             for color in StageColor.Ordered do
-                testCase $"Pixel %A{color} includes exact half coverage after box reduction"
+                testCase $"Pixel {color} includes exact half coverage after box reduction"
                 <| fun () ->
                     use bitmap = new SKBitmap(48, 8, SKColorType.Rgba8888, SKAlphaType.Premul)
                     use canvas = new SKCanvas(bitmap)
@@ -279,7 +279,7 @@ let private encoderAlgorithmTests =
                     let less = encode ()
                     Expect.equal less[3] 0u "a one-texel reduction falls strictly below half coverage"
 
-                testCase $"Pixel %A{color} retains the half-alpha box average of byte texels"
+                testCase $"Pixel {color} retains the half-alpha box average of byte texels"
                 <| fun () ->
                     use bitmap = new SKBitmap(16, 8, SKColorType.Rgba8888, SKAlphaType.Premul)
                     let pixels = bitmap.GetPixelSpan()
@@ -374,7 +374,7 @@ let private encoderAlgorithmTests =
                     0.35f
                     "the catchlight stays bright"
             for backdrop, neutral in [ dark, 0.88f; light, 0.12f ] do
-                testCase $"Mono cell modes use the neutral, naturally ordered fallback on %A{backdrop}"
+                testCase $"Mono cell modes use the neutral, naturally ordered fallback on {backdrop}"
                 <| fun () ->
                     use bitmap = new SKBitmap(24, 16, SKColorType.Rgba8888, SKAlphaType.Premul)
                     use canvas = new SKCanvas(bitmap)
@@ -473,7 +473,7 @@ let private encoderAlgorithmTests =
                         "continuous Mono samples use the half block atlas fit"
 
             for backdrop, themeInk in [ dark, ink; light, struct (40uy, 83uy, 76uy) ] do
-                testCase $"Pixel Mono retains ink and edge catchlights with an exact matte on %A{backdrop}"
+                testCase $"Pixel Mono retains ink and edge catchlights with an exact matte on {backdrop}"
                 <| fun () ->
                     use bitmap = new SKBitmap(20, 32, SKColorType.Rgba8888, SKAlphaType.Premul)
                     use canvas = new SKCanvas(bitmap)
@@ -525,7 +525,7 @@ let private encoderAlgorithmTests =
                         "connected ink takes the darker quantization"
 
             for color in StageColor.Ordered do
-                testCase $"Pixel %A{color} ordered dither stays fixed across blink and viewport crop"
+                testCase $"Pixel {color} ordered dither stays fixed across blink and viewport crop"
                 <| fun () ->
                     use fixture = new PackFixture()
                     let gray = SKColor(102uy, 102uy, 102uy)
@@ -586,7 +586,7 @@ let private encoderAlgorithmTests =
                                 cropped[b .. b + 3]
                                 "crop matches the sprite phase across strips and bands"
             for color in StageColor.Ordered do
-                testCase $"Braille %A{color} carves dark ink on dark backdrops and retains it on light ones"
+                testCase $"Braille {color} carves dark ink on dark backdrops and retains it on light ones"
                 <| fun () ->
                     use bitmap = new SKBitmap(16, 32, SKColorType.Rgba8888, SKAlphaType.Premul)
                     use canvas = new SKCanvas(bitmap)
@@ -622,7 +622,7 @@ let private encoderAlgorithmTests =
                     Expect.equal linedLight[2] 0xf5f1e9u "light background remains exact"
                     Expect.equal linedDark[3] 1u "stipple keeps art pickable"
 
-                testCase $"Braille %A{color} ignores one-alpha stray dots and dark taps"
+                testCase $"Braille {color} ignores one-alpha stray dots and dark taps"
                 <| fun () ->
                     use bitmap = new SKBitmap(8, 16, SKColorType.Rgba8888, SKAlphaType.Premul)
                     use canvas = new SKCanvas(bitmap)
@@ -703,7 +703,7 @@ let private rendererTests =
                                 struct (18uy, 22uy, 31uy), struct (232uy, 246uy, 245uy)
                                 struct (245uy, 241uy, 233uy), struct (40uy, 83uy, 76uy)
                             ] do
-                            testCase $"%A{mode} toggles and reuses Color and Mono on %A{backdrop}"
+                            testCase $"{mode} toggles and reuses Color and Mono on {backdrop}"
                             <| fun () ->
                                 use fixture = new PackFixture()
                                 use renderer = new CompanionRenderer()
@@ -1440,7 +1440,7 @@ let private incrementalTests =
 
             for mode in CellDisplay.Ordered do
                 for color in StageColor.Ordered do
-                    testCase $"%A{mode} %A{color} matches cold encodes word for word"
+                    testCase $"{mode} {color} matches cold encodes word for word"
                     <| fun () ->
                         use fixture = new PackFixture()
 
@@ -1546,7 +1546,7 @@ let tests =
                 "edges"
                 [
                     for mode in CellDisplay.Ordered do
-                        testCase $"scrim preserves picking in %A{mode}"
+                        testCase $"scrim preserves picking in {mode}"
                         <| fun () ->
                             use fixture = new PackFixture()
                             use renderer = new CompanionRenderer()
@@ -1591,7 +1591,7 @@ let tests =
                             Expect.isTrue
                                 (g > 50uy && b > 40uy && r > 90uy)
                                 "weighted translucent patches preserve underlying base"
-                        | color -> failtestf "Expected truecolor, got %A" color
+                        | color -> failtestf "Expected truecolor, got %O" color
                     testCase "large cell pixels retain cell dimensions and corrupt assets are rejected"
                     <| fun () ->
                         use fixture = new PackFixture()

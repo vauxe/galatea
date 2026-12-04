@@ -169,10 +169,9 @@ module internal SocketInput =
 
                 let problem code id text =
                     send (
-                        Notification.Problem
+                        ServerFrame.Problem
                             {
-                                id = id
-                                session = None
+                                owner = ProblemOwner.ofRequest id
                                 code = code
                                 text = text
                             }
@@ -208,13 +207,20 @@ module internal SocketInput =
                             match request, response with
                             | Request.Group(_, GroupRequest.Subscribe _), _ ->
                                 publications.Run(fun () -> subscription.Complete response)
-                            | _, Notification.Subscribed(_, target) ->
+                            | _, ServerFrame.Reply(HostReply.Subscribed(_, target)) ->
                                 publications.Run(fun () ->
                                     let _, channel = clients[writer]
                                     clients[writer] <- target, channel
-                                    send response)
-                            | _, Notification.Quitting _ ->
-                                publications.Run(fun () -> publish response)
+                                    send response
+
+                                    target
+                                    |> Option.bind handlers.sessionDetail
+                                    |> Option.iter (HostEvent.Session >> ServerFrame.Event >> send))
+                            | _, ServerFrame.Reply(HostReply.Quitting _) ->
+                                publications.Run(fun () ->
+                                    send response
+                                    publish (ServerFrame.Event HostEvent.Stopping))
+
                                 handlers.stop ()
                             | _ -> send response
                         with
@@ -282,7 +288,7 @@ module internal SocketInput =
                                 | Some(Ok line) when String.IsNullOrWhiteSpace line -> ()
                                 | Some(Ok line) ->
                                     match Protocol.decode ClientLimits.maxObjectUtf8Bytes line with
-                                    | Error detail -> send (Notification.Problem detail)
+                                    | Error detail -> send (ServerFrame.Problem detail)
                                     | Ok(Request.QuitAgent _ as request) -> do! respond request token
                                     | Ok request ->
                                         try
@@ -365,10 +371,9 @@ module internal SocketInput =
                     }
 
                 let reject =
-                    Notification.Problem
+                    ServerFrame.Problem
                         {
-                            id = None
-                            session = None
+                            owner = ProblemOwner.Host
                             code = ProblemCode.Unavailable
                             text = "The shared host has too many clients."
                         }

@@ -18,9 +18,12 @@ module internal HubActions =
     let private setConfirmation value =
         PanelRouter.update (ClientPanel.updateSessions (fun browser -> { browser with confirmation = value }))
 
-    let private session id (panel: ClientPanel) (state: ClientSnapshot) =
-        state.sessions.TryFind id
-        |> Option.orElseWith (fun () -> panel.sessionRows.TryFind id |> Option.map _.snapshot)
+    let session id (panel: ClientPanel) (state: ClientSnapshot) =
+        panel.sessions
+        |> Option.bind (fun browser -> browser.updates.TryFind id)
+        |> Option.orElseWith (fun () -> panel.sessionRows.TryFind id)
+        |> Option.map _.snapshot
+        |> Option.orElseWith (fun () -> state.sessions.TryFind id |> Option.map SessionSummary.ofDetail)
 
     let canClose id panel state =
         session id panel state
@@ -98,16 +101,20 @@ module internal HubActions =
             | None -> state, []
         | DetailAction.AcceptHubConfirmation ->
             match browser.confirmation with
-            | Some(HubConfirmation.CloseSession session) ->
+            | Some(HubConfirmation.CloseSession session) when canClose session panel state ->
                 send (fun id -> Request.Control(id, ControlRequest.Close session)) state
-            | Some(HubConfirmation.ApplyWorktree(_, wt, dir)) ->
+            | Some(HubConfirmation.ApplyWorktree(session, wt, dir)) when applyTarget session panel state = Some(wt, dir) ->
                 send (fun id -> Request.Worktree(id, WorktreeRequest.Apply(wt, dir, false))) state
-            | Some(HubConfirmation.ReclaimWorktree(_, wt)) ->
+            | Some(HubConfirmation.ReclaimWorktree(session, wt)) when reclaimable session panel state = Some wt ->
                 send (fun id -> Request.Worktree(id, WorktreeRequest.Reclaim wt)) state
-            | Some(HubConfirmation.DeleteSession(session, force)) ->
-                send (fun id -> Request.DeleteSession(id, session, force)) state
-            | Some(HubConfirmation.ForceSubtree session) ->
-                send (fun id -> Request.DeleteSession(id, session, true)) state
+            | Some(HubConfirmation.DeleteSession(target, force)) when
+                session target panel state
+                |> Option.exists (fun s -> (s.state <> SessionRunState.Closed) = force)
+                ->
+                send (fun id -> Request.DeleteSession(id, target, force)) state
+            | Some(HubConfirmation.ForceSubtree target) when (session target panel state).IsSome ->
+                send (fun id -> Request.DeleteSession(id, target, true)) state
+            | Some _ -> notice "Session details changed. Review the action again." (setConfirmation None state)
             | None -> state, []
         | _ -> state, []
 
@@ -173,19 +180,19 @@ module internal HubActions =
                 state
         | _ -> state, []
 
-    let sessionSearchMatches query (entry: SessionListEntry) (state: ClientSnapshot) =
-        let snapshot =
-            state.sessions.TryFind entry.snapshot.session
-            |> Option.defaultValue entry.snapshot
+    let sessionSearchMatches query entry (model: HubModel) =
+        let current = HubModel.current entry model
 
-        SessionSnapshot.matchesQuery query snapshot
+        (not model.attentionOnly || current.priority = 0L)
+        && (model.page |> Option.exists (fun (accepted, _) -> accepted = query)
+            || SessionSummary.matchesQuery query current.snapshot)
 
-    let canOpenSession id (state: ClientSnapshot) (model: HubModel) =
+    let canOpenSession id (model: HubModel) =
         let visibleEntries =
             model.page
             |> Option.map (snd >> _.entries)
             |> Option.defaultValue []
-            |> List.filter (fun entry -> sessionSearchMatches (model.filter.Text.Trim()) entry state)
+            |> List.filter (fun entry -> sessionSearchMatches (model.filter.Text.Trim()) entry model)
             |> List.map (fun entry -> entry.snapshot.session, entry.snapshot.parent)
             |> Map.ofList
 

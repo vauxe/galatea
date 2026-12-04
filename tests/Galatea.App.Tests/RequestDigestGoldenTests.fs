@@ -16,7 +16,7 @@ let private plain =
     {
         id = "request"
         text = "你好🌊"
-        target = selector None
+        target = selector Change.Keep
         attachments = []
         context_only = false
         require_idle = None
@@ -26,7 +26,7 @@ let private plain =
 let private binding =
     { BindingRequest.empty with
         model = Some "模型"
-        reasoning_effort = Some None
+        reasoning_effort = Change.Clear
     }
 
 let private idleOverrides binding budget =
@@ -68,12 +68,12 @@ let tests =
                     "clear effort",
                     "94ee4790ba26cca1ca7b3edc9ccfd22ff5a5198c0f9e1b9ab858da610a96a5d7",
                     { plain with
-                        target = selector (Some None)
+                        target = selector Change.Clear
                     }
                     "set effort",
                     "c6be2abf7cc6387e9c751a6b2ebc0147403808e47b93b1e00e6aa3cfd0f8cf45",
                     { plain with
-                        target = selector (Some(Some "high"))
+                        target = selector (Change.Set "high")
                     }
                     "idle overrides",
                     "7c5db0c0d36cc6078e6677178873c0846f75872122614a23baa157d5c4d1b200",

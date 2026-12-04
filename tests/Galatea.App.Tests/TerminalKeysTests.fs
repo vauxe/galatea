@@ -21,7 +21,7 @@ let private has key modifiers (target: Bindings) =
 let private press key modifiers (target: Bindings) =
     match target.TryFind { Key = key; Modifiers = modifiers } with
     | Some action -> action ()
-    | None -> failtestf "No binding for %A %A" modifiers key
+    | None -> failtestf "No binding for %O %O" modifiers key
 
 let private none = Modifiers.None
 let private ctrl = Modifiers.Ctrl

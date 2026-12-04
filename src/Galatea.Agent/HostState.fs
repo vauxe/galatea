@@ -60,6 +60,8 @@ type internal ScheduleOwner() =
 
     // Settlement callbacks can publish, wake another step and register its worker synchronously.
     // Keep that whole chain on its own lane without passing priority into the next asynchronous turn.
+    member internal _.AdmissionWriter = requests.Writer
+
     member _.DuringSettlement(action) =
         let previous = settling.Value
         settling.Value <- true

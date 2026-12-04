@@ -185,19 +185,24 @@ let private stdioCases =
                     + stdioScript
 
                 let raw =
-                    JsonSerializer.Serialize
-                        {|
-                            mcp =
-                                [
-                                    {|
-                                        prefix = "fixture"
-                                        required = true
-                                        command = "/bin/sh"
-                                        args = [ "-c"; script; "fixture"; listResult [ declaration ] ]
-                                        env = [ passed ]
-                                    |}
-                                ]
-                        |}
+                    TestJson.text (
+                        TestJson.objectValue
+                            [
+                                "mcp",
+                                box (
+                                    [
+                                        (TestJson.objectValue
+                                            [
+                                                "prefix", box ("fixture")
+                                                "required", box (true)
+                                                "command", box ("/bin/sh")
+                                                "args", box ([ "-c"; script; "fixture"; listResult [ declaration ] ])
+                                                "env", box ([ passed ])
+                                            ])
+                                    ]
+                                )
+                            ]
+                    )
 
                 let configuration = Config.parse raw |> Result.defaultWith failtest
 
@@ -245,7 +250,7 @@ let private stdioCases =
 
                 match dropped.outcome with
                 | Outcome.Failed _ -> ()
-                | other -> failtestf "Expected a connection failure but received %A." other
+                | other -> failtestf "Expected a connection failure but received %O." other
 
                 let! reconnected = run "{}"
                 Expect.equal reconnected echoed "the next call reconnects"
@@ -253,7 +258,7 @@ let private stdioCases =
 
                 match oversized.outcome with
                 | Outcome.Failed reason -> Expect.stringContains reason "4194304-byte limit" "stdio bounds each message"
-                | other -> failtestf "Expected an oversized response failure but received %A." other
+                | other -> failtestf "Expected an oversized response failure but received %O." other
             }
         testCaseTask "MCP discovery refuses duplicate names, invalid names, and invalid schemas"
         <| fun () ->

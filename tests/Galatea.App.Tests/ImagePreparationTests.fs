@@ -9,7 +9,7 @@ open SkiaSharp
 let private ok =
     function
     | Ok value -> value
-    | Error error -> failtestf "%A" error
+    | Error error -> failtestf "%O" error
 
 let private encoded format (width: int) (height: int) =
     use bitmap = new SKBitmap(width, height)

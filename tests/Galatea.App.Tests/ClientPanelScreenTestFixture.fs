@@ -13,7 +13,7 @@ open Galatea.Tui
 let ok =
     function
     | Ok value -> value
-    | Error error -> failtestf "%A" error
+    | Error error -> failtestf "%O" error
 
 let update event state = ClientTransition.update 0L event state
 let act action state = update (ClientEvent.Act action) state

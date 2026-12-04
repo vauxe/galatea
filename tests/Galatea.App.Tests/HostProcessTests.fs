@@ -40,7 +40,10 @@ let private parse (text: string) =
     document.RootElement.Clone()
 
 let private text name (value: JsonElement) =
-    value.GetProperty(name: string).GetString()
+    if name = "id" || not (fst (value.TryGetProperty "v")) then
+        value.GetProperty(name: string).GetString()
+    else
+        (TestJson.payload value).GetProperty(name: string).GetString()
 
 let private hasId id (value: JsonElement) =
     Galatea.Tui.ClientJson.notificationId value = Some id
@@ -84,7 +87,7 @@ let private alive pid =
             match ps.ExitCode, state with
             | 0, value when value.Length > 0 && not (Seq.exists Char.IsWhiteSpace value) -> value[0] <> 'Z'
             | 1, "" when gone () -> false
-            | code, _ -> failtestf "ps failed to inspect PID %d (exit %d, state %A)" pid code state
+            | code, _ -> failtestf "ps failed to inspect PID %d (exit %d, state %O)" pid code state
     else
         procfsAlive pid
 
@@ -109,8 +112,7 @@ type private Client(data, work) =
         writer.WriteLine line
         writer.Flush()
 
-    member this.Send(value: obj) =
-        this.SendRaw(JsonSerializer.Serialize value)
+    member this.Send(value: obj) = this.SendRaw(TestJson.text value)
 
     member _.Until predicate =
         task {
@@ -135,31 +137,72 @@ type private Client(data, work) =
 
     member this.MessageIn id selector message directory =
         task {
-            this.Send
-                {|
-                    kind = "message"
-                    id = id
-                    session = selector
-                    workdir = directory
-                    text = message
-                |}
+            let subscription = "subscribe-" + id
+            this.SendRaw(ClientProtocol.encode (Request.Subscribe(subscription, Some selector)))
+            let! _ = this.Until(hasId subscription)
+
+            this.Send(
+                TestJson.objectValue
+                    [
+                        "v", box (2)
+                        "type", box ("request")
+                        "id", box (id)
+                        "op", box ("session.message")
+                        "args",
+                        box (
+                            (TestJson.objectValue
+                                [
+                                    "text", box (message)
+                                    "attachments", box ([])
+                                    "context_only", box (false)
+                                    "target",
+                                    box (
+                                        (TestJson.objectValue
+                                            [
+                                                "kind", box ("selector")
+                                                "selector", box (selector)
+                                                "setup", box ((TestJson.objectValue [ "workdir", box (directory) ]))
+                                            ])
+                                    )
+                                ])
+                        )
+                    ]
+            )
 
             let! receipt = this.Until(hasId id)
-            Expect.equal (text "kind" receipt) "accepted" (receipt.GetRawText())
+            Expect.equal (TestJson.operation receipt) "session.message" (receipt.GetRawText())
             return receipt
         }
 
     member this.Message id selector message =
         task { return! this.MessageIn id selector message work }
 
+    member this.Detail id target =
+        task {
+            this.SendRaw(ClientProtocol.encode (Request.GetSession(id, target)))
+            let! frame = this.Until(hasId id)
+            return (TestJson.payload frame).GetProperty("detail")
+        }
+
     member this.Sessions id =
         task {
-            this.Send {| kind = "sessions"; id = id |}
+            this.Send(
+                TestJson.objectValue
+                    [
+                        "v", box (2)
+                        "type", box ("request")
+                        "id", box (id)
+                        "op", box ("session.list")
+                        "args",
+                        box ((TestJson.objectValue [ "include_ended", box (false); "attention_only", box (false) ]))
+                    ]
+            )
+
             let! awaited4 = this.Until(hasId id)
 
             return
-                (awaited4).GetProperty("items").GetProperty("entries").EnumerateArray()
-                |> Seq.map (fun entry -> entry.GetProperty "snapshot")
+                (TestJson.payload (awaited4)).GetProperty("items").GetProperty("entries").EnumerateArray()
+                |> Seq.map (fun entry -> entry.GetProperty "summary")
                 |> Seq.toList
         }
 
@@ -445,19 +488,22 @@ let private cliTests =
                     Expect.isError (parse [ "prune"; "--id"; id ]) "CLI rejects invalid identifier"
 
                     let wire =
-                        ClientProtocol.encode (Request.Worktree("id", WorktreeRequest.Reclaim id))
+                        (ClientProtocol.encode (Request.Worktree("id", WorktreeRequest.Reclaim "TOKEN")))
+                            .Replace(TestJson.text "TOKEN", TestJson.text id)
 
                     Expect.isError (Protocol.decode 1048576 wire) "wire rejects invalid identifier"
 
                 for dir in [ ""; "relative"; "/a\u0000b"; "/a\nb"; "/" + String.replicate 1366 "猫" ] do
                     let wire =
-                        ClientProtocol.encode (Request.Worktree("id", WorktreeRequest.Apply("wt", dir, false)))
+                        (ClientProtocol.encode (Request.Worktree("id", WorktreeRequest.Apply("wt", "/TOKEN", false))))
+                            .Replace(TestJson.text "/TOKEN", TestJson.text dir)
 
                     Expect.isError (Protocol.decode 1048576 wire) "wire rejects invalid target directory"
 
                 for size in [ 0; 101 ] do
                     let wire =
-                        ClientProtocol.encode (Request.Worktree("id", WorktreeRequest.List(None, Some size)))
+                        (ClientProtocol.encode (Request.Worktree("id", WorktreeRequest.List(None, Some 37))))
+                            .Replace("37", string<int> size)
 
                     Expect.isError (Protocol.decode 1048576 wire) "wire bounds page size"
 
@@ -541,7 +587,7 @@ let private cliTests =
                     Expect.equal options.binding.workdir (Some cwd) "canonical override"
                     Expect.equal options.binding.provider (Some "mock") "provider"
                     Expect.equal options.binding.model (Some "chosen") "model"
-                    Expect.equal options.binding.reasoning_effort (Some(Some "high")) "effort"
+                    Expect.equal options.binding.reasoning_effort (Galatea.Protocol.Change.Set "high") "effort"
 
                     Expect.equal
                         options.binding.permission_mode
@@ -564,7 +610,7 @@ let private cliTests =
                         [ "-p"; "--max-budget"; "9223372036854775808" ]
                         [ "-p"; "--workdir"; "missing-directory-56391" ]
                     ] do
-                    Expect.isError (parse bad) (sprintf "refused arguments %A" bad)
+                    Expect.isError (parse bad) (sprintf "refused arguments %O" bad)
         ]
 
 let private printAdmissionTests =
@@ -574,8 +620,9 @@ let private printAdmissionTests =
             for stage in [ "local refusal"; "admission"; "retained text" ] do
                 use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                 use output = new StringWriter()
-                let incoming = Channel.CreateUnbounded<Notification>()
+                let incoming = Channel.CreateUnbounded<ServerFrame>()
                 let sent = ConcurrentQueue<Request>()
+                let mutable canonical = ""
 
                 let connection =
                     { new IClientConnection with
@@ -599,15 +646,18 @@ let private printAdmissionTests =
                             sent.Enqueue request
 
                             match request with
-                            | Request.Subscribe(id, _) ->
-                                incoming.Writer.TryWrite(Notification.Subscribed(id, Some "session")) |> ignore
+                            | Request.Subscribe(id, target) ->
+                                canonical <- SessionTarget.ofSelector target.Value
+
+                                incoming.Writer.TryWrite(ServerFrame.Reply(HostReply.Subscribed(id, Some canonical)))
+                                |> ignore
+
                                 Task.FromResult(Ok())
                             | Request.Message message when stage = "local refusal" ->
                                 Task.FromResult(
                                     Error
                                         {
-                                            id = Some message.id
-                                            session = None
+                                            owner = ProblemOwner.Request message.id
                                             code = ProblemCode.TooLarge
                                             text = "local refusal"
                                         }
@@ -625,16 +675,22 @@ let private printAdmissionTests =
                                     )
 
                                 [
-                                    Notification.Accepted(message.id, "session", "input", 1L)
-                                    Notification.Message(HistoryResponseFixtures.user "session" "input" None 1L "ok")
-                                    Notification.Message
-                                        {
-                                            session = "session"
-                                            id = "assistant"
-                                            parent = Some "input"
-                                            sequence = 2L
-                                            body = retained
-                                        }
+                                    ServerFrame.Reply(
+                                        HostReply.Accepted(AdmissionKind.Message, message.id, canonical, "input", 1L)
+                                    )
+                                    ServerFrame.Event(
+                                        HostEvent.Message(HistoryResponseFixtures.user canonical "input" None 1L "ok")
+                                    )
+                                    ServerFrame.Event(
+                                        HostEvent.Message
+                                            {
+                                                session = canonical
+                                                id = "assistant"
+                                                parent = Some "input"
+                                                sequence = 2L
+                                                body = retained
+                                            }
+                                    )
                                 ]
                                 |> List.iter (fun notification -> incoming.Writer.TryWrite notification |> ignore)
 
@@ -644,7 +700,11 @@ let private printAdmissionTests =
                                 incoming.Writer.TryComplete() |> ignore
                                 Task.FromResult(Ok())
                             | Request.Control(id, ControlRequest.Cancel _) ->
-                                incoming.Writer.TryWrite(Notification.Accepted(id, "session", "", 0L)) |> ignore
+                                incoming.Writer.TryWrite(
+                                    ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Control, id, "session", "", 0L))
+                                )
+                                |> ignore
+
                                 Task.FromResult(Ok())
                             | _ -> failtest "unexpected request"
                     }
@@ -691,11 +751,15 @@ let private printAdmissionTests =
 
 let private printOptions (format: PrintFormat) =
     match CliArgs.parse (Directory.GetCurrentDirectory()) [| "-p"; "prompt" |] with
-    | Ok(CliInvocation.Print options) -> { options with format = format }
+    | Ok(CliInvocation.Print options) ->
+        { options with
+            format = format
+            selection = SessionSelection.Resume "session"
+        }
     | _ -> failtest "expected print options"
 
-let private scriptedPrintFor snapshot observe handle =
-    let incoming = Channel.CreateUnbounded<Notification>()
+let private scriptedPrintListing (listed: SessionDetail) (snapshot: SessionDetail) observe handle =
+    let incoming = Channel.CreateUnbounded<ServerFrame>()
     let sent = ConcurrentQueue<Request>()
 
     let emit notification =
@@ -724,40 +788,45 @@ let private scriptedPrintFor snapshot observe handle =
                 sent.Enqueue request
 
                 match request with
-                | Request.Subscribe(id, _) -> emit (Notification.Subscribed(id, Some "session"))
+                | Request.SessionSubscription(id, _) ->
+                    emit (ServerFrame.Reply(HostReply.Subscribed(id, Some "session")))
+                | Request.GetSession(id, _) -> emit (ServerFrame.Reply(HostReply.SessionDetail(id, snapshot)))
                 | Request.Sessions(id, query) ->
                     emit (
-                        Notification.Sessions(
-                            id,
-                            {
-                                entries =
-                                    [
-                                        let entry =
-                                            {
-                                                snapshot = snapshot
-                                                activity = "idle"
-                                                priority = 2L
-                                                last_activity = 1L
-                                            }
-
-                                        yield entry
-
-                                        if query.session_id.IsNone then
-                                            yield
-                                                { entry with
-                                                    snapshot =
-                                                        { snapshot with
-                                                            session = "newer"
-                                                            group_id = Some "group"
-                                                        }
-                                                    last_activity = 2L
+                        ServerFrame.Reply(
+                            HostReply.Sessions(
+                                id,
+                                {
+                                    entries =
+                                        [
+                                            let entry =
+                                                {
+                                                    snapshot = SessionSummary.ofDetail listed
+                                                    activity = "idle"
+                                                    priority = 2L
+                                                    last_activity = 1L
                                                 }
-                                    ]
-                                cursor = None
-                            }
+
+                                            yield entry
+
+                                            if query.session_id.IsNone then
+                                                yield
+                                                    { entry with
+                                                        snapshot =
+                                                            { entry.snapshot with
+                                                                session = "newer"
+                                                                group_id = Some "group"
+                                                            }
+                                                        last_activity = 2L
+                                                    }
+                                        ]
+                                    cursor = None
+                                }
+                            )
                         )
                     )
-                | Request.Control(id, ControlRequest.Cancel _) -> emit (Notification.Accepted(id, "session", "", 0L))
+                | Request.Control(id, ControlRequest.Cancel _) ->
+                    emit (ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Control, id, "session", "", 0L)))
                 | _ -> handle emit request
 
                 Task.FromResult(Ok())
@@ -765,26 +834,40 @@ let private scriptedPrintFor snapshot observe handle =
 
     connection, sent
 
+let private scriptedPrintFor snapshot = scriptedPrintListing snapshot snapshot
+
 let private scriptedPrint =
     scriptedPrintFor (QueryResponseFixtures.snapshot "session")
 
 let private printOutputTests =
     let input =
-        Notification.Message(HistoryResponseFixtures.user "session" "input" None 1L "prompt")
+        ServerFrame.Event(HostEvent.Message(HistoryResponseFixtures.user "session" "input" None 1L "prompt"))
 
     let snapshot = QueryResponseFixtures.snapshot "session"
-    let idle = Notification.Session snapshot
-    let finished = Notification.TurnFinished("session", "input")
+    let idle = ServerFrame.Event(HostEvent.Session snapshot)
+    let finished = ServerFrame.Event(HostEvent.TurnFinished("session", "input"))
 
     let committed id text calls =
-        Notification.Message(HistoryResponseFixtures.assistant "session" id (Some "input") 2L text calls)
+        ServerFrame.Event(
+            HostEvent.Message(HistoryResponseFixtures.assistant "session" id (Some "input") 2L text calls)
+        )
 
     let delta text =
-        Notification.Delta("session", Some "input", false, text)
+        ServerFrame.Event(HostEvent.Delta("session", Some "input", false, text))
 
     testList
         "print committed output/unit"
         [
+            testCaseTask "same-ID wrong operation ends a CLI wait immediately" (fun () ->
+                task {
+                    let connection, _ =
+                        scriptedPrint ignore (fun emit _ -> emit (ServerFrame.Reply(HostReply.Quitting "q")))
+
+                    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 2.)
+                    let! reply = CliRequest.send connection deadline.Token (Request.HostStatus "q")
+                    Expect.equal reply (Error Response.mismatch) "owned protocol error"
+                })
+
             testCaseTask "print refuses a resumed Group member before sending a private message"
             <| fun () ->
                 task {
@@ -843,6 +926,49 @@ let private printOutputTests =
                             CancellationToken.None
                             (SessionSelection.ContinueWorkdir workdir)
 
+                    for detail in
+                        [
+                            { root with
+                                workspace =
+                                    WorkspaceSnapshot.Dir(
+                                        Path.GetPathRoot(workdir) |> nonNull,
+                                        SnapshotAccess.ReadWrite
+                                    )
+                            }
+                            { root with
+                                state = SessionRunState.Closed
+                            }
+                            { root with parent = Some "parent" }
+                            { root with root = "other-root" }
+                            { root with group_id = Some "group" }
+                        ] do
+                        let changed, sent =
+                            scriptedPrintListing root detail ignore (fun _ _ -> failtest "unexpected request")
+
+                        let options =
+                            { printOptions PrintFormat.Text with
+                                selection = SessionSelection.ContinueWorkdir workdir
+                            }
+
+                        use writer = new StringWriter()
+
+                        let! rebound =
+                            PrintClient.run
+                                options
+                                "private"
+                                (PrintClient.RunOutput(PrintFormat.Text, writer))
+                                changed
+                                CancellationToken.None
+
+                        Expect.isError rebound "fresh detail disqualified the listed root"
+
+                        Expect.isFalse
+                            (sent
+                             |> Seq.exists (function
+                                 | Request.Message _ -> true
+                                 | _ -> false))
+                            "no prompt sent"
+
                     Expect.equal result (Ok(Some root)) "skip a newer grouped root"
                 }
             for stage in [ "complete"; "missing commit"; "invalid retained range" ] do
@@ -857,29 +983,33 @@ let private printOutputTests =
                         let length = int64 (Encoding.UTF8.GetByteCount(chunk + tail))
 
                         let retained =
-                            Notification.Message
-                                {
-                                    session = "session"
-                                    id = "retained"
-                                    parent = Some "input"
-                                    sequence = 3L
-                                    body =
-                                        MessageContent.Assistant(
-                                            {
-                                                parts = [ HistoryPart.Text "truncated preview" ]
-                                                part_count = 1
-                                                complete = false
-                                            },
-                                            None,
-                                            []
-                                        )
-                                }
+                            ServerFrame.Event(
+                                HostEvent.Message
+                                    {
+                                        session = "session"
+                                        id = "retained"
+                                        parent = Some "input"
+                                        sequence = 3L
+                                        body =
+                                            MessageContent.Assistant(
+                                                {
+                                                    parts = [ HistoryPart.Text "truncated preview" ]
+                                                    part_count = 1
+                                                    complete = false
+                                                },
+                                                None,
+                                                []
+                                            )
+                                    }
+                            )
 
                         let handle emit request =
                             match request with
                             | Request.Message message ->
                                 [
-                                    Notification.Accepted(message.id, "session", "input", 1L)
+                                    ServerFrame.Reply(
+                                        HostReply.Accepted(AdmissionKind.Message, message.id, "session", "input", 1L)
+                                    )
                                     input
                                     delta "this is corrupted and partial"
                                     committed "first" first []
@@ -887,7 +1017,7 @@ let private printOutputTests =
                                     if stage <> "missing commit" then
                                         retained
                                     idle
-                                    Notification.TurnFinished("session", "older")
+                                    ServerFrame.Event(HostEvent.TurnFinished("session", "older"))
                                     finished
                                     committed "other" "other client reply" []
                                 ]
@@ -913,18 +1043,21 @@ let private printOutputTests =
                                 Expect.equal field RecordField.Text "reads the assistant text field"
 
                                 emit (
-                                    Notification.History(
-                                        id,
-                                        HistoryReply.RecordText
-                                            {
-                                                record = record
-                                                field = field
-                                                range_start = start
-                                                range_end = ending
-                                                total_bytes = length
-                                                complete = complete
-                                                text = text
-                                            }
+                                    ServerFrame.Reply(
+                                        HostReply.History(
+                                            id,
+                                            "session",
+                                            HistoryReply.RecordText
+                                                {
+                                                    record = record
+                                                    field = field
+                                                    range_start = start
+                                                    range_end = ending
+                                                    total_bytes = length
+                                                    complete = complete
+                                                    text = text
+                                                }
+                                        )
                                     )
                                 )
                             | _ -> failtest "unexpected request"
@@ -970,10 +1103,10 @@ let private printOutputTests =
 
                         let observe =
                             function
-                            | Notification.Message {
-                                                       body = MessageContent.Assistant _
-                                                       id = "commit"
-                                                   } ->
+                            | ServerFrame.Event(HostEvent.Message {
+                                                                      body = MessageContent.Assistant _
+                                                                      id = "commit"
+                                                                  }) ->
                                 Expect.equal (writer.ToString()) prefix "text is written before the assistant commit"
                             | _ -> ()
 
@@ -981,15 +1114,19 @@ let private printOutputTests =
                             function
                             | Request.Message message ->
                                 [
-                                    Notification.Accepted(message.id, "session", "input", 1L)
+                                    ServerFrame.Reply(
+                                        HostReply.Accepted(AdmissionKind.Message, message.id, "session", "input", 1L)
+                                    )
                                     input
                                     delta prefix
-                                    Notification.Delta("session", Some "input", true, "hidden reasoning")
+                                    ServerFrame.Event(
+                                        HostEvent.Delta("session", Some "input", true, "hidden reasoning")
+                                    )
                                     committed "commit" full [ HistoryResponseFixtures.call "call" "probe" "{}" ]
                                     idle
-                                    Notification.TurnFinished("session", "older")
+                                    ServerFrame.Event(HostEvent.TurnFinished("session", "older"))
                                     committed "next" " next step" []
-                                    Notification.TurnFinished("session", "older")
+                                    ServerFrame.Event(HostEvent.TurnFinished("session", "older"))
                                     finished
                                     committed "other" "other client reply" []
                                 ]
@@ -1031,8 +1168,8 @@ let private printOutputTests =
                             input
                             delta "own reply"
                             idle
-                            Notification.TurnFinished("other session", "input")
-                            Notification.TurnFinished("session", "previous")
+                            ServerFrame.Event(HostEvent.TurnFinished("other session", "input"))
+                            ServerFrame.Event(HostEvent.TurnFinished("session", "previous"))
                             committed "own" "own reply" []
                             finished
                             committed "other" "other client reply" []
@@ -1042,7 +1179,12 @@ let private printOutputTests =
                         function
                         | Request.Message message ->
                             notifications |> List.iter emit
-                            emit (Notification.Accepted(message.id, "session", "input", 1L))
+
+                            emit (
+                                ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Message, message.id, "session", "input", 1L)
+                                )
+                            )
                         | _ -> failtest "unexpected request"
 
                     let connection, _ = scriptedPrint ignore handle
@@ -1055,7 +1197,7 @@ let private printOutputTests =
                         writer.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
                         |> Array.map parse
 
-                    Expect.equal (text "kind" (Array.last packets)) "turn_finished" "explicit boundary"
+                    Expect.equal (TestJson.operation (Array.last packets)) "turn_finished" "explicit boundary"
                     Expect.equal (text "input" (Array.last packets)) "input" "matching receipt"
                     Expect.hasLength packets 6 "only this turn and its state"
 
@@ -1117,49 +1259,67 @@ let private printCancelGatingTests =
                                     let payload = String('x', ClientLimits.maxObjectUtf8Bytes / 2)
 
                                     for _ in 1..17 do
-                                        emit (Notification.Delta("session", None, false, payload))
+                                        emit (ServerFrame.Event(HostEvent.Delta("session", None, false, payload)))
 
                                 if stage = "finished before acknowledgment" then
-                                    emit (Notification.TurnFinished("session", "input"))
+                                    emit (ServerFrame.Event(HostEvent.TurnFinished("session", "input")))
 
                                 if stage <> "admission timeout" then
-                                    emit (Notification.Accepted(message.id, "session", "input", 1L))
+                                    emit (
+                                        ServerFrame.Reply(
+                                            HostReply.Accepted(
+                                                AdmissionKind.Message,
+                                                message.id,
+                                                "session",
+                                                "input",
+                                                1L
+                                            )
+                                        )
+                                    )
 
                                 if stage = "closed after acknowledgment" then
                                     emit (
-                                        Notification.Session
-                                            { QueryResponseFixtures.snapshot "session" with
-                                                state = SessionRunState.Closed
-                                            }
+                                        ServerFrame.Event(
+                                            HostEvent.Session
+                                                { QueryResponseFixtures.snapshot "session" with
+                                                    state = SessionRunState.Closed
+                                                }
+                                        )
                                     )
 
                                 if stage.StartsWith("interrupted", StringComparison.Ordinal) then
                                     emit (
-                                        Notification.Message(
-                                            HistoryResponseFixtures.queuedUser "session" "input" 1L "prompt"
+                                        ServerFrame.Event(
+                                            HostEvent.Message(
+                                                HistoryResponseFixtures.queuedUser "session" "input" 1L "prompt"
+                                            )
                                         )
                                     )
 
                                     emit (
-                                        Notification.Session
-                                            { QueryResponseFixtures.snapshot "session" with
-                                                state = SessionRunState.Waiting
-                                            }
+                                        ServerFrame.Event(
+                                            HostEvent.Session
+                                                { QueryResponseFixtures.snapshot "session" with
+                                                    state = SessionRunState.Waiting
+                                                }
+                                        )
                                     )
 
                                     if matching then
                                         emit (
-                                            Notification.Message(
-                                                HistoryResponseFixtures.user "session" "input" None 1L "prompt"
+                                            ServerFrame.Event(
+                                                HostEvent.Message(
+                                                    HistoryResponseFixtures.user "session" "input" None 1L "prompt"
+                                                )
                                             )
                                         )
 
-                                    emit (Notification.Delta("session", None, true, "interrupt"))
+                                    emit (ServerFrame.Event(HostEvent.Delta("session", None, true, "interrupt")))
                             | _ -> failtest "unexpected request"
 
                         let observe =
                             function
-                            | Notification.Delta(_, _, true, "interrupt") ->
+                            | ServerFrame.Event(HostEvent.Delta(_, _, true, "interrupt")) ->
                                 readingAfterReceipt <- true
                                 interrupt.Cancel()
                             | _ -> ()
@@ -1261,14 +1421,14 @@ let private printProcessTests =
 
                                             let! _ =
                                                 client.Until(fun event ->
-                                                    text "kind" event = "session"
-                                                    && text "state" (event.GetProperty "snapshot") = busy)
+                                                    TestJson.operation event = "session.detail"
+                                                    && text "state" (TestJson.payload event) = busy)
 
                                             if busy = "running" then
                                                 do! provider.Entered.WaitAsync(TimeSpan.FromSeconds 5.)
 
-                                            let! originals = client.Sessions "original-state"
-                                            let original = List.exactlyOne originals
+                                            let! original =
+                                                client.Detail "original-state" (SessionTarget.ofSelector "shared")
 
                                             for selection in [ [ "-c" ]; [ "-r"; "shared" ] ] do
                                                 let! code, _, errors =
@@ -1295,8 +1455,9 @@ let private printProcessTests =
                                                          "Session is currently running")
                                                     "busy Session is explained"
 
-                                            let! current = client.Sessions "current"
-                                            let snapshot = List.exactlyOne current
+                                            let! snapshot =
+                                                client.Detail "current" (SessionTarget.ofSelector "shared")
+
                                             Expect.equal (text "state" snapshot) busy "the interactive turn is intact"
 
                                             Expect.equal
@@ -1413,9 +1574,10 @@ let private printProcessTests =
                                         let events =
                                             body.Split('\n', StringSplitOptions.RemoveEmptyEntries) |> Array.map parse
 
-                                        let kinds = events |> Array.map (text "kind")
+                                        let kinds = events |> Array.map (TestJson.operation)
 
-                                        for kind in [ "accepted"; "message"; "delta"; "session"; "turn_finished" ] do
+                                        for kind in
+                                            [ "session.message"; "session.delta"; "session.detail"; "turn_finished" ] do
                                             Expect.contains kinds kind "stream uses canonical notifications"
 
                                         Expect.equal
@@ -1426,7 +1588,7 @@ let private printProcessTests =
                                         let finished = Array.last events
 
                                         Expect.equal
-                                            (text "kind" finished)
+                                            (TestJson.operation finished)
                                             "turn_finished"
                                             "last notification settles the turn"
 
@@ -1483,25 +1645,53 @@ let private printProcessTests =
                                         let (SessionId sessionId) = session.id
                                         use other = new Client(data, root)
 
-                                        other.Send
-                                            {|
-                                                kind = "subscribe"
-                                                id = "subscribe"
-                                                session_id = sessionId
-                                            |}
+                                        other.Send(
+                                            TestJson.objectValue
+                                                [
+                                                    "v", box (2)
+                                                    "type", box ("request")
+                                                    "id", box ("subscribe")
+                                                    "op", box ("session.subscribe")
+                                                    "args",
+                                                    box ((TestJson.objectValue [ "session_id", box (sessionId) ]))
+                                                ]
+                                        )
 
                                         let! _ = other.Until(hasId "subscribe")
 
-                                        other.Send
-                                            {|
-                                                kind = "message"
-                                                id = "ordinary"
-                                                session_id = sessionId
-                                                text = "other client's prompt"
-                                            |}
+                                        other.Send(
+                                            TestJson.objectValue
+                                                [
+                                                    "v", box (2)
+                                                    "type", box ("request")
+                                                    "id", box ("ordinary")
+                                                    "op", box ("session.message")
+                                                    "args",
+                                                    box (
+                                                        (TestJson.objectValue
+                                                            [
+                                                                "text", box ("other client's prompt")
+                                                                "attachments", box ([])
+                                                                "context_only", box (false)
+                                                                "target",
+                                                                box (
+                                                                    (TestJson.objectValue
+                                                                        [
+                                                                            "kind", box ("session")
+                                                                            "id", box (sessionId)
+                                                                        ])
+                                                                )
+                                                            ])
+                                                    )
+                                                ]
+                                        )
 
                                         let! queued = other.Until(hasId "ordinary")
-                                        Expect.equal (text "kind" queued) "accepted" "ordinary input is queued"
+
+                                        Expect.equal
+                                            (TestJson.operation queued)
+                                            "session.message"
+                                            "ordinary input is queued"
 
                                         let inQueue =
                                             store.Log session.id
@@ -1524,12 +1714,17 @@ let private printProcessTests =
 
                                         let receipt = text "input" events[0]
                                         let finished = Array.last events
-                                        Expect.equal (text "kind" finished) "turn_finished" "printed event boundary"
+
+                                        Expect.equal
+                                            (TestJson.operation finished)
+                                            "turn_finished"
+                                            "printed event boundary"
+
                                         Expect.equal (text "input" finished) receipt "matching print receipt"
 
                                         let replies =
                                             events
-                                            |> Array.filter (fun event -> text "kind" event = "delta")
+                                            |> Array.filter (fun event -> TestJson.operation event = "session.delta")
                                             |> Array.map (text "text")
 
                                         Expect.sequenceEqual
@@ -1539,9 +1734,11 @@ let private printProcessTests =
 
                                         let! _ =
                                             other.Until(fun event ->
-                                                text "kind" event = "turn_finished" && text "input" event = receipt)
+                                                TestJson.operation event = "turn_finished"
+                                                && text "input" event = receipt)
 
-                                        let! later = other.Until(fun event -> text "kind" event = "delta")
+                                        let! later =
+                                            other.Until(fun event -> TestJson.operation event = "session.delta")
 
                                         Expect.equal
                                             (text "text" later)
@@ -1594,11 +1791,10 @@ let private printProcessTests =
                             [
                                 "ask_user", """{"question":"Continue processing?"}""", "Continue processing?"
                                 "write",
-                                JsonSerializer.Serialize
-                                    {|
-                                        path = Path.Combine(root, "outside")
-                                        content = "blocked"
-                                    |},
+                                TestJson.text (
+                                    TestJson.objectValue
+                                        [ "path", box (Path.Combine(root, "outside")); "content", box ("blocked") ]
+                                ),
                                 "Authorize write"
                             ] do
                             let data = Path.Combine(root, name)
@@ -1650,10 +1846,15 @@ let private printProcessTests =
 
                                             let! settled =
                                                 client.Until(fun event ->
-                                                    text "kind" event = "session"
-                                                    && text "state" (event.GetProperty "snapshot") = "idle")
+                                                    TestJson.operation event = "session.updated"
+                                                    && text "state" ((TestJson.payload event).GetProperty "summary") =
+                                                        "idle")
 
-                                            let snapshot = settled.GetProperty "snapshot"
+                                            let! snapshot =
+                                                client.Detail
+                                                    "settled"
+                                                    (text "session" ((TestJson.payload settled).GetProperty "summary")
+                                                     |> nonNull)
 
                                             Expect.isFalse
                                                 (snapshot.TryGetProperty("question") |> fst)
@@ -1715,8 +1916,11 @@ let private printProcessTests =
 
                                                         let! _ =
                                                             client.Until(fun event ->
-                                                                text "kind" event = "session"
-                                                                && text "state" (event.GetProperty "snapshot") =
+                                                                TestJson.operation event = "session.updated"
+                                                                && text
+                                                                    "state"
+                                                                    ((TestJson.payload event).GetProperty "summary")
+                                                                    =
                                                                     "idle")
 
                                                         Expect.isFalse host.HasExited "shared host stays up"
@@ -1753,21 +1957,35 @@ let private suspendedRetirementTest =
 
                 File.WriteAllText(
                     configPath,
-                    JsonSerializer.Serialize
-                        {|
-                            providers = provider.Providers
-                            model = provider.ModelConfig
-                            permissions = {| mode = "ask" |}
-                            mcp =
-                                [
-                                    {|
-                                        prefix = "fixture"
-                                        command = "/bin/sh"
-                                        args = [ script; pidFile; "tool"; childPidFile; Path.Combine(root, "release") ]
-                                        required = true
-                                    |}
-                                ]
-                        |}
+                    TestJson.text (
+                        TestJson.objectValue
+                            [
+                                "providers", box (provider.Providers)
+                                "model", box (provider.ModelConfig)
+                                "permissions", box ((TestJson.objectValue [ "mode", box ("ask") ]))
+                                "mcp",
+                                box (
+                                    [
+                                        (TestJson.objectValue
+                                            [
+                                                "prefix", box ("fixture")
+                                                "command", box ("/bin/sh")
+                                                "args",
+                                                box (
+                                                    [
+                                                        script
+                                                        pidFile
+                                                        "tool"
+                                                        childPidFile
+                                                        Path.Combine(root, "release")
+                                                    ]
+                                                )
+                                                "required", box (true)
+                                            ])
+                                    ]
+                                )
+                            ]
+                    )
                 )
 
                 use host = start data root [ "host" ]
@@ -1782,8 +2000,8 @@ let private suspendedRetirementTest =
 
                                 let! _ =
                                     client.Until(fun event ->
-                                        text "kind" event = "session"
-                                        && text "state" (event.GetProperty "snapshot") = "waiting")
+                                        TestJson.operation event = "session.detail"
+                                        && text "state" (TestJson.payload event) = "waiting")
 
                                 let pid = File.ReadAllText pidFile |> Int32.Parse
                                 let childPid = File.ReadAllText childPidFile |> Int32.Parse
@@ -1793,15 +2011,13 @@ let private suspendedRetirementTest =
                                 saved["mcp"] <- Json.Nodes.JsonArray()
                                 File.WriteAllText(configPath, saved.ToJsonString())
 
-                                client.Send
-                                    {|
-                                        kind = "settings"
-                                        id = "retire"
-                                        operation = "reload"
-                                    |}
+                                client.Send(
+                                    JsonElement.Parse
+                                        """{"v":2,"type":"request","id":"retire","op":"settings","args":{"kind":"reload"}}"""
+                                )
 
                                 let! reply = client.Until(hasId "retire")
-                                Expect.equal (text "kind" reply) "settings" (reply.GetRawText())
+                                Expect.equal (TestJson.operation reply) "settings" (reply.GetRawText())
 
                                 Expect.isTrue
                                     (alive pid && alive childPid)
@@ -1932,7 +2148,7 @@ let private forcedRetirementTest =
 
                     match finished.outcome with
                     | Outcome.Failed _ -> ()
-                    | outcome -> failtestf "Expected the forced close to end the call, got %A." outcome
+                    | outcome -> failtestf "Expected the forced close to end the call, got %O." outcome
                 finally
                     blocked.TrySetResult() |> ignore
             })
@@ -1955,12 +2171,13 @@ let private reloadProcessTests =
                         File.WriteAllText(server, mcpFixtureScript)
 
                         let mount prefix pid mode =
-                            {|
-                                prefix = prefix
-                                command = "/bin/sh"
-                                args = [ server; pid; mode; ""; release ]
-                                required = true
-                            |}
+                            (TestJson.objectValue
+                                [
+                                    "prefix", box (prefix)
+                                    "command", box ("/bin/sh")
+                                    "args", box ([ server; pid; mode; ""; release ])
+                                    "required", box (true)
+                                ])
 
                         let original = mount "fixture" oldPid "tool"
                         let replacement = mount "fixture" replacementPid "replacement"
@@ -1989,30 +2206,38 @@ let private reloadProcessTests =
 
                                         let settings id operation =
                                             task {
-                                                client.Send
-                                                    {|
-                                                        kind = "settings"
-                                                        id = id
-                                                        operation = operation
-                                                    |}
+                                                client.Send(
+                                                    TestJson.objectValue
+                                                        [
+                                                            "v", box (2)
+                                                            "type", box ("request")
+                                                            "id", box (id)
+                                                            "op", box ("settings")
+                                                            "args",
+                                                            box ((TestJson.objectValue [ "kind", box (operation) ]))
+                                                        ]
+                                                )
 
                                                 return! client.Until(hasId id)
                                             }
 
                                         let items (event: JsonElement) =
-                                            Expect.equal (text "kind" event) "settings" (event.GetRawText())
-                                            event.GetProperty("items")
+                                            Expect.equal (TestJson.operation event) "settings" (event.GetRawText())
+                                            (TestJson.payload event).GetProperty("items")
 
                                         let update id version mounts =
                                             task {
-                                                client.Send
-                                                    {|
-                                                        kind = "settings"
-                                                        id = id
-                                                        operation = "update"
-                                                        expected_version = version
-                                                        values = {| mcp = mounts |}
-                                                    |}
+                                                let section =
+                                                    TestJson.objectValue
+                                                        [ "kind", box "mcp"; "mcp_mount_dto", box mounts ]
+
+                                                client.SendRaw(
+                                                    sprintf
+                                                        """{"v":2,"type":"request","op":"settings","id":%s,"args":{"kind":"update","expected_version":%s,"sections":[%s]}}"""
+                                                        (TestJson.text id)
+                                                        (TestJson.text version)
+                                                        (section.GetRawText())
+                                                )
 
                                                 let! reply = client.Until(hasId id)
                                                 return items reply
@@ -2021,30 +2246,70 @@ let private reloadProcessTests =
                                         let initialize selector (selected: string list option) =
                                             task {
                                                 let payload =
-                                                    JsonSerializer.SerializeToNode(
-                                                        {|
-                                                            kind = "message"
-                                                            id = selector
-                                                            session = selector
-                                                            text = "setup"
-                                                            workdir = root
-                                                            context_only = true
-                                                        |}
+                                                    TestJson.node (
+                                                        (TestJson.objectValue
+                                                            [
+                                                                "v", box (2)
+                                                                "type", box ("request")
+                                                                "id", box (selector)
+                                                                "op", box ("session.message")
+                                                                "args",
+                                                                box (
+                                                                    (TestJson.objectValue
+                                                                        [
+                                                                            "text", box ("setup")
+                                                                            "context_only", box (true)
+                                                                            "attachments", box ([])
+                                                                            "target",
+                                                                            box (
+                                                                                (TestJson.objectValue
+                                                                                    [
+                                                                                        "kind", box ("selector")
+                                                                                        "selector", box (selector)
+                                                                                        "setup",
+                                                                                        box (
+                                                                                            (TestJson.objectValue
+                                                                                                [
+                                                                                                    "workdir",
+                                                                                                    box (root)
+                                                                                                ])
+                                                                                        )
+                                                                                    ])
+                                                                            )
+                                                                        ])
+                                                                )
+                                                            ])
                                                     )
                                                     |> nonNull
 
                                                 selected
                                                 |> Option.iter (fun tools ->
-                                                    payload["tools"] <- JsonSerializer.SerializeToNode tools)
+                                                    (((nonNull payload["args"]).AsObject()["target"] |> nonNull)
+                                                        .AsObject()["setup"]
+                                                     |> nonNull)
+                                                        .AsObject()["tools"] <- TestJson.node tools)
 
                                                 client.SendRaw(payload.ToJsonString())
                                                 let! reply = client.Until(hasId selector)
-                                                Expect.equal (text "kind" reply) "accepted" (reply.GetRawText())
+
+                                                Expect.equal
+                                                    (TestJson.operation reply)
+                                                    "session.message"
+                                                    (reply.GetRawText())
                                             }
 
                                         let selectedTools id =
                                             task {
                                                 let! sessions = client.Sessions id
+
+                                                let details = ResizeArray<JsonElement>()
+
+                                                for session in sessions do
+                                                    let target = text "session" session |> nonNull
+                                                    let! detail = client.Detail (id + target) target
+                                                    details.Add detail
+
+                                                let sessions = List.ofSeq details
 
                                                 return
                                                     sessions
@@ -2063,20 +2328,32 @@ let private reloadProcessTests =
 
                                         let skillDescription id =
                                             task {
-                                                client.Send
-                                                    {|
-                                                        kind = "settings"
-                                                        id = id
-                                                        operation = "capabilities"
-                                                        session_id = "default"
-                                                        query = "skill"
-                                                    |}
+                                                client.SendRaw(
+                                                    ClientProtocol.encode (
+                                                        Request.Settings(
+                                                            id,
+                                                            SettingsRequest.Capabilities
+                                                                {
+                                                                    session_id =
+                                                                        Some(SessionTarget.ofSelector "default")
+                                                                    profile = None
+                                                                    query = "skill"
+                                                                    page_size = 30
+                                                                    cursor = None
+                                                                }
+                                                        )
+                                                    )
+                                                )
 
                                                 let! result = client.Until(hasId id)
-                                                Expect.equal (text "kind" result) "capabilities" (result.GetRawText())
+
+                                                Expect.equal
+                                                    (TestJson.operation result)
+                                                    "settings.capabilities"
+                                                    (result.GetRawText())
 
                                                 let skill =
-                                                    result
+                                                    (TestJson.payload result)
                                                         .GetProperty("items")
                                                         .GetProperty("entries")
                                                         .EnumerateArray()
@@ -2172,8 +2449,8 @@ let private reloadProcessTests =
                                                         let! invalid = settings "invalid-skills" "reload"
 
                                                         Expect.equal
-                                                            (text "kind" invalid)
-                                                            "problem"
+                                                            (TestJson.operation invalid)
+                                                            "error"
                                                             "a linked Skills directory refuses reload"
 
                                                         Expect.isTrue
@@ -2220,8 +2497,7 @@ let private reloadProcessTests =
                                                             Json.Nodes.JsonNode.Parse(File.ReadAllText(path))
                                                             |> nonNull
 
-                                                        saved["mcp"] <-
-                                                            JsonSerializer.SerializeToNode [ replacement ]
+                                                        saved["mcp"] <- TestJson.node [ replacement ]
 
                                                         File.WriteAllText(path, saved.ToJsonString())
                                                         let! replaced = settings "replace-mcp" "reload"
@@ -2375,20 +2651,34 @@ let private guideTest =
 
                 File.WriteAllText(
                     Config.configurationPath data,
-                    JsonSerializer.Serialize
-                        {|
-                            providers = provider.Providers
-                            model = provider.ModelConfig
-                            mcp =
-                                [
-                                    {|
-                                        prefix = "sample"
-                                        command = "/bin/sh"
-                                        args = [ server; Path.Combine(root, "pid"); "tool"; ""; "private-mount-arg" ]
-                                        required = true
-                                    |}
-                                ]
-                        |}
+                    TestJson.text (
+                        TestJson.objectValue
+                            [
+                                "providers", box (provider.Providers)
+                                "model", box (provider.ModelConfig)
+                                "mcp",
+                                box (
+                                    [
+                                        (TestJson.objectValue
+                                            [
+                                                "prefix", box ("sample")
+                                                "command", box ("/bin/sh")
+                                                "args",
+                                                box (
+                                                    [
+                                                        server
+                                                        Path.Combine(root, "pid")
+                                                        "tool"
+                                                        ""
+                                                        "private-mount-arg"
+                                                    ]
+                                                )
+                                                "required", box (true)
+                                            ])
+                                    ]
+                                )
+                            ]
+                    )
                 )
 
                 use host = start data root [ "host" ]
@@ -2512,18 +2802,24 @@ let private debugRequestTests =
 
                                 File.WriteAllText(
                                     Config.configurationPath data,
-                                    JsonSerializer.Serialize
-                                        {|
-                                            mcp =
-                                                [
-                                                    {|
-                                                        prefix = "private"
-                                                        command = "/bin/sh"
-                                                        args = [ script; Path.Combine(root, "pid"); "tool" ]
-                                                        required = true
-                                                    |}
-                                                ]
-                                        |}
+                                    TestJson.text (
+                                        TestJson.objectValue
+                                            [
+                                                "mcp",
+                                                box (
+                                                    [
+                                                        (TestJson.objectValue
+                                                            [
+                                                                "prefix", box ("private")
+                                                                "command", box ("/bin/sh")
+                                                                "args",
+                                                                box ([ script; Path.Combine(root, "pid"); "tool" ])
+                                                                "required", box (true)
+                                                            ])
+                                                    ]
+                                                )
+                                            ]
+                                    )
                                 )
 
                                 let current =
@@ -2636,7 +2932,9 @@ let private debugRequestTests =
 
                                                     if json then
                                                         let preview =
-                                                            HostJson.decode<RequestPreviewSnapshot>(parse output)
+                                                            (TestJson.decode ProtocolCodecs.requestPreviewSnapshot) (
+                                                                parse output
+                                                            )
                                                             |> Result.defaultWith failtest
 
                                                         let head = preview.preview_at_current_head
@@ -3304,18 +3602,19 @@ let tests =
                                             let mounts =
                                                 List.zip [ "first", "good"; "second", mode ] owners
                                                 |> List.map (fun ((prefix, mode), pid) ->
-                                                    {|
-                                                        prefix = prefix
-                                                        required = true
-                                                        command = "/bin/sh"
-                                                        args = [ fixture; pid; mode; pid + ".child" ]
-                                                    |})
+                                                    (TestJson.objectValue
+                                                        [
+                                                            "prefix", box (prefix)
+                                                            "required", box (true)
+                                                            "command", box ("/bin/sh")
+                                                            "args", box ([ fixture; pid; mode; pid + ".child" ])
+                                                        ]))
 
                                             File.WriteAllText(
                                                 Path.Combine(data, "config.json"),
-                                                JsonSerializer.Serialize
+                                                TestJson.text
 
-                                                    {| mcp = mounts |}
+                                                    (TestJson.objectValue [ "mcp", box (mounts) ])
                                             )
 
                                             use host = start data root [ "host" ]
@@ -3464,21 +3763,35 @@ let tests =
 
                                         File.WriteAllText(
                                             Path.Combine(data, "config.json"),
-                                            JsonSerializer.Serialize
+                                            TestJson.text
 
-                                                {|
-                                                    providers = provider.Providers
-                                                    model = provider.ModelConfig
-                                                    mcp =
+                                                (
+                                                    TestJson.objectValue
                                                         [
-                                                            {|
-                                                                prefix = "offline"
-                                                                required = false
-                                                                command = "/bin/sh"
-                                                                args = [ fixture; owner; "bad"; owner + ".child" ]
-                                                            |}
+                                                            "providers", box (provider.Providers)
+                                                            "model", box (provider.ModelConfig)
+                                                            "mcp",
+                                                            box (
+                                                                [
+                                                                    (TestJson.objectValue
+                                                                        [
+                                                                            "prefix", box ("offline")
+                                                                            "required", box (false)
+                                                                            "command", box ("/bin/sh")
+                                                                            "args",
+                                                                            box (
+                                                                                [
+                                                                                    fixture
+                                                                                    owner
+                                                                                    "bad"
+                                                                                    owner + ".child"
+                                                                                ]
+                                                                            )
+                                                                        ])
+                                                                ]
+                                                            )
                                                         ]
-                                                |}
+                                                )
                                         )
 
                                         use host = start data root [ "host" ]
@@ -3507,15 +3820,17 @@ let tests =
                                                         Expect.isFalse host.HasExited (awaited30)
                                                         use client = new Client(data, root)
 
-                                                        client.Send
-                                                            {|
-                                                                kind = "subscribe"
-                                                                id = "sub-main"
-                                                                session_id = "main"
-                                                            |}
+                                                        client.Send(
+                                                            JsonElement.Parse
+                                                                """{"v":2,"type":"request","id":"sub-main","op":"session.subscribe","args":{"session_id":"main"}}"""
+                                                        )
 
                                                         let! ack = client.Until(hasId "sub-main")
-                                                        Expect.equal (text "kind" ack) "subscribed" (ack.GetRawText())
+
+                                                        Expect.equal
+                                                            (TestJson.operation ack)
+                                                            "session.subscribe"
+                                                            (ack.GetRawText())
 
                                                         let! receipt =
                                                             client.Message
@@ -3575,17 +3890,22 @@ let tests =
 
                                 File.WriteAllText(
                                     Path.Combine(data, "config.json"),
-                                    JsonSerializer.Serialize
-                                        {|
-                                            mcp =
-                                                [
-                                                    {|
-                                                        prefix = "fixture"
-                                                        command = "/bin/sh"
-                                                        args = [ script; serverPid; "busy"; childPid ]
-                                                    |}
-                                                ]
-                                        |}
+                                    TestJson.text (
+                                        TestJson.objectValue
+                                            [
+                                                "mcp",
+                                                box (
+                                                    [
+                                                        (TestJson.objectValue
+                                                            [
+                                                                "prefix", box ("fixture")
+                                                                "command", box ("/bin/sh")
+                                                                "args", box ([ script; serverPid; "busy"; childPid ])
+                                                            ])
+                                                    ]
+                                                )
+                                            ]
+                                    )
                                 )
 
                                 use host = start data root [ "host" ]
@@ -3645,30 +3965,16 @@ let tests =
                                 let document = Json.Nodes.JsonNode.Parse(File.ReadAllText path) |> nonNull
 
                                 document["permissions"] <-
-                                    JsonSerializer.SerializeToNode
-                                        {|
-                                            mode = "bypass"
-                                            allow_unsandboxed = false
-                                        |}
+                                    TestJson.node (
+                                        TestJson.objectValue
+                                            [ "mode", box ("bypass"); "allow_unsandboxed", box (false) ]
+                                    )
 
                                 document["hooks"] <-
-                                    JsonSerializer.SerializeToNode
-                                        {|
-                                            pre_tool_use =
-                                                [
-                                                    {|
-                                                        matcher = "shell"
-                                                        command = "touch pre-ran"
-                                                    |}
-                                                ]
-                                            post_tool_use =
-                                                [
-                                                    {|
-                                                        matcher = "shell"
-                                                        command = "touch post-ran"
-                                                    |}
-                                                ]
-                                        |}
+                                    TestJson.node (
+                                        JsonElement.Parse
+                                            """{"pre_tool_use":[{"matcher":"shell","command":"touch pre-ran"}],"post_tool_use":[{"matcher":"shell","command":"touch post-ran"}]}"""
+                                    )
 
                                 File.WriteAllText(path, document.ToJsonString())
                                 use host = start data work [ "host" ]
@@ -3694,7 +4000,7 @@ let tests =
 
                                                 match state.state with
                                                 | TaskState.Done(Outcome.Denied _) -> ()
-                                                | other -> failtestf "expected refusal before launch, got %A" other
+                                                | other -> failtestf "expected refusal before launch, got %O" other
 
                                                 for name in [ "pre-ran"; "command-ran"; "post-ran" ] do
                                                     Expect.isFalse (File.Exists(Path.Combine(work, name))) name
@@ -3751,7 +4057,7 @@ let tests =
                                                                 let transcript = store.Path session |> List.map _.body
 
                                                                 failtestf
-                                                                    "%s (%s, %d provider requests). Tasks: %A. Transcript: %A"
+                                                                    "%s (%s, %d provider requests). Tasks: %O. Transcript: %O"
                                                                     failure.Message
                                                                     ending
                                                                     provider.RequestCount
@@ -3835,34 +4141,44 @@ let tests =
                                                         do! provider.Entered.WaitAsync(TimeSpan.FromSeconds 10.)
 
 
-                                                        second.Send
-                                                            {|
-                                                                kind = "rename"
-                                                                id = "rename"
-                                                                session_id = session
-                                                                title = "共同会话"
-                                                            |}
+                                                        second.Send(
+                                                            TestJson.objectValue
+                                                                [
+                                                                    "v", box (2)
+                                                                    "type", box ("request")
+                                                                    "id", box ("rename")
+                                                                    "op", box ("session.rename")
+                                                                    "args",
+                                                                    box (
+                                                                        (TestJson.objectValue
+                                                                            [
+                                                                                "session_id", box (session)
+                                                                                "title",
+                                                                                box ("\u5171\u540c\u4f1a\u8bdd")
+                                                                            ])
+                                                                    )
+                                                                ]
+                                                        )
 
                                                         let! renamed = second.Until(hasId "rename")
 
                                                         Expect.equal
-                                                            (text "kind" renamed)
-                                                            "renamed"
+                                                            (TestJson.operation renamed)
+                                                            "session.rename"
                                                             "second client can change the same Session"
 
                                                         let! observed =
                                                             first.Until(fun item ->
-                                                                text "kind" item = "session"
+                                                                TestJson.operation item = "session.detail"
                                                                 && (match
-                                                                        item.GetProperty("snapshot").TryGetProperty
-                                                                            "title"
+                                                                        (TestJson.payload item).TryGetProperty "title"
                                                                     with
                                                                     | true, title -> title.GetString() = "共同会话"
                                                                     | false, _ -> false))
 
 
                                                         Expect.equal
-                                                            (text "session" (observed.GetProperty "snapshot"))
+                                                            (text "session" (TestJson.payload observed))
                                                             session
                                                             "other client sees the update"
 
@@ -3977,10 +4293,21 @@ let tests =
                                                     failtestf "Group host exited before listening: %s" detail
 
                                                 use client = new Client(data, root)
-                                                let! existing = client.Until(fun item -> text "kind" item = "session")
+
+                                                let! existing =
+                                                    client.Until(fun item ->
+                                                        TestJson.operation item = "session.updated")
+
+                                                let! detail =
+                                                    client.Detail
+                                                        "profile"
+                                                        (text
+                                                            "session"
+                                                            ((TestJson.payload existing).GetProperty "summary")
+                                                         |> nonNull)
 
                                                 Expect.equal
-                                                    (text "profile" (existing.GetProperty("snapshot")))
+                                                    (text "profile" detail)
                                                     "editor"
                                                     "profile visible at attach"
 
@@ -3991,10 +4318,10 @@ let tests =
                                                 )
 
                                                 let! listed = client.Until(hasId "groups")
-                                                Expect.equal (text "kind" listed) "group" "new group envelope"
+                                                Expect.equal (TestJson.operation listed) "group" "new group envelope"
 
                                                 Expect.equal
-                                                    (listed
+                                                    ((TestJson.payload listed)
                                                         .GetProperty("items")
                                                         .GetProperty("groups")
                                                         .GetArrayLength())
@@ -4007,8 +4334,8 @@ let tests =
                                                 let! refused = client.Until(hasId "legacy")
 
                                                 Expect.equal
-                                                    (text "kind" refused)
-                                                    "problem"
+                                                    (TestJson.operation refused)
+                                                    "error"
                                                     "legacy requests are refused"
                                             })
                                         (fun () -> stopHost host)

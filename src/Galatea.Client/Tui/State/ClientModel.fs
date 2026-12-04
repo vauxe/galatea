@@ -24,9 +24,10 @@ module SessionDisplay =
         |> Option.orElseWith (fun () -> meaningful preview)
         |> Option.defaultValue "New session"
 
-    let snapshot (session: SessionSnapshot) = name session.title session.preview
+    let snapshot (session: SessionDetail) = name session.title session.preview
 
-    let listed (session: SessionListEntry) = snapshot session.snapshot
+    let listed (entry: SessionListEntry) =
+        name entry.snapshot.title entry.snapshot.preview
 
 [<RequireQualifiedAccess>]
 type BindingChoice =
@@ -334,10 +335,11 @@ type ClientPanel =
     member this.sessionPage = this.sessions |> Option.bind _.page |> Option.map snd
 
     member this.sessionRows =
-        this.sessionPage
-        |> Option.map (fun page ->
+        this.sessions
+        |> Option.bind (fun browser -> browser.page |> Option.map (fun (_, page) -> browser, page))
+        |> Option.map (fun (browser, page) ->
             page.entries
-            |> List.map (fun entry -> entry.snapshot.session, entry)
+            |> List.map (fun entry -> entry.snapshot.session, HubModel.current entry browser)
             |> Map.ofList)
         |> Option.defaultValue Map.empty
 
@@ -605,7 +607,7 @@ type RequestContext =
     | SaveDefaultAfterBind of version: string * section: ConfigurationSection
     | ChatDefaultSave of DefaultSaveSection
     | Configuration
-    | SessionMetadata
+    | SessionMetadata of liveBaseline: (string * int64) option
     | Default
 
 type PendingRequest =
@@ -622,7 +624,7 @@ type PendingRequest =
     member this.operation =
         match this.context with
         | RequestContext.Configuration -> ClientOperation.Configuration
-        | RequestContext.SessionMetadata -> ClientOperation.SessionMetadata
+        | RequestContext.SessionMetadata _ -> ClientOperation.SessionMetadata
         | RequestContext.GroupAnswer _ -> ClientOperation.GroupAnswer
         | _ -> ClientOperation.ofRequest this.request
 
@@ -1320,7 +1322,7 @@ type DirectorCompaction =
 type DirectorConnection =
     | Initial
     | Observing of staleCalls: Set<string>
-    | AwaitingRefresh of previous: SessionSnapshot option * staleCalls: Set<string>
+    | AwaitingRefresh of previous: SessionDetail option * staleCalls: Set<string>
 
 type DirectorSignals =
     {
@@ -1381,9 +1383,10 @@ type ClientSnapshot =
         conversations: Map<string, ConversationState>
         /// Conversation owners enqueue presentation work; the complete transition drains it.
         presentationUpdates: Set<string>
+        confirmedSessions: Set<string>
         sessionInstance: string option
         host: HostSnapshot option
-        sessions: Map<string, SessionSnapshot>
+        sessions: Map<string, SessionDetail>
         /// Messages and tasks read for each Session ID; display items derive from them.
         records: Map<string, SessionRecords>
         pending: Map<string, PendingRequest>
@@ -1459,11 +1462,11 @@ type ClientEvent =
     | Setup of SetupWizard.Msg
     | LoadConfiguration
     | LoadInitialSession
-    | Received of Notification
+    | InvalidReply of id: string * reason: string
+    | Received of ServerFrame
     | TerminalFocusChanged of bool
     | Tick
     | ConfirmationExpired of int64
-    | GroupSubscriptionFailed of groupId: string * ProtocolProblem
     | Disconnected of string
     | Reconnected
     | ReconnectFailed of string

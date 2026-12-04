@@ -118,7 +118,7 @@ module internal OpenAiModels =
                             (ProviderKind.matchesOfficialEndpoint baseUrl ProviderKind.OpenAi.defaultBaseUrl)
                             document.RootElement
                 else
-                    return Error(sprintf "Model discovery returned HTTP %d." (int response.StatusCode))
+                    return Error($"Model discovery returned HTTP {(int response.StatusCode)}.")
             with
             | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
                 return Error "Model discovery timed out."

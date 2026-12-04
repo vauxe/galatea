@@ -518,7 +518,7 @@ let private formTests =
                                 (target, patch)
                                 (session,
                                  { BindingRequest.empty with
-                                     reasoning_effort = Some expected
+                                     reasoning_effort = Galatea.Protocol.Change.ofOverride (Some expected)
                                  })
                                 "only Session effort changes"
                         | None, [] ->
@@ -526,7 +526,7 @@ let private formTests =
                                 (ClientState.conversation updated).effortChoice.patch
                                 (Some expected)
                                 "draft effort patch"
-                        | other -> failtestf "Unexpected save %A" other
+                        | other -> failtestf "Unexpected save %O" other
 
             testCase "Omni model selection reconciles the active Session effort with the target tiers"
             <| fun () ->
@@ -581,7 +581,7 @@ let private formTests =
 
                     Expect.equal
                         (patch.model, patch.reasoning_effort)
-                        (Some model, Some expected)
+                        (Some model, Galatea.Protocol.Change.ofOverride (Some expected))
                         "Session receives an explicit reconciled effort"
             for label, create in
                 [
@@ -624,7 +624,7 @@ let private formTests =
                     SettingsDetail.Provider None, ConfigFieldId.Provider ProviderField.Name
                     SettingsDetail.Provider None, ConfigFieldId.Provider ProviderField.AuthFile
                 ] do
-                testCase (sprintf "Enter saves scalar field %A / %A" target id)
+                testCase (sprintf "Enter saves scalar field %O / %O" target id)
                 <| fun () ->
                     let state =
                         if target = SettingsDetail.TokenBudget then
@@ -687,7 +687,7 @@ let private formTests =
                     SettingsDetail.Mount None
                     SettingsDetail.Hook(HookGroup.PreToolUse, None)
                 ] do
-                testCase (sprintf "compact scalar fields for %A" target)
+                testCase (sprintf "compact scalar fields for %O" target)
                 <| fun () ->
                     let state =
                         if target = SettingsDetail.TokenBudget then
@@ -736,7 +736,7 @@ let private formTests =
                                  | _ -> false))
                             "borders only enclose multiline wells"
             for target, id, _ in multilineTargets do
-                testCase (sprintf "five-row well, editor action and keybar for %A / %A" target id)
+                testCase (sprintf "five-row well, editor action and keybar for %O / %O" target id)
                 <| fun () ->
                     let state = config () |> detail target
                     let screen, tree = frame 110 40 ignore state
@@ -854,7 +854,9 @@ let private externalTests =
                 Expect.equal draft.editor.Text "edited rules" "returned text is retained"
 
                 let saved, _ =
-                    receive (Notification.Settings(saveId, { settings with version = "saved" })) recovered
+                    receive
+                        (ServerFrame.Reply(HostReply.Settings(saveId, { settings with version = "saved" })))
+                        recovered
 
                 Expect.equal saved.panel.Value.name PanelKind.Settings "save ACK closes form"
 
@@ -883,7 +885,7 @@ let private externalTests =
                     MountField.Arguments, 2, "--expected-argument"
                     MountField.Environment, 3, "EXPECTED_ENV"
                 ] do
-                testCase (sprintf "tabbing from MCP env to %A EDITOR button keeps its explicit target" targetField)
+                testCase (sprintf "tabbing from MCP env to %O EDITOR button keeps its explicit target" targetField)
                 <| fun () ->
                     let args = field (ConfigFieldId.Mount MountField.Arguments)
                     let env = field (ConfigFieldId.Mount MountField.Environment)
@@ -937,7 +939,7 @@ let private externalTests =
                         ]
                         "button launches the selected field as plain text"
             for target, id, extension in multilineTargets do
-                testCase (sprintf "Ctrl+G opens %A / %A with %s" target id extension)
+                testCase (sprintf "Ctrl+G opens %O / %O with %s" target id extension)
                 <| fun () ->
                     let state = config () |> detail target |> set (field id) "original"
                     let actions = ResizeArray<ClientAction>()
@@ -1074,7 +1076,7 @@ let private externalTests =
                 match effects with
                 | [ ClientEffect.OpenExternalEditor(ExternalEditTarget.Panel(_, actual, _), _, "prose", ".md") ] ->
                     Expect.equal actual key "profile prompt target"
-                | _ -> failtestf "Unexpected effect %A" effects
+                | _ -> failtestf "Unexpected effect %O" effects
 
                 let screen, tree = frame 110 50 ignore state
                 Expect.stringContains screen "[Edit in $EDITOR]" "profile has editor action"

@@ -232,13 +232,9 @@ module ClientChrome =
                 | ActivityState.Shell true -> "Stopping shell"
                 | ActivityState.Shell false -> "Running local shell"
                 | ActivityState.Tool name -> "Running " + singleLine name
-                | ActivityState.Group count -> sprintf "%d working" count
+                | ActivityState.Group count -> $"{count} working"
 
-            description
-            + (if this.additional > 0 then
-                   sprintf " (+%d)" this.additional
-               else
-                   "")
+            description + (if this.additional > 0 then $" (+{this.additional})" else "")
 
     /// The activity identity changes only when the observed work changes, not on each delta.
     let private sessionActivity (state: ClientSnapshot) =
@@ -346,11 +342,11 @@ module ClientChrome =
             string<int64> n
         elif n < 10000L then
             let scaled = Math.Round(float n / 100.0) / 10.0
-            sprintf "%.1fk" scaled
+            $"{scaled:F1}k"
         elif n < 1_000_000L then
-            sprintf "%.0fk" (Math.Round(float n / 1000.0))
+            $"{(Math.Round(float n / 1000.0)):F0}k"
         else
-            sprintf "%.1fM" (Math.Round(float n / 100_000.0) / 10.0)
+            $"{(Math.Round(float n / 100_000.0) / 10.0):F1}M"
 
     let pulseGlyph (pulseFrame: int) =
         let frames = [| "⠋"; "⠙"; "⠹"; "⠸"; "⠼"; "⠴"; "⠦"; "⠧"; "⠇"; "⠏" |]
@@ -400,7 +396,7 @@ module ClientChrome =
         (ClientState.permissionMode None state).key
 
     let newLinesLabel (reader: TranscriptState) =
-        sprintf "↓ %d new lines · End" reader.LinesBelow
+        $"↓ {reader.LinesBelow} new lines · End"
 
     let internal latestLabel pulse (reader: TranscriptState) (state: ClientSnapshot) =
         let label = newLinesLabel reader

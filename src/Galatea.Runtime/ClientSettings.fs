@@ -139,11 +139,14 @@ module internal ClientSettings =
             notices = None
         }
 
-    let private replyBytes value =
-        (HostJson.serializeToUtf8Bytes value).Length
+    let private replyBytes codec value =
+        (JsonCodec.encodeToBytes codec value).Length
 
     let private checkReply view =
-        check (replyBytes view <= ClientLimits.maxReplyUtf8Bytes) "Configuration is too large for a settings reply."
+        check
+            (replyBytes ProtocolCodecs.settingsSnapshot view
+             <= ClientLimits.maxReplyUtf8Bytes)
+            "Configuration is too large for a settings reply."
         |> Result.map (fun () -> view)
 
     let private withReloadNotices (view: SettingsSnapshot) (notices: string list) =
@@ -153,12 +156,13 @@ module internal ClientSettings =
             empty
         else
             let available =
-                ClientLimits.maxReplyUtf8Bytes - replyBytes { view with notices = Some [] }
+                ClientLimits.maxReplyUtf8Bytes
+                - replyBytes ProtocolCodecs.settingsSnapshot { view with notices = Some [] }
 
             let rec fit remaining kept =
                 function
                 | (text: string) :: rest when text.Length < remaining ->
-                    let needed = replyBytes text + 1
+                    let needed = replyBytes JsonCodec.string text + 1
 
                     if needed <= remaining then
                         fit (remaining - needed) ((text, needed) :: kept) rest
@@ -169,7 +173,7 @@ module internal ClientSettings =
             let rec summarize remaining omitted kept =
                 let summary = $"(+%d{omitted} more notices)"
 
-                if replyBytes summary + 1 <= remaining then
+                if replyBytes JsonCodec.string summary + 1 <= remaining then
                     Some(summary :: List.map fst kept)
                 else
                     match kept with

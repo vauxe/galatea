@@ -88,7 +88,7 @@ module FileText =
             else
                 line
 
-        $"%6d{number}\t%s{shown}\n"
+        $"{number, 6}\t%s{shown}\n"
 
     let render offset window =
         match window with

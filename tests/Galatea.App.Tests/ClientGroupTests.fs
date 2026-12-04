@@ -48,9 +48,10 @@ let private agent handle state =
         state = Some state
     }
 
-let private session sid : SessionSnapshot =
+let private session sid : SessionDetail =
     {
         group_id = None
+        revision = 0L
         instance = "host"
         session = sid
         selector = sid
@@ -114,7 +115,7 @@ let private post (group: GroupSnapshot) seq sid handle content : GroupMessage =
 let private receipt message = GroupReply.Posted message
 
 let private live (message: GroupMessage) =
-    Notification.GroupMessage(message.group_id, message.session_id, message.handle, message)
+    ServerFrame.Event(HostEvent.GroupMessage(message.group_id, message.session_id, message.handle, message))
 
 let private sends =
     List.choose (function
@@ -131,15 +132,23 @@ let private groupRequest expected effects =
     | [ Request.Group(id, request) ] ->
         Expect.equal request expected "emits the scoped Group request"
         id
-    | actual -> failtestf "Expected %A, got %A" expected actual
+    | actual -> failtestf "Expected %O, got %O" expected actual
 
 let private listed snapshots state =
     let drawer, effects = act (ClientAction.OpenHubGroups) state
     let id = groupRequest (GroupRequest.List None) effects
-    note (Notification.Group(id, GroupReply.Listed(List.map GroupSummary.ofSnapshot snapshots, None))) drawer
 
-let private subscribe (snapshot: GroupSnapshot) =
-    receive (Notification.Group("runtime-request", GroupReply.Subscribed(Some snapshot)))
+    note
+        (ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed(List.map GroupSummary.ofSnapshot snapshots, None))))
+        drawer
+
+let private subscribe (snapshot: GroupSnapshot) state =
+    let state =
+        ClientRequests.registerSubscription
+            (Request.Group("runtime-request", GroupRequest.Subscribe(Some snapshot.group_id)))
+            state
+
+    receive (ServerFrame.Reply(HostReply.Group("runtime-request", GroupReply.Subscribed(Some snapshot)))) state
 
 let private enter snapshot state =
     let loading, effects =
@@ -156,10 +165,9 @@ let private groupField key value =
     apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.Group key, value)))
 
 let private problem id text =
-    Notification.Problem
+    ServerFrame.Problem
         {
-            id = Some id
-            session = None
+            owner = ProblemOwner.Request id
             code = ProblemCode.Refused
             text = text
         }
@@ -167,14 +175,16 @@ let private problem id text =
 let private refusal id text = note (problem id text)
 
 let private history cid posts cursor id =
-    Notification.Group(
-        id,
-        GroupReply.History
-            {
-                group_id = cid
-                messages = posts
-                next_after = cursor
-            }
+    ServerFrame.Reply(
+        HostReply.Group(
+            id,
+            GroupReply.History
+                {
+                    group_id = cid
+                    messages = posts
+                    next_after = cursor
+                }
+        )
     )
 
 let private question id text options =
@@ -204,7 +214,7 @@ let private manageGroup snapshot state =
 let private browserIds (state: ClientSnapshot) =
     match state.panel |> Option.map _.state with
     | Some(PanelPage.Hub _) -> state.groupSummaries |> List.map _.group_id
-    | other -> failtestf "Expected Group list, got %A" other
+    | other -> failtestf "Expected Group list, got %O" other
 
 let private withPrivateRecovery (state: ClientSnapshot) =
     { state with
@@ -247,6 +257,32 @@ let private unitTests =
     testList
         "unit"
         [
+            testCase "only the last A subscription owns the baseline after A B A"
+            <| fun () ->
+                let fresh = { group [] with title = "current" }
+
+                let state =
+                    { baseState () with
+                        active = ActiveSurface.Group fresh.group_id
+                    }
+
+                let register id target =
+                    ClientRequests.registerSubscription (Request.Group(id, GroupRequest.Subscribe(Some target)))
+
+                let waiting =
+                    state
+                    |> register "first" fresh.group_id
+                    |> register "middle" "b"
+                    |> register "last" fresh.group_id
+
+                let baseline id snapshot =
+                    note (ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed(Some snapshot))))
+
+                let current = waiting |> baseline "last" fresh
+                let late = current |> baseline "first" { fresh with title = "stale" }
+                Expect.equal late.groups[fresh.group_id].snapshot.title "current" "late baseline ignored"
+                Expect.equal late.pending current.pending "foreign reply cannot retire requests"
+
             testCase "a focused Group suppresses attention for its Session members"
             <| fun () ->
                 let member_ = agent "worker" SessionRunState.Running
@@ -270,7 +306,7 @@ let private unitTests =
 
                     let viewing =
                         baseState ()
-                        |> note (Notification.Session running)
+                        |> note (ServerFrame.Event(HostEvent.Session running))
                         |> enter snapshot
                         |> fst
                         |> subscribe snapshot
@@ -285,7 +321,7 @@ let private unitTests =
                             (ClientTransition.update 5000L ClientEvent.Tick viewing |> fst)
 
                     let attention next state =
-                        receive (Notification.Session next) state
+                        receive (ServerFrame.Event(HostEvent.Session next)) state
                         |> snd
                         |> List.exists (function
                             | ClientEffect.NotifyAttention _ -> true
@@ -325,7 +361,9 @@ let private unitTests =
                 for initial in [ drawer; focus back drawer ] do
                     let browser =
                         note
-                            (Notification.Group(id, GroupReply.Listed([ GroupSummary.ofSnapshot snapshot ], None)))
+                            (ServerFrame.Reply(
+                                HostReply.Group(id, GroupReply.Listed([ GroupSummary.ofSnapshot snapshot ], None))
+                            ))
                             initial
 
                     Expect.equal browser.focusOrigin initial.focusOrigin "first page preserves focus"
@@ -340,13 +378,17 @@ let private unitTests =
                 let id = groupRequest (GroupRequest.List None) effects
 
                 let partial, effects =
-                    receive (Notification.Group(id, GroupReply.Listed([ summary ], Some "1:group"))) drawer
+                    receive
+                        (ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed([ summary ], Some "1:group"))))
+                        drawer
 
                 let next = groupRequest (GroupRequest.List(Some "1:group")) effects
 
                 let complete =
                     note
-                        (Notification.Group(next, GroupReply.Listed([ { summary with handles = [ "second" ] } ], None)))
+                        (ServerFrame.Reply(
+                            HostReply.Group(next, GroupReply.Listed([ { summary with handles = [ "second" ] } ], None))
+                        ))
                         partial
 
                 Expect.equal
@@ -441,20 +483,21 @@ let private unitTests =
 
                 let id = groupRequest (GroupRequest.Delete snapshot.group_id) effects
 
-                let removed = note (Notification.GroupDeleted snapshot.group_id) deleting
+                let removed =
+                    note (ServerFrame.Event(HostEvent.GroupDeleted snapshot.group_id)) deleting
 
                 let completed =
-                    note (Notification.Group(id, GroupReply.Deleted snapshot.group_id)) removed
+                    note (ServerFrame.Reply(HostReply.Group(id, GroupReply.Deleted snapshot.group_id))) removed
 
                 let remote, effects =
                     confirming
-                    |> note (Notification.GroupDeleted snapshot.group_id)
+                    |> note (ServerFrame.Event(HostEvent.GroupDeleted snapshot.group_id))
                     |> groupAction GroupAction.Save
 
                 Expect.isEmpty effects "already deleted Groups do not send another deletion"
 
                 let replyOnly =
-                    note (Notification.Group(id, GroupReply.Deleted snapshot.group_id)) deleting
+                    note (ServerFrame.Reply(HostReply.Group(id, GroupReply.Deleted snapshot.group_id))) deleting
 
                 for result in [ completed; remote; replyOnly ] do
                     Expect.isNone result.panel "the editor is closed"
@@ -564,13 +607,15 @@ let private unitTests =
                 Expect.stringContains (screen submitted) "Sending…" "post in flight"
 
                 let confirmed =
-                    note (Notification.Group(id, receipt (post snapshot 2L None "me" "hello"))) submitted
+                    note
+                        (ServerFrame.Reply(HostReply.Group(id, receipt (post snapshot 2L None "me" "hello"))))
+                        submitted
 
                 for settled in [ confirmed; refusal id "post refused" submitted ] do
                     Expect.isFalse ((screen settled).Contains "Sending…") "post settled"
 
                 let streaming =
-                    note (Notification.GroupDelta("group", "session-alice", "alice", "hi")) confirmed
+                    note (ServerFrame.Event(HostEvent.GroupDelta("group", "session-alice", "alice", "hi"))) confirmed
 
                 Expect.isNone
                     (TranscriptPane.transcriptTip (streaming.interaction.reader streaming.readerKey) streaming)
@@ -646,6 +691,30 @@ let private unitTests =
                     let id = groupRequest operation effects
                     let original = Request.Group(id, operation)
 
+                    for wrong in
+                        [
+                            ServerFrame.Reply(HostReply.Renamed(id, "session"))
+                            ServerFrame.Reply(
+                                HostReply.Group(
+                                    id,
+                                    receipt (post snapshot 1L (Some "worker") "worker" "original @worker")
+                                )
+                            )
+                            ServerFrame.Reply(HostReply.Group(id, receipt (post snapshot 1L None "me" "different")))
+                        ] do
+                        let unknown = note wrong submitted
+
+                        Expect.isTrue
+                            (ClientState.admissionUnknown id unknown)
+                            "invalid receipt leaves post unconfirmed"
+
+                        Expect.equal
+                            (sends (snd (act (ClientAction.RetryPending id) unknown)))
+                            [ original ]
+                            "same post ID and dispatch"
+
+                        Expect.isEmpty unknown.recoveredDrafts "post was not refused"
+
                     let disconnected, _ =
                         submitted
                         |> composer "newer draft"
@@ -683,7 +752,11 @@ let private unitTests =
 
                     let accepted =
                         reconnected
-                        |> note (Notification.Group(id, receipt (post snapshot 1L None "me" "original @worker")))
+                        |> note (
+                            ServerFrame.Reply(
+                                HostReply.Group(id, receipt (post snapshot 1L None "me" "original @worker"))
+                            )
+                        )
 
                     Expect.isFalse (accepted.pending.ContainsKey id) "receipt settles the pending post"
                     Expect.isFalse (accepted.drafts.ContainsKey id) "receipt retires its submitted draft"
@@ -719,7 +792,7 @@ let private unitTests =
                 Expect.isTrue (ClientState.admissionUnknown id reconnected) "the post was unconfirmed before deletion"
 
                 for pending in [ sending; reconnected ] do
-                    let removed = note (Notification.GroupDeleted "group") pending
+                    let removed = note (ServerFrame.Event(HostEvent.GroupDeleted "group")) pending
                     Expect.isFalse (removed.pending.ContainsKey id) "the post can no longer be retried"
 
                     match removed.drafts.TryFind id with
@@ -727,7 +800,7 @@ let private unitTests =
                         Expect.equal recovered.surface (ActiveSurface.Group "group") "the draft keeps its source group"
                         Expect.equal recovered.editor.Text "Waiting for admission" "the submitted text is preserved"
                         Expect.equal recovered.admission AdmissionState.Unknown "deletion leaves admission unknown"
-                    | other -> failtestf "Expected a recovered draft, got %A" other
+                    | other -> failtestf "Expected a recovered draft, got %O" other
 
                     let alerts = apply ClientAction.ComposerDelete removed
                     Expect.equal alerts.panel.Value.name PanelKind.Notice "exit opens Alerts to review the draft"
@@ -750,25 +823,27 @@ let private unitTests =
 
                 let initial =
                     baseState ()
-                    |> note (Notification.Session privateSession)
+                    |> note (ServerFrame.Event(HostEvent.Session privateSession))
                     |> note (
-                        Notification.Task
-                            {
-                                session = privateSession.session
-                                id = "shared"
-                                call_id = "same-id"
-                                name = "private tool"
-                                arguments = "{}"
-                                state = TaskRunState.Waiting
-                                facts = None
-                                started_at_ms = None
-                                summary =
-                                    {
-                                        action = "private tool"
-                                        subject = None
-                                        outcome = None
-                                    }
-                            }
+                        ServerFrame.Event(
+                            HostEvent.Task
+                                {
+                                    session = privateSession.session
+                                    id = "shared"
+                                    call_id = "same-id"
+                                    name = "private tool"
+                                    arguments = "{}"
+                                    state = TaskRunState.Waiting
+                                    facts = None
+                                    started_at_ms = None
+                                    summary =
+                                        {
+                                            action = "private tool"
+                                            subject = None
+                                            outcome = None
+                                        }
+                                }
+                        )
                     )
 
                 Expect.isSome (ClientState.userApprovalCall id initial) "fixture has a colliding call"
@@ -796,17 +871,19 @@ let private unitTests =
                     (Some FooterAction.Question)
                     "a group without humans still offers Answer question"
 
-                let unchanged = note (Notification.GroupUpdated snapshot) closed
+                let unchanged = note (ServerFrame.Event(HostEvent.GroupUpdated snapshot)) closed
                 Expect.isNone unchanged.panel "existing questions stay dismissed"
 
                 let beta = waiting "beta" (question "shared" "New question from beta" [])
 
                 let incoming =
                     note
-                        (Notification.GroupUpdated
-                            { snapshot with
-                                members = [ alpha; beta ]
-                            })
+                        (ServerFrame.Event(
+                            HostEvent.GroupUpdated
+                                { snapshot with
+                                    members = [ alpha; beta ]
+                                }
+                        ))
                         unchanged
 
                 Expect.isNone incoming.panel "the incoming question does not open the dock"
@@ -1014,7 +1091,7 @@ let private unitTests =
                                     match requests.ToArray() with
                                     | [| Request.Answer(_, sid, "shared", "Bravo draft") |] ->
                                         Expect.equal sid bravo.session_id "a fresh click submits Bravo's saved draft"
-                                    | actual -> failtestf "Expected one answer, got %A" actual
+                                    | actual -> failtestf "Expected one answer, got %O" actual
                                 })
                             (fun () -> stopView app running)
                 }
@@ -1022,25 +1099,30 @@ let private unitTests =
             testCase "deleted or refused Groups keep their drafts and notices after deleting the fallback Session"
             <| fun () ->
                 let snapshot = group [ memberFixture "me" ]
-                let initial = baseState () |> note (Notification.Session(session "private"))
+
+                let initial =
+                    baseState () |> note (ServerFrame.Event(HostEvent.Session(session "private")))
+
                 let opened, _ = enter snapshot initial
                 let drafted = composer "retained Group draft" opened
 
                 let refused, _ =
                     ClientTransition.update
                         0L
-                        (ClientEvent.GroupSubscriptionFailed(
-                            "group",
-                            {
-                                id = Some "subscribe"
-                                session = None
-                                code = ProblemCode.Refused
-                                text = "Group subscription refused."
-                            }
+                        (ClientEvent.Received(
+                            ServerFrame.Problem(
+                                {
+                                    owner = ProblemOwner.Request "subscribe"
+                                    code = ProblemCode.Refused
+                                    text = "Group subscription refused."
+                                }
+                            )
                         ))
-                        drafted
+                        (ClientRequests.registerSubscription
+                            (Request.Group("subscribe", GroupRequest.Subscribe(Some "group")))
+                            drafted)
 
-                let deleted = note (Notification.GroupDeleted "group") drafted
+                let deleted = note (ServerFrame.Event(HostEvent.GroupDeleted "group")) drafted
 
                 for fallback, expected in
                     [
@@ -1049,7 +1131,9 @@ let private unitTests =
                     ] do
                     Expect.equal fallback.active initial.active "eviction returns to the fallback Session"
                     Expect.stringContains fallback.notice.Value expected "eviction feedback appears on the fallback"
-                    let after = note (Notification.Deleted("delete-private", "private", 1)) fallback
+
+                    let after = note (ServerFrame.Event(HostEvent.SessionRemoved "private")) fallback
+
                     Expect.isFalse (after.sessions.ContainsKey "private") "the unrelated Session was removed"
                     Expect.stringContains after.notice.Value expected "eviction feedback survives removal"
 
@@ -1084,14 +1168,14 @@ let private unitTests =
                     submitted
                     |> composer "unsent post"
                     |> refusal refusedId "Post refused."
-                    |> note (Notification.GroupDeleted first.group_id)
+                    |> note (ServerFrame.Event(HostEvent.GroupDeleted first.group_id))
 
                 let opened, _ = enter second deleted
 
                 let deleted =
                     opened
                     |> composer "another post"
-                    |> note (Notification.GroupDeleted second.group_id)
+                    |> note (ServerFrame.Event(HostEvent.GroupDeleted second.group_id))
 
                 let owner cid =
                     FeedbackOwner.Local(cid, ClientOperation.Recovery)
@@ -1163,10 +1247,12 @@ let private unitTests =
                     queued
                     |> withImages [ image "current" ]
                     |> note (
-                        Notification.Session
-                            { session "session-id" with
-                                selector = "private"
-                            }
+                        ServerFrame.Event(
+                            HostEvent.Session
+                                { session "session-id" with
+                                    selector = "private"
+                                }
+                        )
                     )
                     |> ClientDrafts.retain
                         "rejected"
@@ -1182,7 +1268,7 @@ let private unitTests =
                         AdmissionState.Refused
 
                 let removed, effects =
-                    receive (Notification.Deleted("delete", "session-id", 1)) bound
+                    receive (ServerFrame.Event(HostEvent.SessionRemoved "session-id")) bound
 
                 Expect.equal
                     (removed.drafts |> Map.keys |> Seq.toList)
@@ -1253,7 +1339,7 @@ let private unitTests =
                 let returned =
                     openGroup
                     |> apply (ClientAction.CompactContext None)
-                    |> note (Notification.GroupDeleted "group")
+                    |> note (ServerFrame.Event(HostEvent.GroupDeleted "group"))
 
                 Expect.isNone returned.notice "Group conditions stay in Alerts after returning to a private Session"
 
@@ -1304,6 +1390,12 @@ let private unitTests =
                 let firstId = groupRequest (GroupRequest.History("group", Some 0L)) first
                 let subscribed, effects = subscribe snapshot opened
                 Expect.isEmpty effects "subscribe does not duplicate an outstanding history request"
+
+                let invalid, _ =
+                    receive (history "group" [] (Some System.Int64.MaxValue) firstId) subscribed
+
+                Expect.equal invalid.groups["group"].syncedThrough 0L "an empty page cannot jump past unread history"
+                Expect.isFalse (invalid.pending.ContainsKey firstId) "invalid read completes with a protocol error"
 
                 let buffered =
                     subscribed |> note (post snapshot 125L None "me" "live during catch-up" |> live)
@@ -1370,8 +1462,16 @@ let private unitTests =
 
                 let next =
                     opened
-                    |> note (Notification.GroupDelta("group", beta.session_id, beta.handle, String.replicate 5000 "😀"))
-                    |> note (Notification.GroupDelta("group", alpha.session_id, alpha.handle, "a **live** response"))
+                    |> note (
+                        ServerFrame.Event(
+                            HostEvent.GroupDelta("group", beta.session_id, beta.handle, String.replicate 5000 "😀")
+                        )
+                    )
+                    |> note (
+                        ServerFrame.Event(
+                            HostEvent.GroupDelta("group", alpha.session_id, alpha.handle, "a **live** response")
+                        )
+                    )
 
                 let entries = (next.interaction.reader next.readerKey).Entries
 
@@ -1426,10 +1526,12 @@ let private unitTests =
                 let waiting =
                     settled
                     |> note (
-                        Notification.GroupUpdated
-                            { snapshot with
-                                members = [ memberFixture "me"; waiting beta.handle (approval "beta-q") ]
-                            }
+                        ServerFrame.Event(
+                            HostEvent.GroupUpdated
+                                { snapshot with
+                                    members = [ memberFixture "me"; waiting beta.handle (approval "beta-q") ]
+                                }
+                        )
                     )
 
                 Expect.isTrue
@@ -1438,13 +1540,16 @@ let private unitTests =
 
                 for members in states do
                     let next =
-                        settled |> note (Notification.GroupUpdated { snapshot with members = members })
+                        settled
+                        |> note (ServerFrame.Event(HostEvent.GroupUpdated { snapshot with members = members }))
 
                     Expect.isEmpty next.groups["group"].streams "stale stream removed on member settlement"
 
                     let late =
                         next
-                        |> note (Notification.GroupDelta("group", beta.session_id, beta.handle, "late delta"))
+                        |> note (
+                            ServerFrame.Event(HostEvent.GroupDelta("group", beta.session_id, beta.handle, "late delta"))
+                        )
 
                     Expect.isEmpty late.groups["group"].streams "late deltas cannot reopen a settled stream"
 
@@ -1474,7 +1579,7 @@ let private unitTests =
                     | [ Request.Answer(id, sid, "two", "North") ] ->
                         Expect.equal sid beta.session_id "answers the member"
                         id
-                    | actual -> failtestf "Unexpected answer effects %A" actual
+                    | actual -> failtestf "Unexpected answer effects %O" actual
 
                 Expect.equal
                     afterAnswer.groupQuestion
@@ -1482,7 +1587,10 @@ let private unitTests =
                     "submission keeps the active question selected until it settles"
 
                 let settled =
-                    afterAnswer |> note (Notification.Accepted(id, beta.session_id, "two", 1L))
+                    afterAnswer
+                    |> note (
+                        ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Message, id, beta.session_id, "two", 1L))
+                    )
 
                 let withHistory =
                     (settled, [ 1L .. 18L ])
@@ -1543,7 +1651,7 @@ let private unitTests =
                         members = [ { reviewer with muted = true } ]
                     }
 
-                let updated = opened |> note (Notification.GroupUpdated invalid)
+                let updated = opened |> note (ServerFrame.Event(HostEvent.GroupUpdated invalid))
 
                 let failed, effects =
                     updated |> composer "@reviewer please check" |> act ClientAction.ComposerEnter
@@ -1650,8 +1758,8 @@ let private unitTests =
 
                 let saved =
                     editing
-                    |> note (Notification.GroupUpdated updated)
-                    |> note (Notification.Group(id, GroupReply.Saved updated))
+                    |> note (ServerFrame.Event(HostEvent.GroupUpdated updated))
+                    |> note (ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved updated)))
 
                 checkForm updated saved
 
@@ -1700,7 +1808,9 @@ let private unitTests =
                         title = "In flight"
                     }
 
-                let updated = note (Notification.Group(id, GroupReply.Saved created)) browser
+                let updated =
+                    note (ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved created))) browser
+
                 Expect.equal (browserIds updated) [ "created"; "group" ] "the saved group joins the workspace"
                 Expect.isTrue (updated.groups.ContainsKey "created") "the group is cached after closing the form"
                 Expect.equal updated.panel.Value.scope browser.panel.Value.scope "reply keeps the browser open"
@@ -1727,7 +1837,7 @@ let private unitTests =
                             "staged mute sent"
 
                         id
-                    | requests -> failtestf "Expected one edit, got %A" requests
+                    | requests -> failtestf "Expected one edit, got %O" requests
 
                 let refused = refusal id "Finish the active exchange." editing
                 let _, effects = groupAction GroupAction.Save refused
@@ -1759,7 +1869,9 @@ let private unitTests =
                     }
 
                 let viewing =
-                    baseState () |> note (Notification.Session memberSession) |> composer "retained"
+                    baseState ()
+                    |> note (ServerFrame.Event(HostEvent.Session memberSession))
+                    |> composer "retained"
 
                 Expect.isNone
                     (CommandRegistry.reason viewing (ClientAction.OpenPanel PanelKind.Close))
@@ -1767,10 +1879,12 @@ let private unitTests =
 
                 let closed =
                     note
-                        (Notification.Session
-                            { memberSession with
-                                state = SessionRunState.Closed
-                            })
+                        (ServerFrame.Event(
+                            HostEvent.Session
+                                { memberSession with
+                                    state = SessionRunState.Closed
+                                }
+                        ))
                         viewing
 
                 Expect.isSome
@@ -1796,7 +1910,7 @@ let private unitTests =
                     (PanelPage.GroupEditor(GroupDetail.Loading "group"))
                     "open Group from membership"
 
-                let resumed = blocked |> note (Notification.Session standalone)
+                let resumed = blocked |> note (ServerFrame.Event(HostEvent.Session standalone))
                 let _, effects = act ClientAction.ComposerEnter resumed
 
                 Expect.exists
@@ -1831,10 +1945,12 @@ let private unitTests =
                     let updated =
                         draft
                         |> note (
-                            Notification.GroupUpdated
-                                { snapshot with
-                                    members = unavailable :: snapshot.members.Tail
-                                }
+                            ServerFrame.Event(
+                                HostEvent.GroupUpdated
+                                    { snapshot with
+                                        members = unavailable :: snapshot.members.Tail
+                                    }
+                            )
                         )
 
                     let blocked, effects = act ClientAction.ComposerEnter updated
@@ -1854,7 +1970,7 @@ let private unitTests =
 
                 match panel.state with
                 | PanelPage.GroupEditor(GroupDetail.Edit model) -> Expect.isEmpty model.drafts "no preset members"
-                | other -> failtestf "Expected editor, got %A" other
+                | other -> failtestf "Expected editor, got %O" other
 
             testCase "a late group subscription cannot restore a deleted group"
             <| fun () ->
@@ -1864,7 +1980,9 @@ let private unitTests =
                     listed [ snapshot ] (baseState ())
                     |> manage (GroupAction.Open snapshot.group_id)
 
-                let removed = note (Notification.GroupDeleted snapshot.group_id) loading
+                let removed =
+                    note (ServerFrame.Event(HostEvent.GroupDeleted snapshot.group_id)) loading
+
                 let late, _ = subscribe snapshot removed
                 Expect.isFalse (late.groups.ContainsKey snapshot.group_id) "the group stays deleted"
                 Expect.isEmpty (browserIds late) "the summary stays deleted"
@@ -1886,7 +2004,7 @@ let private unitTests =
                 let answer =
                     match sends effects with
                     | [ Request.Answer(id, sid, "q", "north draft") ] when sid = worker.session_id -> id
-                    | requests -> failtestf "Expected a Session answer, got %A" requests
+                    | requests -> failtestf "Expected a Session answer, got %O" requests
 
                 let other = EditorKey.GroupAnswer("other", worker.session_id, "q")
                 let privateKey = EditorKey.PrivateAnswer(worker.session_id, worker.session_id, "q")
@@ -1908,7 +2026,7 @@ let private unitTests =
                     Expect.equal (ClientEditors.text privateKey "" state) "private" "the private draft survives"
                     Expect.isNone state.groupQuestion "the Dock selection is cleared"
 
-                verify (note (Notification.GroupDeleted "group") state)
+                verify (note (ServerFrame.Event(HostEvent.GroupDeleted "group")) state)
 
                 let disconnected, _ =
                     ClientTransition.update 0L (ClientEvent.Disconnected "offline") state
@@ -1918,16 +2036,18 @@ let private unitTests =
                 let denied, _ =
                     ClientTransition.update
                         0L
-                        (ClientEvent.GroupSubscriptionFailed(
-                            "group",
-                            {
-                                id = Some "sub"
-                                session = None
-                                code = ProblemCode.Refused
-                                text = "Gone"
-                            }
+                        (ClientEvent.Received(
+                            ServerFrame.Problem(
+                                {
+                                    owner = ProblemOwner.Request "sub"
+                                    code = ProblemCode.Refused
+                                    text = "Gone"
+                                }
+                            )
                         ))
-                        ready
+                        (ClientRequests.registerSubscription
+                            (Request.Group("sub", GroupRequest.Subscribe(Some "group")))
+                            ready)
 
                 verify denied
 
@@ -1985,7 +2105,7 @@ let private unitTests =
                 let refused = refusal id "Group busy." sending
 
                 let current =
-                    note (Notification.GroupUpdated { original with title = "Updated" }) refused
+                    note (ServerFrame.Event(HostEvent.GroupUpdated { original with title = "Updated" })) refused
 
                 let _, retry = act ClientAction.ComposerEnter current
 
@@ -2058,8 +2178,8 @@ let private unitTests =
                                                     {
                                                         additions = [ GroupMemberSpec.InlineAgent spec ]
                                                     })) ] ->
-                    Expect.equal spec.reasoning_effort (Some(Some "none")) "explicit tier"
-                | requests -> failtestf "Expected a group edit, got %A" requests
+                    Expect.equal spec.reasoning_effort (Galatea.Protocol.Change.Set "none") "explicit tier"
+                | requests -> failtestf "Expected a group edit, got %O" requests
 
             testCase "a profile with a removed provider prefills the role prompt and the Group Editor saves"
             <| fun () ->
@@ -2069,7 +2189,7 @@ let private unitTests =
                 let id = sends effects |> List.exactlyOne |> Request.id
 
                 let listed =
-                    note (Notification.Profile(id, ProfileReply.Listed [ "Reviewer" ])) waiting
+                    note (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Listed [ "Reviewer" ]))) waiting
 
                 let loading, effects =
                     groupAction (GroupAction.PrefillProfile(0, "Reviewer")) listed
@@ -2089,7 +2209,8 @@ let private unitTests =
                         system_prompt = "Review carefully."
                     }
 
-                let ready = note (Notification.Profile(id, ProfileReply.Found profile)) loading
+                let ready =
+                    note (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Found profile))) loading
 
                 Expect.equal
                     (GroupForms.read ready.panel.Value (GroupField.Member(0, GroupMemberField.RolePrompt)))
@@ -2114,16 +2235,21 @@ let private unitTests =
                         Expect.isNone spec.profile "the member is independent of the source profile"
                         Expect.isNone spec.provider "the member inherits its provider"
                         Expect.isNone spec.model "the member inherits its model"
-                        Expect.isNone spec.reasoning_effort "the member inherits its reasoning effort"
+
+                        Expect.equal
+                            spec.reasoning_effort
+                            Galatea.Protocol.Change.Keep
+                            "the member inherits its reasoning effort"
+
                         id
-                    | requests -> failtestf "Expected a group edit, got %A" requests
+                    | requests -> failtestf "Expected a group edit, got %O" requests
 
                 let snapshot = group [ memberFixture "reviewer" ]
 
                 let saved =
                     saving
-                    |> note (Notification.GroupUpdated snapshot)
-                    |> note (Notification.Group(id, GroupReply.Saved snapshot))
+                    |> note (ServerFrame.Event(HostEvent.GroupUpdated snapshot))
+                    |> note (ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved snapshot)))
 
                 Expect.isNone saved.panel.Value.request "the save completes"
                 Expect.isNone saved.panel.Value.notice "the editor has no save error"
@@ -2200,7 +2326,7 @@ let private unitTests =
             <| fun () ->
                 let initial =
                     baseState ()
-                    |> note (Notification.Session(session "private"))
+                    |> note (ServerFrame.Event(HostEvent.Session(session "private")))
                     |> withPrivateRecovery
 
                 let opened, _ = enter (group [ memberFixture "me" ]) initial
@@ -2262,7 +2388,7 @@ let private readUntil (peer: ClientConnectionFixture) (token: CancellationToken)
             | None ->
                 match request with
                 | Request.Settings(id, SettingsRequest.Get _) ->
-                    do! peer.Notify(Notification.Settings(id, SettingsFixtures.defaults), token)
+                    do! peer.Notify(ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.defaults)), token)
                 | _ -> ()
 
                 return! next ()
@@ -2276,7 +2402,7 @@ let private exitJourney =
         [
             for mode in [ HostMode.Shared; HostMode.Standalone ] do
                 yield
-                    testCaseTask (sprintf "%A exit awaits Group post admission and reports refusals" mode)
+                    testCaseTask (sprintf "%O exit awaits Group post admission and reports refusals" mode)
                     <| fun () ->
                         task {
                             use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
@@ -2312,7 +2438,9 @@ let private exitJourney =
                                         task {
                                             do!
                                                 peer.Notify(
-                                                    Notification.Host { instance = "exit-test"; mode = mode },
+                                                    ServerFrame.Event(
+                                                        HostEvent.Host { instance = "exit-test"; mode = mode }
+                                                    ),
                                                     token
                                                 )
 
@@ -2326,9 +2454,14 @@ let private exitJourney =
 
                                             do!
                                                 peer.Notify(
-                                                    Notification.Group(
-                                                        listId,
-                                                        GroupReply.Listed([ GroupSummary.ofSnapshot snapshot ], None)
+                                                    ServerFrame.Reply(
+                                                        HostReply.Group(
+                                                            listId,
+                                                            GroupReply.Listed(
+                                                                [ GroupSummary.ofSnapshot snapshot ],
+                                                                None
+                                                            )
+                                                        )
                                                     ),
                                                     token
                                                 )
@@ -2345,7 +2478,9 @@ let private exitJourney =
 
                                             do!
                                                 peer.Notify(
-                                                    Notification.Group(subId, GroupReply.Subscribed(Some snapshot)),
+                                                    ServerFrame.Reply(
+                                                        HostReply.Group(subId, GroupReply.Subscribed(Some snapshot))
+                                                    ),
                                                     token
                                                 )
 
@@ -2392,7 +2527,11 @@ let private exitJourney =
                                             let! accepted = quitWhilePosting "leave on confirmation"
                                             let committed = post snapshot 1L None "me" "leave on confirmation"
 
-                                            do! peer.Notify(Notification.Group(accepted, receipt committed), token)
+                                            do!
+                                                peer.Notify(
+                                                    ServerFrame.Reply(HostReply.Group(accepted, receipt committed)),
+                                                    token
+                                                )
 
                                             if mode = HostMode.Standalone then
                                                 let! quit =
@@ -2400,7 +2539,7 @@ let private exitJourney =
                                                         | Request.QuitAgent id -> Some id
                                                         | _ -> None)
 
-                                                do! peer.Notify(Notification.Quitting quit, token)
+                                                do! peer.Notify(ServerFrame.Reply(HostReply.Quitting quit), token)
 
                                             do! running.WaitAsync token
                                         })
@@ -2456,7 +2595,7 @@ let private interactions =
                             with :? OperationCanceledException ->
                                 return
                                     failtestf
-                                        "Expected %s. Requests: %A. Focus: %A. Screen:\n%s"
+                                        "Expected %s. Requests: %O. Focus: %O. Screen:\n%s"
                                         description
                                         (List.ofSeq seen)
                                         view.FocusedNode
@@ -2465,15 +2604,15 @@ let private interactions =
 
                     let sessionSubscription target =
                         function
-                        | Request.Subscribe(id, actual) when actual = target -> Some id
+                        | Request.SessionSubscription(id, actual) when actual = target -> Some id
                         | _ -> None
 
                     let confirmSession peer target =
                         task {
                             let! id =
-                                read peer ("Session subscription " + sprintf "%A" target) (sessionSubscription target)
+                                read peer ("Session subscription " + sprintf "%O" target) (sessionSubscription target)
 
-                            do! peer.Notify(Notification.Subscribed(id, target), token)
+                            do! peer.Notify(ServerFrame.Reply(HostReply.Subscribed(id, target)), token)
                         }
 
                     let groupSubscription target =
@@ -2499,10 +2638,14 @@ let private interactions =
 
                                     match! first.ReadRequest token with
                                     | Request.Settings(id, SettingsRequest.Get _) ->
-                                        do! first.Notify(Notification.Settings(id, SettingsFixtures.defaults), token)
+                                        do!
+                                            first.Notify(
+                                                ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.defaults)),
+                                                token
+                                            )
                                     | request ->
                                         failtestf
-                                            "Expected startup settings after the private subscription, got %A"
+                                            "Expected startup settings after the private subscription, got %O"
                                             request
 
                                     do! view.WaitFor("❯ ", token)
@@ -2511,9 +2654,11 @@ let private interactions =
 
                                     do!
                                         first.Notify(
-                                            Notification.Group(
-                                                id,
-                                                GroupReply.Listed([ GroupSummary.ofSnapshot snapshot ], None)
+                                            ServerFrame.Reply(
+                                                HostReply.Group(
+                                                    id,
+                                                    GroupReply.Listed([ GroupSummary.ofSnapshot snapshot ], None)
+                                                )
                                             ),
                                             token
                                         )
@@ -2525,10 +2670,9 @@ let private interactions =
 
                                     do!
                                         first.Notify(
-                                            Notification.Problem
+                                            ServerFrame.Problem
                                                 {
-                                                    id = Some id
-                                                    session = None
+                                                    owner = ProblemOwner.Request id
                                                     code = ProblemCode.Unavailable
                                                     text = "Group temporarily unavailable."
                                                 },
@@ -2545,7 +2689,9 @@ let private interactions =
 
                                     do!
                                         first.Notify(
-                                            Notification.Group(retry, GroupReply.Subscribed(Some snapshot)),
+                                            ServerFrame.Reply(
+                                                HostReply.Group(retry, GroupReply.Subscribed(Some snapshot))
+                                            ),
                                             token
                                         )
 
@@ -2569,23 +2715,32 @@ let private interactions =
 
                                     let note = post snapshot 1L None "me" "note from the composer"
                                     do! first.Notify(live note, token)
-                                    do! first.Notify(Notification.Group(noteId, receipt note), token)
+                                    do! first.Notify(ServerFrame.Reply(HostReply.Group(noteId, receipt note)), token)
                                     do! view.WaitForAbsent("[Send note]", token)
 
                                     do!
                                         first.Notify(
-                                            Notification.GroupDelta(
-                                                "group",
-                                                reviewer.session_id,
-                                                reviewer.handle,
-                                                "reviewer live"
+                                            ServerFrame.Event(
+                                                HostEvent.GroupDelta(
+                                                    "group",
+                                                    reviewer.session_id,
+                                                    reviewer.handle,
+                                                    "reviewer live"
+                                                )
                                             ),
                                             token
                                         )
 
                                     do!
                                         first.Notify(
-                                            Notification.GroupDelta("group", beta.session_id, beta.handle, "beta live"),
+                                            ServerFrame.Event(
+                                                HostEvent.GroupDelta(
+                                                    "group",
+                                                    beta.session_id,
+                                                    beta.handle,
+                                                    "beta live"
+                                                )
+                                            ),
                                             token
                                         )
 
@@ -2612,7 +2767,7 @@ let private interactions =
                                                 ]
                                         }
 
-                                    do! first.Notify(Notification.GroupUpdated pending, token)
+                                    do! first.Notify(ServerFrame.Event(HostEvent.GroupUpdated pending), token)
                                     do! view.WaitFor("▲ 2 pending", token)
 
                                     Expect.isFalse
@@ -2692,14 +2847,25 @@ let private interactions =
                                                 Some id
                                             | _ -> None)
 
-                                    do! first.Notify(Notification.Accepted(id, beta.session_id, "review", 1L), token)
+                                    do!
+                                        first.Notify(
+                                            ServerFrame.Reply(
+                                                HostReply.Accepted(
+                                                    AdmissionKind.Answer,
+                                                    id,
+                                                    beta.session_id,
+                                                    "review",
+                                                    1L
+                                                )
+                                            ),
+                                            token
+                                        )
 
                                     do!
                                         first.Notify(
-                                            Notification.Problem
+                                            ServerFrame.Problem
                                                 {
-                                                    id = Some approvalId
-                                                    session = Some reviewer.session_id
+                                                    owner = ProblemOwner.Request approvalId
                                                     code = ProblemCode.Refused
                                                     text = "Approval could not be recorded."
                                                 },
@@ -2753,7 +2919,7 @@ let private interactions =
 
                                     do!
                                         second.Notify(
-                                            Notification.Group(id, GroupReply.Subscribed(Some latest)),
+                                            ServerFrame.Reply(HostReply.Group(id, GroupReply.Subscribed(Some latest))),
                                             token
                                         )
 
@@ -2786,7 +2952,7 @@ let private interactions =
 
                                     let unrelated =
                                         {
-                                            snapshot = session "unrelated"
+                                            snapshot = session "unrelated" |> SessionSummary.ofDetail
                                             activity = ""
                                             priority = 0L
                                             last_activity = 0L
@@ -2794,12 +2960,14 @@ let private interactions =
 
                                     do!
                                         second.Notify(
-                                            Notification.Sessions(
-                                                id,
-                                                {
-                                                    entries = [ unrelated ]
-                                                    cursor = None
-                                                }
+                                            ServerFrame.Reply(
+                                                HostReply.Sessions(
+                                                    id,
+                                                    {
+                                                        entries = [ unrelated ]
+                                                        cursor = None
+                                                    }
+                                                )
                                             ),
                                             token
                                         )
@@ -2809,7 +2977,13 @@ let private interactions =
                                     view.Push "\r"
                                     do! confirmSession second (Some "unrelated")
                                     let! cleared = read second "Group unsubscription" (groupSubscription None)
-                                    do! second.Notify(Notification.Group(cleared, GroupReply.Subscribed None), token)
+
+                                    do!
+                                        second.Notify(
+                                            ServerFrame.Reply(HostReply.Group(cleared, GroupReply.Subscribed None)),
+                                            token
+                                        )
+
                                     do! view.WaitForAbsent("Return to group #Review", token)
                                 })
 
@@ -2856,7 +3030,12 @@ let private managementJourney =
                                             | Request.Group(id, GroupRequest.List None) -> Some id
                                             | _ -> None)
 
-                                    do! peer.Notify(Notification.Group(id, GroupReply.Listed([], None)), token)
+                                    do!
+                                        peer.Notify(
+                                            ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed([], None))),
+                                            token
+                                        )
+
                                     do! terminal.WaitFor("Create from preset…", token)
                                     do! terminal.TabToMetric("hub:list", token)
                                     terminal.Push "\u001b[B\u001b[B\u001b[B\r"
@@ -2868,7 +3047,9 @@ let private managementJourney =
 
                                     do!
                                         peer.Notify(
-                                            Notification.GroupPreset(id, GroupPresetReply.Listed [ "team" ]),
+                                            ServerFrame.Reply(
+                                                HostReply.GroupPreset(id, GroupPresetReply.Listed [ "team" ])
+                                            ),
                                             token
                                         )
 
@@ -2894,7 +3075,7 @@ let private managementJourney =
                                             profile = None
                                             provider = None
                                             model = None
-                                            reasoning_effort = None
+                                            reasoning_effort = Galatea.Protocol.Change.Keep
                                             is_coordinator = true
                                             workspace = GroupWorkspace.DirRo
                                         }
@@ -2907,7 +3088,12 @@ let private managementJourney =
                                             members = [ lead ]
                                         }
 
-                                    do! peer.Notify(Notification.GroupPreset(id, GroupPresetReply.Found preset), token)
+                                    do!
+                                        peer.Notify(
+                                            ServerFrame.Reply(HostReply.GroupPreset(id, GroupPresetReply.Found preset)),
+                                            token
+                                        )
+
                                     do! terminal.WaitFor("@lead · Coordinator · dir ro", token)
                                     do! press "preset-use"
 
@@ -2930,7 +3116,12 @@ let private managementJourney =
                                             title = "Team"
                                         }
 
-                                    do! peer.Notify(Notification.Group(id, GroupReply.Saved snapshot), token)
+                                    do!
+                                        peer.Notify(
+                                            ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved snapshot)),
+                                            token
+                                        )
+
                                     do! terminal.WaitFor("[@lead · Coordinator · dir ro]", token)
                                 })
                             (fun () ->
@@ -2971,7 +3162,12 @@ let private managementJourney =
                                             | Request.Group(id, GroupRequest.List None) -> Some id
                                             | _ -> None)
 
-                                    do! peer.Notify(Notification.Group(query, GroupReply.Listed([], None)), token)
+                                    do!
+                                        peer.Notify(
+                                            ServerFrame.Reply(HostReply.Group(query, GroupReply.Listed([], None))),
+                                            token
+                                        )
+
                                     do! terminal.WaitFor("+ New group…", token)
                                     do! terminal.TabToMetric("hub:list", token)
                                     terminal.Push "\u001b[1;3C"
@@ -3048,7 +3244,9 @@ let private managementJourney =
 
                                     do!
                                         peer.Notify(
-                                            Notification.GroupPreset(presetId, GroupPresetReply.Saved preset),
+                                            ServerFrame.Reply(
+                                                HostReply.GroupPreset(presetId, GroupPresetReply.Saved preset)
+                                            ),
                                             token
                                         )
 
@@ -3065,7 +3263,9 @@ let private managementJourney =
 
                                     do!
                                         peer.Notify(
-                                            Notification.GroupPreset(deleteId, GroupPresetReply.Deleted "roundtable"),
+                                            ServerFrame.Reply(
+                                                HostReply.GroupPreset(deleteId, GroupPresetReply.Deleted "roundtable")
+                                            ),
                                             token
                                         )
 
@@ -3102,7 +3302,12 @@ let private managementJourney =
                                             title = "Tech Roundtable"
                                         }
 
-                                    do! peer.Notify(Notification.Group(id, GroupReply.Saved snapshot), token)
+                                    do!
+                                        peer.Notify(
+                                            ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved snapshot)),
+                                            token
+                                        )
+
                                     do! terminal.WaitFor("@all (2)", token)
                                     do! terminal.WaitFor("No messages yet.", token)
                                 })
@@ -3293,7 +3498,7 @@ let private workspaceAndCockpit =
                     for id in ids do
                         yield
                             {
-                                snapshot = session id
+                                snapshot = session id |> SessionSummary.ofDetail
                                 activity = "idle"
                                 priority = 2L
                                 last_activity = 0L
@@ -3369,9 +3574,11 @@ let private workspaceAndCockpit =
 
                 let loaded =
                     note
-                        (Notification.Group(
-                            groupId,
-                            GroupReply.Listed(List.map GroupSummary.ofSnapshot [ first; second; third ], None)
+                        (ServerFrame.Reply(
+                            HostReply.Group(
+                                groupId,
+                                GroupReply.Listed(List.map GroupSummary.ofSnapshot [ first; second; third ], None)
+                            )
                         ))
                         opened
 
@@ -3384,8 +3591,12 @@ let private workspaceAndCockpit =
 
                 let filtered =
                     filtered
-                    |> note (Notification.Sessions(sessionId, sessionPage (Some "s-next") [ "review-session" ]))
-                    |> note (Notification.Sessions(olderSession, sessionPage None [ "stale" ]))
+                    |> note (
+                        ServerFrame.Reply(
+                            HostReply.Sessions(sessionId, sessionPage (Some "s-next") [ "review-session" ])
+                        )
+                    )
+                    |> note (ServerFrame.Reply(HostReply.Sessions(olderSession, sessionPage None [ "stale" ])))
 
                 Expect.equal
                     (browserIds filtered)
@@ -3413,8 +3624,12 @@ let private workspaceAndCockpit =
 
                 let loaded =
                     opened
-                    |> note (Notification.Sessions(sid, sessionPage None [ "session-a"; "session-b" ]))
-                    |> note (Notification.Group(cid, GroupReply.Listed([ GroupSummary.ofSnapshot snapshot ], None)))
+                    |> note (ServerFrame.Reply(HostReply.Sessions(sid, sessionPage None [ "session-a"; "session-b" ])))
+                    |> note (
+                        ServerFrame.Reply(
+                            HostReply.Group(cid, GroupReply.Listed([ GroupSummary.ofSnapshot snapshot ], None))
+                        )
+                    )
 
                 let press key =
                     ClientPanelTestFixture.routeFocused key >> fst
@@ -3433,7 +3648,7 @@ let private workspaceAndCockpit =
                     (Some(HubRowId.Group "group"))
                     "focus moves to the Group"
 
-                let removed = note (Notification.GroupDeleted "group") onGroup
+                let removed = note (ServerFrame.Event(HostEvent.GroupDeleted "group")) onGroup
                 let _, tree = render 110 40 removed
                 let key = PanelKeys.list PanelKind.Hub ""
 
@@ -3466,7 +3681,9 @@ let private workspaceAndCockpit =
                         updated_at = 2L
                     }
 
-                let live, effects = receive (Notification.GroupUpdated updated) opened
+                let live, effects =
+                    receive (ServerFrame.Event(HostEvent.GroupUpdated updated)) opened
+
                 Expect.isEmpty (sends effects) "live snapshots refresh the list locally"
 
                 let refreshed =
@@ -3504,14 +3721,14 @@ let private workspaceAndCockpit =
 
                 let first =
                     opened
-                    |> note (Notification.Sessions(id, sessionPage (Some "more") [ "old" ]))
+                    |> note (ServerFrame.Reply(HostReply.Sessions(id, sessionPage (Some "more") [ "old" ])))
                     |> apply (ClientAction.UpdatePanel(PanelAction.SetHubRow(Some(HubRowId.MoreSessions "more"))))
 
                 let paging, effects = act (ClientAction.SearchSessions(Some "more")) first
                 let id, _ = sessionRequest effects
 
                 let next =
-                    note (Notification.Sessions(id, sessionPage None [ "old"; "new" ])) paging
+                    note (ServerFrame.Reply(HostReply.Sessions(id, sessionPage None [ "old"; "new" ]))) paging
 
                 Expect.equal
                     next.panel.Value.sessions.Value.focusedRow
@@ -3535,9 +3752,9 @@ let private workspaceAndCockpit =
 
                 let state =
                     baseState ()
-                    |> note (Notification.Session root)
-                    |> note (Notification.Session(child "child-a"))
-                    |> note (Notification.Session(child "child-b"))
+                    |> note (ServerFrame.Event(HostEvent.Session root))
+                    |> note (ServerFrame.Event(HostEvent.Session(child "child-a")))
+                    |> note (ServerFrame.Event(HostEvent.Session(child "child-b")))
                     |> apply (ClientAction.SelectSession "child-a")
 
                 let opened, _ = enter (group [ member_ ]) state
@@ -3566,8 +3783,8 @@ let private workspaceAndCockpit =
 
                 let opened =
                     baseState ()
-                    |> note (Notification.Session parent)
-                    |> note (Notification.Session child)
+                    |> note (ServerFrame.Event(HostEvent.Session parent))
+                    |> note (ServerFrame.Event(HostEvent.Session child))
                     |> apply (ClientAction.SelectSession child.session)
 
                 Expect.isNone opened.groupReturn "the child has no Group return"
@@ -3686,10 +3903,12 @@ let private workspaceAndCockpit =
 
                 let concurrent =
                     note
-                        (Notification.GroupUpdated
-                            { snapshot with
-                                members = [ alpha; bravo ]
-                            })
+                        (ServerFrame.Event(
+                            HostEvent.GroupUpdated
+                                { snapshot with
+                                    members = [ alpha; bravo ]
+                                }
+                        ))
                         a
 
                 Expect.equal concurrent.focusOrigin a.focusOrigin "arriving Bravo leaves focus alone"
@@ -3719,10 +3938,12 @@ let private workspaceAndCockpit =
 
                 let remote =
                     note
-                        (Notification.GroupUpdated
-                            { snapshot with
-                                members = [ { alpha with question = None }; bravo ]
-                            })
+                        (ServerFrame.Event(
+                            HostEvent.GroupUpdated
+                                { snapshot with
+                                    members = [ { alpha with question = None }; bravo ]
+                                }
+                        ))
                         same
 
                 let text =

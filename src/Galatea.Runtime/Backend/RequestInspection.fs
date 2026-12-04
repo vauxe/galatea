@@ -100,7 +100,7 @@ let private message fileLength cleared (value: Galatea.Agent.Message) =
                 Some(List.sum lengths)
             else
                 None
-        payload = HostJson.serializeToUtf8Bytes value.body |> redact
+        payload = StoreJson.encodeBody value.body |> Utf8.encode |> redact
     }
 
 let private turn (value: CacheTurn) =
@@ -148,11 +148,14 @@ let page fileLength offset (preview: RequestPreview) =
             summary_boundary = Option.map BackendProjection.messageText preview.summaryBoundary
             prefix_frozen = preview.frozen
             instructions = redactText request.instructions
-            catalog_sha256 = tools |> HostJson.serializeToUtf8Bytes |> digest
+            catalog_sha256 =
+                tools
+                |> JsonCodec.encodeToBytes (JsonCodec.list ProtocolCodecs.requestToolSnapshot)
+                |> digest
             queued_ids_sha256 =
                 preview.queuedInputs
                 |> List.map (fun m -> BackendProjection.messageText m.id)
-                |> HostJson.serializeToUtf8Bytes
+                |> JsonCodec.encodeToBytes (JsonCodec.list JsonCodec.string)
                 |> digest
             queued_count = preview.queuedInputs.Length
             suspended_tool_turn = preview.suspended
@@ -195,7 +198,10 @@ let page fileLength offset (preview: RequestPreview) =
                 notes = notes
             }
 
-        if (HostJson.serializeToUtf8Bytes result).Length > ClientLimits.maxReplyUtf8Bytes then
+        if
+            (JsonCodec.encodeToBytes ProtocolCodecs.requestPreviewSnapshot result).Length >
+                ClientLimits.maxReplyUtf8Bytes
+        then
             Error "Request preview page exceeds the protocol byte limit."
         else
             Ok result

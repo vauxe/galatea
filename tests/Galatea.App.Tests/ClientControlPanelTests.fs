@@ -38,6 +38,7 @@ let private session id parent =
         workspace = WorkspaceSnapshot.Dir("/report", SnapshotAccess.ReadWrite)
         head = None
         budget_limit = Some 1000L
+        revision = 0L
         instance = "fixture"
         tokens_charged = 600L
         context =
@@ -728,17 +729,19 @@ let private existingTests =
                         }
                         |> ClientConversations.change "draft" (fun view -> (view |> ConversationState.bind ("child")))
                         |> receive (
-                            Notification.Message(
-                                HistoryResponseFixtures.assistant
-                                    "child"
-                                    "issuing-turn"
-                                    None
-                                    1L
-                                    ""
-                                    [ HistoryResponseFixtures.call "probe-call" "probe" arguments ]
+                            ServerFrame.Event(
+                                HostEvent.Message(
+                                    HistoryResponseFixtures.assistant
+                                        "child"
+                                        "issuing-turn"
+                                        None
+                                        1L
+                                        ""
+                                        [ HistoryResponseFixtures.call "probe-call" "probe" arguments ]
+                                )
                             )
                         )
-                        |> receive (Notification.Task toolTask)
+                        |> receive (ServerFrame.Event(HostEvent.Task toolTask))
 
                     let opened, effects =
                         ClientTransition.update 0L (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status)) state
@@ -791,7 +794,10 @@ let private existingTests =
                         }
 
                     let state, _ =
-                        ClientTransition.update 0L (ClientEvent.Received(Notification.HostStatus(id, status))) opened
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.HostStatus(id, status))))
+                            opened
 
                     inspectSized 110 43 state (fun presentation token _ replace snapshot ->
                         task {
@@ -850,10 +856,12 @@ let private existingTests =
                             do!
                                 replace (
                                     receive
-                                        (Notification.Task
-                                            { toolTask with
-                                                state = TaskRunState.Done outcome
-                                            })
+                                        (ServerFrame.Event(
+                                            HostEvent.Task
+                                                { toolTask with
+                                                    state = TaskRunState.Done outcome
+                                                }
+                                        ))
                                         opened
                                 )
 
@@ -913,7 +921,7 @@ let private existingTests =
                                 { BindingRequest.empty with
                                     provider = Some "remote"
                                     model = Some "grok-3-mini"
-                                    reasoning_effort = Some(Some "high")
+                                    reasoning_effort = Galatea.Protocol.Change.Set "high"
                                 }
                                 "the target provider, model, and effort travel together"
                         })
@@ -960,7 +968,7 @@ let private existingTests =
                                     { BindingRequest.empty with
                                         provider = Some "openai"
                                         model = Some "next"
-                                        reasoning_effort = Some None
+                                        reasoning_effort = Galatea.Protocol.Change.Clear
                                     })
                                 "unknown model clears stale effort"
                         })
@@ -1130,23 +1138,25 @@ let private existingTests =
                         ClientTransition.update
                             0L
                             (ClientEvent.Received(
-                                Notification.Capabilities(
-                                    id,
-                                    {
-                                        session_id = Some "root"
-                                        entries =
-                                            [
-                                                {
-                                                    name = "file.read"
-                                                    description = "Read"
-                                                    description_truncated = None
-                                                    source = "built-in"
-                                                    selected = true
-                                                }
-                                            ]
-                                        cursor = None
-                                        inherited_tools = None
-                                    }
+                                ServerFrame.Reply(
+                                    HostReply.Capabilities(
+                                        id,
+                                        {
+                                            session_id = Some "root"
+                                            entries =
+                                                [
+                                                    {
+                                                        name = "file.read"
+                                                        description = "Read"
+                                                        description_truncated = None
+                                                        source = "built-in"
+                                                        selected = true
+                                                    }
+                                                ]
+                                            cursor = None
+                                            inherited_tools = None
+                                        }
+                                    )
                                 )
                             ))
                             opened
@@ -1245,7 +1255,9 @@ let private existingTests =
                                         let updated, _ =
                                             ClientTransition.update
                                                 0L
-                                                (ClientEvent.Received(Notification.AvailableModels(request, reply)))
+                                                (ClientEvent.Received(
+                                                    ServerFrame.Reply(HostReply.AvailableModels(request, reply))
+                                                ))
                                                 current
 
                                         Expect.equal
@@ -1278,7 +1290,7 @@ let private existingTests =
                                                                                     ControlRequest.Bind("root", binding))) ->
                                                     binding.provider = Some "z-plan"
                                                     && binding.model = Some "remote-plan"
-                                                    && binding.reasoning_effort = Some(Some "large")
+                                                    && binding.reasoning_effort = Galatea.Protocol.Change.Set "large"
                                                 | _ -> false)
 
                                         let! bound = TestWait.Until(submitted, 2000)
@@ -1345,16 +1357,30 @@ let private existingTests =
                                             | [ ClientEffect.Send(Request.Control(id,
                                                                                   ControlRequest.Bind("root", change))) ] ->
                                                 id, change
-                                            | _ -> failtestf "Expected only Bind alongside discovery, got %A" effects
+                                            | _ -> failtestf "Expected only Bind alongside discovery, got %O" effects
 
                                         Expect.equal change.model (Some model) "Session binding model"
                                         let expectedEffort = if model = "gpt-5.1" then Some "high" else None
-                                        Expect.equal change.reasoning_effort (Some expectedEffort) "Session effort"
+
+                                        Expect.equal
+                                            change.reasoning_effort
+                                            (Change.ofOverride (Some expectedEffort))
+                                            "Session effort"
 
                                         let accepted, saves =
                                             ClientTransition.update
                                                 0L
-                                                (ClientEvent.Received(Notification.Accepted(id, "root", "control", 0L)))
+                                                (ClientEvent.Received(
+                                                    ServerFrame.Reply(
+                                                        HostReply.Accepted(
+                                                            AdmissionKind.Control,
+                                                            id,
+                                                            "root",
+                                                            "control-" + id,
+                                                            0L
+                                                        )
+                                                    )
+                                                ))
                                                 pending
 
 
@@ -1375,7 +1401,7 @@ let private existingTests =
                                                         )
                                                     ])
                                                 "defaults saved after acceptance"
-                                        | _ -> failtestf "Expected follow-up default save, got %A" saves
+                                        | _ -> failtestf "Expected follow-up default save, got %O" saves
 
                                         Expect.isNone accepted.panel "Enter closes the model picker"
                                     })
@@ -1508,19 +1534,21 @@ let private existingTests =
                 <| fun () ->
                     task {
                         let row =
-                            HostJson.serializeToElement
-                                {|
-                                    session = "root"
-                                    parent = ""
-                                    selector = "root"
-                                    title = "Report"
-                                    preview = ""
-                                    state = "closed"
-                                    priority = 0
-                                    activity = "Needs resolution: check"
-                                    last_activity = 1
-                                    workspace = WorkspaceSnapshot.Dir("/report", SnapshotAccess.ReadWrite)
-                                |}
+                            TestJson.element (
+                                TestJson.objectValue
+                                    [
+                                        "session", box ("root")
+                                        "parent", box ("")
+                                        "selector", box ("root")
+                                        "title", box ("Report")
+                                        "preview", box ("")
+                                        "state", box ("closed")
+                                        "priority", box (0)
+                                        "activity", box ("Needs resolution: check")
+                                        "last_activity", box (1)
+                                        "workspace", box (WorkspaceSnapshot.Dir("/report", SnapshotAccess.ReadWrite))
+                                    ]
+                            )
 
                         let state = initial PanelKind.Hub
 
@@ -1566,8 +1594,8 @@ let private existingTests =
                                                 Expect.isTrue
                                                     (effects
                                                      |> List.exists (function
-                                                         | ClientEffect.Send(Request.Sessions(_, body)) ->
-                                                             body.session_id = Some "root"
+                                                         | ClientEffect.Send(Request.GetSession(_, target)) ->
+                                                             target = "root"
                                                          | _ -> false))
                                                     "the retained Session metadata is loaded"
                                         }
@@ -2005,7 +2033,9 @@ module private PanelInteraction =
                         let deleted =
                             ClientTransition.update
                                 0L
-                                (ClientEvent.Received(Notification.Profile(id, ProfileReply.Deleted "reviewer")))
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Deleted "reviewer"))
+                                ))
                                 deleting
                             |> fst
 
@@ -2085,7 +2115,9 @@ module private PanelInteraction =
                         let deleted, _ =
                             ClientTransition.update
                                 0L
-                                (ClientEvent.Received(Notification.Profile(id, ProfileReply.Deleted "reviewer")))
+                                (ClientEvent.Received(
+                                    ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Deleted "reviewer"))
+                                ))
                                 waiting
 
                         Expect.isFalse
@@ -2125,14 +2157,16 @@ module private PanelInteraction =
                         ClientTransition.update
                             0L
                             (ClientEvent.Received(
-                                Notification.Capabilities(
-                                    id,
-                                    {
-                                        session_id = Some "root"
-                                        entries = (ClientState.conversation refreshing).capabilities.Value.entries
-                                        cursor = Some "more"
-                                        inherited_tools = None
-                                    }
+                                ServerFrame.Reply(
+                                    HostReply.Capabilities(
+                                        id,
+                                        {
+                                            session_id = Some "root"
+                                            entries = (ClientState.conversation refreshing).capabilities.Value.entries
+                                            cursor = Some "more"
+                                            inherited_tools = None
+                                        }
+                                    )
                                 )
                             ))
                             filtering
@@ -2184,9 +2218,11 @@ module private PanelInteraction =
                                 ClientTransition.update
                                     0L
                                     (ClientEvent.Received(
-                                        Notification.Profile(
-                                            state.panel.Value.request.Value,
-                                            ProfileReply.Listed [ "late" ]
+                                        ServerFrame.Reply(
+                                            HostReply.Profile(
+                                                state.panel.Value.request.Value,
+                                                ProfileReply.Listed [ "late" ]
+                                            )
                                         )
                                     ))
                                     created
@@ -2216,7 +2252,7 @@ module private PanelInteraction =
                         for accept in [ "Enter"; "Down" ] do
                             testCase (
                                 sprintf
-                                    "%A %s filter consumes shortcut letters and %s returns to its list"
+                                    "%O %s filter consumes shortcut letters and %s returns to its list"
                                     kind
                                     activate
                                     accept

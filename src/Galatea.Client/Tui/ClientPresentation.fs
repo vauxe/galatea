@@ -108,7 +108,13 @@ module ClientPresentation =
                             (label.parts |> List.filter (fun (role, _) -> role <> OutcomePart))
                             @ [
                                 OutcomePart,
-                                sprintf "+%4d −%4d%s" added removed (if diff.complete then "" else " (partial)")
+                                System.String.Format(
+                                    System.Globalization.CultureInfo.InvariantCulture,
+                                    "+{0,4} −{1,4}{2}",
+                                    (added),
+                                    (removed),
+                                    ((if diff.complete then "" else " (partial)"))
+                                )
                             ]
                     }
 
@@ -295,9 +301,19 @@ module ClientPresentation =
                     let action =
                         [
                             if not reads.IsEmpty then
-                                sprintf "read %d %s" files (if files = 1 then "file" else "files")
+                                System.String.Format(
+                                    System.Globalization.CultureInfo.InvariantCulture,
+                                    "read {0} {1}",
+                                    (files),
+                                    ((if files = 1 then "file" else "files"))
+                                )
                             if skills > 0 then
-                                sprintf "load %d %s" skills (if skills = 1 then "skill" else "skills")
+                                System.String.Format(
+                                    System.Globalization.CultureInfo.InvariantCulture,
+                                    "load {0} {1}",
+                                    (skills),
+                                    ((if skills = 1 then "skill" else "skills"))
+                                )
                         ]
                         |> String.concat " · "
 
@@ -311,7 +327,7 @@ module ClientPresentation =
                                         [
                                             StatusPart, "✓"
                                             ActionPart, action
-                                            SubjectPart, sprintf "(%s, +%d)" basename group.Length
+                                            SubjectPart, $"({basename}, +{group.Length})"
                                         ]
                                 }
                             text =

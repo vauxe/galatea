@@ -115,7 +115,7 @@ module internal Profiles =
                 (if frame.panel.request.IsSome || not frame.state.connected then
                      None
                  else
-                     Some(sprintf "%d items" names.Length))
+                     Some($"{names.Length} items"))
                 (Some(shown, names.Length))
                 FormField.ProfileFilter
                 "/ filter"

@@ -195,7 +195,7 @@ let private integrationTests =
                             | _ -> listing folder.path []
                         | PathPickerRead.List path when path = directory -> listing directory [ folder; file ]
                         | PathPickerRead.List _ -> blockingRead token lastRead lastCanceled
-                        | _ -> failtestf "Unexpected request %A" request
+                        | _ -> failtestf "Unexpected request %O" request
 
                     use client = new ClientOwner((fun _ -> Ok()), readPathPicker = read)
                     let terminal = client.Terminal
@@ -333,7 +333,7 @@ let private integrationTests =
                     Expect.equal failed.interaction.avatar stage.interaction.avatar "stage state is untouched"
                     Expect.equal failed.preferences stage.preferences "preference changes require a successful write"
                     Expect.equal failed.notice (Some "disk full") "error reaches the hidden stage"
-                | _, effects -> failtestf "Expected a preference save, got %A" effects
+                | _, effects -> failtestf "Expected a preference save, got %O" effects
 
             testCaseTask "unexpected preference save failures release the pending edit and allow retry"
             <| fun () ->
@@ -476,19 +476,19 @@ let private integrationTests =
                             selector = "source"
                         }
 
-                    do! client.Notify(Notification.Session session)
+                    do! client.Notify(ServerFrame.Event(HostEvent.Session session))
 
                     let first = HistoryResponseFixtures.user "s" "one" None 1L "\nFirst prompt"
                     let second = HistoryResponseFixtures.user "s" "two" (Some "one") 2L "Second prompt"
                     let third = HistoryResponseFixtures.user "s" "three" (Some "two") 3L "Third prompt"
 
                     for message in [ first; second; third ] do
-                        do! client.Notify(Notification.Message message)
+                        do! client.Notify(ServerFrame.Event(HostEvent.Message message))
 
                     let stream =
                         [ for i in 1..35 -> $"Streaming paragraph %d{i}" ] |> String.concat "\n\n"
 
-                    do! client.Notify(Notification.Delta("s", Some third.id, false, stream))
+                    do! client.Notify(ServerFrame.Event(HostEvent.Delta("s", Some third.id, false, stream)))
 
                     let! initial, bounds =
                         terminal.WaitForFrame(
@@ -580,9 +580,9 @@ let private integrationTests =
                                 )
                         }
 
-                    do! client.Notify(Notification.Session session)
-                    do! client.Notify(Notification.Message parent)
-                    do! client.Notify(Notification.Message reply)
+                    do! client.Notify(ServerFrame.Event(HostEvent.Session session))
+                    do! client.Notify(ServerFrame.Event(HostEvent.Message parent))
+                    do! client.Notify(ServerFrame.Event(HostEvent.Message reply))
 
                     do!
                         waitUntil
@@ -608,18 +608,21 @@ let private integrationTests =
 
                     do!
                         client.Notify(
-                            Notification.History(
-                                readId,
-                                HistoryReply.RecordText
-                                    {
-                                        record = RecordId.create reply.id
-                                        field = RecordField.Text
-                                        range_start = 0L
-                                        range_end = 9L
-                                        total_bytes = 9L
-                                        complete = true
-                                        text = "full text"
-                                    }
+                            ServerFrame.Reply(
+                                HostReply.History(
+                                    readId,
+                                    "s",
+                                    HistoryReply.RecordText
+                                        {
+                                            record = RecordId.create reply.id
+                                            field = RecordField.Text
+                                            range_start = 0L
+                                            range_end = 9L
+                                            total_bytes = 9L
+                                            complete = true
+                                            text = "full text"
+                                        }
+                                )
                             )
                         )
 

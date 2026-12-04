@@ -123,7 +123,10 @@ module internal ItemPanel =
                             | Some metadata -> "Metadata:\n" + metadataText metadata
                             | None -> ()
                             for index, part in List.indexed item.parts do
-                                "Part " + string<int>(index + 1) + ":\n" + HostJson.serialize part
+                                "Part "
+                                + string<int>(index + 1)
+                                + ":\n"
+                                + Galatea.App.Common.JsonCodec.encodeToString ProtocolCodecs.historyPart part
                         ]
                         |> String.concat "\n\n"
 
@@ -301,7 +304,7 @@ module internal ItemPanel =
             for item in Option.toList retained do
                 if not toolItem then
                     for value in item.arguments |> Option.toList do
-                        yield (text (sprintf "Arguments · %d characters" value.Length))
+                        yield (text ($"Arguments · {value.Length} characters"))
 
                         yield
                             (buttons
@@ -319,10 +322,7 @@ module internal ItemPanel =
                 if not item.parts.IsEmpty then
                     yield
                         (text (
-                            sprintf
-                                "Content parts · %d shown / %d total"
-                                item.parts.Length
-                                (item.partCount |> Option.defaultValue (int64 item.parts.Length))
+                            $"Content parts · {item.parts.Length} shown / {(item.partCount |> Option.defaultValue (int64 item.parts.Length))} total"
                         ))
 
                     let rows =
@@ -330,11 +330,11 @@ module internal ItemPanel =
                         |> List.mapi (fun index part ->
                             let label =
                                 match part with
-                                | HistoryPart.Text _ -> sprintf "%d · text" (index + 1)
+                                | HistoryPart.Text _ -> $"{(index + 1)} · text"
                                 | HistoryPart.Image(_, media, size) ->
-                                    sprintf "%d · image · %s · %d bytes" (index + 1) media (defaultArg size 0L)
+                                    $"{(index + 1)} · image · {media} · {(defaultArg size 0L)} bytes"
                                 | HistoryPart.Saved(_, _, size) ->
-                                    sprintf "%d · saved text · %d bytes" (index + 1) (defaultArg size 0L)
+                                    $"{(index + 1)} · saved text · {(defaultArg size 0L)} bytes"
 
                             string<int> index, label, fun () -> dispatch (ItemMsg.SelectPart index))
 
@@ -362,7 +362,7 @@ module internal ItemPanel =
                                 ])
 
                         let content = item.fullText.TryFind field |> Option.defaultValue preview
-                        yield (display (ReaderSlot.Part index) (sprintf "Part %d" (index + 1)) content)
+                        yield (display (ReaderSlot.Part index) ($"Part {(index + 1)}") content)
                     | HistoryPart.Image(reference, _, _) ->
                         yield
                             Ui.spans
@@ -430,13 +430,7 @@ module internal ItemPanel =
                 | _ -> None
 
             match loading with
-            | Some bytes ->
-                text (
-                    if bytes > 0L then
-                        sprintf "Loading… %d bytes" bytes
-                    else
-                        "Loading…"
-                )
+            | Some bytes -> text (if bytes > 0L then $"Loading… {bytes} bytes" else "Loading…")
             | None -> PanelWidgets.button context.scope key label (fun () -> dispatch message)
 
         let diagnostics = local.mode = ItemMode.Diagnostics

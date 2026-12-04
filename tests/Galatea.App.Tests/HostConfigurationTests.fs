@@ -11,10 +11,10 @@ open Galatea.Protocol
 let private ok =
     function
     | Ok value -> value
-    | Error error -> failtestf "%A" error
+    | Error error -> failtestf "%O" error
 
 let private keyFileConfig kind path fields =
-    let encoded = HostJson.serialize path
+    let encoded = TestJson.text path
     $"""{{"providers":{{"main":{{"kind":"%s{kind}","key_file":%s{encoded}%s{fields}}}}},"model":{{"provider":"main","model":"test"}}}}"""
 
 let private keyFileTests =
@@ -165,7 +165,7 @@ let private keyFileTests =
                     let ready = snapshot ()
                     Expect.isTrue ready.provider_readiness["main"].credential_present "local read check succeeds"
                     Expect.equal (ready.saved |> Option.bind _.key_file) (Some path) "only the file reference is sent"
-                    let encoded = HostJson.serialize ready
+                    let encoded = TestJson.text ready
 
                     Expect.isFalse
                         (encoded.Contains(secret, StringComparison.Ordinal))

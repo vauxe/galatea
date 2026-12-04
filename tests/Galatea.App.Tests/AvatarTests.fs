@@ -2,6 +2,8 @@ module Galatea.App.AvatarTests
 
 open Galatea.App.AvatarDirectorFixture
 open System
+open System.Reflection.Metadata
+open System.Reflection.PortableExecutable
 open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
@@ -663,12 +665,14 @@ let tests =
 
                                 File.WriteAllText(
                                     path,
-                                    JsonSerializer.Serialize
-                                        {|
-                                            modelSha256 = digest
-                                            springs = [| {| bone = 0 |} |]
-                                            colliders = ([||]: obj array)
-                                        |}
+                                    TestJson.text (
+                                        TestJson.objectValue
+                                            [
+                                                "modelSha256", box (digest)
+                                                "springs", box ([| (TestJson.objectValue [ "bone", box (0) ]) |])
+                                                "colliders", box (([||]: obj array))
+                                            ]
+                                    )
                                 )
 
                                 Expect.isError
@@ -677,16 +681,19 @@ let tests =
 
                                 File.WriteAllText(
                                     path,
-                                    JsonSerializer.Serialize
-                                        {|
-                                            model = source.Name
-                                            modelSha256 = digest
-                                            lighting =
-                                                {|
-                                                    direction = [| "invalid"; "0"; "0" |]
-                                                |}
-                                            materials = ([||]: obj array)
-                                        |}
+                                    TestJson.text (
+                                        TestJson.objectValue
+                                            [
+                                                "model", box (source.Name)
+                                                "modelSha256", box (digest)
+                                                "lighting",
+                                                box (
+                                                    (TestJson.objectValue
+                                                        [ "direction", box ([| "invalid"; "0"; "0" |]) ])
+                                                )
+                                                "materials", box (([||]: obj array))
+                                            ]
+                                    )
                                 )
 
                                 match MaterialProfile.tryLoad source (Some path) with
@@ -980,31 +987,21 @@ let tests =
                             [
                                 """{"model":"x","model":"y"}"""
                                 """{"unexpected":1}"""
-                                JsonSerializer.Serialize
-                                    {|
-                                        model = options.Model
-                                        poses = "ignored"
-                                    |}
-                                JsonSerializer.Serialize
-                                    {|
-                                        model = options.Model
-                                        display = "window"
-                                    |}
-                                JsonSerializer.Serialize
-                                    {|
-                                        model = options.Model
-                                        display = true
-                                    |}
-                                JsonSerializer.Serialize
-                                    {|
-                                        model = options.Model
-                                        layout = "cinema"
-                                    |}
-                                JsonSerializer.Serialize
-                                    {|
-                                        model = options.Model
-                                        lighting = "authored"
-                                    |}
+                                TestJson.text (
+                                    TestJson.objectValue [ "model", box (options.Model); "poses", box ("ignored") ]
+                                )
+                                TestJson.text (
+                                    TestJson.objectValue [ "model", box (options.Model); "display", box ("window") ]
+                                )
+                                TestJson.text (
+                                    TestJson.objectValue [ "model", box (options.Model); "display", box (true) ]
+                                )
+                                TestJson.text (
+                                    TestJson.objectValue [ "model", box (options.Model); "layout", box ("cinema") ]
+                                )
+                                TestJson.text (
+                                    TestJson.objectValue [ "model", box (options.Model); "lighting", box ("authored") ]
+                                )
                                 """{"model":"/tmp/model.pmx","color":"sepia"}"""
                                 """{"model":"/tmp/model.pmx","color":null}"""
                                 """{"model":"/tmp/model.pmx","color":false}"""
@@ -1019,7 +1016,9 @@ let tests =
                                 Display = AvatarDisplay.Auto
                             }
 
-                        let minimal = JsonSerializer.SerializeToElement {| model = options.Model |}
+                        let minimal =
+                            TestJson.element (TestJson.objectValue [ "model", box (options.Model) ])
+
                         Expect.equal (AvatarOptions.parse minimal) (Some defaultOptions) "omitted fields use defaults"
 
                         for display, key in
@@ -1056,21 +1055,18 @@ let tests =
                             Expect.equal (AvatarOptions.parse json) (Some mono) "mono round-trips"
 
                             let upper =
-                                JsonSerializer.SerializeToElement
-                                    {|
-                                        model = options.Model
-                                        display = key.ToUpperInvariant()
-                                    |}
+                                TestJson.element (
+                                    TestJson.objectValue
+                                        [ "model", box (options.Model); "display", box (key.ToUpperInvariant()) ]
+                                )
 
                             Expect.equal (AvatarOptions.parse upper) (Some configured) "display accepts uppercase"
 
                         for key in [ "split"; "cinema"; "full" ] do
                             let legacy =
-                                JsonSerializer.SerializeToElement
-                                    {|
-                                        model = options.Model
-                                        layout = key
-                                    |}
+                                TestJson.element (
+                                    TestJson.objectValue [ "model", box (options.Model); "layout", box (key) ]
+                                )
 
                             Expect.isError (AvatarOptions.tryParse legacy) "legacy layout keys are rejected"
 
@@ -1549,24 +1545,29 @@ let tests =
                                         let path = Path.Combine(root, "motion.json")
 
                                         let json =
-                                            JsonSerializer.Serialize
-                                                {|
-                                                    modelSha256 = digest
-                                                    springs =
-                                                        [|
-                                                            {|
-                                                                bone = 1
-                                                                name = "spring"
-                                                                tip = [| 1.f; 0.f; 0.f |]
-                                                                stiffness = 10.f
-                                                                damping = 5.f
-                                                                gravity = [| 0.f; -1.f; 0.f |]
-                                                                radius = 0.1f
-                                                                maxAngle = 0.5f
-                                                            |}
-                                                        |]
-                                                    colliders = ([||]: obj array)
-                                                |}
+                                            TestJson.text (
+                                                TestJson.objectValue
+                                                    [
+                                                        "modelSha256", box (digest)
+                                                        "springs",
+                                                        box (
+                                                            [|
+                                                                (TestJson.objectValue
+                                                                    [
+                                                                        "bone", box (1)
+                                                                        "name", box ("spring")
+                                                                        "tip", box ([| 1.f; 0.f; 0.f |])
+                                                                        "stiffness", box (10.f)
+                                                                        "damping", box (5.f)
+                                                                        "gravity", box ([| 0.f; -1.f; 0.f |])
+                                                                        "radius", box (0.1f)
+                                                                        "maxAngle", box (0.5f)
+                                                                    ])
+                                                            |]
+                                                        )
+                                                        "colliders", box (([||]: obj array))
+                                                    ]
+                                            )
 
                                         File.WriteAllText(path, json)
                                         let profile = SecondaryMotion.load source path
@@ -1907,28 +1908,45 @@ let tests =
                             "continuous camera and pacing may lead"
                     testCase "GPU renderer imports keep the SafeHandle alive for every native operation"
                     <| fun () ->
+                        use file =
+                            File.OpenRead(Path.Combine(AppContext.BaseDirectory, "Galatea.Client.dll"))
+
+                        use image = new PEReader(file)
+                        let metadata = image.GetMetadataReader()
+
                         let imports =
-                            typeof<GpuRaster.Capture>.Assembly.GetTypes()
-                            |> Array.collect (fun owner ->
-                                owner.GetMethods(
-                                    System.Reflection.BindingFlags.Static
-                                    ||| System.Reflection.BindingFlags.NonPublic
-                                    ||| System.Reflection.BindingFlags.Public
-                                ))
-                            |> Array.filter (fun method_ ->
-                                method_.Name.StartsWith("avatar_gpu_", StringComparison.Ordinal)
-                                && method_.Name <> "avatar_gpu_create"
-                                && method_.Name <> "avatar_gpu_destroy")
+                            metadata.MethodDefinitions
+                            |> Seq.map metadata.GetMethodDefinition
+                            |> Seq.filter (fun m ->
+                                let name = metadata.GetString m.Name
+
+                                name.StartsWith("avatar_gpu_", StringComparison.Ordinal)
+                                && name <> "avatar_gpu_create"
+                                && name <> "avatar_gpu_destroy")
+                            |> Seq.toList
 
                         Expect.isNonEmpty imports "native GPU methods were found"
 
-                        for method_ in imports do
-                            let parameters = method_.GetParameters()
+                        for m in imports do
+                            let name = metadata.GetString m.Name
+                            let mutable signature = metadata.GetBlobReader m.Signature
+                            signature.ReadSignatureHeader() |> ignore
+                            Expect.isGreaterThan (signature.ReadCompressedInteger()) 0 name
+                            signature.ReadSignatureTypeCode() |> ignore
+                            Expect.equal (signature.ReadSignatureTypeCode()) SignatureTypeCode.TypeHandle name
 
-                            Expect.isTrue
-                                (typeof<System.Runtime.InteropServices.SafeHandle>
-                                    .IsAssignableFrom(parameters[0].ParameterType))
-                                method_.Name
+                            let handle =
+                                metadata.GetTypeDefinition(
+                                    TypeDefinitionHandle.op_Explicit (signature.ReadTypeHandle())
+                                )
+
+                            let parent =
+                                metadata.GetTypeReference(TypeReferenceHandle.op_Explicit handle.BaseType)
+
+                            Expect.equal
+                                (metadata.GetString parent.Namespace, metadata.GetString parent.Name)
+                                ("System.Runtime.InteropServices", "SafeHandle")
+                                name
 
                     testCase "render input timestamps use the injected clock for initialization and publication"
                     <| fun () ->
@@ -2379,7 +2397,7 @@ let tests =
                         [
                             for initialPresence in [ AvatarPresence.Awake; AvatarPresence.Sleeping ] ->
                                 testCaseTask (
-                                    sprintf "a face click settles into open-eyed idle from %A" initialPresence
+                                    sprintf "a face click settles into open-eyed idle from %O" initialPresence
                                 )
                                 <| fun () ->
                                     task {
@@ -2637,7 +2655,11 @@ let tests =
                                 update (ClientEvent.Act(ClientAction.OpenAvatarSettings AvatarSettingField.Model))
 
                             let streaming =
-                                update (ClientEvent.Received(Notification.Delta("main", None, false, "hello")))
+                                update (
+                                    ClientEvent.Received(
+                                        ServerFrame.Event(HostEvent.Delta("main", None, false, "hello"))
+                                    )
+                                )
 
                             let observation, _ =
                                 AvatarDirectorFixture.observe 0. 0 0. 30. streaming AvatarDirectorFixture.initial
@@ -3618,35 +3640,34 @@ let tests =
                                         let profilePath = Path.Combine(root, "materials.json")
 
                                         let lighting =
-                                            {|
-                                                direction = [| -0.3f; 0.5f; -0.8f |]
-                                                key = 1.2f
-                                                fill = 0.3f
-                                                rim = 0.1f
-                                                shadow = 0.6f
-                                                exposure = 1.f
-                                            |}
+                                            (TestJson.objectValue
+                                                [
+                                                    "direction", box ([| -0.3f; 0.5f; -0.8f |])
+                                                    "key", box (1.2f)
+                                                    "fill", box (0.3f)
+                                                    "rim", box (0.1f)
+                                                    "shadow", box (0.6f)
+                                                    "exposure", box (1.f)
+                                                ])
 
                                         let json =
-                                            JsonSerializer.Serialize
-                                                {|
-                                                    model = loaded.Name
-                                                    modelSha256 = digest
-                                                    lighting = lighting
-                                                    materials =
-                                                        [|
-                                                            {|
-                                                                index = 0
-                                                                name = "material"
-                                                                role = "face"
-                                                            |}
-                                                            {|
-                                                                index = 1
-                                                                name = "material"
-                                                                role = "hair"
-                                                            |}
-                                                        |]
-                                                |}
+                                            TestJson.text (
+                                                TestJson.objectValue
+                                                    [
+                                                        "model", box (loaded.Name)
+                                                        "modelSha256", box (digest)
+                                                        "lighting", box (lighting)
+                                                        "materials",
+                                                        box (
+                                                            [|
+                                                                (JsonElement.Parse
+                                                                    """{"index":0,"name":"material","role":"face"}""")
+                                                                (JsonElement.Parse
+                                                                    """{"index":1,"name":"material","role":"hair"}""")
+                                                            |]
+                                                        )
+                                                    ]
+                                            )
 
                                         File.WriteAllText(profilePath, json)
 
@@ -3833,23 +3854,31 @@ let tests =
                                             "unidentified model cannot use a pinned profile"
 
                                         let namedMaterials =
-                                            JsonSerializer.Serialize
-                                                {|
-                                                    model = loaded.Name
-                                                    modelSha256 = digest
-                                                    lighting = lighting
-                                                    materials =
-                                                        {|
-                                                            material =
-                                                                {|
-                                                                    roughness = 0.4f
-                                                                    metalness = 0.f
-                                                                    reflectance = 0.03f
-                                                                    wrap = 0.2f
-                                                                    authoredBlend = 0.25f
-                                                                |}
-                                                        |}
-                                                |}
+                                            TestJson.text (
+                                                TestJson.objectValue
+                                                    [
+                                                        "model", box (loaded.Name)
+                                                        "modelSha256", box (digest)
+                                                        "lighting", box (lighting)
+                                                        "materials",
+                                                        box (
+                                                            (TestJson.objectValue
+                                                                [
+                                                                    "material",
+                                                                    box (
+                                                                        (TestJson.objectValue
+                                                                            [
+                                                                                "roughness", box (0.4f)
+                                                                                "metalness", box (0.f)
+                                                                                "reflectance", box (0.03f)
+                                                                                "wrap", box (0.2f)
+                                                                                "authoredBlend", box (0.25f)
+                                                                            ])
+                                                                    )
+                                                                ])
+                                                        )
+                                                    ]
+                                            )
 
                                         return reject "materials require an indexed array" namedMaterials
                                     })
@@ -4246,11 +4275,13 @@ let tests =
 
                                                 do!
                                                     peer.Notify(
-                                                        Notification.Delta(
-                                                            "main",
-                                                            Some "call-avatar",
-                                                            false,
-                                                            "Actual backend stream"
+                                                        ServerFrame.Event(
+                                                            HostEvent.Delta(
+                                                                "main",
+                                                                Some "call-avatar",
+                                                                false,
+                                                                "Actual backend stream"
+                                                            )
                                                         ),
                                                         token
                                                     )
@@ -4405,11 +4436,13 @@ let tests =
 
                                                 do!
                                                     peer.Notify(
-                                                        Notification.Delta(
-                                                            "main",
-                                                            Some "call-after-failure",
-                                                            false,
-                                                            "Backend still works"
+                                                        ServerFrame.Event(
+                                                            HostEvent.Delta(
+                                                                "main",
+                                                                Some "call-after-failure",
+                                                                false,
+                                                                "Backend still works"
+                                                            )
                                                         ),
                                                         token
                                                     )
@@ -4966,7 +4999,7 @@ let tests =
                                                     device.Push "m"
 
                                                     do!
-                                                        waitFor $"persisted %A{display} is live" (fun () ->
+                                                        waitFor $"persisted {display} is live" (fun () ->
                                                             renderer.Request.State.Mode = mode && saved () = display)
 
                                                     Expect.isTrue
@@ -5272,44 +5305,53 @@ let tests =
                                         let profilePath = Path.Combine(root, "anime.json")
 
                                         let validJson =
-                                            JsonSerializer.Serialize
-                                                {|
-                                                    model = loaded.Name
-                                                    modelSha256 = digest
-                                                    lighting =
-                                                        {|
-                                                            direction = [| -0.3f; 0.5f; -0.8f |]
-                                                            key = 1.1f
-                                                            fill = 0.3f
-                                                            rim = 0.1f
-                                                            shadow = 0.6f
-                                                            exposure = 1.f
-                                                            ao = 0.4f
-                                                            bloom = 0.25f
-                                                            hairShadow = 0.35f
-                                                        |}
-                                                    materials =
-                                                        [|
-                                                            {|
-                                                                index = 0
-                                                                name = "material"
-                                                                role = "face"
-                                                                normalMap = "map.bmp"
-                                                                normalStrength = 0.8f
-                                                                sdfMap = "map.bmp"
-                                                                normalSmooth = 0.6f
-                                                                selfShadow = 0.2f
-                                                                subsurface = 0.35f
-                                                                subsurfaceColor = [| 0.95f; 0.32f; 0.26f |]
-                                                                sheen = 0.15f
-                                                                sheenColor = [| 0.9f; 0.95f; 1.0f |]
-                                                                hairSpecular = 0.7f
-                                                                hairShift = 0.15f
-                                                                irisDepth = 0.12f
-                                                                outlineTint = 0.5f
-                                                            |}
-                                                        |]
-                                                |}
+                                            TestJson.text (
+                                                TestJson.objectValue
+                                                    [
+                                                        "model", box (loaded.Name)
+                                                        "modelSha256", box (digest)
+                                                        "lighting",
+                                                        box (
+                                                            (TestJson.objectValue
+                                                                [
+                                                                    "direction", box ([| -0.3f; 0.5f; -0.8f |])
+                                                                    "key", box (1.1f)
+                                                                    "fill", box (0.3f)
+                                                                    "rim", box (0.1f)
+                                                                    "shadow", box (0.6f)
+                                                                    "exposure", box (1.f)
+                                                                    "ao", box (0.4f)
+                                                                    "bloom", box (0.25f)
+                                                                    "hairShadow", box (0.35f)
+                                                                ])
+                                                        )
+                                                        "materials",
+                                                        box (
+                                                            [|
+                                                                (TestJson.objectValue
+                                                                    [
+                                                                        "index", box (0)
+                                                                        "name", box ("material")
+                                                                        "role", box ("face")
+                                                                        "normalMap", box ("map.bmp")
+                                                                        "normalStrength", box (0.8f)
+                                                                        "sdfMap", box ("map.bmp")
+                                                                        "normalSmooth", box (0.6f)
+                                                                        "selfShadow", box (0.2f)
+                                                                        "subsurface", box (0.35f)
+                                                                        "subsurfaceColor",
+                                                                        box ([| 0.95f; 0.32f; 0.26f |])
+                                                                        "sheen", box (0.15f)
+                                                                        "sheenColor", box ([| 0.9f; 0.95f; 1.0f |])
+                                                                        "hairSpecular", box (0.7f)
+                                                                        "hairShift", box (0.15f)
+                                                                        "irisDepth", box (0.12f)
+                                                                        "outlineTint", box (0.5f)
+                                                                    ])
+                                                            |]
+                                                        )
+                                                    ]
+                                            )
 
                                         File.WriteAllText(profilePath, validJson)
 
@@ -5849,7 +5891,7 @@ let tests =
                                                 (ClientEvent.PathPickerRead(id, Ok result))
                                                 loading
                                             |> fst
-                                        | _ -> failtestf "Expected a picker read, got %A" effects
+                                        | _ -> failtestf "Expected a picker read, got %O" effects
 
                                     let saved =
                                         TaskCompletionSource<ClientPreferences>(
@@ -5864,7 +5906,7 @@ let tests =
                                             match effect with
                                             | ClientEffect.SavePreferences(_, preferences) ->
                                                 saved.SetResult preferences
-                                            | _ -> failtestf "Unexpected effect from arrow navigation: %A" effect
+                                            | _ -> failtestf "Unexpected effect from arrow navigation: %O" effect
 
                                     let actions: ClientPresentationFixture.PanelActions =
                                         {

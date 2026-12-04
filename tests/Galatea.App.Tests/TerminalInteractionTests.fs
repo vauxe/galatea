@@ -278,7 +278,7 @@ type TestPresentation(device: TestTerminalDevice) =
 
     member this.FocusBounds =
         this.FocusedNode
-        |> Option.map (fun node -> sprintf "%s %A" node.MetricName node.Bounds)
+        |> Option.map (fun node -> sprintf "%s %O" node.MetricName node.Bounds)
         |> Option.toList
 
     member _.WaitForFrame
@@ -294,7 +294,7 @@ type TestPresentation(device: TestTerminalDevice) =
                 let current = frame
 
                 failtestf
-                    "Expected %s. Focus=%A region=%A editor=%A. Screen:\n%s"
+                    "Expected %s. Focus=%O region=%O editor=%O. Screen:\n%s"
                     description
                     (current |> Option.bind _.FocusedNode)
                     (current |> Option.bind _.FocusedRegion)
@@ -401,7 +401,7 @@ type TestPresentation(device: TestTerminalDevice) =
                     focused
                     (Some expected)
                     (sprintf
-                        "Tab reaches %s after %d steps; focus=%A. Screen:\n%s"
+                        "Tab reaches %s after %d steps; focus=%O. Screen:\n%s"
                         expected
                         steps
                         this.FocusBounds
@@ -533,10 +533,10 @@ let private sendQuery (writer: ClientConnectionFixture) kind id (json: string) c
             (send
                 writer
                 ((if kind = "settings" && not (value.RootElement.TryGetProperty("entries") |> fst) then
-                      Notification.Settings(id, SettingsFixtures.snapshot value.RootElement)
+                      ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.snapshot value.RootElement))
                   else
                       (if kind = "history" then
-                           HistoryResponseFixtures.notification (id, value.RootElement)
+                           HistoryResponseFixtures.notification (writer.HistorySession id) (id, value.RootElement)
                        else
                            QueryResponseFixtures.notification (kind, id, value.RootElement))))
                 cancellation)
@@ -569,16 +569,19 @@ let private expectRequest
                 return request
             else
                 match request with
-                | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
+                | Request.GetSession(id, target) ->
+                    do! writer.Notify(writer.DetailReply(id, target), cancellation)
+                    return! loop ()
+                | SettingsRequest(id, body) when ClientJson.text "kind" body = "get" ->
                     do! sendQuery writer "settings" id testSettings cancellation
                     return! loop ()
                 | HistoryRequest(id, _) ->
                     do! sendQuery writer "history" id """{"entries":[]}""" cancellation
                     return! loop ()
                 | Request.Group(id, GroupRequest.List None) ->
-                    do! writer.Notify(Notification.Group(id, GroupReply.Listed([], None)), cancellation)
+                    do! writer.Notify(ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed([], None))), cancellation)
                     return! loop ()
-                | other -> return failtestf "Expected %s, got %A. Screen: %s" expected other presentation.Screen
+                | other -> return failtestf "Expected %s, got %O. Screen: %s" expected other presentation.Screen
         }
 
     loop ()
@@ -604,18 +607,19 @@ let private replyToModelDiscovery reader (writer: ClientConnectionFixture) prese
                             default_reasoning_level = None
                         })
 
-                Notification.AvailableModels(
-                    Request.id request,
-                    {
-                        provider = Some "openai"
-                        models = models
-                    }
+                ServerFrame.Reply(
+                    HostReply.AvailableModels(
+                        Request.id request,
+                        {
+                            provider = Some "openai"
+                            models = models
+                        }
+                    )
                 )
             | None ->
-                Notification.Problem
+                ServerFrame.Problem
                     {
-                        id = Some(Request.id request)
-                        session = None
+                        owner = ProblemOwner.Request(Request.id request)
                         code = ProblemCode.Refused
                         text = "Fixture discovery offline."
                     }
@@ -844,14 +848,16 @@ let private editorSuspendTest =
 
                                 do!
                                     notify (
-                                        Notification.Host
-                                            {
-                                                instance = initial.instance
-                                                mode = HostMode.Shared
-                                            }
+                                        ServerFrame.Event(
+                                            HostEvent.Host
+                                                {
+                                                    instance = initial.instance
+                                                    mode = HostMode.Shared
+                                                }
+                                        )
                                     )
 
-                                do! notify (Notification.Session initial)
+                                do! notify (ServerFrame.Event(HostEvent.Session initial))
 
                                 let command =
                                     "!while [ ! -f release ]; do sleep 0.02; done; printf 'completed while editing'; : > finished"
@@ -878,28 +884,34 @@ let private editorSuspendTest =
 
                                 do!
                                     notify (
-                                        Notification.Session
-                                            { initial with
-                                                title = Some "Live update"
-                                            }
-                                    )
-
-                                do!
-                                    notify (
-                                        Notification.Message(
-                                            HistoryResponseFixtures.user "main" "one" None 1L "first queued event"
+                                        ServerFrame.Event(
+                                            HostEvent.Session
+                                                { initial with
+                                                    title = Some "Live update"
+                                                }
                                         )
                                     )
 
                                 do!
                                     notify (
-                                        Notification.Message(
-                                            HistoryResponseFixtures.user
-                                                "main"
-                                                "two"
-                                                (Some "one")
-                                                2L
-                                                "second queued event"
+                                        ServerFrame.Event(
+                                            HostEvent.Message(
+                                                HistoryResponseFixtures.user "main" "one" None 1L "first queued event"
+                                            )
+                                        )
+                                    )
+
+                                do!
+                                    notify (
+                                        ServerFrame.Event(
+                                            HostEvent.Message(
+                                                HistoryResponseFixtures.user
+                                                    "main"
+                                                    "two"
+                                                    (Some "one")
+                                                    2L
+                                                    "second queued event"
+                                            )
                                         )
                                     )
 
@@ -985,15 +997,17 @@ let private editorSocketBurstTest =
                     }
 
                 notify (
-                    Notification.Host
-                        {
-                            instance = session.instance
-                            mode = HostMode.Shared
-                        }
+                    ServerFrame.Event(
+                        HostEvent.Host
+                            {
+                                instance = session.instance
+                                mode = HostMode.Shared
+                            }
+                    )
                 )
 
                 let! attached = attaching
-                notify (Notification.Session session)
+                notify (ServerFrame.Event(HostEvent.Session session))
 
                 let presentation = TestPresentation()
                 let inner = presentation.Device
@@ -1082,9 +1096,9 @@ let private editorSocketBurstTest =
                                 let chunk = String.replicate 512 "x"
 
                                 for _ in 1..450 do
-                                    notify (Notification.Delta("main", None, false, chunk))
+                                    notify (ServerFrame.Event(HostEvent.Delta("main", None, false, chunk)))
 
-                                notify (Notification.Session { session with head = Some "new-head" })
+                                notify (ServerFrame.Event(HostEvent.Session { session with head = Some "new-head" }))
 
                                 use burst = CancellationTokenSource.CreateLinkedTokenSource token
                                 burst.CancelAfter(TimeSpan.FromSeconds 8.)
@@ -1212,7 +1226,7 @@ let private clipboardReadTest =
                     Expect.isFalse
                         (Directory.Exists(Path.GetDirectoryName path))
                         "removing the staging file also removes its private directory"
-                | result -> failtestf "expected image attachment, got %A" result
+                | result -> failtestf "expected image attachment, got %O" result
 
             let! invalid = read "image/png" (bytes "not an image")
             Expect.isError invalid "non-image refused"
@@ -1264,7 +1278,7 @@ let private readMac (output: string) =
                 Expect.stringContains script "«class furl»" "Finder file URL"
                 Expect.stringContains script "«class utf8»" "plain text fallback"
                 Task.FromResult(0, Encoding.UTF8.GetBytes output, "")
-            | other -> failtestf "Expected osascript, got %A" other)
+            | other -> failtestf "Expected osascript, got %O" other)
         ImageClipboard.MacOS
         false
         CancellationToken.None
@@ -1280,7 +1294,7 @@ let private readWindows code bytes diagnostics =
                 Expect.stringContains script "::GetFileDropList()" "Explorer file drop"
                 Expect.stringContains script "::GetText()" "plain text fallback"
                 Task.FromResult(code, bytes, diagnostics)
-            | other -> failtestf "Expected Windows clipboard helper, got %A" other)
+            | other -> failtestf "Expected Windows clipboard helper, got %O" other)
         ImageClipboard.Wsl
         false
         CancellationToken.None
@@ -1303,7 +1317,7 @@ let private expectStaged (source: string) expectedExtension expected =
 
         Expect.isFalse (File.Exists path) "the staged copy is deleted"
         Expect.equal (File.ReadAllBytes source) expected "cleanup preserves the source bytes"
-    | other -> failtestf "Expected a staged image, got %A" other
+    | other -> failtestf "Expected a staged image, got %O" other
 
 let private clipboardFileTests =
     [
@@ -1568,7 +1582,7 @@ let private clipboardEnvironmentTest =
 
                             ClientClipboard.deleteStaged path
                             Expect.isFalse (Directory.Exists parent) "the staging directory is gone"
-                        | other -> failtestf "Expected an X11 clipboard image, got %A" other
+                        | other -> failtestf "Expected an X11 clipboard image, got %O" other
                 finally
                     for name, value in before do
                         Environment.SetEnvironmentVariable(name, value)
@@ -1703,10 +1717,9 @@ let private pendingImagesTest =
 
                                 do!
                                     peer.Notify(
-                                        Notification.Problem
+                                        ServerFrame.Problem
                                             {
-                                                id = Some message.id
-                                                session = None
+                                                owner = ProblemOwner.Request message.id
                                                 code = ProblemCode.Refused
                                                 text = "Please retry"
                                             },
@@ -1723,7 +1736,19 @@ let private pendingImagesTest =
                                     message.attachments
                                     "retry references the original staged file"
 
-                                do! peer.Notify(Notification.Accepted(retry.id, "attached", "image-input", 1L), token)
+                                do!
+                                    peer.Notify(
+                                        ServerFrame.Reply(
+                                            HostReply.Accepted(
+                                                AdmissionKind.Message,
+                                                retry.id,
+                                                (SessionTarget.ofSelector (Message.selector retry).Value),
+                                                "image-input",
+                                                1L
+                                            )
+                                        ),
+                                        token
+                                    )
 
                                 do!
                                     Fixtures.eventually 4. "admitted staging file is gone" (fun () ->
@@ -1732,7 +1757,17 @@ let private pendingImagesTest =
                                 presentation.Push "\u0016"
                                 do! presentation.WaitFor("Image: clip-3.png", token)
                                 Expect.isTrue (File.Exists(path 3)) "draft owns the remaining image"
-                                do! peer.Notify(Notification.Deleted("delete", "attached", 1), token)
+
+                                do!
+                                    peer.Notify(
+                                        ServerFrame.Event(
+                                            HostEvent.SessionRemoved(
+                                                SessionTarget.ofSelector (Message.selector retry).Value
+                                            )
+                                        ),
+                                        token
+                                    )
+
                                 do! presentation.WaitForAbsent("Image: clip-3.png", token)
 
                                 Expect.isFalse
@@ -2065,7 +2100,7 @@ let tests =
                                 [ "WT_SESSION", "1" ], "", NotificationProtocol.Bell
                                 [], "unknown", NotificationProtocol.Bell
                             ] do
-                            Expect.equal (select overrides name) expected (sprintf "%A %s" overrides name)
+                            Expect.equal (select overrides name) expected (sprintf "%O %s" overrides name)
 
                         let unsafeText = "  test  \u001b\u0007\u009c\u007f  text " + String('a', 150)
 
@@ -2364,6 +2399,7 @@ let tests =
                                                             )
                                                         head = Some "2"
                                                         budget_limit = None
+                                                        revision = 0L
                                                         instance = "fixture"
                                                         tokens_charged = 0L
                                                         context =
@@ -2373,7 +2409,7 @@ let tests =
                                                             }
                                                     }
 
-                                                do! notify (Notification.Session session)
+                                                do! notify (ServerFrame.Event(HostEvent.Session session))
 
                                                 let! history =
                                                     expectRequest
@@ -2392,29 +2428,32 @@ let tests =
 
                                                 do!
                                                     notify (
-                                                        Notification.History(
-                                                            Request.id history,
-                                                            HistoryReply.Conversation
-                                                                {
-                                                                    snapshot = Some 2L
-                                                                    messages =
-                                                                        [
-                                                                            HistoryResponseFixtures.user
-                                                                                "session-id"
-                                                                                "1"
-                                                                                None
-                                                                                1L
-                                                                                "older prompt"
-                                                                            HistoryResponseFixtures.user
-                                                                                "session-id"
-                                                                                "2"
-                                                                                (Some "1")
-                                                                                2L
-                                                                                "latest prompt"
-                                                                        ]
-                                                                    tasks = []
-                                                                    cursor = None
-                                                                }
+                                                        ServerFrame.Reply(
+                                                            HostReply.History(
+                                                                Request.id history,
+                                                                peer.HistorySession(Request.id history),
+                                                                HistoryReply.Conversation
+                                                                    {
+                                                                        snapshot = Some 2L
+                                                                        messages =
+                                                                            [
+                                                                                HistoryResponseFixtures.user
+                                                                                    "session-id"
+                                                                                    "1"
+                                                                                    None
+                                                                                    1L
+                                                                                    "older prompt"
+                                                                                HistoryResponseFixtures.user
+                                                                                    "session-id"
+                                                                                    "2"
+                                                                                    (Some "1")
+                                                                                    2L
+                                                                                    "latest prompt"
+                                                                            ]
+                                                                        tasks = []
+                                                                        cursor = None
+                                                                    }
+                                                            )
                                                         )
                                                     )
 
@@ -2422,11 +2461,13 @@ let tests =
 
                                                 do!
                                                     notify (
-                                                        Notification.Session
-                                                            { session with
-                                                                state = SessionRunState.Running
-                                                                stepping = true
-                                                            }
+                                                        ServerFrame.Event(
+                                                            HostEvent.Session
+                                                                { session with
+                                                                    state = SessionRunState.Running
+                                                                    stepping = true
+                                                                }
+                                                        )
                                                     )
 
                                                 do! wait "interrupt"
@@ -2466,21 +2507,26 @@ let tests =
 
                                                 do!
                                                     notify (
-                                                        Notification.Accepted(
-                                                            Request.id stop,
-                                                            "session-id",
-                                                            "stop-record",
-                                                            2L
+                                                        ServerFrame.Reply(
+                                                            HostReply.Accepted(
+                                                                AdmissionKind.Control,
+                                                                Request.id stop,
+                                                                "session-id",
+                                                                "stop-record",
+                                                                2L
+                                                            )
                                                         )
                                                     )
 
 
                                                 do!
                                                     notify (
-                                                        Notification.Session
-                                                            { session with
-                                                                state = SessionRunState.Idle
-                                                            }
+                                                        ServerFrame.Event(
+                                                            HostEvent.Session
+                                                                { session with
+                                                                    state = SessionRunState.Idle
+                                                                }
+                                                        )
                                                     )
 
 
@@ -2532,13 +2578,16 @@ let tests =
 
                                                 do!
                                                     notify (
-                                                        Notification.History(
-                                                            Request.id read,
-                                                            HistoryReply.InputDraft
-                                                                {
-                                                                    input = "1"
-                                                                    text = "restored exact prompt"
-                                                                }
+                                                        ServerFrame.Reply(
+                                                            HostReply.History(
+                                                                Request.id read,
+                                                                peer.HistorySession(Request.id read),
+                                                                HistoryReply.InputDraft
+                                                                    {
+                                                                        input = "1"
+                                                                        text = "restored exact prompt"
+                                                                    }
+                                                            )
                                                         )
                                                     )
 
@@ -2555,7 +2604,12 @@ let tests =
                                                          | _ -> false)
 
 
-                                                do! notify (Notification.Session { session with head = None })
+                                                do!
+                                                    notify (
+                                                        ServerFrame.Event(
+                                                            HostEvent.Session { session with head = None }
+                                                        )
+                                                    )
 
 
                                                 let! refresh =
@@ -2575,15 +2629,18 @@ let tests =
 
                                                 do!
                                                     notify (
-                                                        Notification.History(
-                                                            Request.id refresh,
-                                                            HistoryReply.Conversation
-                                                                {
-                                                                    snapshot = Some 3L
-                                                                    messages = []
-                                                                    tasks = []
-                                                                    cursor = None
-                                                                }
+                                                        ServerFrame.Reply(
+                                                            HostReply.History(
+                                                                Request.id refresh,
+                                                                peer.HistorySession(Request.id refresh),
+                                                                HistoryReply.Conversation
+                                                                    {
+                                                                        snapshot = Some 3L
+                                                                        messages = []
+                                                                        tasks = []
+                                                                        cursor = None
+                                                                    }
+                                                            )
                                                         )
                                                     )
 
@@ -2644,11 +2701,14 @@ let tests =
 
                                                 do!
                                                     notify (
-                                                        Notification.Accepted(
-                                                            Request.id rewind,
-                                                            "session-id",
-                                                            "rewind-record",
-                                                            3L
+                                                        ServerFrame.Reply(
+                                                            HostReply.Accepted(
+                                                                AdmissionKind.Control,
+                                                                Request.id rewind,
+                                                                "session-id",
+                                                                "rewind-record",
+                                                                3L
+                                                            )
                                                         )
                                                     )
 
@@ -2667,10 +2727,12 @@ let tests =
 
                                                 do!
                                                     notify (
-                                                        Notification.Session
-                                                            { session with
-                                                                state = SessionRunState.Running
-                                                            }
+                                                        ServerFrame.Event(
+                                                            HostEvent.Session
+                                                                { session with
+                                                                    state = SessionRunState.Running
+                                                                }
+                                                        )
                                                     )
 
 
@@ -2744,7 +2806,9 @@ let tests =
                                             task {
                                                 do!
                                                     peer.Notify(
-                                                        Notification.Host { instance = "test-host"; mode = mode },
+                                                        ServerFrame.Event(
+                                                            HostEvent.Host { instance = "test-host"; mode = mode }
+                                                        ),
                                                         cancellation.Token
                                                     )
 
@@ -2765,9 +2829,11 @@ let tests =
 
                                                 do!
                                                     peer.Notify(
-                                                        Notification.HostStatus(
-                                                            Request.id statusRequest,
-                                                            QueryResponseFixtures.hostStatus
+                                                        ServerFrame.Reply(
+                                                            HostReply.HostStatus(
+                                                                Request.id statusRequest,
+                                                                QueryResponseFixtures.hostStatus
+                                                            )
                                                         ),
                                                         cancellation.Token
                                                     )
@@ -2852,20 +2918,29 @@ let tests =
                                         cancellation.Token
 
                                 let projectSettings =
-                                    HostJson.serialize
-                                        {|
-                                            version = "project-v1"
-                                            saved = {| kind = "openai"; model = "echo" |}
-                                            project =
-                                                {|
-                                                    workdir = directory
-                                                    provider = "openai"
-                                                    model = "inherited-model"
-                                                    reasoning_effort = "high"
-                                                |}
-                                            model_choices = [| "echo"; "selected-model" |]
-                                            reasoning_choices = [| "high" |]
-                                        |}
+                                    TestJson.text (
+                                        TestJson.objectValue
+                                            [
+                                                "version", box ("project-v1")
+                                                "saved",
+                                                box (
+                                                    (TestJson.objectValue
+                                                        [ "kind", box ("openai"); "model", box ("echo") ])
+                                                )
+                                                "project",
+                                                box (
+                                                    (TestJson.objectValue
+                                                        [
+                                                            "workdir", box (directory)
+                                                            "provider", box ("openai")
+                                                            "model", box ("inherited-model")
+                                                            "reasoning_effort", box ("high")
+                                                        ])
+                                                )
+                                                "model_choices", box ([| "echo"; "selected-model" |])
+                                                "reasoning_choices", box ([| "high" |])
+                                            ]
+                                    )
 
                                 let! initial =
                                     expectRequest
@@ -2886,7 +2961,7 @@ let tests =
 
                                 let! settings =
                                     expectRequest reader writer presentation cancellation.Token "Settings" (function
-                                        | SettingsRequest(_, body) when ClientJson.text "operation" body = "get" -> true
+                                        | SettingsRequest(_, body) when ClientJson.text "kind" body = "get" -> true
                                         | _ -> false)
 
 
@@ -2918,8 +2993,7 @@ let tests =
                                         cancellation.Token
                                         "model picker settings"
                                         (function
-                                         | SettingsRequest(_, body) when ClientJson.text "operation" body = "get" ->
-                                             true
+                                         | SettingsRequest(_, body) when ClientJson.text "kind" body = "get" -> true
                                          | _ -> false)
 
                                 do!
@@ -2985,7 +3059,7 @@ let tests =
                                     | MessageTarget.Selector(_, setup) ->
                                         Expect.equal
                                             setup.reasoning_effort
-                                            (Some None)
+                                            (Galatea.Protocol.Change.Clear)
                                             "draft explicitly clears the previous model's effort"
                                     | _ -> failtest "Expected draft selector"
                                 | _ -> failtest "Expected the first message."
@@ -3044,7 +3118,9 @@ let tests =
                                 do!
                                     send
                                         writer
-                                        (Notification.Settings(Request.id settings, SettingsFixtures.unconfigured))
+                                        (ServerFrame.Reply(
+                                            HostReply.Settings(Request.id settings, SettingsFixtures.unconfigured)
+                                        ))
                                         cancellation.Token
 
                                 let! initial, footerBounds, horizonBounds =
@@ -3215,7 +3291,7 @@ let tests =
                                         with :? OperationCanceledException ->
                                             return
                                                 failtestf
-                                                    "Expected focus %s, got %A in %A; client=%A %A. Screen: %s"
+                                                    "Expected focus %s, got %O in %O; client=%O %O. Screen: %s"
                                                     expected
                                                     (presentation.FocusedNode |> Option.map _.MetricName)
                                                     presentation.FocusedRegion
@@ -3236,7 +3312,9 @@ let tests =
 
                                 do!
                                     writer.Notify(
-                                        Notification.Group(Request.id groups, GroupReply.Listed([], None)),
+                                        ServerFrame.Reply(
+                                            HostReply.Group(Request.id groups, GroupReply.Listed([], None))
+                                        ),
                                         cancellation.Token
                                     )
 
@@ -3559,7 +3637,7 @@ let tests =
                                             "model settings"
                                             (function
                                              | SettingsRequest(_, body) when
-                                                 ClientJson.text "operation" body = "get"
+                                                 ClientJson.text "kind" body = "get"
                                                  && (ClientJson.field "workdir" body |> Option.isNone)
                                                  ->
                                                  true
@@ -3587,7 +3665,7 @@ let tests =
 
                                                 if not ok then
                                                     failtestf
-                                                        "Expected KV row %A -> %A. Screen:\n%s"
+                                                        "Expected KV row %O -> %O. Screen:\n%s"
                                                         key
                                                         value
                                                         presentation.Screen
@@ -3622,7 +3700,7 @@ let tests =
                                                 Expect.isTrue
                                                     (focused ())
                                                     (sprintf
-                                                        "keyboard can focus %s; bounds=%A"
+                                                        "keyboard can focus %s; bounds=%O"
                                                         target
                                                         presentation.FocusBounds)
                                         }
@@ -3682,17 +3760,27 @@ let tests =
                                         (Some "main")
                                         "New conversation uses a fresh selector"
 
+                                    let rootId = SessionTarget.ofSelector (Message.selector message).Value
+
                                     do!
                                         (send
                                             writer
-                                            (Notification.Accepted(message.id, "session-id", "input-id", 1L))
+                                            (ServerFrame.Reply(
+                                                HostReply.Accepted(
+                                                    AdmissionKind.Message,
+                                                    message.id,
+                                                    rootId,
+                                                    "input-id",
+                                                    1L
+                                                )
+                                            ))
                                             cancellation.Token)
 
 
                                     let session =
                                         {
                                             group_id = None
-                                            session = "session-id"
+                                            session = rootId
                                             selector = (Message.selector message).Value
                                             title = None
                                             preview = ""
@@ -3709,11 +3797,12 @@ let tests =
                                                 }
                                             todos = None
                                             question = None
-                                            root = "session-id"
+                                            root = rootId
                                             profile = None
                                             workspace = WorkspaceSnapshot.Dir(directory, SnapshotAccess.ReadWrite)
                                             head = None
                                             budget_limit = None
+                                            revision = 0L
                                             instance = "fixture"
                                             tokens_charged = 0L
                                             context =
@@ -3723,12 +3812,12 @@ let tests =
                                                 }
                                         }
 
-                                    do! (send writer (Notification.Session session) cancellation.Token)
+                                    do! (send writer (ServerFrame.Event(HostEvent.Session session)) cancellation.Token)
 
                                     do!
                                         (send
                                             writer
-                                            (HistoryResponseFixtures.reply "session-id" "reply-call" 2L "review answer")
+                                            (HistoryResponseFixtures.reply rootId "reply-call" 2L "review answer")
                                             cancellation.Token)
 
                                     do! presentation.WaitFor("review answer", cancellation.Token)
@@ -3744,7 +3833,13 @@ let tests =
                                             cancellation.Token
                                             "conversation search"
                                             (function
-                                             | HistoryRequest(_, body) when ClientJson.text "query" body = "review" ->
+                                             | HistoryRequest(_, body) when
+                                                 ClientJson.text
+                                                     "query"
+                                                     (body.GetProperty("view").GetProperty("conversation_query"))
+                                                     =
+                                                     "review"
+                                                 ->
                                                  true
                                              | _ -> false)
 
@@ -3752,8 +3847,8 @@ let tests =
                                     match searchHistory with
                                     | HistoryRequest(_, body) ->
                                         Expect.equal
-                                            (ClientJson.text "session_id" body)
-                                            "session-id"
+                                            (ClientJson.text "session" body)
+                                            rootId
                                             "search targets selected conversation"
                                     | _ -> failtest "Expected conversation search."
 
@@ -3798,7 +3893,7 @@ let tests =
                                             "reopened model settings"
                                             (function
                                              | SettingsRequest(_, body) when
-                                                 ClientJson.text "operation" body = "get"
+                                                 ClientJson.text "kind" body = "get"
                                                  && (ClientJson.field "workdir" body |> Option.isNone)
                                                  ->
                                                  true
@@ -3836,7 +3931,7 @@ let tests =
                                             while presentation.FocusedEditor |> Option.map fst <> Some expected do
                                                 if timer.Elapsed >= TimeSpan.FromSeconds 3. then
                                                     failtestf
-                                                        "Expected local command %A, got %A. Screen: %s"
+                                                        "Expected local command %O, got %O. Screen: %s"
                                                         expected
                                                         presentation.FocusedEditor
                                                         presentation.Screen
@@ -3863,10 +3958,10 @@ let tests =
                                             session = "child-id"
                                             selector = "child"
                                             title = Some "Child analysis"
-                                            parent = Some "session-id"
+                                            parent = Some rootId
                                         }
 
-                                    do! (send writer (Notification.Session child) cancellation.Token)
+                                    do! (send writer (ServerFrame.Event(HostEvent.Session child)) cancellation.Token)
                                     presentation.Push("\u0010sessions\r")
 
                                     let! sessionList =
@@ -3890,45 +3985,55 @@ let tests =
                                     | _ -> failtest "Expected Sessions query."
 
                                     let sessionsBody =
-                                        HostJson.serialize
-                                            {|
-                                                entries =
-                                                    [|
-                                                        {|
-                                                            session = "session-id"
-                                                            selector = (Message.selector message).Value
-                                                            title = "Root analysis"
-                                                            preview = ""
-                                                            parent = ""
-                                                            state = "idle"
-                                                            activity = "Idle"
-                                                            priority = 2
-                                                            last_activity = 2
-                                                            workspace =
-                                                                WorkspaceSnapshot.Dir(
-                                                                    directory,
-                                                                    SnapshotAccess.ReadWrite
-                                                                )
-                                                        |}
-                                                        {|
-                                                            session = "child-id"
-                                                            selector = "child"
-                                                            title = "Child analysis"
-                                                            preview = ""
-                                                            parent = "session-id"
-                                                            state = "idle"
-                                                            activity = "Idle"
-                                                            priority = 2
-                                                            last_activity = 3
-                                                            workspace =
-                                                                WorkspaceSnapshot.Dir(
-                                                                    directory,
-                                                                    SnapshotAccess.ReadWrite
-                                                                )
-                                                        |}
-                                                    |]
-                                                cursor = ""
-                                            |}
+                                        TestJson.text (
+                                            TestJson.objectValue
+                                                [
+                                                    "entries",
+                                                    box (
+                                                        [|
+                                                            (TestJson.objectValue
+                                                                [
+                                                                    "session", box (rootId)
+                                                                    "selector", box ((Message.selector message).Value)
+                                                                    "title", box ("Root analysis")
+                                                                    "preview", box ("")
+                                                                    "parent", box ("")
+                                                                    "state", box ("idle")
+                                                                    "activity", box ("Idle")
+                                                                    "priority", box (2)
+                                                                    "last_activity", box (2)
+                                                                    "workspace",
+                                                                    box (
+                                                                        WorkspaceSnapshot.Dir(
+                                                                            directory,
+                                                                            SnapshotAccess.ReadWrite
+                                                                        )
+                                                                    )
+                                                                ])
+                                                            (TestJson.objectValue
+                                                                [
+                                                                    "session", box ("child-id")
+                                                                    "selector", box ("child")
+                                                                    "title", box ("Child analysis")
+                                                                    "preview", box ("")
+                                                                    "parent", box (rootId)
+                                                                    "state", box ("idle")
+                                                                    "activity", box ("Idle")
+                                                                    "priority", box (2)
+                                                                    "last_activity", box (3)
+                                                                    "workspace",
+                                                                    box (
+                                                                        WorkspaceSnapshot.Dir(
+                                                                            directory,
+                                                                            SnapshotAccess.ReadWrite
+                                                                        )
+                                                                    )
+                                                                ])
+                                                        |]
+                                                    )
+                                                    "cursor", box ("")
+                                                ]
+                                        )
 
                                     do!
                                         sendQuery
@@ -3945,7 +4050,7 @@ let tests =
                                          || presentation.ScreenContains "⌕  review")
                                         "conversation search does not filter the Sessions list"
 
-                                    do! presentation.WaitFor("▸ New session · Idle", cancellation.Token)
+                                    do! presentation.WaitFor("▸ Root analysis · Idle", cancellation.Token)
                                     do! focusByKeyboard "hub:list" "\t"
                                     presentation.Push("\u001b[C")
                                     do! presentation.WaitFor("Child analysis · Idle", cancellation.Token)
@@ -3962,9 +4067,7 @@ let tests =
                                             cancellation.Token
                                             "child history"
                                             (function
-                                             | HistoryRequest(_, body) when
-                                                 ClientJson.text "session_id" body = "child-id"
-                                                 ->
+                                             | HistoryRequest(_, body) when ClientJson.text "session" body = "child-id" ->
                                                  true
                                              | _ -> false)
 
@@ -3995,32 +4098,36 @@ let tests =
                                     do!
                                         send
                                             writer
-                                            (Notification.Message(
-                                                HistoryResponseFixtures.assistant
-                                                    "child-id"
-                                                    "a1"
-                                                    None
-                                                    4L
-                                                    ""
-                                                    [
-                                                        HistoryResponseFixtures.call
-                                                            "tool-call"
-                                                            "demo.inspect"
-                                                            "inspection argument marker"
-                                                    ]
+                                            (ServerFrame.Event(
+                                                HostEvent.Message(
+                                                    HistoryResponseFixtures.assistant
+                                                        "child-id"
+                                                        "a1"
+                                                        None
+                                                        4L
+                                                        ""
+                                                        [
+                                                            HistoryResponseFixtures.call
+                                                                "tool-call"
+                                                                "demo.inspect"
+                                                                "inspection argument marker"
+                                                        ]
+                                                )
                                             ))
                                             cancellation.Token
 
                                     do!
                                         send
                                             writer
-                                            (Notification.Task(
-                                                HistoryResponseFixtures.task
-                                                    "child-id"
-                                                    "t1"
-                                                    "tool-call"
-                                                    "demo.inspect"
-                                                    TaskRunState.Running
+                                            (ServerFrame.Event(
+                                                HostEvent.Task(
+                                                    HistoryResponseFixtures.task
+                                                        "child-id"
+                                                        "t1"
+                                                        "tool-call"
+                                                        "demo.inspect"
+                                                        TaskRunState.Running
+                                                )
                                             ))
                                             cancellation.Token
 

@@ -109,7 +109,7 @@ module internal TranscriptPane =
             yield button palette.SecondaryAccent "strip.hub" "Hub" (ClientAction.OpenPanel PanelKind.Hub)
             for parentId in Option.toList parent do
                 yield button palette.Accent "strip.parent" "↑ Parent" (ClientAction.SelectSession parentId)
-            for (child: SessionSnapshot) in children do
+            for (child: SessionDetail) in children do
                 let color =
                     match child.state with
                     | SessionRunState.Running -> palette.Accent
@@ -146,7 +146,7 @@ module internal TranscriptPane =
                 yield chip palette.SecondaryAccent "strip.hub" "Hub" ClientAction.OpenHubGroups
                 yield chip palette.SecondaryAccent "strip.manage" "Manage" manage
                 if pending > 0 then
-                    yield chip palette.Attention "group:pending" (sprintf "▲ %d pending" pending) approvals
+                    yield chip palette.Attention "group:pending" ($"▲ {pending} pending") approvals
             ]
 
         let badges =
@@ -189,9 +189,9 @@ module internal TranscriptPane =
 
             let label =
                 if pending > 0 then
-                    sprintf "+%d (!%d)" hidden.Length pending
+                    $"+{hidden.Length} (!{pending})"
                 else
-                    sprintf "+%d" hidden.Length
+                    $"+{hidden.Length}"
 
             chip
                 (if pending > 0 then palette.Attention else palette.Muted)

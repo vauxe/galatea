@@ -552,7 +552,7 @@ let private historyRows (text: string) =
 let private historyText =
     function
     | Outcome.Returned [ Part.Text text ] -> text
-    | outcome -> failtestf "Expected an inline history result, got %A." outcome
+    | outcome -> failtestf "Expected an inline history result, got %O." outcome
 
 let private crashRecoveryTest =
     testCaseTask "after a host crash the parent inspects, reads, and resumes its child"
@@ -1217,7 +1217,7 @@ let private compactionTests =
 
                         match normal.messages.Head.body with
                         | MessageBody.Summary _ -> ()
-                        | other -> failtestf "Expected normal replay after summary, got %A." other
+                        | other -> failtestf "Expected normal replay after summary, got %O." other
                     | requests -> failtestf "Expected summary then normal request, got %d." requests.Length
 
                     Expect.isTrue (report ()).anchoredToReported "the new unpinned normal turn establishes trust"
@@ -1986,7 +1986,7 @@ let private compactionFallbackTests =
                     match List.skip history.Length path with
                     | [ { body = MessageBody.Notice reason } ] ->
                         Expect.stringStarts reason "Compaction failed: " "visible failure"
-                    | other -> failtestf "Expected only a failure notice, got %A." other
+                    | other -> failtestf "Expected only a failure notice, got %O." other
 
                     Expect.equal f.model.Requests.Length 3 "one fallback"
 
@@ -2390,8 +2390,8 @@ let private hookTests =
                         | Outcome.Failed text ->
                             Expect.stringContains text reason "child fails with the stop reason"
                             Expect.stringContains text "partial answer" "child keeps useful partial text"
-                        | outcome -> failtestf "Expected failed child outcome, got %A" outcome
-                    | bodies -> failtestf "Expected a partial assistant and notice, got %A" bodies
+                        | outcome -> failtestf "Expected failed child outcome, got %O" outcome
+                    | bodies -> failtestf "Expected a partial assistant and notice, got %O" bodies
 
                     Expect.isTrue (Loop.completeToolHistory (f.store.Path session.id)) "the history is replayable"
 
@@ -3161,12 +3161,12 @@ let private lifecycleRegressions =
 
                 match (f.store.Task prompt.id).Value.state with
                 | TaskState.Done _ -> ()
-                | state -> failtestf "Expected a durable tool outcome, got %A" state
+                | state -> failtestf "Expected a durable tool outcome, got %O" state
 
                 match (f.store.Head s.id).Value.body with
                 | MessageBody.Notice reason ->
                     Expect.stringContains reason "result write failed" "caller sees the failure"
-                | body -> failtestf "Expected a fault notice, got %A" body
+                | body -> failtestf "Expected a fault notice, got %O" body
 
                 Expect.contains f.events (Event.TurnFinished(s.id, receipt)) "the client receipt was released"
                 Expect.hasLength f.model.Requests 1 "no model continuation"
@@ -3343,7 +3343,7 @@ let private lifecycleRegressions =
                                 prompt.state
                                 (TaskState.Done Outcome.Cancelled)
                                 "the task is cancelled in storage"
-                    | actual -> failtestf "Expected paired results and a notice for %s, received %A" boundary actual
+                    | actual -> failtestf "Expected paired results and a notice for %s, received %O" boundary actual
 
                     Expect.isEmpty (f.store.UnfinishedTasks s.id) "no orphaned prompt or task"
                     Expect.isFalse ran "a failed admission cannot run"
@@ -3407,7 +3407,7 @@ let private lifecycleRegressions =
                     MessageBody.Notice reason ] ->
                     Expect.equal id started.id "the original call keeps its background handle"
                     Expect.stringContains reason "broken sibling target" "the failed call is reported"
-                | bodies -> failtestf "Unexpected turn settlement %A" bodies
+                | bodies -> failtestf "Unexpected turn settlement %O" bodies
 
                 f.model.Reply(fun _ -> turn "reported" [])
                 f.host.StopTask started.id
@@ -4186,7 +4186,7 @@ let private rootBudgetTests =
                         match (f.store.Head second.id).Value.body with
                         | MessageBody.Notice reason ->
                             Expect.stringContains reason "budget is spent" "the sibling stops visibly"
-                        | other -> failtestf "expected a budget notice, got %A" other
+                        | other -> failtestf "expected a budget notice, got %O" other
                 }
 
         testCaseTask "a timed out classifier holds the root budget until its physical usage is recorded"
@@ -4302,7 +4302,7 @@ let private todoTests =
                 ] do
                 match HostBuiltIns.todo invalid with
                 | Outcome.Failed _ -> ()
-                | other -> failtestf "Invalid todo returned %A for %s." other invalid
+                | other -> failtestf "Invalid todo returned %O for %s." other invalid
 
         for mode in
             [
@@ -4311,7 +4311,7 @@ let private todoTests =
                 PermissionMode.Plan
                 PermissionMode.Bypass
             ] do
-            testCaseTask $"todo is inline and allowed by default in %A{mode}"
+            testCaseTask $"todo is inline and allowed by default in {mode}"
             <| fun () ->
                 task {
                     use f = fixture id
@@ -4344,7 +4344,7 @@ let private todoTests =
                     Expect.isEmpty (notifications (f.Bodies s.id)) "no background report"
                 }
 
-            testCaseTask $"todo honors explicit ask and deny rules in %A{mode}"
+            testCaseTask $"todo honors explicit ask and deny rules in {mode}"
             <| fun () ->
                 task {
                     let rule = { tool = "todo"; pattern = None }
@@ -4414,7 +4414,7 @@ let private todoTests =
                 | TaskState.Done(Outcome.Failed reason) ->
                     let reply = TaskReply.Finished(Outcome.Failed reason)
                     Expect.isTrue (hasResult callId ((=) reply) (f.Bodies s.id)) "the failed result is attached"
-                | state -> failtestf "Expected a failed todo task, got %A" state
+                | state -> failtestf "Expected a failed todo task, got %O" state
 
                 Expect.equal (f.host.State s.id) (Some SessionState.Idle) "the turn is no longer suspended"
                 Expect.isNone (active f s.id) "the checklist was not changed"
@@ -4506,7 +4506,7 @@ let private todoTests =
 
                         match (f.store.Path s.id).Head.body with
                         | MessageBody.Summary value -> return value
-                        | other -> return failtestf "Expected a Summary, got %A." other
+                        | other -> return failtestf "Expected a Summary, got %O." other
                     }
 
                 f.model.Reply(fun _ -> turn "initial response" [])
@@ -5607,7 +5607,7 @@ let private discoveryTests =
                 let result id =
                     match outcomeOf f s id with
                     | Outcome.Returned [ Part.Text json ] -> System.Text.Json.JsonElement.Parse json
-                    | other -> failtestf "Expected an inline discovery result for %s, got %A" id other
+                    | other -> failtestf "Expected an inline discovery result for %s, got %O" id other
 
                 let loaded (result: System.Text.Json.JsonElement) =
                     [
@@ -5992,7 +5992,7 @@ let private privateChildTests =
 
                 match result "busy" with
                 | Outcome.Failed text -> Expect.stringContains text "idle" "busy binding refused"
-                | other -> failtestf "unexpected binding %A" other
+                | other -> failtestf "unexpected binding %O" other
 
                 Expect.isTrue ((receipt "stop").GetProperty("stopped").GetBoolean()) "stop returned"
                 Expect.isFalse (f.store.Session child.id).Value.closed "stopping preserves child"
@@ -6935,7 +6935,7 @@ let private privateChildTests =
                 match reports with
                 | [ "answer-1"; interruption ] ->
                     Expect.stringContains interruption "final answer is unknown" "parent interruption"
-                | other -> failtestf "Expected the answer and one interruption report, got %A" other
+                | other -> failtestf "Expected the answer and one interruption report, got %O" other
 
                 store.Log root.id, store.Log child.id
 
@@ -7232,7 +7232,7 @@ let private worktreeReclamationTests =
                 let refused caller id =
                     match outcomeOf f caller id with
                     | Outcome.Denied _ -> ()
-                    | other -> failtestf "Expected permission denial, got %A" other
+                    | other -> failtestf "Expected permission denial, got %O" other
 
                 apply parent "open" None
                 do! settle f
@@ -8485,7 +8485,7 @@ let private unifiedHostTests =
 
                     match (f.store.Tasks parent.id).Head.state with
                     | TaskState.Done(Outcome.Failed _) -> ()
-                    | state -> failtestf "Unexpected spawn result %A" state
+                    | state -> failtestf "Unexpected spawn result %O" state
             }
 
         testCase "workspace-free Sessions expose only workspace-independent adapters"
@@ -8802,7 +8802,7 @@ let private groupTests =
 
                 match (f.store.Tasks root.id |> List.find (fun t -> t.callId = "read")).state with
                 | TaskState.Done(Outcome.Returned _) -> ()
-                | other -> failtestf "membership must authorize group_read: %A" other
+                | other -> failtestf "membership must authorize group_read: %O" other
 
                 tools root.id peerTools true
 
@@ -9037,7 +9037,7 @@ let private groupTests =
                     ))
                     "store rejects invalid handle"
         for order in [ GroupOrder.Parallel; GroupOrder.Serial ] do
-            testCaseTask $"target #65 reaches the model after 64 silent notes (%A{order})"
+            testCaseTask $"target #65 reaches the model after 64 silent notes ({order})"
             <| fun () ->
                 task {
                     use f = fixture (fun c -> c)
@@ -9059,7 +9059,7 @@ let private groupTests =
                             text
                             "[Unread messages #1..#1 omitted; use group_read(after=0) to inspect.]"
                             "omission cursor"
-                    | other -> failtestf "Unexpected input %A" other
+                    | other -> failtestf "Unexpected input %O" other
 
                     Expect.equal (f.store.GroupMember(sid "reader")).Value.deliveredSeq 65L "actual delivery watermark"
                     Expect.isEmpty (f.host.GroupPendingWakes id) "completed wake"
@@ -9354,7 +9354,7 @@ let private groupTests =
                     match (List.last req.messages).body with
                     | MessageBody.Result(_, TaskReply.Finished(Outcome.Returned [ Part.Text text ])) ->
                         Expect.stringContains text "note after claim" "read newest note"
-                    | other -> failtestf "Expected history, got %A" other
+                    | other -> failtestf "Expected history, got %O" other
 
                     turn "next speaker" [])
 
@@ -9767,28 +9767,18 @@ let tests =
                                     { c with publish = publish })
 
                             let session = createdIn f (settings PermissionMode.Ask)
-                            let flags = Reflection.BindingFlags.Instance ||| Reflection.BindingFlags.NonPublic
-
-                            let runtime =
-                                typeof<Host>.GetFields(flags)
-                                |> Array.find (fun f -> f.FieldType = typeof<HostRuntime>)
-                                |> fun field -> nonNull (field.GetValue(f.host)) :?> HostRuntime
-
-                            let lane =
-                                let field = nonNull (typeof<ScheduleOwner>.GetField("requests", flags))
-
-                                nonNull (field.GetValue(runtime.Owner))
-                                :?> System.Threading.Channels.Channel<unit -> unit>
+                            let runtime = f.host.Runtime
+                            let admission = runtime.Owner.AdmissionWriter
 
                             inspect <-
                                 fun () ->
                                     if not checkedPublication.Task.IsCompleted then
                                         for _ in 1..128 do
                                             Expect.isTrue
-                                                (lane.Writer.TryWrite ignore)
+                                                (admission.TryWrite ignore)
                                                 "fill ordinary admission without waking its reader"
 
-                                        Expect.isFalse (lane.Writer.TryWrite ignore) "ordinary lane is full"
+                                        Expect.isFalse (admission.TryWrite ignore) "ordinary lane is full"
 
                                         Expect.isFalse
                                             (f.host.IsStepping session.id)
@@ -11334,7 +11324,7 @@ let tests =
                                 Expect.stringContains reason "cancelled" "reports cancellation"
 
                                 Expect.isEmpty (f.store.ListWorktrees()) "stale delegation releases its new worktree"
-                            | state -> failtestf "Unexpected spawn state %A" state
+                            | state -> failtestf "Unexpected spawn state %O" state
                         }
 
                     testCase "rewind refuses an outdated active head"
@@ -11403,7 +11393,7 @@ let tests =
                             match task.state with
                             | TaskState.Done(Outcome.Failed reason) ->
                                 Expect.stringContains reason "The Session is closed." "closed refusal"
-                            | state -> failtestf "Unexpected spawn state %A" state
+                            | state -> failtestf "Unexpected spawn state %O" state
                         }
 
                     testCaseTask "final deletion rechecks the subtree after the initial idle wait"
@@ -12128,7 +12118,7 @@ let tests =
 
                                         match decision with
                                         | Decision.Deny _ -> ()
-                                        | other -> failtestf "unexpected %A for %A in %A" other scope mode
+                                        | other -> failtestf "unexpected %O for %O in %O" other scope mode
 
                                         Expect.isNone usage "no classifier usage"
                         }
@@ -12233,7 +12223,7 @@ let tests =
                                                     text
                                                     ("Arguments: " + requestArguments)
                                                     "complete arguments"
-                                            | other -> failtestf "unexpected classifier message: %A" other
+                                            | other -> failtestf "unexpected classifier message: %O" other
 
                                             Task.FromResult(Ok(turn "ALLOW" []))
                                 }

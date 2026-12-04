@@ -141,7 +141,7 @@ let tests =
                                     let actual = canonical terminal[x, y]
 
                                     if actual <> expected then
-                                        failtestf "frame %d: (%d, %d) shows %A, expected %A" index x y actual expected
+                                        failtestf "frame %d: (%d, %d) shows %O, expected %O" index x y actual expected
 
                             previous <- ValueSome next
                 ]

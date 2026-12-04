@@ -224,7 +224,7 @@ module Sandbox =
             match RuntimeInformation.ProcessArchitecture with
             | Architecture.X64 -> Ok(0xC000003Eu, 41u)
             | Architecture.Arm64 -> Ok(0xC00000B7u, 198u)
-            | arch -> Error $"Offline bubblewrap is unsupported on %O{arch}."
+            | arch -> Error $"Offline bubblewrap is unsupported on {arch}."
 
         abi
         |> Result.map (fun (architecture, socket) ->

@@ -343,7 +343,7 @@ let tests =
                             "list focus restored"
                     for loaded, limit, expected in
                         [ false, None, "Unavailable"; true, None, "No limit"; true, Some 123L, "123" ] do
-                        testCase (sprintf "child budget root loaded=%b limit=%A displays %s" loaded limit expected)
+                        testCase (sprintf "child budget root loaded=%b limit=%O displays %s" loaded limit expected)
                         <| fun () ->
                             let child =
                                 { QueryResponseFixtures.snapshot "child" with
@@ -356,12 +356,14 @@ let tests =
                             let state =
                                 if loaded then
                                     receive
-                                        (Notification.Session
-                                            { QueryResponseFixtures.snapshot child.root with
-                                                root = child.root
-                                                parent = None
-                                                budget_limit = limit
-                                            })
+                                        (ServerFrame.Event(
+                                            HostEvent.Session
+                                                { QueryResponseFixtures.snapshot child.root with
+                                                    root = child.root
+                                                    parent = None
+                                                    budget_limit = limit
+                                                }
+                                        ))
                                         state
                                     |> fst
                                 else
@@ -406,7 +408,7 @@ let tests =
 
                         let state =
                             withSession child
-                            |> receive (Notification.Session root)
+                            |> receive (ServerFrame.Event(HostEvent.Session root))
                             |> fst
                             |> apply (ClientAction.OpenPanel PanelKind.Settings)
                             |> set FormField.SettingsFilter "Token budget"
@@ -419,7 +421,7 @@ let tests =
                         Expect.equal visited.selected root.session "activation visits the root"
                         Expect.equal visited.panel.Value.name PanelKind.Settings "the root opens in Config"
                     for value, expected in [ "123", 123L; "", 0L; "0", 0L ] do
-                        testCase (sprintf "compact Token budget saves %A" value)
+                        testCase (sprintf "compact Token budget saves %O" value)
                         <| fun () ->
                             let root =
                                 { QueryResponseFixtures.snapshot "root" with
@@ -519,7 +521,9 @@ let tests =
                         let retryId, _, _ = defaultSave effects
 
                         let saved, _ =
-                            receive (Notification.Settings(retryId, { settings with version = "saved" })) retry
+                            receive
+                                (ServerFrame.Reply(HostReply.Settings(retryId, { settings with version = "saved" })))
+                                retry
 
                         Expect.isFalse
                             (saved.feedback.conditions.ContainsKey(
@@ -533,7 +537,9 @@ let tests =
                         let bindId, _ = binding effects
 
                         let other, _ =
-                            receive (Notification.Session(QueryResponseFixtures.snapshot "other")) pending
+                            receive
+                                (ServerFrame.Event(HostEvent.Session(QueryResponseFixtures.snapshot "other")))
+                                pending
 
                         let other =
                             other
@@ -542,7 +548,11 @@ let tests =
                             |> PanelRouter.update (ClientPanel.acceptSettings settings)
 
                         let bound, effects =
-                            receive (Notification.Accepted(bindId, "root", "control", 0L)) other
+                            receive
+                                (ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Control, bindId, "root", "control-" + bindId, 0L)
+                                ))
+                                other
 
                         let saveId, _, _ = defaultSave effects
                         let failed, _ = refuse saveId "disk full" bound
@@ -639,12 +649,14 @@ let tests =
                                     | _ -> None)
 
                             receive
-                                (Notification.AvailableModels(
-                                    id,
-                                    {
-                                        provider = Some provider
-                                        models = models
-                                    }
+                                (ServerFrame.Reply(
+                                    HostReply.AvailableModels(
+                                        id,
+                                        {
+                                            provider = Some provider
+                                            models = models
+                                        }
+                                    )
                                 ))
                                 state
                             |> fst
@@ -808,7 +820,7 @@ let tests =
                         Expect.stringContains (screen unavailable) "Model settings unavailable." "failed settings"
 
                         let unconfigured, _ =
-                            receive (Notification.Settings(id, SettingsFixtures.unconfigured)) waiting
+                            receive (ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.unconfigured))) waiting
 
                         Expect.stringContains (screen unconfigured) "No providers configured." "no configuration"
                         Expect.isFalse ((screen unconfigured).Contains "Also save as default") "no dead toggle"
@@ -855,7 +867,9 @@ let tests =
                                 | _ -> None)
 
                         let removed, _ =
-                            receive (Notification.Settings(id, SettingsFixtures.unconfigured)) withEffort
+                            receive
+                                (ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.unconfigured)))
+                                withEffort
 
                         let panel = removed.panel.Value
 
@@ -879,7 +893,7 @@ let tests =
                         let draft, effects = initial () |> openPicker |> act choose
                         Expect.equal draft.notice (Some "Saving default model…") "default write pending"
                         let id, _, _ = defaultSave effects
-                        let saved, _ = receive (Notification.Settings(id, settings)) draft
+                        let saved, _ = receive (ServerFrame.Reply(HostReply.Settings(id, settings))) draft
                         Expect.equal saved.notice (Some ClientFeedback.defaultsSavedNotice) "default write confirmed"
                         Expect.isSome (ClientFeedback.confirmationId saved.feedback) "confirmation severity"
                         let original = QueryResponseFixtures.snapshot "root"
@@ -915,13 +929,15 @@ let tests =
 
                         let changed, _ =
                             receive
-                                (Notification.Session
-                                    { original with
-                                        binding =
-                                            { original.binding with
-                                                provider = Some "other"
-                                            }
-                                    })
+                                (ServerFrame.Event(
+                                    HostEvent.Session
+                                        { original with
+                                            binding =
+                                                { original.binding with
+                                                    provider = Some "other"
+                                                }
+                                        }
+                                ))
                                 switching
 
                         Expect.stringContains changed.notice.Value "other / " "provider-only change confirmed"
@@ -942,7 +958,13 @@ let tests =
                                 state
 
                         let id, _ = binding effects
-                        let accepted, _ = receive (Notification.Accepted(id, "root", "control", 0L)) pending
+
+                        let accepted, _ =
+                            receive
+                                (ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Control, id, "root", "control-" + id, 0L)
+                                ))
+                                pending
 
                         Expect.isSome
                             (ClientFeedback.confirmationId accepted.feedback)
@@ -965,17 +987,23 @@ let tests =
                         Expect.equal refused.notice (Some "bind refused") "bind error is visible"
 
                         let accepted, effects =
-                            receive (Notification.Accepted(id, "root", "control", 0L)) pending
+                            receive
+                                (ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Control, id, "root", "control-" + id, 0L)
+                                ))
+                                pending
 
                         let saveId, _, _ = defaultSave effects
                         let snapshot = QueryResponseFixtures.snapshot "root"
 
                         let applied, _ =
                             receive
-                                (Notification.Session
-                                    { snapshot with
-                                        binding = { snapshot.binding with model = "next" }
-                                    })
+                                (ServerFrame.Event(
+                                    HostEvent.Session
+                                        { snapshot with
+                                            binding = { snapshot.binding with model = "next" }
+                                        }
+                                ))
                                 accepted
 
                         let failed, _ = refuse saveId "version conflict" applied
@@ -1021,7 +1049,11 @@ let tests =
                         Expect.equal request.permission_mode (Some SessionPermissionMode.Auto) "only this chat"
 
                         let _, effects =
-                            receive (Notification.Accepted(id, "root", "control", 0L)) unchecked
+                            receive
+                                (ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Control, id, "root", "control-" + id, 0L)
+                                ))
+                                unchecked
 
                         Expect.isEmpty effects "unchecked Bind has no default write"
 
@@ -1032,7 +1064,11 @@ let tests =
                         Expect.isEmpty refused "refused Bind stops the workflow"
 
                         let accepted, effects =
-                            receive (Notification.Accepted(id, "root", "control", 0L)) requested
+                            receive
+                                (ServerFrame.Reply(
+                                    HostReply.Accepted(AdmissionKind.Control, id, "root", "control-" + id, 0L)
+                                ))
+                                requested
 
                         let save, version, sections = defaultSave effects
                         Expect.equal version config.version "version from the picker"
@@ -1123,7 +1159,7 @@ let tests =
 
                         match picker.panel.Value.state with
                         | PanelPage.ChoicePicker { saveDefault = Some false } -> ()
-                        | actual -> failtestf "Expected unchecked save-default, got %A" actual
+                        | actual -> failtestf "Expected unchecked save-default, got %O" actual
 
                         let key =
                             {
@@ -1164,7 +1200,7 @@ let tests =
                                 setup.permission_mode
                                 (Some SessionPermissionMode.Auto)
                                 "creation sends the explicit override"
-                        | actual -> failtestf "Expected a draft message, got %A" actual
+                        | actual -> failtestf "Expected a draft message, got %O" actual
                     testCase "partial default-save conditions are resolved independently"
                     <| fun () ->
                         let saveModel state = state |> openPicker |> act choose
@@ -1190,7 +1226,7 @@ let tests =
                         let completeSave save state =
                             let pending, effects = save state
                             let id, _, _ = defaultSave effects
-                            receive (Notification.Settings(id, settings)) pending |> fst
+                            receive (ServerFrame.Reply(HostReply.Settings(id, settings))) pending |> fst
 
                         for section, save, other, saveOther in
                             [
@@ -1235,7 +1271,13 @@ let tests =
                             let finished =
                                 if active then
                                     let id, _ = binding effects
-                                    receive (Notification.Accepted(id, "root", "control", 0L)) applied |> fst
+
+                                    receive
+                                        (ServerFrame.Reply(
+                                            HostReply.Accepted(AdmissionKind.Control, id, "root", "control-" + id, 0L)
+                                        ))
+                                        applied
+                                    |> fst
                                 else
                                     Expect.equal
                                         (ClientState.conversation applied).model
@@ -1338,19 +1380,21 @@ let tests =
 
                             let saved, _ =
                                 receive
-                                    (Notification.Settings(
-                                        id,
-                                        { settings with
-                                            version = "new"
-                                            config =
-                                                { settings.config with
-                                                    model =
-                                                        Some
-                                                            { settings.config.model.Value with
-                                                                model = "next"
-                                                            }
-                                                }
-                                        }
+                                    (ServerFrame.Reply(
+                                        HostReply.Settings(
+                                            id,
+                                            { settings with
+                                                version = "new"
+                                                config =
+                                                    { settings.config with
+                                                        model =
+                                                            Some
+                                                                { settings.config.model.Value with
+                                                                    model = "next"
+                                                                }
+                                                    }
+                                            }
+                                        )
                                     ))
                                     selected
 

@@ -10,18 +10,40 @@ open Galatea.Protocol
 type ClientConnectionFixture
     (?reconnect: CancellationToken -> Task<Result<IClientConnection, string>>, ?exposeSubscriptions: bool) =
     let requests = Channel.CreateUnbounded<Request>()
-    let notifications = Channel.CreateUnbounded<Notification>()
+    let notifications = Channel.CreateUnbounded<ServerFrame>()
+
+    let details =
+        System.Collections.Concurrent.ConcurrentDictionary<string, SessionDetail>()
+
+    let history = System.Collections.Concurrent.ConcurrentDictionary<string, string>()
 
     let disconnect () =
         requests.Writer.TryComplete() |> ignore
         notifications.Writer.TryComplete() |> ignore
+
+    member _.HistorySession id = history[id]
 
     member _.PendingRequests = requests.Reader.Count
 
     member _.ReadRequest(cancellation: CancellationToken) =
         requests.Reader.ReadAsync(cancellation).AsTask()
 
+    member _.DetailReply(id, target) =
+        match details.TryGetValue target with
+        | true, detail -> ServerFrame.Reply(HostReply.SessionDetail(id, detail))
+        | _ ->
+            ServerFrame.Problem
+                {
+                    owner = ProblemOwner.Request id
+                    code = ProblemCode.NotFound
+                    text = "Session not found."
+                }
+
     member _.Notify(notification, cancellation: CancellationToken) =
+        match notification with
+        | ServerFrame.Event(HostEvent.Session detail) -> details[detail.session] <- detail
+        | _ -> ()
+
         notifications.Writer.WriteAsync(notification, cancellation).AsTask()
 
     member _.Disconnect() = disconnect ()
@@ -43,8 +65,15 @@ type ClientConnectionFixture
             task {
                 try
                     match request with
-                    | Request.Subscribe(id, session) when not (defaultArg exposeSubscriptions false) ->
-                        do! notifications.Writer.WriteAsync(Notification.Subscribed(id, session), cancellation)
+                    | Request.SessionSubscription(id, session) when not (defaultArg exposeSubscriptions false) ->
+                        do!
+                            notifications.Writer.WriteAsync(
+                                ServerFrame.Reply(HostReply.Subscribed(id, session)),
+                                cancellation
+                            )
+                    | Request.ReadHistory(id, read) ->
+                        history[id] <- read.session
+                        do! requests.Writer.WriteAsync(request, cancellation)
                     | _ -> do! requests.Writer.WriteAsync(request, cancellation)
 
                     return Ok()
@@ -52,8 +81,7 @@ type ClientConnectionFixture
                     return
                         Error
                             {
-                                id = Some(Request.id request)
-                                session = None
+                                owner = ProblemOwner.Request(Request.id request)
                                 code = ProblemCode.Refused
                                 text = "Connection closed."
                             }

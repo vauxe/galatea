@@ -1695,7 +1695,7 @@ let private unifiedStoreTests =
                     Expect.stringContains text target.content "complete targeted message"
                     Expect.stringContains text "omitted; use group_read(after=0)" "older notes remain accessible"
                     Expect.isLessThanOrEqual (System.Text.Encoding.UTF8.GetByteCount text) 65536 "UTF-8 limit"
-                | other -> failtestf "Unexpected input %A" other
+                | other -> failtestf "Unexpected input %O" other
 
                 Expect.equal wake.attachedSeq (Some target.seq) "cursor stops at the included trigger"
                 store.SettleGroupWake(wake.inputId, true, None, None, now) |> ignore
@@ -1742,7 +1742,7 @@ let private unifiedStoreTests =
                 match input.message.body with
                 | MessageBody.Input(_, [ Part.Text text ]) ->
                     Expect.stringContains text "[#1] @You: earlier trigger" "omitted trigger reaches the model"
-                | other -> failtestf "Unexpected input %A" other
+                | other -> failtestf "Unexpected input %O" other
 
                 Expect.equal second.attachedSeq (Some 65L) "replaying an omitted trigger preserves the watermark")
         testCase "claims cap the prefix at 64 messages and oversized final posts point to the durable reply"
@@ -1819,7 +1819,7 @@ let private unifiedStoreTests =
                 match input.message.body with
                 | MessageBody.Input(_, [ Part.Text cue ]) ->
                     Expect.stringContains cue ($"[#%d{initial.seq}]") "reference the consumed trigger"
-                | other -> failtestf "Expected serial cue, got %A" other)
+                | other -> failtestf "Expected serial cue, got %O" other)
 
         testCase "timeline worktree visibility follows the recipient mount and roster positions survive removals"
         <| fun () ->
@@ -1987,7 +1987,7 @@ let private unifiedStoreTests =
                 match (List.last branch).body with
                 | MessageBody.Result(id, TaskReply.Finished(Outcome.Unknown _)) ->
                     Expect.equal id issued.id "missing answer repaired"
-                | body -> failtestf "Unexpected fork tail %A" body
+                | body -> failtestf "Unexpected fork tail %O" body
 
                 store.AttachQueued child.id |> ignore
                 Expect.equal (preview ()) (Some [ Part.Text "do work" ]) "attachment preserves the fork assignment"

@@ -672,7 +672,7 @@ let tests =
                                 "\u001b", 1
                                 "\t", 1
                             ] do
-                            Expect.equal (TextWidth.measure text) expected $"width of %A{text}"
+                            Expect.equal (TextWidth.measure text) expected $"width of {text}"
 
                         Expect.equal (TextWidth.measure "a中👍e\u0301🇯🇵") 8 "a string sums its clusters"
 

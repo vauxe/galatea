@@ -875,18 +875,17 @@ type internal CompanionView
 
         match selected, output, avatar.display with
         | Some pack, Some value, StageDisplay.Companion mode when avatar.diagnostics && not avatar.uiHidden ->
+            let gaze =
+                match value.Gaze with
+                | DirectorGaze.Viewer -> "Viewer"
+                | DirectorGaze.Composer -> "Composer"
+                | DirectorGaze.Workspace -> "Workspace"
+                | DirectorGaze.Distant -> "Distant"
+
             [
-                sprintf "GALATEA / COMPANION · %s" pack.Id
-                sprintf
-                    "%s / %s / %s"
-                    (titleCase (PoseSlot.key value.Pose))
-                    (titleCase (DirectorEmotion.key value.Emotion))
-                    (match value.Gaze with
-                     | DirectorGaze.Viewer -> "Viewer"
-                     | DirectorGaze.Composer -> "Composer"
-                     | DirectorGaze.Workspace -> "Workspace"
-                     | DirectorGaze.Distant -> "Distant")
-                sprintf "%s · cache %d hits / %d misses" (titleCase mode.Key) (cacheHits + readyHits) (cacheMisses)
+                $"GALATEA / COMPANION · {pack.Id}"
+                $"{titleCase (PoseSlot.key value.Pose)} / {titleCase (DirectorEmotion.key value.Emotion)} / {gaze}"
+                $"{(titleCase mode.Key)} · cache {(cacheHits + readyHits)} hits / {(cacheMisses)} misses"
             ]
             |> List.map (fun line -> [ Ui.span line (TerminalTheme.foreground palette.Muted) ])
             |> Ui.spans Ellipsis

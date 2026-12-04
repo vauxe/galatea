@@ -6,6 +6,48 @@ open System
 open System.Numerics
 open System.Runtime.InteropServices
 open Galatea.Avatar
+open Galatea.App.Common
+open System.Text.Json
+
+module MaterialJson =
+    let rec private write (writer: Utf8JsonWriter) (value: obj) =
+        match value with
+        | :? JsonElement as node -> node.WriteTo writer
+        | :? string as text -> writer.WriteStringValue text
+        | :? bool as flag -> writer.WriteBooleanValue flag
+        | :? int as index -> writer.WriteNumberValue index
+        | :? float32 as number -> writer.WriteNumberValue number
+        | :? float as number -> writer.WriteNumberValue number
+        | :? System.Collections.Generic.IDictionary<string, obj> as fields ->
+            writer.WriteStartObject()
+
+            for KeyValue(key, field) in fields do
+                writer.WritePropertyName key
+                write writer field
+
+            writer.WriteEndObject()
+        | :? System.Collections.IEnumerable as values ->
+            writer.WriteStartArray()
+
+            for item in values do
+                write writer item
+
+            writer.WriteEndArray()
+        | _ -> invalidArg "value" "Unsupported material fixture value."
+
+    let text (value: JsonElement) = value.GetRawText()
+
+    let objectValue (fields: (string * obj) list) =
+        JsonCodec.writeString JsonCodec.compact (fun writer ->
+            writer.WriteStartObject()
+
+            for key, value in fields do
+                writer.WritePropertyName key
+                write writer value
+
+            writer.WriteEndObject())
+        |> JsonElement.Parse
+
 
 let check name condition =
     if not condition then
@@ -260,20 +302,20 @@ let checkVisualModes () =
         let positions = [| 0..5 .. mono.Cells.Length - 1 |]
 
         check
-            (sprintf "%A keeps picking across display and Mono changes" mode)
+            (sprintf "%O keeps picking across display and Mono changes" mode)
             (positions
              |> Array.forall (fun i -> mono.Cells[i + 3] = chars.Cells[i + 3] && mono.Cells[i + 4] = chars.Cells[i + 4]))
 
         check
-            (sprintf "%A uses the exact palette backdrop" mode)
+            (sprintf "%O uses the exact palette backdrop" mode)
             (mono.Cells[0] = 0x20u
              && mono.Cells[1] = palette.BackdropColor
              && mono.Cells[2] = palette.BackdropColor)
 
-        check (sprintf "%A Mono changes surface color" mode) (color.Cells <> mono.Cells)
+        check (sprintf "%O Mono changes surface color" mode) (color.Cells <> mono.Cells)
 
         check
-            (sprintf "%A Mono settles deterministically" mode)
+            (sprintf "%O Mono settles deterministically" mode)
             (mono.Cells = (capture (AvatarRenderMode.Cell mode) StageColor.Mono).Cells)
 
     for mode in [ AvatarRenderMode.Graphics; AvatarRenderMode.Sixel ] do
@@ -285,14 +327,14 @@ let checkVisualModes () =
             && (word &&& 255u) = ((word >>> 16) &&& 255u)
 
         check
-            (sprintf "%A Mono ramps foreground samples before compositing" mode)
+            (sprintf "%O Mono ramps foreground samples before compositing" mode)
             (seq { 0..2 .. mono.Samples.Length - 2 }
              |> Seq.forall (fun i ->
                  isNeutral mono.Samples[i]
                  && (mono.Samples[i] >>> 24) = (color.Samples[i] >>> 24)
                  && mono.Samples[i + 1] = color.Samples[i + 1]))
 
-        check (sprintf "%A Mono changes the image" mode) (color.Samples <> mono.Samples)
+        check (sprintf "%O Mono changes the image" mode) (color.Samples <> mono.Samples)
 
 checkVisualModes ()
 
@@ -363,33 +405,41 @@ let checkSlopedReceiver () =
             let pixels shadow =
                 System.IO.File.WriteAllText(
                     profile,
-                    System.Text.Json.JsonSerializer.Serialize
-                        {|
-                            model = source.Name
-                            modelSha256 = fingerprint
-                            lighting =
-                                {|
-                                    direction = [| -0.35f; 0.45f; -0.82f |]
-                                    key = 1.2f
-                                    fill = 0.32f
-                                    rim = 0.f
-                                    shadow = shadow
-                                    exposure = 1.f
-                                |}
-                            materials =
-                                [|
-                                    {|
-                                        index = 0
-                                        name = "surface"
-                                        role = "generic"
-                                        roughness = 0.6f
-                                        metalness = 0.f
-                                        reflectance = 0.03f
-                                        wrap = 0.f
-                                        authoredBlend = 0.f
-                                    |}
-                                |]
-                        |}
+                    MaterialJson.text (
+                        MaterialJson.objectValue
+                            [
+                                "model", box (source.Name)
+                                "modelSha256", box (fingerprint)
+                                "lighting",
+                                box (
+                                    (MaterialJson.objectValue
+                                        [
+                                            "direction", box ([| -0.35f; 0.45f; -0.82f |])
+                                            "key", box (1.2f)
+                                            "fill", box (0.32f)
+                                            "rim", box (0.f)
+                                            "shadow", box (shadow)
+                                            "exposure", box (1.f)
+                                        ])
+                                )
+                                "materials",
+                                box (
+                                    [|
+                                        (MaterialJson.objectValue
+                                            [
+                                                "index", box (0)
+                                                "name", box ("surface")
+                                                "role", box ("generic")
+                                                "roughness", box (0.6f)
+                                                "metalness", box (0.f)
+                                                "reflectance", box (0.03f)
+                                                "wrap", box (0.f)
+                                                "authoredBlend", box (0.f)
+                                            ])
+                                    |]
+                                )
+                            ]
+                    )
                 )
 
                 use renderer = new StageRenderer.Renderer(source, materialProfile = profile)
@@ -565,34 +615,42 @@ let checkStudioLighting () =
 
         System.IO.File.WriteAllText(
             profile,
-            System.Text.Json.JsonSerializer.Serialize
-                {|
-                    model = source.Name
-                    modelSha256 = fingerprint
-                    lighting =
-                        {|
-                            direction = [| -0.35f; 0.45f; -0.82f |]
-                            key = key
-                            fill = 0.f
-                            rim = 0.f
-                            shadow = shadow
-                            exposure = 1.f
-                            reflection = reflection
-                            sourceRadius = radius
-                        |}
-                    materials =
-                        source.Materials
-                        |> Array.mapi (fun index material ->
-                            {|
-                                index = index
-                                name = material.Name
-                                role = "generic"
-                                roughness = roughness
-                                metalness = 0.f
-                                reflectance = 0.08f
-                                authoredBlend = 0.f
-                            |})
-                |}
+            MaterialJson.text (
+                MaterialJson.objectValue
+                    [
+                        "model", box (source.Name)
+                        "modelSha256", box (fingerprint)
+                        "lighting",
+                        box (
+                            (MaterialJson.objectValue
+                                [
+                                    "direction", box ([| -0.35f; 0.45f; -0.82f |])
+                                    "key", box (key)
+                                    "fill", box (0.f)
+                                    "rim", box (0.f)
+                                    "shadow", box (shadow)
+                                    "exposure", box (1.f)
+                                    "reflection", box (reflection)
+                                    "sourceRadius", box (radius)
+                                ])
+                        )
+                        "materials",
+                        box (
+                            source.Materials
+                            |> Array.mapi (fun index material ->
+                                (MaterialJson.objectValue
+                                    [
+                                        "index", box (index)
+                                        "name", box (material.Name)
+                                        "role", box ("generic")
+                                        "roughness", box (roughness)
+                                        "metalness", box (0.f)
+                                        "reflectance", box (0.08f)
+                                        "authoredBlend", box (0.f)
+                                    ]))
+                        )
+                    ]
+            )
         )
 
         use renderer = new StageRenderer.Renderer(source, materialProfile = profile)
@@ -710,24 +768,29 @@ let checkSecondaryMotion () =
     try
         System.IO.File.WriteAllText(
             path,
-            System.Text.Json.JsonSerializer.Serialize
-                {|
-                    modelSha256 = source.SourceSha256.Value
-                    springs =
-                        [|
-                            {|
-                                bone = 0
-                                name = "root"
-                                tip = [| 1.f; 0.f; 0.f |]
-                                stiffness = 4.f
-                                damping = 3.f
-                                gravity = [| 0.f; -2.f; 0.f |]
-                                radius = 0.04f
-                                maxAngle = 0.6f
-                            |}
-                        |]
-                    colliders = ([||]: obj array)
-                |}
+            MaterialJson.text (
+                MaterialJson.objectValue
+                    [
+                        "modelSha256", box (source.SourceSha256.Value)
+                        "springs",
+                        box (
+                            [|
+                                (MaterialJson.objectValue
+                                    [
+                                        "bone", box (0)
+                                        "name", box ("root")
+                                        "tip", box ([| 1.f; 0.f; 0.f |])
+                                        "stiffness", box (4.f)
+                                        "damping", box (3.f)
+                                        "gravity", box ([| 0.f; -2.f; 0.f |])
+                                        "radius", box (0.04f)
+                                        "maxAngle", box (0.6f)
+                                    ])
+                            |]
+                        )
+                        "colliders", box (([||]: obj array))
+                    ]
+            )
         )
 
         use renderer = new StageRenderer.Renderer(source, motionProfile = path)
@@ -794,21 +857,26 @@ let checkPaint () =
 
         IO.File.WriteAllText(
             path,
-            System.Text.Json.JsonSerializer.Serialize
-                {|
-                    model = source.Name
-                    modelSha256 = fingerprint
-                    lighting =
-                        {|
-                            direction = [| 0.f; 0.f; -1.f |]
-                            key = 1.f
-                            fill = 0.2f
-                            rim = 0.f
-                            shadow = 0.f
-                            exposure = 1.f
-                        |}
-                    materials = [| material |]
-                |}
+            MaterialJson.text (
+                MaterialJson.objectValue
+                    [
+                        "model", box (source.Name)
+                        "modelSha256", box (fingerprint)
+                        "lighting",
+                        box (
+                            (MaterialJson.objectValue
+                                [
+                                    "direction", box ([| 0.f; 0.f; -1.f |])
+                                    "key", box (1.f)
+                                    "fill", box (0.2f)
+                                    "rim", box (0.f)
+                                    "shadow", box (0.f)
+                                    "exposure", box (1.f)
+                                ])
+                        )
+                        "materials", box ([| material |])
+                    ]
+            )
         )
 
         use renderer = new StageRenderer.Renderer(source, materialProfile = path)
@@ -911,32 +979,40 @@ let checkCurvedReceiver () =
     let pixels radius shadow =
         IO.File.WriteAllText(
             path,
-            System.Text.Json.JsonSerializer.Serialize
-                {|
-                    model = source.Name
-                    modelSha256 = source.SourceSha256.Value
-                    lighting =
-                        {|
-                            direction = [| direction.X; direction.Y; direction.Z |]
-                            key = 1.2f
-                            fill = 0.1f
-                            rim = 0.f
-                            shadow = shadow
-                            exposure = 1.f
-                            sourceRadius = radius
-                        |}
-                    materials =
-                        [|
-                            {|
-                                index = 0
-                                name = "surface"
-                                role = "generic"
-                                authoredBlend = 0.f
-                                roughness = 1.f
-                                reflectance = 0.f
-                            |}
-                        |]
-                |}
+            MaterialJson.text (
+                MaterialJson.objectValue
+                    [
+                        "model", box (source.Name)
+                        "modelSha256", box (source.SourceSha256.Value)
+                        "lighting",
+                        box (
+                            (MaterialJson.objectValue
+                                [
+                                    "direction", box ([| direction.X; direction.Y; direction.Z |])
+                                    "key", box (1.2f)
+                                    "fill", box (0.1f)
+                                    "rim", box (0.f)
+                                    "shadow", box (shadow)
+                                    "exposure", box (1.f)
+                                    "sourceRadius", box (radius)
+                                ])
+                        )
+                        "materials",
+                        box (
+                            [|
+                                (MaterialJson.objectValue
+                                    [
+                                        "index", box (0)
+                                        "name", box ("surface")
+                                        "role", box ("generic")
+                                        "authoredBlend", box (0.f)
+                                        "roughness", box (1.f)
+                                        "reflectance", box (0.f)
+                                    ])
+                            |]
+                        )
+                    ]
+            )
         )
 
         use renderer = new StageRenderer.Renderer(source, materialProfile = path)
@@ -1006,22 +1082,27 @@ let checkToonDiffuse () =
 
         IO.File.WriteAllText(
             path,
-            Text.Json.JsonSerializer.Serialize
-                {|
-                    model = source.Name
-                    modelSha256 = fingerprint
-                    lighting =
-                        {|
-                            direction = [| -0.35f; 0.45f; -0.82f |]
-                            key = key
-                            fill = 0.2f
-                            rim = 0.1f
-                            shadow = shadow
-                            exposure = 1.f
-                            reflection = 0.5f
-                        |}
-                    materials = materials
-                |}
+            MaterialJson.text (
+                MaterialJson.objectValue
+                    [
+                        "model", box (source.Name)
+                        "modelSha256", box (fingerprint)
+                        "lighting",
+                        box (
+                            (MaterialJson.objectValue
+                                [
+                                    "direction", box ([| -0.35f; 0.45f; -0.82f |])
+                                    "key", box (key)
+                                    "fill", box (0.2f)
+                                    "rim", box (0.1f)
+                                    "shadow", box (shadow)
+                                    "exposure", box (1.f)
+                                    "reflection", box (0.5f)
+                                ])
+                        )
+                        "materials", box (materials)
+                    ]
+            )
         )
 
         use renderer = new StageRenderer.Renderer(source, materialProfile = path)
@@ -1029,13 +1110,15 @@ let checkToonDiffuse () =
         frame.Words.ToArray()
 
     let band weight shift softness =
-        Some
-            {|
-                shadeColor = [| 0.8f; 0.55f; 0.65f |]
-                weight = weight
-                shift = shift
-                softness = softness
-            |}
+        Some(
+            MaterialJson.objectValue
+                [
+                    "shadeColor", box ([| 0.8f; 0.55f; 0.65f |])
+                    "weight", box (weight)
+                    "shift", box (shift)
+                    "softness", box (softness)
+                ]
+        )
 
     let rgb word =
         [ 0; 8; 16 ] |> List.sumBy (fun shift -> int ((word >>> shift) &&& 255u))
@@ -1370,43 +1453,54 @@ let checkAnimeAndPipelineExtensions () =
         let renderHairFace hairShadow bloom sss hairSpec =
             IO.File.WriteAllText(
                 profilePath,
-                Text.Json.JsonSerializer.Serialize
-                    {|
-                        model = layeredHairFace.Name
-                        modelSha256 = fingerprint
-                        lighting =
-                            {|
-                                direction = [| -0.35f; 0.55f; -0.75f |]
-                                key = 1.6f
-                                fill = 0.25f
-                                rim = 0.15f
-                                shadow = 0.f
-                                exposure = 1.2f
-                                reflection = 0.6f
-                                ao = 0.f
-                                bloom = bloom
-                                hairShadow = hairShadow
-                            |}
-                        materials =
-                            [|
-                                box
-                                    {|
-                                        index = 0
-                                        name = layeredHairFace.Materials[0].Name
-                                        role = "hair"
-                                        hairSpecular = hairSpec
-                                        authoredBlend = 0.f
-                                    |}
-                                box
-                                    {|
-                                        index = 1
-                                        name = layeredHairFace.Materials[1].Name
-                                        role = "face"
-                                        subsurface = sss
-                                        authoredBlend = 0.f
-                                    |}
-                            |]
-                    |}
+                MaterialJson.text (
+                    MaterialJson.objectValue
+                        [
+                            "model", box (layeredHairFace.Name)
+                            "modelSha256", box (fingerprint)
+                            "lighting",
+                            box (
+                                (MaterialJson.objectValue
+                                    [
+                                        "direction", box ([| -0.35f; 0.55f; -0.75f |])
+                                        "key", box (1.6f)
+                                        "fill", box (0.25f)
+                                        "rim", box (0.15f)
+                                        "shadow", box (0.f)
+                                        "exposure", box (1.2f)
+                                        "reflection", box (0.6f)
+                                        "ao", box (0.f)
+                                        "bloom", box (bloom)
+                                        "hairShadow", box (hairShadow)
+                                    ])
+                            )
+                            "materials",
+                            box (
+                                [|
+                                    box (
+                                        MaterialJson.objectValue
+                                            [
+                                                "index", box (0)
+                                                "name", box (layeredHairFace.Materials[0].Name)
+                                                "role", box ("hair")
+                                                "hairSpecular", box (hairSpec)
+                                                "authoredBlend", box (0.f)
+                                            ]
+                                    )
+                                    box (
+                                        MaterialJson.objectValue
+                                            [
+                                                "index", box (1)
+                                                "name", box (layeredHairFace.Materials[1].Name)
+                                                "role", box ("face")
+                                                "subsurface", box (sss)
+                                                "authoredBlend", box (0.f)
+                                            ]
+                                    )
+                                |]
+                            )
+                        ]
+                )
             )
 
             use r = new StageRenderer.Renderer(layeredHairFace, materialProfile = profilePath)
@@ -1619,30 +1713,38 @@ let checkAnimeAndPipelineExtensions () =
 
             IO.File.WriteAllText(
                 spaProfile,
-                Text.Json.JsonSerializer.Serialize
-                    {|
-                        model = "spa-test"
-                        modelSha256 = spaFingerprint
-                        lighting =
-                            {|
-                                direction = [| -0.35f; 0.45f; -0.82f |]
-                                key = 1.0f
-                                fill = 0.2f
-                                rim = 0.f
-                                shadow = 0.f
-                                exposure = 1.f
-                            |}
-                        materials =
-                            [|
-                                {|
-                                    index = 0
-                                    name = spaModel.Materials[0].Name
-                                    role = "generic"
-                                    roughness = 0.9f
-                                    authoredBlend = 0.f
-                                |}
-                            |]
-                    |}
+                MaterialJson.text (
+                    MaterialJson.objectValue
+                        [
+                            "model", box ("spa-test")
+                            "modelSha256", box (spaFingerprint)
+                            "lighting",
+                            box (
+                                (MaterialJson.objectValue
+                                    [
+                                        "direction", box ([| -0.35f; 0.45f; -0.82f |])
+                                        "key", box (1.0f)
+                                        "fill", box (0.2f)
+                                        "rim", box (0.f)
+                                        "shadow", box (0.f)
+                                        "exposure", box (1.f)
+                                    ])
+                            )
+                            "materials",
+                            box (
+                                [|
+                                    (MaterialJson.objectValue
+                                        [
+                                            "index", box (0)
+                                            "name", box (spaModel.Materials[0].Name)
+                                            "role", box ("generic")
+                                            "roughness", box (0.9f)
+                                            "authoredBlend", box (0.f)
+                                        ])
+                                |]
+                            )
+                        ]
+                )
             )
 
             use r = new StageRenderer.Renderer(spaModel, materialProfile = spaProfile)
@@ -1719,39 +1821,50 @@ let checkAnimeAndPipelineExtensions () =
 
             IO.File.WriteAllText(
                 bleedProfile,
-                Text.Json.JsonSerializer.Serialize
-                    {|
-                        model = "bleed-test"
-                        modelSha256 = bleedFingerprint
-                        lighting =
-                            {|
-                                direction = [| -0.35f; 0.45f; -0.82f |]
-                                key = 1.1f
-                                fill = 0.3f
-                                rim = 0.f
-                                shadow = 0.f
-                                exposure = 1.f
-                            |}
-                        materials =
-                            [|
-                                box
-                                    {|
-                                        index = 0
-                                        name = "bang"
-                                        role = "hair"
-                                        hairSpecular = 0.f
-                                        authoredBlend = 0.f
-                                    |}
-                                box
-                                    {|
-                                        index = 1
-                                        name = "brow"
-                                        role = "generic"
-                                        seeThrough = seeThrough
-                                        authoredBlend = 0.5f
-                                    |}
-                            |]
-                    |}
+                MaterialJson.text (
+                    MaterialJson.objectValue
+                        [
+                            "model", box ("bleed-test")
+                            "modelSha256", box (bleedFingerprint)
+                            "lighting",
+                            box (
+                                (MaterialJson.objectValue
+                                    [
+                                        "direction", box ([| -0.35f; 0.45f; -0.82f |])
+                                        "key", box (1.1f)
+                                        "fill", box (0.3f)
+                                        "rim", box (0.f)
+                                        "shadow", box (0.f)
+                                        "exposure", box (1.f)
+                                    ])
+                            )
+                            "materials",
+                            box (
+                                [|
+                                    box (
+                                        MaterialJson.objectValue
+                                            [
+                                                "index", box (0)
+                                                "name", box ("bang")
+                                                "role", box ("hair")
+                                                "hairSpecular", box (0.f)
+                                                "authoredBlend", box (0.f)
+                                            ]
+                                    )
+                                    box (
+                                        MaterialJson.objectValue
+                                            [
+                                                "index", box (1)
+                                                "name", box ("brow")
+                                                "role", box ("generic")
+                                                "seeThrough", box (seeThrough)
+                                                "authoredBlend", box (0.5f)
+                                            ]
+                                    )
+                                |]
+                            )
+                        ]
+                )
             )
 
             use r = new StageRenderer.Renderer(bleedModel, materialProfile = bleedProfile)
@@ -1797,39 +1910,50 @@ let checkAnimeAndPipelineExtensions () =
 
             IO.File.WriteAllText(
                 aq1Profile,
-                Text.Json.JsonSerializer.Serialize
-                    {|
-                        model = scene.Name
-                        modelSha256 = aq1Fingerprint
-                        lighting =
-                            {|
-                                direction = [| -0.35f; 0.45f; -0.82f |]
-                                key = 1.2f
-                                fill = 0.05f
-                                rim = 0.f
-                                shadow = shadow
-                                exposure = 1.f
-                            |}
-                        materials =
-                            [|
-                                box
-                                    {|
-                                        index = 0
-                                        name = scene.Materials[0].Name
-                                        role = "generic"
-                                        authoredBlend = 0.f
-                                    |}
-                                box
-                                    {|
-                                        index = 1
-                                        name = scene.Materials[1].Name
-                                        role = "generic"
-                                        roughness = 0.95f
-                                        reflectance = 0.f
-                                        authoredBlend = 0.f
-                                    |}
-                            |]
-                    |}
+                MaterialJson.text (
+                    MaterialJson.objectValue
+                        [
+                            "model", box (scene.Name)
+                            "modelSha256", box (aq1Fingerprint)
+                            "lighting",
+                            box (
+                                (MaterialJson.objectValue
+                                    [
+                                        "direction", box ([| -0.35f; 0.45f; -0.82f |])
+                                        "key", box (1.2f)
+                                        "fill", box (0.05f)
+                                        "rim", box (0.f)
+                                        "shadow", box (shadow)
+                                        "exposure", box (1.f)
+                                    ])
+                            )
+                            "materials",
+                            box (
+                                [|
+                                    box (
+                                        MaterialJson.objectValue
+                                            [
+                                                "index", box (0)
+                                                "name", box (scene.Materials[0].Name)
+                                                "role", box ("generic")
+                                                "authoredBlend", box (0.f)
+                                            ]
+                                    )
+                                    box (
+                                        MaterialJson.objectValue
+                                            [
+                                                "index", box (1)
+                                                "name", box (scene.Materials[1].Name)
+                                                "role", box ("generic")
+                                                "roughness", box (0.95f)
+                                                "reflectance", box (0.f)
+                                                "authoredBlend", box (0.f)
+                                            ]
+                                    )
+                                |]
+                            )
+                        ]
+                )
             )
 
             use r = new StageRenderer.Renderer(scene, materialProfile = aq1Profile)
@@ -1907,17 +2031,7 @@ let checkAnimeAndPipelineExtensions () =
                         captured <- w, h, samples[0 .. w * h * 2 - 1]
                         struct (Buffers.ArrayPool<byte>.Shared.Rent 4, 4)
 
-                let meth =
-                    typeof<StageRenderer.Renderer>
-                        .GetMethod(
-                            "RenderGraphicsFrame",
-                            Reflection.BindingFlags.Instance ||| Reflection.BindingFlags.NonPublic
-                        )
-
-                let args: obj array =
-                    [| box state; box cols; box rows; box cw; box ch; box encode; null; null |]
-
-                use _frame = meth.Invoke(r, args) :?> IDisposable
+                use _frame = r.RenderGraphicsFrame(state, cols, rows, cw, ch, encode)
                 captured
 
             // 80x24 grid at 10x20 cell pixels -> 800x480 from 1280x768 (1.6x non-integer downsampling ratio).

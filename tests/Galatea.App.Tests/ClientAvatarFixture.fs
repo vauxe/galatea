@@ -18,7 +18,7 @@ open Galatea.App.TerminalInteractionTests
 let ok =
     function
     | Ok value -> value
-    | Error error -> failtestf "%A" error
+    | Error error -> failtestf "%O" error
 
 let act action state =
     ClientTransition.update 0L (ClientEvent.Act action) state |> fst
@@ -36,6 +36,7 @@ let interaction = AvatarInteraction.createCompanion CompanionOptions.defaults
 let session stepping =
     {
         group_id = None
+        revision = 0L
         instance = "fixture"
         session = "main"
         selector = "main"

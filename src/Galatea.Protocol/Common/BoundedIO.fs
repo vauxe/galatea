@@ -98,7 +98,7 @@ module internal BoundedIO =
             invalidArg (nameof maxBytes) "the byte limit must be positive"
 
     let private tooLarge label maxBytes =
-        InvalidDataException(sprintf "%s exceeds the configured limit of %d bytes" label maxBytes)
+        InvalidDataException($"{label} exceeds the configured limit of {maxBytes} bytes")
 
     let private openDirectBelow directory parts =
         SafeFs.withParent directory parts false SafeFs.openAt

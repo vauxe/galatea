@@ -340,7 +340,7 @@ let tests =
                         | Outcome.Returned [ Part.Text "short"; Part.Saved(FileRef path, preview) ] ->
                             Expect.equal preview (String('x', 10)) "the preview also respects the inline limit"
                             Expect.equal files [ path, String('x', 25) ] "saved file"
-                        | other -> failtestf "unexpected %A" other
+                        | other -> failtestf "unexpected %O" other
 
                     testCase "saved previews cut before a surrogate pair at both preview limits"
                     <| fun () ->
@@ -355,7 +355,7 @@ let tests =
                             | Outcome.Returned [ Part.Saved(FileRef path, preview) ] ->
                                 Expect.equal preview start "the truncated preview is valid UTF-16"
                                 Expect.equal files [ path, full ] "the full bytes are retained"
-                            | other -> failtestf "Expected a saved result, got %A" other
+                            | other -> failtestf "Expected a saved result, got %O" other
 
                     testCase "UTF-16 prefixes respect surrogate pairs and discard trailing high surrogates"
                     <| fun () ->

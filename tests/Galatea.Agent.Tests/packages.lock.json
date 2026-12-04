@@ -63,6 +63,7 @@
       "galatea.agent": {
         "type": "Project",
         "dependencies": {
+          "FSharp.Core": "[11.0.101, )",
           "Microsoft.Data.Sqlite": "[11.0.0, )",
           "SQLitePCLRaw.bundle_e_sqlite3": "[3.0.5, )"
         }

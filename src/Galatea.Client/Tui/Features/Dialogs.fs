@@ -1,8 +1,15 @@
 namespace Galatea.Tui
 
 open Galatea.Terminal
+open Galatea.Protocol
 
-type RenameState = { title: TextEditor; edited: bool }
+type RenameState =
+    {
+        title: TextEditor
+        original: string
+    }
+
+    member this.edited = this.title.Text <> this.original
 
 [<RequireQualifiedAccess>]
 type RenameMsg =
@@ -49,12 +56,12 @@ module internal Dialogs =
         let init title =
             {
                 title = TextEditor title
-                edited = false
+                original = title
             }
 
-        let syncTitle title state =
+        let syncTitle title (state: RenameState) =
             if not state.edited && state.title.Text <> title then
-                { state with title = TextEditor title }
+                init title
             else
                 state
 
@@ -65,9 +72,10 @@ module internal Dialogs =
             | RenameMsg.Edit editor ->
                 {
                     title = editor
-                    edited = state.edited || editor.Version <> state.title.Version
+                    original = state.original
                 },
                 PanelOutcome.Stay
+            | RenameMsg.Submit when not state.edited -> state, PanelOutcome.Route HostIntent.Dismiss
             | RenameMsg.Submit -> state, PanelOutcome.Route(HostIntent.RenameSession state.title.Text)
             | RenameMsg.Copy text -> state, PanelOutcome.Route(HostIntent.Copy text)
             | RenameMsg.Dismiss -> state, PanelOutcome.Route HostIntent.Dismiss
@@ -137,6 +145,12 @@ module internal Dialogs =
                               entry |> TerminalTheme.inputWell context.palette |> Ui.fillWidth
                           ]
                       |> Ui.fixedHeight 1
+                      if
+                          int64 (System.Text.Encoding.UTF8.GetByteCount state.original) >
+                              SessionDetail.maxTitleBytes - 4L
+                      then
+                          Ui.text
+                              $"Showing up to {SessionDetail.maxTitleBytes} title bytes. Editing replaces the full title."
                       button context "rename" "Rename" RenameMsg.Submit
                   ] with
                 bindShortcuts = fun bindings -> TerminalKeys.bind bindings "Ctrl+S" submit

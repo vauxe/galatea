@@ -20,31 +20,33 @@ let private sentId effects =
 let private reply kind id data state =
     let notification =
         if kind = "settings" then
-            Notification.Settings(id, SettingsFixtures.snapshot data)
+            ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.snapshot data))
         else
             (if kind = "history" then
-                 HistoryResponseFixtures.notification (id, data)
+                 HistoryResponseFixtures.notification "s" (id, data)
              else
                  QueryResponseFixtures.notification (kind, id, data))
 
     (ClientTransition.update 0L) (ClientEvent.Received notification) state |> fst
 
-let private json value = HostJson.serializeToElement value
+let private json value = TestJson.element value
 
 let private previewData path (text: string) =
     let length = int64 (System.Text.Encoding.UTF8.GetByteCount text)
 
-    json
-        {|
-            path = absolutePath ("/project/" + path)
-            text = text
-            source_version = "v1"
-            media_type = "text/plain"
-            range_start = 0L
-            range_end = length
-            file_byte_length = length
-            complete = true
-        |}
+    json (
+        TestJson.objectValue
+            [
+                "path", box (absolutePath ("/project/" + path))
+                "text", box (text)
+                "source_version", box ("v1")
+                "media_type", box ("text/plain")
+                "range_start", box (0L)
+                "range_end", box (length)
+                "file_byte_length", box (length)
+                "complete", box (true)
+            ]
+    )
 
 let private withSession sessionState runningCalls blockedCalls =
     let initial = ClientState.create (absolutePath "/project") "first"
@@ -74,6 +76,7 @@ let private withSession sessionState runningCalls blockedCalls =
             workspace = WorkspaceSnapshot.Dir((absolutePath "/project"), SnapshotAccess.ReadWrite)
             head = None
             budget_limit = None
+            revision = 0L
             instance = "fixture"
             tokens_charged = 0L
             context =
@@ -453,7 +456,7 @@ let tests =
                             | pending, [ ClientEffect.SavePreferences(id, _) ] ->
                                 ClientTransition.update 0L (ClientEvent.PreferencesSaved(id, Error "disk full")) pending
                                 |> fst
-                            | _, effects -> failtestf "Expected a preference save, got %A" effects
+                            | _, effects -> failtestf "Expected a preference save, got %O" effects
 
                         let narrow = (renderAt 30 failed).RowText 24
                         Expect.stringContains narrow "Esc show UI" "restore stays visible alongside the error"
@@ -480,7 +483,7 @@ let tests =
                         Expect.equal (picker.panel |> Option.map _.name) (Some PanelKind.Hub) "picker covers settings"
 
                         let receivedWhileCovered =
-                            reply "settings" requestId (json {| version = "1" |}) picker
+                            reply "settings" requestId (json (TestJson.objectValue [ "version", box ("1") ])) picker
 
                         Expect.equal
                             (receivedWhileCovered.panel |> Option.map _.name)
@@ -502,7 +505,7 @@ let tests =
                         let dismissed, _ = act ClientAction.JumpToLatest restored
 
                         let receivedDismissed =
-                            reply "settings" requestId (json {| version = "2" |}) dismissed
+                            reply "settings" requestId (json (TestJson.objectValue [ "version", box ("2") ])) dismissed
 
                         Expect.isNone receivedDismissed.panel "late response does not reopen dismissed settings"
                     testCase "settings apply keeps its receipt and failure on the settings panel"
@@ -511,7 +514,11 @@ let tests =
                         let opened, getEffects = act (ClientAction.OpenPanel PanelKind.Settings) initial
 
                         let loaded =
-                            reply "settings" (sentId getEffects) (json {| version = "old" |}) opened
+                            reply
+                                "settings"
+                                (sentId getEffects)
+                                (json (TestJson.objectValue [ "version", box ("old") ]))
+                                opened
 
                         let apply state =
                             ClientState.querySettings
@@ -535,7 +542,8 @@ let tests =
                         Expect.isTrue (applying.pending.ContainsKey applyId) "the pending operation owns the save"
                         Expect.isNone applying.panel.Value.request "saving does not replace the settings read"
 
-                        let saved = reply "settings" applyId (json {| version = "new" |}) applying
+                        let saved =
+                            reply "settings" applyId (json (TestJson.objectValue [ "version", box ("new") ])) applying
 
                         Expect.equal
                             (saved.panel.Value.settings |> Option.map _.version)
@@ -550,10 +558,9 @@ let tests =
                         let failed, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some(sentId retryEffects)
-                                            session = None
+                                            owner = ProblemOwner.Request(sentId retryEffects)
                                             code = ProblemCode.Refused
                                             text = "conflict"
                                         }
@@ -655,6 +662,6 @@ let tests =
 
                             Expect.isNone
                                 (CommandRegistry.reason state ClientAction.StopAgent)
-                                $"Stop remains available for %A{sessionState}"
+                                $"Stop remains available for {sessionState}"
                 ]
         ]

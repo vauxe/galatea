@@ -268,7 +268,7 @@ module GpuRaster =
     type Renderer(model: Model, ?gpu: string, ?materialProfile: string, ?bounds: Vector3 array) =
         do
             if model.Materials.Length < 1 || model.Materials.Length > Model.maximumMaterials then
-                invalidArg "model" (sprintf "Avatar models require 1 to %d materials." Model.maximumMaterials)
+                invalidArg "model" ($"Avatar models require 1 to {Model.maximumMaterials} materials.")
 
         let owner = Environment.CurrentManagedThreadId
 

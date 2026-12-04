@@ -46,7 +46,7 @@ module internal AvatarDirectorBridge =
 
     let private modelActive
         (snapshot: Galatea.Tui.DirectorInput)
-        (session: SessionSnapshot option)
+        (session: SessionDetail option)
         (items: ClientItem list)
         =
         connected snapshot

@@ -376,27 +376,226 @@ let private profileServiceTests =
 
                     Expect.equal fork.settings.instructions settings.instructions "fork keeps the inherited prompt")
 
+            testCase "backend error receipts have the same target over in-process and socket protocols"
+            <| fun () ->
+                withProfileService (fun service _ ->
+                    let session = service.Host.CreateSession(settings service.Directory) |> ok
+                    let id = BackendProjection.sessionText session.id
+
+                    let query =
+                        { ConversationQuery.empty with
+                            cursor = Some "invalid"
+                        }
+
+                    for request, code in
+                        [
+                            Request.ReadHistory(
+                                "history",
+                                {
+                                    session = id
+                                    view = HistoryReadView.Conversation query
+                                }
+                            ),
+                            ProblemCode.InvalidRequest
+                            Request.DeleteSession("delete", id, false), ProblemCode.ActiveSubtree
+                        ] do
+                        let frame =
+                            (AgentRequests.handle service request CancellationToken.None).GetAwaiter().GetResult()
+                            |> ok
+
+                        match frame with
+                        | ServerFrame.Problem problem ->
+                            Expect.equal
+                                (problem.id, problem.code, problem.session)
+                                (Some(Request.id request), code, None)
+                                "producer owns only a request ID"
+                        | other -> failtestf "Expected a refusal, got %O" other
+
+                        Expect.equal
+                            (Protocol.encode frame |> ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes)
+                            (Ok frame)
+                            "complete refusal survives the wire")
+
+            testCase "host status bounds escaped titles before encoding the frame"
+            <| fun () ->
+                withProfileService (fun service _ ->
+                    let settings = settings service.Directory
+
+                    let statusSession =
+                        service.Host.CreateSession(settings, title = String('<', 180000)) |> ok
+
+                    let status = service.HostStatus CancellationToken.None |> ok
+
+                    let row =
+                        status.sessions
+                        |> List.find (fun row -> row.session = BackendProjection.sessionText statusSession.id)
+
+                    Expect.equal
+                        row.title
+                        (Some(String('<', SessionSummary.maxDisplayBytes)))
+                        "status limits titles before escaping"
+
+                    let wire =
+                        Protocol.encode (ServerFrame.Reply(HostReply.HostStatus("status", status)))
+
+                    Expect.isLessThan
+                        (System.Text.Encoding.UTF8.GetByteCount wire)
+                        ClientLimits.maxObjectUtf8Bytes
+                        "full status frame fits")
+
+            testCase "deleting a missing canonical ID preserves the root named after it"
+            <| fun () ->
+                withProfileService (fun service _ ->
+                    let create selector =
+                        service.Host.CreateSession(
+                            settings service.Directory,
+                            id = Selectors.session selector,
+                            selector = selector
+                        )
+                        |> ok
+
+                    let a = create "first"
+                    let id = BackendProjection.sessionText a.id
+                    let b = create id
+
+                    let send request =
+                        AgentRequests.handle service request CancellationToken.None
+                        |> fun work -> work.GetAwaiter().GetResult() |> ok
+
+                    let delete = Request.DeleteSession("del", id, true)
+                    Expect.isTrue (Response.matches delete (send delete)) "first deletion succeeds"
+
+                    match send delete with
+                    | ServerFrame.Problem error ->
+                        Expect.equal error.code ProblemCode.NotFound "second deletion misses"
+                    | frame -> failtestf "unexpected deletion %O" frame
+
+                    Expect.isFalse
+                        (Response.matches
+                            delete
+                            (ServerFrame.Reply(HostReply.Deleted("del", BackendProjection.sessionText b.id, 1))))
+                        "selector collision cannot acknowledge deletion"
+
+                    Expect.equal (service.Store.Session b.id) (Some b) "other root preserved"
+
+                    match send (Request.GetSession("read", id)) with
+                    | ServerFrame.Problem error -> Expect.equal error.code ProblemCode.NotFound "bound read misses"
+                    | frame -> failtestf "unexpected detail %O" frame
+
+                    Expect.equal
+                        (send (Request.SubscribeSession("sub", id)))
+                        (ServerFrame.Reply(HostReply.Subscribed("sub", Some id)))
+                        "bound subscription cannot move to B")
+
+            testCase "committed provisional rows are invisible to paging and status until publication"
+            <| fun () ->
+                withProfileService (fun service _ ->
+                    let settings = settings service.Directory
+                    let stable = service.Host.CreateSession(settings) |> ok
+
+                    let checkRows expected =
+                        let first =
+                            service.SessionPage
+                                { SessionsQuery.empty with
+                                    page_size = Some 1
+                                }
+                            |> ok
+
+                        Expect.equal
+                            first.cursor.IsSome
+                            (List.length expected > 1)
+                            "provisional rows do not count toward pagination"
+
+                        let all = service.SessionPage SessionsQuery.empty |> ok
+
+                        Expect.equal
+                            (all.entries |> List.map _.snapshot.session |> Set.ofList)
+                            (Set.ofList expected)
+                            "visible listing"
+
+                        let status = service.HostStatus CancellationToken.None |> ok
+
+                        Expect.equal
+                            (status.sessions |> List.map _.session |> Set.ofList)
+                            (Set.ofList expected)
+                            "visible status"
+
+                    let stableId = BackendProjection.sessionText stable.id
+
+                    for rollback in [ true; false ] do
+                        let id = Selectors.session "pending"
+
+                        let create, publish =
+                            service.PrepareRootSession(
+                                settings,
+                                id,
+                                "pending",
+                                None,
+                                (fun _ -> failtest "unexpected row"),
+                                publishImmediately = false
+                            )
+
+                        create () |> ok |> ignore
+                        Expect.isSome (service.Store.Session id) "SQLite committed the new root"
+                        checkRows [ stableId ]
+
+                        if rollback then
+                            service.DiscardNewRootSession id
+                            checkRows [ stableId ]
+                        else
+                            service.Store.Append(
+                                id,
+                                MessageBody.Input(Source.User, [ Part.Text "first" ]),
+                                DateTimeOffset.UtcNow
+                            )
+                            |> ignore
+
+                            publish ()
+                            checkRows [ stableId; BackendProjection.sessionText id ])
+
+            testCase "subscribing between root creation and rollback leaves no published detail or summary"
+            <| fun () ->
+                withProfileService (fun service _ ->
+                    let settings = settings service.Directory
+
+                    let provisional = Selectors.session "provisional"
+
+                    let create, _ =
+                        service.PrepareRootSession(
+                            settings,
+                            provisional,
+                            "provisional",
+                            None,
+                            (fun _ -> failtest "unexpected row"),
+                            publishImmediately = false
+                        )
+
+                    create () |> ok |> ignore
+
+                    let subscribed =
+                        AgentRequests.handle
+                            service
+                            (Request.Subscribe("probe", Some "provisional"))
+                            CancellationToken.None
+                        |> fun work -> work.GetAwaiter().GetResult()
+
+                    Expect.isOk subscribed "subscription can wait for first publication"
+                    let provisionalId = BackendProjection.sessionText provisional
+                    Expect.isNone (service.PublishedDetail provisionalId) "no uncommitted subscription baseline"
+                    service.DiscardNewRootSession provisional
+
+                    Expect.isFalse
+                        (service.OpenSessionSnapshots()
+                         |> List.exists (function
+                             | ServerFrame.Event(HostEvent.SummaryUpdated row) -> row.snapshot.session = provisionalId
+                             | _ -> false))
+                        "rollback leaves no summary")
+
             testCase "fork failures roll back copied files and history before publishing"
             <| fun () ->
                 for fault in [ "copy"; "append" ] do
                     withProfileService (fun service _ ->
-                        let settings: Settings =
-                            {
-                                providerProfile = None
-                                instructions = None
-                                model = ""
-                                effort = None
-                                workspace =
-                                    Galatea.Agent.Workspace.Dir(
-                                        service.Directory,
-                                        Galatea.Agent.WorkspaceAccess.ReadWrite
-                                    )
-                                profile = None
-                                rawPrompt = false
-                                tools = Set.empty
-                                mode = PermissionMode.Ask
-                            }
-
+                        let settings = settings service.Directory
                         let source = service.Host.CreateSession(settings) |> ok
 
                         service.Store.Append(
@@ -453,7 +652,72 @@ let private profileServiceTests =
                         if fault = "copy" then
                             Expect.throwsT<FileNotFoundException> (fun () -> fork () |> ignore) "copy fails"
                         else
-                            Expect.throwsT<SqliteException> (fun () -> fork () |> ignore) "history commit fails"
+                            use inserting = new ManualResetEventSlim(false)
+                            use resume = new ManualResetEventSlim(false)
+                            let writer = service.Store.ConnectionHandles[0]
+
+                            let trace =
+                                SQLitePCL.strdelegate_trace (fun _ sql ->
+                                    if
+                                        sql
+                                            .TrimStart()
+                                            .StartsWith("INSERT INTO messages(", StringComparison.OrdinalIgnoreCase)
+                                    then
+                                        inserting.Set()
+                                        resume.Wait(TimeSpan.FromSeconds 10.) |> ignore)
+
+                            SQLitePCL.raw.sqlite3_trace (writer, trace, null)
+                            let running = Task.Run(fun () -> fork ())
+
+                            try
+                                try
+                                    Expect.isTrue
+                                        (inserting.Wait(TimeSpan.FromSeconds 10.))
+                                        "fork reached the injected write failure"
+
+                                    let id = BackendProjection.sessionText target
+
+                                    let reply =
+                                        (AgentRequests.handle
+                                            service
+                                            (Request.Subscribe("fork-probe", Some id))
+                                            CancellationToken.None)
+                                            .WaitAsync(TimeSpan.FromSeconds 5.)
+                                            .GetAwaiter()
+                                            .GetResult()
+                                        |> ok
+
+                                    Expect.equal
+                                        reply
+                                        (ServerFrame.Reply(HostReply.Subscribed("fork-probe", Some id)))
+                                        "subscription resolved the actual fork destination"
+
+                                    let listed = service.SessionPage SessionsQuery.empty |> ok
+
+                                    Expect.isFalse
+                                        (listed.entries |> List.exists (fun row -> row.snapshot.session = id))
+                                        "fork hidden during history copy"
+
+                                    let status = service.HostStatus CancellationToken.None |> ok
+
+                                    Expect.isFalse
+                                        (status.sessions |> List.exists (fun row -> row.session = id))
+                                        "status hides the pending fork"
+
+                                    Expect.isNone (service.PublishedDetail id) "fork row cannot publish before commit"
+                                finally
+                                    resume.Set()
+                            finally
+                                try
+                                    Expect.throwsT<SqliteException>
+                                        (fun () -> running.GetAwaiter().GetResult() |> ignore)
+                                        "history commit fails"
+                                finally
+                                    SQLitePCL.raw.sqlite3_trace (
+                                        writer,
+                                        Unchecked.defaultof<SQLitePCL.strdelegate_trace>,
+                                        null
+                                    )
 
                         Expect.isNone (service.Store.Session target) "no orphan Session"
                         Expect.isFalse (Directory.Exists(service.Store.SessionDirectory target)) "no orphan files"
@@ -461,8 +725,8 @@ let private profileServiceTests =
                         Expect.isFalse
                             (service.OpenSessionSnapshots()
                              |> List.exists (function
-                                 | Notification.Session snapshot ->
-                                     snapshot.session = BackendProjection.sessionText target
+                                 | ServerFrame.Event(HostEvent.SummaryUpdated entry) ->
+                                     entry.snapshot.session = BackendProjection.sessionText target
                                  | _ -> false))
                             "no orphan publication"
 
@@ -790,7 +1054,7 @@ let private inlineSpec handle =
         workdir = None
         provider = None
         model = None
-        reasoning_effort = None
+        reasoning_effort = Galatea.Protocol.Change.Keep
     }
 
 let private requestId () = Guid.NewGuid().ToString("N")
@@ -798,9 +1062,9 @@ let private requestId () = Guid.NewGuid().ToString("N")
 let private groupRequest (service: AgentService) id operation =
     task {
         match! AgentRequests.handle service (Request.Group(id, operation)) CancellationToken.None with
-        | Ok(Notification.Group(_, reply)) -> return Ok reply
-        | Ok(Notification.Problem problem) -> return Error problem.text
-        | Ok other -> return failtestf "Unexpected notification %A" other
+        | Ok(ServerFrame.Reply(HostReply.Group(_, reply))) -> return Ok reply
+        | Ok(ServerFrame.Problem problem) -> return Error problem.text
+        | Ok other -> return failtestf "Unexpected notification %O" other
         | Error problem -> return Error problem
     }
 
@@ -813,22 +1077,22 @@ let private ask service operation =
 let private created =
     function
     | GroupReply.Saved snapshot -> snapshot
-    | other -> failtestf "Expected Saved, got %A" other
+    | other -> failtestf "Expected Saved, got %O" other
 
 let private found =
     function
     | GroupReply.Subscribed(Some snapshot) -> snapshot
-    | other -> failtestf "Expected Subscribed, got %A" other
+    | other -> failtestf "Expected Subscribed, got %O" other
 
 let private posted =
     function
     | GroupReply.Posted post -> post
-    | other -> failtestf "Expected Posted, got %A" other
+    | other -> failtestf "Expected Posted, got %O" other
 
 let private history =
     function
     | GroupReply.History page -> page.messages
-    | other -> failtestf "Expected History, got %A" other
+    | other -> failtestf "Expected History, got %O" other
 
 let private sessionSpec (session: Session) handle =
     GroupMemberSpec.ExistingSession(BackendProjection.sessionText session.id, Some handle, false)
@@ -887,7 +1151,7 @@ let private drain (service: AgentService) =
     eventually 5. "Host and routing both drain" (fun () -> service.TrySealIfDrained(fun () -> true))
 
 let private expectWirePage reply =
-    let notification = Notification.Group("page", reply)
+    let notification = ServerFrame.Reply(HostReply.Group("page", reply))
     let line = NotificationLine.encode notification
 
     Expect.isLessThanOrEqual
@@ -945,8 +1209,8 @@ let private wireTests =
 
                 for notification in
                     [
-                        Notification.GroupDeleted "group"
-                        Notification.GroupDelta("group", "root", "writer", "chunk")
+                        ServerFrame.Event(HostEvent.GroupDeleted "group")
+                        ServerFrame.Event(HostEvent.GroupDelta("group", "root", "writer", "chunk"))
                     ] do
                     Expect.equal
                         (Protocol.encode notification
@@ -982,7 +1246,7 @@ let private wireTests =
                 let rec collect cursor =
                     match GroupListing.page cursor load |> ok with
                     | GroupReply.Listed(page, next) as reply ->
-                        let notification = Notification.Group("page", reply)
+                        let notification = ServerFrame.Reply(HostReply.Group("page", reply))
                         let line = Protocol.encode notification
                         Expect.isLessThan (System.Text.Encoding.UTF8.GetByteCount line) 1048576 "complete frame fits"
                         Expect.equal (ClientProtocol.decode 1048576 line) (Ok notification) "page decodes"
@@ -1010,11 +1274,13 @@ let private wireTests =
                         """{"session_id":"root","handle":"reviewer","is_coordinator":false,"workspace":"dir_rw","muted":false,"pending_wakes":0}"""
                     )
 
-                let member_ = HostJson.decode<GroupMember> document.RootElement |> ok
+                let member_ =
+                    (TestJson.decode ProtocolCodecs.groupMember) document.RootElement |> ok
+
                 Expect.isNone member_.turn_active "stored members never imply group turn ownership"
                 Expect.isNone member_.question "stored members never imply a pending question"
 
-                use encoded = System.Text.Json.JsonDocument.Parse(HostJson.serialize member_)
+                use encoded = System.Text.Json.JsonDocument.Parse(TestJson.text member_)
                 let fields = encoded.RootElement.EnumerateObject() |> Seq.map _.Name |> Set.ofSeq
                 Expect.isFalse (fields.Contains "last_seen_seq") "delivery watermark stays internal"
                 Expect.isFalse (fields.Contains "joined_at") "join timestamp stays internal"
@@ -1022,13 +1288,13 @@ let private wireTests =
             testCase "a nested contract error identifies the field on the second group member"
             <| fun () ->
                 let raw =
-                    """{"kind":"group","id":"x","operation":"create","title":"A","members":[
+                    """{"v":2,"type":"request","id":"x","op":"group","args":{"kind":"create","title":"A","members":[
                       {"kind":"existing_session","session_id":"first","is_coordinator":false},
-                      {"kind":"inline_agent","spec":{"handle":"second","is_coordinator":false,"workspace":"none","model":null}}]}"""
+                      {"kind":"inline_agent","spec":{"handle":"second","is_coordinator":false,"workspace":"none","model":null}}]}}"""
 
                 Expect.equal
                     (Protocol.decode ClientLimits.maxObjectUtf8Bytes raw |> Result.mapError _.text)
-                    (Error "$.members[1].spec.model cannot be null")
+                    (Error "$.args.members[1].spec.model has the wrong value type")
                     "the protocol preserves the index and union field"
 
             testCase "strict decoding rejects obsolete operations, fields and invalid inline specs"
@@ -1038,22 +1304,22 @@ let private wireTests =
                 for raw in
                     [
                         """{"kind":"channel","id":"x","operation":"list"}"""
-                        """{"kind":"group","id":"x","operation":"create","title":"A","mode":"dm","members":[]}"""
-                        """{"kind":"group","id":"x","operation":"create","title":"A","mode":"mention","members":[],"ttl_budget":6}"""
-                        """{"kind":"group","id":"x","operation":"create","title":"A","mode":"mention","members":[{"kind":"human","handle":"user"}]}"""
-                        """{"kind":"group","id":"x","operation":"post","group_id":"r","handle":"user","content":"hi","delivery":{"kind":"note_only"}}"""
-                        """{"kind":"group","id":"x","operation":"post","group_id":"r","content":"hi","mentions":[],"delivery":{"kind":"note_only"}}"""
-                        """{"kind":"group","id":"x","operation":"post","group_id":"r","content":"hi","delivery":{"kind":"wake","member_ids":["same","same"]}}"""
-                        """{"kind":"group","id":"x","operation":"post","group_id":"r","content":"hi","delivery":{"kind":"wake","member_ids":[]}}"""
-                        """{"kind":"group","id":"x","operation":"trigger","group_id":"r","handle":"writer"}"""
-                        """{"kind":"group","id":"x","operation":"update","group_id":"r","expected_revision":0}"""
-                        """{"kind":"group","id":"x","operation":"update","group_id":"r","expected_revision":0,"title":null,"mode":null,"archived":null}"""
-                        """{"kind":"group","id":"x","operation":"delete","group_id":"r","expected_revision":-1}"""
-                        """{"kind":"group","id":"x","operation":"delete","group_id":"r","expected_revision":9223372036854775808}"""
-                        """{"kind":"group","id":"x","operation":"list","page_size":16}"""
-                        """{"kind":"group","id":"x","operation":"post","group_id":"r","content":"post","delivery":"wake"}"""
-                        """{"kind":"group","id":"x","operation":"history","group_id":"r","after":-1}"""
-                        """{"kind":"group","id":"x","operation":"history","group_id":"r","after":9223372036854775808}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"title":"A","mode":"dm","members":[],"kind":"create"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"title":"A","mode":"mention","members":[],"ttl_budget":6,"kind":"create"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"title":"A","mode":"mention","members":[{"kind":"human","handle":"user"}],"kind":"create"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","handle":"user","content":"hi","delivery":{"kind":"note_only"},"kind":"post"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","content":"hi","mentions":[],"delivery":{"kind":"note_only"},"kind":"post"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","content":"hi","delivery":{"kind":"wake","member_ids":["same","same"]},"kind":"post"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","content":"hi","delivery":{"kind":"wake","member_ids":[]},"kind":"post"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","handle":"writer","kind":"trigger"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","expected_revision":0,"kind":"update"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","expected_revision":0,"title":null,"mode":null,"archived":null,"kind":"update"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","expected_revision":-1,"kind":"delete"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","expected_revision":9223372036854775808,"kind":"delete"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"page_size":16,"kind":"list"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","content":"post","delivery":"wake","kind":"post"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","after":-1,"kind":"history"}}"""
+                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","after":9223372036854775808,"kind":"history"}}"""
                     ] do
                     Expect.isError (decode raw) raw
 
@@ -1085,7 +1351,7 @@ let private wireTests =
                                     { inlineSpec "writer" with
                                         workspace = GroupWorkspace.DirRw
                                         role_prompt = None
-                                        reasoning_effort = Some None
+                                        reasoning_effort = Galatea.Protocol.Change.Clear
                                         is_coordinator = false
                                         workdir = Some(Path.Combine(Path.GetTempPath(), requestId ()))
                                     }
@@ -1096,7 +1362,7 @@ let private wireTests =
                 Expect.equal (decode (ClientProtocol.encode create)) (Ok create) "existence is checked by the backend"
 
                 let invalidNotice =
-                    """{"kind":"group_message","group_id":"r","handle":"x","message":{"group_id":"r","seq":1,"id":"m","sender_kind":"human","handle":"x","content":"hi","created_at":0}}"""
+                    """{"v":2,"type":"event","event":"group.message","data":{"group_id":"r","handle":"x","message":{"group_id":"r","seq":1,"id":"m","sender_kind":"human","handle":"x","content":"hi","created_at":0}}}"""
 
                 Expect.isError (ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes invalidNotice) "old actor"
         ]
@@ -1322,7 +1588,7 @@ let private routingTests =
                             do! entered.Task.WaitAsync(TimeSpan.FromSeconds 3.)
 
                             let independent =
-                                Task.Run(fun () -> transport.Publish Notification.ToolCatalogChanged)
+                                Task.Run(fun () -> transport.Publish(ServerFrame.Event HostEvent.ToolCatalogChanged))
 
                             do! independent.WaitAsync(TimeSpan.FromSeconds 2.)
                             do! eviction.WaitAsync(TimeSpan.FromSeconds 2.)
@@ -1513,7 +1779,7 @@ let private routingTests =
                                         }
 
                                     Expect.isGreaterThan
-                                        (Notification.GroupUpdated full
+                                        (ServerFrame.Event(HostEvent.GroupUpdated full)
                                          |> Protocol.encode
                                          |> Encoding.UTF8.GetByteCount)
                                         ClientLimits.maxObjectUtf8Bytes
@@ -1521,8 +1787,10 @@ let private routingTests =
 
                                     for notification in
                                         [
-                                            Notification.Group("subscribe", GroupReply.Subscribed(Some projected))
-                                            Notification.GroupUpdated projected
+                                            ServerFrame.Reply(
+                                                HostReply.Group("subscribe", GroupReply.Subscribed(Some projected))
+                                            )
+                                            ServerFrame.Event(HostEvent.GroupUpdated projected)
                                         ] do
                                         let encoded = NotificationLine.encode notification
 
@@ -1601,7 +1869,7 @@ let private routingTests =
 
                                             after <- page.next_after
                                             more <- after.IsSome
-                                        | other -> failtestf "Expected History, got %A" other
+                                        | other -> failtestf "Expected History, got %O" other
 
                                     Expect.isTrue
                                         (List.ofSeq messages = List.ofSeq expected)
@@ -1739,15 +2007,18 @@ let private subscriptionBoundary =
                 let server =
                     transport.Run(
                         {
+                            sessionDetail = fun _ -> None
                             request = ClientHandlers.respond handle
                             snapshots =
                                 fun () ->
                                     [
-                                        Notification.Host
-                                            {
-                                                instance = transport.Instance
-                                                mode = HostMode.Shared
-                                            }
+                                        ServerFrame.Event(
+                                            HostEvent.Host
+                                                {
+                                                    instance = transport.Instance
+                                                    mode = HostMode.Shared
+                                                }
+                                        )
                                     ]
                             failed = raise
                             stop = deadline.Cancel
@@ -1778,25 +2049,28 @@ let private subscriptionBoundary =
 
                     Expect.equal
                         greeting
-                        (Notification.Host
-                            {
-                                instance = transport.Instance
-                                mode = HostMode.Shared
-                            })
+                        (ServerFrame.Event(
+                            HostEvent.Host
+                                {
+                                    instance = transport.Instance
+                                    mode = HostMode.Shared
+                                }
+                        ))
                         "host handshake"
 
                     let! snapshot = read ()
                     let! update = read ()
 
                     match snapshot, update with
-                    | Notification.Group("sub", GroupReply.Subscribed(Some current)), Notification.GroupUpdated next ->
+                    | ServerFrame.Reply(HostReply.Group("sub", GroupReply.Subscribed(Some current))),
+                      ServerFrame.Event(HostEvent.GroupUpdated next) ->
                         Expect.equal
                             (current.title, next.title)
                             ("two", "three")
                             "pre-capture updates cannot roll back the snapshot"
 
                         Expect.equal current.latest_seq next.latest_seq "metadata edits can share a timeline sequence"
-                    | other -> failtestf "Unexpected subscription stream %A" other
+                    | other -> failtestf "Unexpected subscription stream %O" other
 
                     do! client.Close()
                 finally
@@ -2075,12 +2349,12 @@ exec "$bin/real-git" "$@"
                                         let receipt () =
                                             task {
                                                 match! (send b).WaitAsync(TimeSpan.FromSeconds 3.) with
-                                                | Ok(Notification.Accepted(_, sid, _, _)) ->
+                                                | Ok(ServerFrame.Reply(HostReply.Accepted(_, _, sid, _, _))) ->
                                                     Expect.equal
                                                         sid
                                                         (BackendProjection.sessionText b.id)
                                                         "B receives its own receipt before Git resumes"
-                                                | other -> failtestf "Expected receipt for B: %A" other
+                                                | other -> failtestf "Expected receipt for B: %O" other
                                             }
 
                                         let command =

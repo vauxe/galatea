@@ -34,7 +34,7 @@ type SkillNotice = { source: string; reason: string }
 module Skills =
 
     let private invalidSkill source reason =
-        Error(SkillsFailure.InvalidSkill(sprintf "%s: %s" source reason))
+        Error(SkillsFailure.InvalidSkill($"{source}: {reason}"))
 
     let private containsLink path =
         Path.GetFullPath path |> HostFilePath.containsLink
@@ -67,8 +67,8 @@ module Skills =
                 | :? YamlScalarNode as scalar ->
                     match scalar.Value |> Option.ofObj with
                     | Some text -> Some(Ok text)
-                    | None -> Some(Error(sprintf "%s must be a string" name))
-                | _ -> Some(Error(sprintf "%s must be a string" name))
+                    | None -> Some(Error($"{name} must be a string"))
+                | _ -> Some(Error($"{name} must be a string"))
             else
                 None)
 

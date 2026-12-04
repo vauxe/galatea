@@ -558,7 +558,7 @@ let tests =
                                         }
 
                                     if canonical shown <> canonical wanted then
-                                        failtestf "frame %d: cell (%d, %d) shows %A, expected %A" index x y shown wanted
+                                        failtestf "frame %d: cell (%d, %d) shows %O, expected %O" index x y shown wanted
 
                             match next.Cursor with
                             | ValueSome position ->

@@ -488,9 +488,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                                     if stopped && workerProcess.ExitCode <> 0 then
                                         raise (
                                             IOException(
-                                                sprintf
-                                                    "Avatar worker cleanup failed (exit %d)."
-                                                    workerProcess.ExitCode
+                                                $"Avatar worker cleanup failed (exit {workerProcess.ExitCode})."
                                             )
                                         )
 

@@ -17,7 +17,7 @@ type internal Presentation =
         /// The message each Session's streaming model step follows, from its first delta until its turn is stored.
         steps: Map<SessionId, MessageId option>
         /// The last snapshot published for each Session, so unchanged snapshots are skipped.
-        presented: Map<SessionId, SessionSnapshot * int64>
+        presented: Map<SessionId, SessionDetail * SessionListEntry>
     }
 
 /// What the shell read about one Session after a change.
@@ -43,15 +43,8 @@ module internal Presentation =
         presentation.presented
         |> Map.values
         |> Seq.filter (fun (snapshot, _) -> snapshot.state <> SessionRunState.Closed)
-        |> Seq.sortBy (fun (snapshot, lastActivity) -> -lastActivity, snapshot.session)
-        |> Seq.map (fun (snapshot, _) ->
-            Notification.Session
-                { snapshot with
-                    context =
-                        { snapshot.context with
-                            estimated_tokens = None
-                        }
-                })
+        |> Seq.sortBy (fun (snapshot, row) -> -row.last_activity, snapshot.session)
+        |> Seq.map (fun (_, row) -> ServerFrame.Event(HostEvent.SummaryUpdated row))
         |> List.ofSeq
 
     /// The Session an event concerns.
@@ -90,14 +83,36 @@ module internal Presentation =
     let session context (observed: Observed) presentation =
         let snapshot = observed.Snapshot context
         let id = observed.summary.session.id
-        let entry = snapshot, observed.summary.lastActivityAt.ToUnixTimeMilliseconds()
+
+        let activity, priority =
+            BackendProjection.activity observed.state observed.summary.unfinishedTasks
+
+        let row =
+            {
+                snapshot = SessionSummary.ofDetail snapshot
+                activity = UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes) activity
+                priority = priority
+                last_activity = observed.summary.lastActivityAt.ToUnixTimeMilliseconds()
+            }
+
+        let snapshot =
+            { snapshot with
+                revision =
+                    presentation.presented.TryFind id
+                    |> Option.map (fst >> _.revision)
+                    |> Option.defaultValue 0L
+            }
+
+        let entry = snapshot, row
 
         match presentation.presented.TryFind id with
         | Some prior when prior = entry -> [], presentation
         | prior ->
             [
+                if prior |> Option.forall (snd >> ((<>) row)) then
+                    ServerFrame.Event(HostEvent.SummaryUpdated row)
                 if prior |> Option.forall (fun (previous, _) -> previous <> snapshot) then
-                    Notification.Session snapshot
+                    ServerFrame.Event(HostEvent.Session snapshot)
             ],
             { presentation with
                 presented = presentation.presented.Add(id, entry)
@@ -135,17 +150,19 @@ module internal Presentation =
                     }
 
             [
-                Notification.Delta(
-                    BackendProjection.sessionText id,
-                    after |> Option.map BackendProjection.messageText,
-                    reasoning,
-                    text
+                ServerFrame.Event(
+                    HostEvent.Delta(
+                        BackendProjection.sessionText id,
+                        after |> Option.map BackendProjection.messageText,
+                        reasoning,
+                        text
+                    )
                 )
             ],
             presentation
         | Event.MessageAppended stored ->
             let record =
-                Notification.Message(BackendProjection.messageRecord context fileLength stored)
+                ServerFrame.Event(HostEvent.Message(BackendProjection.messageRecord context fileLength stored))
 
             let message = stored.message
 
@@ -163,13 +180,14 @@ module internal Presentation =
         | Event.PermissionRequested task ->
             let snapshot, presentation = snapshotOf context observed presentation
 
-            Notification.Task(BackendProjection.taskRecord context task) :: snapshot, presentation
+            ServerFrame.Event(HostEvent.Task(BackendProjection.taskRecord context task))
+            :: snapshot,
+            presentation
         | Event.SessionFault(id, reason) ->
             [
-                Notification.Problem
+                ServerFrame.Problem
                     {
-                        id = None
-                        session = Some(BackendProjection.sessionText id)
+                        owner = ProblemOwner.Session(BackendProjection.sessionText id)
                         code = ProblemCode.Internal
                         text = reason
                     }
@@ -177,10 +195,9 @@ module internal Presentation =
             presentation
         | Event.Retry(id, attempt, delay, reason) ->
             [
-                Notification.Problem
+                ServerFrame.Problem
                     {
-                        id = None
-                        session = Some(BackendProjection.sessionText id)
+                        owner = ProblemOwner.Session(BackendProjection.sessionText id)
                         code = ProblemCode.Unavailable
                         text =
                             "Model request attempt "
@@ -194,7 +211,9 @@ module internal Presentation =
             presentation
         | Event.TurnFinished(id, input) ->
             [
-                Notification.TurnFinished(BackendProjection.sessionText id, BackendProjection.messageText input)
+                ServerFrame.Event(
+                    HostEvent.TurnFinished(BackendProjection.sessionText id, BackendProjection.messageText input)
+                )
             ],
             presentation
         | Event.SessionChanged id ->
@@ -209,8 +228,7 @@ module internal Presentation =
 module internal Selectors =
     /// A deterministic plain file name for a root selector.
     let session (selector: string) =
-        let hash = SHA256.HashData(Encoding.UTF8.GetBytes("root\n" + selector))
-        SessionId("s" + Convert.ToHexStringLower(hash).Substring(0, 32))
+        SessionId(SessionTarget.ofSelector selector)
 
 /// A client control on the core.
 [<RequireQualifiedAccess>]
@@ -239,7 +257,7 @@ module internal Controls =
         | ControlRequest.Bind(_, change) when change = BindingRequest.empty ->
             Error "bind requires an execution setting to change."
         | ControlRequest.Bind(session, change) ->
-            RequestChecks.modelOptions change.provider change.model (Option.flatten change.reasoning_effort)
+            RequestChecks.modelOptions change.provider change.model (Change.apply None change.reasoning_effort)
             |> Result.map (fun () -> session, ControlAction.Bind change)
 
     let private isUserInput (stored: StoredMessage) =
@@ -283,7 +301,7 @@ module internal Controls =
                 fun (settings: Settings) ->
                     { settings with
                         model = change.model |> Option.defaultValue settings.model
-                        effort = change.reasoning_effort |> Option.defaultValue settings.effort
+                        effort = Change.apply settings.effort change.reasoning_effort
                         workspace =
                             match directory, settings.workspace with
                             | None, current -> current
@@ -340,7 +358,7 @@ module internal Answers =
 /// One Session in a listing, with the facts its filters read.
 type internal SessionRow =
     {
-        snapshot: SessionSnapshot
+        snapshot: SessionDetail
         activity: string
         priority: int64
         lastActivity: int64
@@ -348,7 +366,7 @@ type internal SessionRow =
     }
 
 module internal Listing =
-    let row (snapshot: SessionSnapshot) state (summary: SessionSummaryRecord) =
+    let row (snapshot: SessionDetail) state (summary: SessionSummaryRecord) =
         let activity, priority = BackendProjection.activity state summary.unfinishedTasks
 
         {
@@ -371,7 +389,7 @@ module internal Listing =
         && (query.state |> Option.forall ((=) snapshot.state))
         && (not query.attention_only || row.priority = 0L)
         && (query.query
-            |> Option.forall (fun text -> SessionSnapshot.matchesQuery text snapshot))
+            |> Option.forall (fun text -> SessionDetail.matchesQuery text snapshot))
 
     /// A page of matching Sessions: those needing attention first, then the most recently active.
     let select (query: SessionsQuery) key matches rows =
@@ -413,8 +431,8 @@ module internal Listing =
             rows
             |> List.map (fun row ->
                 {
-                    snapshot = row.snapshot
-                    activity = row.activity
+                    snapshot = SessionSummary.ofDetail row.snapshot
+                    activity = UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes) row.activity
                     priority = row.priority
                     last_activity = row.lastActivity
                 })
@@ -443,11 +461,12 @@ module internal Listing =
             }
 
         let fits (page: SessionPage) =
-            (HostJson.serializeToUtf8Bytes page).Length <= ClientLimits.maxReplyUtf8Bytes
+            (JsonCodec.encodeToBytes ProtocolCodecs.sessionPage page).Length
+            <= ClientLimits.maxReplyUtf8Bytes
 
         let page = { entries = entries; cursor = None } |> withCursor count
 
-        if fits page || count <= 1 then
+        if fits page then
             page
         else
             // Cursor lengths vary by row, so only the entries alone have a monotonic size.
@@ -465,8 +484,21 @@ module internal Listing =
             let rec fitWithCursor count =
                 let page = prefix count |> withCursor count
 
-                if count = 1 || fits page then
+                if fits page then
                     page
+                elif count = 1 then
+                    // An abbreviated path must never become a checkout action target.
+                    { page with
+                        entries =
+                            page.entries
+                            |> List.map (fun entry ->
+                                { entry with
+                                    snapshot =
+                                        { entry.snapshot with
+                                            workspace = WorkspaceSnapshot.None
+                                        }
+                                })
+                    }
                 else
                     fitWithCursor (count - 1)
 
@@ -544,7 +576,7 @@ module internal Capabilities =
 
                 if
                     Result.isOk (CapabilityPage.validate inherited)
-                    && (HostJson.serializeToUtf8Bytes inherited).Length
+                    && (JsonCodec.encodeToBytes ProtocolCodecs.capabilityPage inherited).Length
                        <= ClientLimits.maxReplyUtf8Bytes
                 then
                     return inherited

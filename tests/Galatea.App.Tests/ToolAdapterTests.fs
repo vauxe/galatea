@@ -213,7 +213,7 @@ let private scope (h: Harness) : ToolScope =
         sessionDirectory = h.sessionDirectory
     }
 
-let private args (value: obj) = JsonSerializer.Serialize value
+let private args (value: obj) = TestJson.text value
 
 let private outcomeOf (operation: Task<ToolResult>) =
     task {
@@ -232,12 +232,12 @@ let private returnedText outcome =
             | Part.Text text -> Some text
             | _ -> None)
         |> String.concat "\n"
-    | other -> failtestf "Expected a returned outcome; received %A" other
+    | other -> failtestf "Expected a returned outcome; received %O" other
 
 let private failedText outcome =
     match outcome with
     | Outcome.Failed text -> text
-    | other -> failtestf "Expected a failed outcome; received %A" other
+    | other -> failtestf "Expected a failed outcome; received %O" other
 
 let private fileCase name (action: Harness -> Task<unit>) =
     testCaseTask name (fun () -> withDirectory "galatea-tools-" (fun root -> action (harness root)))
@@ -277,16 +277,21 @@ let private diffSaveTests =
                         let adapter, arguments =
                             if operation = "edit" then
                                 FileTools.edit h.tracker,
-                                args
-                                    {|
-                                        path = path
-                                        old_string = "before\n"
-                                        new_string = replacement
-                                    |}
+                                args (
+                                    TestJson.objectValue
+                                        [
+                                            "path", box (path)
+                                            "old_string", box ("before\n")
+                                            "new_string", box (replacement)
+                                        ]
+                                )
                             else
-                                FileTools.write h.tracker, args {| path = path; content = replacement |}
+                                FileTools.write h.tracker,
+                                args (TestJson.objectValue [ "path", box (path); "content", box (replacement) ])
 
-                        let! read = run (Composition.readFile h.tracker) h {| path = path |}
+                        let! read =
+                            run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box (path) ])
+
                         returnedText read |> ignore
                         let! outcome = adapter.run context arguments CancellationToken.None |> outcomeOf
                         Expect.equal (File.ReadAllText path) replacement "workspace write committed"
@@ -305,7 +310,7 @@ let private diffSaveTests =
                                 Expect.isTrue (preview.EndsWith '\n') "line-aligned preview"
                                 Expect.stringContains preview "+new line" "preview retains edits"
                             | None -> failtest "the preview was omitted"
-                        | other -> failtestf "expected successful file write, got %A" other
+                        | other -> failtestf "expected successful file write, got %O" other
                     }
     ]
 
@@ -323,7 +328,13 @@ let private atomicWriteTests =
                         for mask, expected in [ 0o022u, 0o644; 0o077u, 0o600 ] do
                             umask mask |> ignore
                             let path = Path.Combine(h.directory, string mask)
-                            let! result = run (FileTools.write h.tracker) h {| path = path; content = "new" |}
+
+                            let! result =
+                                run
+                                    (FileTools.write h.tracker)
+                                    h
+                                    (TestJson.objectValue [ "path", box (path); "content", box ("new") ])
+
                             returnedText result |> ignore
                             Expect.equal (int (File.GetUnixFileMode path)) expected "mode after publication"
 
@@ -342,7 +353,13 @@ let private atomicWriteTests =
                 let path = Path.Combine(h.directory, "executable")
                 File.WriteAllText(path, "original")
                 File.SetUnixFileMode(path, enum 0o6755)
-                let! result = run (FileTools.write h.tracker) h {| path = path; content = "short" |}
+
+                let! result =
+                    run
+                        (FileTools.write h.tracker)
+                        h
+                        (TestJson.objectValue [ "path", box (path); "content", box ("short") ])
+
                 returnedText result |> ignore
                 Expect.equal (File.ReadAllText path) "short" "small buffered replacement"
                 Expect.equal (int (File.GetUnixFileMode path)) 0o6755 "set-ID mode survived flush"
@@ -359,7 +376,12 @@ let private atomicWriteTests =
 
                 try
                     for value in [ "first"; "second" ] do
-                        let! result = run (FileTools.write h.tracker) h {| path = path; content = value |}
+                        let! result =
+                            run
+                                (FileTools.write h.tracker)
+                                h
+                                (TestJson.objectValue [ "path", box (path); "content", box (value) ])
+
                         returnedText result |> ignore
                         Expect.equal (File.ReadAllText path) value "published via search descriptor"
 
@@ -451,11 +473,10 @@ let private atomicWriteTests =
                     let! result =
                         (FileTools.write h.tracker).run
                             context
-                            (args
-                                {|
-                                    path = Path.Combine(parent, target)
-                                    content = "prepared"
-                                |})
+                            (args (
+                                TestJson.objectValue
+                                    [ "path", box (Path.Combine(parent, target)); "content", box ("prepared") ]
+                            ))
                             CancellationToken.None
 
                     if active then
@@ -500,11 +521,7 @@ let private atomicWriteTests =
                         let! _ =
                             (FileTools.write h.tracker).run
                                 context
-                                (args
-                                    {|
-                                        path = "target"
-                                        content = "original"
-                                    |})
+                                (args (TestJson.objectValue [ "path", box ("target"); "content", box ("original") ]))
                                 CancellationToken.None
 
                         ()
@@ -537,7 +554,7 @@ let private atomicWriteTests =
                         let! _ =
                             (FileTools.write h.tracker).run
                                 context
-                                (args {| path = path; content = "updated" |})
+                                (args (TestJson.objectValue [ "path", box (path); "content", box ("updated") ]))
                                 CancellationToken.None
 
                         ()
@@ -584,11 +601,7 @@ let private atomicWriteTests =
                 let! result =
                     (FileTools.write h.tracker).run
                         context
-                        (args
-                            {|
-                                path = "a.txt"
-                                content = "prepared"
-                            |})
+                        (args (TestJson.objectValue [ "path", box ("a.txt"); "content", box ("prepared") ]))
                         CancellationToken.None
 
                 returnedText result.outcome |> ignore
@@ -606,11 +619,7 @@ let private atomicWriteTests =
                 let! result =
                     (FileTools.write h.tracker).run
                         context
-                        (args
-                            {|
-                                path = "a.txt"
-                                content = "discard"
-                            |})
+                        (args (TestJson.objectValue [ "path", box ("a.txt"); "content", box ("discard") ]))
                         CancellationToken.None
 
                 Expect.stringContains (failedText result.outcome) "no longer active" "inactive turn is refused"
@@ -624,25 +633,29 @@ let private readTests =
         <| fun h ->
             task {
                 File.WriteAllText(Path.Combine(h.directory, "a.txt"), "one\ntwo\nthree\nfour\n")
-                let! all = run (Composition.readFile h.tracker) h {| path = "a.txt" |}
+
+                let! all =
+                    run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box ("a.txt") ])
+
                 Expect.equal (returnedText all) "     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour\n" "all lines"
 
                 let! window =
                     run
                         (Composition.readFile h.tracker)
                         h
-                        {|
-                            path = "a.txt"
-                            offset = 2
-                            limit = 2
-                        |}
+                        (TestJson.objectValue [ "path", box ("a.txt"); "offset", box (2); "limit", box (2) ])
 
                 Expect.equal
                     (returnedText window)
                     "     2\ttwo\n     3\tthree\n(More lines follow. Continue with offset 4.)\n"
                     "a window names the next offset"
 
-                let! past = run (Composition.readFile h.tracker) h {| path = "a.txt"; offset = 9 |}
+                let! past =
+                    run
+                        (Composition.readFile h.tracker)
+                        h
+                        (TestJson.objectValue [ "path", box ("a.txt"); "offset", box (9) ])
+
                 Expect.stringContains (failedText past) "past the end" "an offset past the end is refused"
             }
 
@@ -654,7 +667,10 @@ let private readTests =
                 File.WriteAllBytes(path, bytes)
 
                 let! window =
-                    run (Composition.readFile h.tracker) h {| path = "sample.txt"; offset = 2 |}
+                    run
+                        (Composition.readFile h.tracker)
+                        h
+                        (TestJson.objectValue [ "path", box ("sample.txt"); "offset", box (2) ])
 
                 Expect.equal (returnedText window) "     2\t界end\n" "the sampled byte and remaining UTF-8 bytes join"
 
@@ -669,10 +685,14 @@ let private readTests =
             task {
                 Directory.CreateDirectory(Path.Combine(h.sessionDirectory, "tasks")) |> ignore
                 File.WriteAllText(Path.Combine(h.sessionDirectory, "tasks", "t1.out"), "task output\n")
-                let! outcome = run (Composition.readFile h.tracker) h {| path = "tasks/t1.out" |}
+
+                let! outcome =
+                    run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box ("tasks/t1.out") ])
+
                 Expect.equal (returnedText outcome) "     1\ttask output\n" "the task output file is read"
 
-                let! missing = run (Composition.readFile h.tracker) h {| path = "tasks/none.out" |}
+                let! missing =
+                    run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box ("tasks/none.out") ])
 
                 Expect.stringContains
                     (failedText missing)
@@ -728,7 +748,7 @@ let private readTests =
                     services.toolSnapshot.adapters
                     |> List.find (fun tool -> tool.spec.name = "read")
 
-                let! outcome = run read h {| path = "pixel.png" |}
+                let! outcome = run read h (TestJson.objectValue [ "path", box ("pixel.png") ])
                 do! services.close ()
 
                 match outcome with
@@ -745,7 +765,7 @@ let private readTests =
                         (Blocks.ofReply images h.context.session reply)
                         [ Block.Text text; Block.Image(mediaType, saved) ]
                         "a vision-capable Session request presents the same saved image"
-                | other -> failtestf "unexpected image outcome: %A" other
+                | other -> failtestf "unexpected image outcome: %O" other
             }
 
         fileCase "read and edit reject invalid UTF-8 beyond the requested window"
@@ -755,18 +775,24 @@ let private readTests =
                 let bytes = Array.concat [ "first\n"B; Array.create 8192 (byte 'x'); [| 0xffuy |] ]
                 File.WriteAllBytes(path, bytes)
 
-                let! reading = run (Composition.readFile h.tracker) h {| path = path; limit = 1 |}
+                let! reading =
+                    run
+                        (Composition.readFile h.tracker)
+                        h
+                        (TestJson.objectValue [ "path", box (path); "limit", box (1) ])
+
                 Expect.stringContains (failedText reading) "not UTF-8 text" "read validates the entire input"
 
                 let! editing =
                     run
                         (FileTools.edit h.tracker)
                         h
-                        {|
-                            path = path
-                            old_string = "first"
-                            new_string = "second"
-                        |}
+                        (TestJson.objectValue
+                            [
+                                "path", box (path)
+                                "old_string", box ("first")
+                                "new_string", box ("second")
+                            ])
 
                 Expect.stringContains (failedText editing) "not UTF-8 text" "edit uses the same validation"
                 Expect.equal (File.ReadAllBytes path) bytes "invalid bytes survive refusal"
@@ -776,9 +802,16 @@ let private readTests =
         <| fun h ->
             task {
                 File.WriteAllBytes(Path.Combine(h.directory, "blob.bin"), [| 1uy; 0uy; 2uy |])
-                let! directory = run (Composition.readFile h.tracker) h {| path = "." |}
-                let! missing = run (Composition.readFile h.tracker) h {| path = "none.txt" |}
-                let! binary = run (Composition.readFile h.tracker) h {| path = "blob.bin" |}
+
+                let! directory =
+                    run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box (".") ])
+
+                let! missing =
+                    run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box ("none.txt") ])
+
+                let! binary =
+                    run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box ("blob.bin") ])
+
                 Expect.stringContains (failedText directory) "directory" "directories are refused"
                 Expect.stringContains (failedText missing) "not found" "missing files are refused"
                 Expect.stringContains (failedText binary) "binary" "binary files are refused"
@@ -802,7 +835,8 @@ let private fifoTests =
 
                 let! reading =
                     Task
-                        .Run<Outcome>(fun () -> run (Composition.readFile h.tracker) h {| path = path |})
+                        .Run<Outcome>(fun () ->
+                            run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box (path) ]))
                         .WaitAsync(TimeSpan.FromSeconds 2.)
 
                 Expect.stringContains (failedText reading) "seekable" "read refuses nonseekable input"
@@ -813,11 +847,8 @@ let private fifoTests =
                             run
                                 (FileTools.edit h.tracker)
                                 h
-                                {|
-                                    path = path
-                                    old_string = "a"
-                                    new_string = "b"
-                                |})
+                                (TestJson.objectValue
+                                    [ "path", box (path); "old_string", box ("a"); "new_string", box ("b") ]))
                         .WaitAsync(TimeSpan.FromSeconds 2.)
 
                 Expect.stringContains (failedText editing) "seekable" "edit refuses nonseekable input"
@@ -836,11 +867,7 @@ let private editTests =
                     run
                         (FileTools.edit h.tracker)
                         h
-                        {|
-                            path = "code.txt"
-                            old_string = "b = 2"
-                            new_string = "b = 3"
-                        |}
+                        (JsonElement.Parse """{"path":"code.txt","old_string":"b = 2","new_string":"b = 3"}""")
 
                 Expect.stringContains (returnedText outcome) "replaced 1 occurrence" "one replacement"
                 Expect.equal (File.ReadAllText path) "let a = 1\nlet b = 3\n" "the file changed exactly"
@@ -856,21 +883,15 @@ let private editTests =
                     run
                         (FileTools.edit h.tracker)
                         h
-                        {|
-                            path = "code.txt"
-                            old_string = "y"
-                            new_string = "z"
-                        |}
+                        (TestJson.objectValue
+                            [ "path", box ("code.txt"); "old_string", box ("y"); "new_string", box ("z") ])
 
                 let! ambiguous =
                     run
                         (FileTools.edit h.tracker)
                         h
-                        {|
-                            path = "code.txt"
-                            old_string = "x"
-                            new_string = "z"
-                        |}
+                        (TestJson.objectValue
+                            [ "path", box ("code.txt"); "old_string", box ("x"); "new_string", box ("z") ])
 
                 Expect.stringContains (failedText missing) "not found" "absent text is refused"
                 Expect.stringContains (failedText ambiguous) "occurs 3 times" "ambiguous text is refused"
@@ -880,12 +901,8 @@ let private editTests =
                     run
                         (FileTools.edit h.tracker)
                         h
-                        {|
-                            path = "code.txt"
-                            old_string = "x"
-                            new_string = "z"
-                            replace_all = true
-                        |}
+                        (JsonElement.Parse
+                            """{"path":"code.txt","old_string":"x","new_string":"z","replace_all":true}""")
 
                 Expect.stringContains (returnedText all) "replaced 3 occurrences" "every occurrence is replaced"
                 Expect.equal (File.ReadAllText path) "z z z" "replace_all edits every occurrence"
@@ -902,12 +919,13 @@ let private editTests =
                     run
                         (FileTools.edit h.tracker)
                         h
-                        {|
-                            path = path
-                            old_string = "x"
-                            new_string = String('y', 1024)
-                            replace_all = true
-                        |}
+                        (TestJson.objectValue
+                            [
+                                "path", box (path)
+                                "old_string", box ("x")
+                                "new_string", box (String('y', 1024))
+                                "replace_all", box (true)
+                            ])
 
                 Expect.stringContains (failedText outcome) "20 MiB" "expansion refuses through the tool result"
                 Expect.equal (File.ReadAllText path) original "refusal never writes the expanded file"
@@ -927,11 +945,7 @@ let private editTests =
                     run
                         (FileTools.edit h.tracker)
                         h
-                        {|
-                            path = path
-                            old_string = "a"
-                            new_string = "b"
-                        |}
+                        (TestJson.objectValue [ "path", box (path); "old_string", box ("a"); "new_string", box ("b") ])
 
                 Expect.stringContains (failedText editing) "exceeds the configured limit" "edit is bounded"
                 Expect.equal (FileInfo(path).Length) length "the refusal leaves the file intact"
@@ -958,11 +972,12 @@ let private editTests =
                     run
                         (FileTools.edit h.tracker)
                         h
-                        {|
-                            path = path
-                            old_string = "before"
-                            new_string = "edited"
-                        |}
+                        (TestJson.objectValue
+                            [
+                                "path", box (path)
+                                "old_string", box ("before")
+                                "new_string", box ("edited")
+                            ])
 
                 returnedText edited |> ignore
                 verify "#!/bin/sh\necho edited\n"
@@ -971,10 +986,7 @@ let private editTests =
                     run
                         (FileTools.write h.tracker)
                         h
-                        {|
-                            path = path
-                            content = "#!/bin/sh\necho written\n"
-                        |}
+                        (TestJson.objectValue [ "path", box (path); "content", box ("#!/bin/sh\necho written\n") ])
 
                 returnedText written |> ignore
                 verify "#!/bin/sh\necho written\n"
@@ -987,17 +999,17 @@ let private editTests =
                     run
                         (FileTools.write h.tracker)
                         h
-                        {|
-                            path = "nested/dir/new.txt"
-                            content = "first"
-                        |}
+                        (TestJson.objectValue [ "path", box ("nested/dir/new.txt"); "content", box ("first") ])
 
                 let path = Path.Combine(h.directory, "nested", "dir", "new.txt")
                 Expect.stringContains (returnedText created) "Created" "a new file is created"
                 Expect.equal (File.ReadAllText path) "first" "the content is written"
 
                 let! replaced =
-                    run (FileTools.write h.tracker) h {| path = path; content = "second" |}
+                    run
+                        (FileTools.write h.tracker)
+                        h
+                        (TestJson.objectValue [ "path", box (path); "content", box ("second") ])
 
                 Expect.stringContains (returnedText replaced) "Overwrote" "an existing file is overwritten"
                 Expect.equal (File.ReadAllText path) "second" "the new content replaces the old"
@@ -1009,20 +1021,21 @@ let private fileTrackingTests =
         Path.Combine(h.directory, "tracked.txt")
 
     let read h =
-        run (Composition.readFile h.tracker) h {| path = pathOf h |}
+        run (Composition.readFile h.tracker) h (TestJson.objectValue [ "path", box (pathOf h) ])
 
     let write h text =
-        run (FileTools.write h.tracker) h {| path = pathOf h; content = text |}
+        run (FileTools.write h.tracker) h (TestJson.objectValue [ "path", box (pathOf h); "content", box (text) ])
 
     let edit h oldText newText =
         run
             (FileTools.edit h.tracker)
             h
-            {|
-                path = pathOf h
-                old_string = oldText
-                new_string = newText
-            |}
+            (TestJson.objectValue
+                [
+                    "path", box (pathOf h)
+                    "old_string", box (oldText)
+                    "new_string", box (newText)
+                ])
 
     let otherSession (h: Harness) =
         { h with
@@ -1187,7 +1200,7 @@ let private fileTrackingTests =
                 | [| stale; Outcome.Returned _ |] ->
                     expectChanged stale
                     Expect.equal (File.ReadAllText path) "right" "the second Session won"
-                | _ -> failtestf "Expected exactly one successful write, got %A" outcomes
+                | _ -> failtestf "Expected exactly one successful write, got %O" outcomes
             }
     ]
 
@@ -1201,29 +1214,30 @@ let private targetTests =
                 File.WriteAllText(Path.Combine(h.sessionDirectory, "results", "r.txt"), "saved")
 
                 Expect.equal
-                    ((Composition.readFile h.tracker).target s (args {| path = "src/a.fs" |}))
+                    ((Composition.readFile h.tracker).target
+                        s
+                        (args (TestJson.objectValue [ "path", box ("src/a.fs") ])))
                     (Ok(Target.Path(Path.Combine(h.directory, "src", "a.fs"))))
                     "relative reads resolve in the working directory"
 
                 Expect.equal
-                    ((Composition.readFile h.tracker).target s (args {| path = "results/r.txt" |}))
+                    ((Composition.readFile h.tracker).target
+                        s
+                        (args (TestJson.objectValue [ "path", box ("results/r.txt") ])))
                     (Ok(Target.Path(Path.Combine(h.sessionDirectory, "results", "r.txt"))))
                     "Session files resolve in the Session directory"
 
                 Expect.equal
                     ((FileTools.edit h.tracker).target
                         s
-                        (args
-                            {|
-                                path = "../outside.txt"
-                                old_string = "a"
-                                new_string = "b"
-                            |}))
+                        (args (JsonElement.Parse """{"path":"../outside.txt","old_string":"a","new_string":"b"}""")))
                     (Ok(Target.Path(Path.GetFullPath(Path.Combine(h.directory, "..", "outside.txt")))))
                     "edit targets are normalized"
 
                 Expect.equal
-                    ((FileTools.write h.tracker).target s (args {| path = "tasks/t.out"; content = "" |}))
+                    ((FileTools.write h.tracker).target
+                        s
+                        (args (TestJson.objectValue [ "path", box ("tasks/t.out"); "content", box ("") ])))
                     (Ok(Target.Path(Path.Combine(h.directory, "tasks", "t.out"))))
                     "writes never resolve to Session files"
 
@@ -1231,7 +1245,7 @@ let private targetTests =
                     (ShellTool.target
                         true
                         (ShellAccess.Workspace NetworkAccess.Offline)
-                        (args {| command = "git status && ls" |}))
+                        (args (TestJson.objectValue [ "command", box ("git status && ls") ])))
                     (Ok(Target.Command(CommandScope.OfflineSandbox, "git status && ls")))
                     "shell targets the command"
 
@@ -1243,7 +1257,7 @@ let private targetTests =
                     (ShellTool.target
                         true
                         (ShellAccess.Workspace NetworkAccess.Offline)
-                        (args {| command = "ls"; timeout_ms = 0 |}))
+                        (args (TestJson.objectValue [ "command", box ("ls"); "timeout_ms", box (0) ])))
                     "timeouts are positive"
 
                 Expect.isError ((FileTools.edit h.tracker).target s "[]") "arguments must be an object"
@@ -1558,11 +1572,7 @@ let private pathPermissionTests =
                     check
                         PermissionMode.Ask
                         (FileTools.edit h.tracker)
-                        {|
-                            path = path
-                            old_string = "a"
-                            new_string = "b"
-                        |}
+                        (TestJson.objectValue [ "path", box (path); "old_string", box ("a"); "new_string", box ("b") ])
                         expected
                         decision
 
@@ -1575,17 +1585,14 @@ let private pathPermissionTests =
                 check
                     PermissionMode.Ask
                     (FileTools.write h.tracker)
-                    {|
-                        path = "linked-dir/new/sub/file"
-                        content = ""
-                    |}
+                    (TestJson.objectValue [ "path", box ("linked-dir/new/sub/file"); "content", box ("") ])
                     (Path.Combine(root, "new/sub/file"))
                     Decision.Ask
 
                 check
                     PermissionMode.Ask
                     (Composition.readFile h.tracker)
-                    {| path = "linked-file" |}
+                    (TestJson.objectValue [ "path", box ("linked-file") ])
                     outside
                     Decision.Ask
             }
@@ -1599,11 +1606,7 @@ let private pathPermissionTests =
                 File.WriteAllText(outside, "unchanged")
 
                 let arguments =
-                    args
-                        {|
-                            path = "destination.txt"
-                            content = "updated"
-                        |}
+                    args (TestJson.objectValue [ "path", box ("destination.txt"); "content", box ("updated") ])
 
                 let target =
                     (FileTools.write h.tracker).target (scope h) arguments
@@ -1645,10 +1648,10 @@ let private skillTests =
 
                 Expect.isEmpty notices "BOM is accepted"
                 let adapter = adapter.Value
-                let! loaded = run adapter h {| name = "demo" |}
+                let! loaded = run adapter h (TestJson.objectValue [ "name", box ("demo") ])
                 Expect.stringContains (returnedText loaded) "Instructions." "skill loads"
                 File.Delete file
-                let! missing = run adapter h {| name = "demo" |}
+                let! missing = run adapter h (TestJson.objectValue [ "name", box ("demo") ])
                 Expect.stringContains (failedText missing) "no longer exists." "missing files have a useful refusal"
             }
         fileCase "skill lists installed Skills and loads one"
@@ -1675,19 +1678,19 @@ let private skillTests =
                         "demo: Demonstrates Skills."
                         "the catalog is described"
 
-                    let! listed = run adapter h (obj ())
+                    let! listed = run adapter h JsonFixture.empty
                     Expect.stringContains (returnedText listed) "- demo: Demonstrates Skills." "the catalog is listed"
-                    let! loaded = run adapter h {| name = "demo" |}
+                    let! loaded = run adapter h (TestJson.objectValue [ "name", box ("demo") ])
                     Expect.stringContains (returnedText loaded) "Follow the demo steps." "the instructions are loaded"
                     Expect.stringContains (returnedText loaded) demo "the Skill directory is named"
-                    let! unknown = run adapter h {| name = "other" |}
+                    let! unknown = run adapter h (TestJson.objectValue [ "name", box ("other") ])
                     Expect.stringContains (failedText unknown) "Unknown Skill" "unknown Skills are refused"
 
                     do
                         use file = File.OpenWrite(Path.Combine(demo, "SKILL.md"))
                         file.SetLength(256L * 1024L + 1L)
 
-                    let! oversized = run adapter h {| name = "demo" |}
+                    let! oversized = run adapter h (TestJson.objectValue [ "name", box ("demo") ])
 
                     Expect.stringContains
                         (failedText oversized)
@@ -1724,7 +1727,7 @@ let private skillTests =
                              notice.Contains("built-in Skill '" + name + "' takes precedence")))
                         name
 
-                let! list = run adapter h (obj ())
+                let! list = run adapter h JsonFixture.empty
                 Expect.stringContains (returnedText list) "- galatea-guide:" "listed by name"
                 Expect.stringContains adapter.spec.description "- galatea-guide:" "advertised to the model"
 
@@ -1737,7 +1740,8 @@ let private skillTests =
                     "- galatea-query: Full SQLite schema"
                     "query reference is listed"
 
-                let! reference = run adapter h {| name = "galatea-query" |}
+                let! reference =
+                    run adapter h (TestJson.objectValue [ "name", box ("galatea-query") ])
 
                 for term in
                     [
@@ -1776,7 +1780,7 @@ let private skillTests =
                 for name in [ "galatea-review"; "galatea-race" ] do
                     Expect.stringContains (returnedText list) name "recipe appears in full catalog"
                     Expect.stringContains adapter.spec.description name "recipe offered to the model"
-                    let! loaded = run adapter h {| name = name |}
+                    let! loaded = run adapter h (TestJson.objectValue [ "name", box (name) ])
 
                     if name = "galatea-review" then
                         for term in
@@ -1841,7 +1845,7 @@ let private skillTests =
             task {
                 match SkillTool.create [ Path.Combine(h.directory, "none") ] with
                 | Ok(None, []) -> ()
-                | other -> failtestf "unexpected activation: %A" other
+                | other -> failtestf "unexpected activation: %O" other
             }
     ]
 
@@ -1918,7 +1922,11 @@ let private optionalToolTests =
                     >> Result.map (fun image -> image.mediaType, image.bytes)
 
                 let result raw =
-                    JsonSerializer.Deserialize<ModelContextProtocol.Protocol.CallToolResult>(raw: string)
+                    JsonElement
+                        .Parse(raw: string)
+                        .Deserialize<ModelContextProtocol.Protocol.CallToolResult>(
+                            ModelContextProtocol.McpJsonUtilities.ProtocolOptions
+                        )
                     |> nonNull
                     |> McpToolAdapters.outcome prepareImage h.context "echo"
 
@@ -1938,7 +1946,7 @@ let private optionalToolTests =
                     Expect.stringContains audio "audio/wav" "audio is summarized"
                     Expect.stringContains link "file:///item" "the resource link is visible"
                     Expect.equal structured """{"a":1}""" "structured content follows content"
-                | other -> failtestf "unexpected MCP outcome: %A" other
+                | other -> failtestf "unexpected MCP outcome: %O" other
 
                 let failed =
                     result """{"isError":true,"content":[{"type":"text","text":"bad"}],"structuredContent":{"a":1}}"""
@@ -2076,7 +2084,7 @@ let private shellPassEnvironment =
             try
                 Environment.SetEnvironmentVariable(allowed, value)
                 Environment.SetEnvironmentVariable(hidden, "filtered")
-                let! before = run shell h {| command = absent |}
+                let! before = run shell h (TestJson.objectValue [ "command", box (absent) ])
                 Expect.stringContains (returnedText before) "Exit code: 0" "credentials are stripped by default"
 
                 let initial = configuration.Get None |> requireOk "settings"
@@ -2094,9 +2102,8 @@ let private shellPassEnvironment =
                     run
                         shell
                         h
-                        {|
-                            command = prefix + """printf '%s\n' "$GALATEA_SHELL_TEST_ALLOWED" """
-                        |}
+                        (TestJson.objectValue
+                            [ "command", box (prefix + """printf '%s\n' "$GALATEA_SHELL_TEST_ALLOWED" """) ])
 
                 Expect.equal
                     (returnedText after)
@@ -2107,11 +2114,12 @@ let private shellPassEnvironment =
                     run
                         shell
                         h
-                        {|
-                            command = absent
-                            description = "check fixture variables"
-                            unsandboxed = true
-                        |}
+                        (TestJson.objectValue
+                            [
+                                "command", box (absent)
+                                "description", box ("check fixture variables")
+                                "unsandboxed", box (true)
+                            ])
 
                 Expect.equal (returnedText direct) "(no output)\nExit code: 0" "configured pass_env is sandbox-only"
 
@@ -2140,7 +2148,7 @@ let private shellPassEnvironment =
                 |> requireOk "hook update"
                 |> ignore
 
-                let! outcome = run shell h {| command = "true" |}
+                let! outcome = run shell h (TestJson.objectValue [ "command", box ("true") ])
                 Expect.equal outcome (Outcome.Denied "live hook refused") "same adapter evaluates the new hook"
             finally
                 Environment.SetEnvironmentVariable(allowed, fst previous)
@@ -2188,11 +2196,14 @@ let private shellBoundary =
                         run
                             regular
                             h
-                            {|
-                                command =
-                                    """test -z "$CC" && test -z "$GALATEA_TEST_API_TOKEN" && test -n "$PATH" && printf built > local && """
-                                    + curl offlineEndpoint
-                            |}
+                            (TestJson.objectValue
+                                [
+                                    "command",
+                                    box (
+                                        """test -z "$CC" && test -z "$GALATEA_TEST_API_TOKEN" && test -n "$PATH" && printf built > local && """
+                                        + curl offlineEndpoint
+                                    )
+                                ])
 
                     Expect.stringEnds (returnedText offline) "Exit code: 7" "offline connection fails"
 
@@ -2205,11 +2216,14 @@ let private shellBoundary =
                         run
                             child
                             h
-                            {|
-                                command =
-                                    "find . -name local; if touch unintended; then exit 90; fi; "
-                                    + curl offlineEndpoint
-                            |}
+                            (TestJson.objectValue
+                                [
+                                    "command",
+                                    box (
+                                        "find . -name local; if touch unintended; then exit 90; fi; "
+                                        + curl offlineEndpoint
+                                    )
+                                ])
 
                     let output = returnedText denied
                     Expect.stringContains output "./local" "read-only shell can inspect the workspace"
@@ -2227,29 +2241,28 @@ let private shellBoundary =
                         run
                             child
                             h
-                            {|
-                                command =
-                                    $"curl --silent --show-error --max-time 2 --unix-socket '%s{socketPath}' http://localhost/"
-                            |}
+                            (TestJson.objectValue
+                                [
+                                    "command",
+                                    box (
+                                        $"curl --silent --show-error --max-time 2 --unix-socket '%s{socketPath}' http://localhost/"
+                                    )
+                                ])
 
                     Expect.stringEnds
                         (returnedText localConnection)
                         "Exit code: 7"
                         "offline socket calls cannot reach a host service"
 
-                    let! incompatible = run child h {| command = "true"; network = true |}
+                    let! incompatible =
+                        run child h (TestJson.objectValue [ "command", box ("true"); "network", box (true) ])
+
                     Expect.stringContains (failedText incompatible) "network" "child rejects the network argument"
 
                     let accepted = listener.AcceptTcpClientAsync()
 
                     let running =
-                        run
-                            regular
-                            h
-                            {|
-                                command = curl loopback
-                                network = true
-                            |}
+                        run regular h (TestJson.objectValue [ "command", box (curl loopback); "network", box (true) ])
 
                     use! connection = accepted.WaitAsync(TimeSpan.FromSeconds 5.)
                     connection.Dispose()
@@ -2326,12 +2339,10 @@ let private shellTests =
                                 { h.context with
                                     write = fun _ -> raise failure
                                 }
-                                (args
-                                    {|
-                                        command = "printf data; exec sleep 30"
-                                        description = "log fixture"
-                                        unsandboxed = true
-                                    |})
+                                (args (
+                                    JsonElement.Parse
+                                        """{"command":"printf data; exec sleep 30","description":"log fixture","unsandboxed":true}"""
+                                ))
                                 token),
                         (fun result ->
                             settled <- Some result.outcome
@@ -2400,12 +2411,10 @@ let private shellTests =
                     ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) (fun () -> allowed) root
 
                 let input =
-                    args
-                        {|
-                            command = "touch ran"
-                            description = "create a fixture"
-                            unsandboxed = true
-                        |}
+                    args (
+                        JsonElement.Parse
+                            """{"command":"touch ran","description":"create a fixture","unsandboxed":true}"""
+                    )
 
                 Expect.isOk (adapter.target (scope h) input) "admitted"
 
@@ -2461,11 +2470,12 @@ let private shellTests =
                             run
                                 adapter
                                 h
-                                {|
-                                    command = command
-                                    description = "inspect fixture"
-                                    unsandboxed = true
-                                |}
+                                (TestJson.objectValue
+                                    [
+                                        "command", box (command)
+                                        "description", box ("inspect fixture")
+                                        "unsandboxed", box (true)
+                                    ])
 
                         let! result =
                             host
@@ -2489,12 +2499,10 @@ let private shellTests =
                                 { h.context with
                                     directory = Some(Path.Combine(h.directory, "missing"))
                                 }
-                                (args
-                                    {|
-                                        command = "true"
-                                        description = "invalid cwd"
-                                        unsandboxed = true
-                                    |})
+                                (args (
+                                    JsonElement.Parse
+                                        """{"command":"true","description":"invalid cwd","unsandboxed":true}"""
+                                ))
                                 CancellationToken.None
 
                         Expect.stringContains (failedText missing.outcome) "working directory" "invalid launch"
@@ -2513,18 +2521,18 @@ let private shellTests =
                 let command = "cat " + quote path
 
                 let host =
-                    {|
-                        command = command
-                        description = "read fixture"
-                        unsandboxed = true
-                    |}
+                    (TestJson.objectValue
+                        [
+                            "command", box (command)
+                            "description", box ("read fixture")
+                            "unsandboxed", box (true)
+                        ])
 
                 let! sandboxed =
                     shellRun
                         h
-                        {|
-                            command = "if " + command + "; then exit 1; else echo hidden; fi"
-                        |}
+                        (TestJson.objectValue
+                            [ "command", box ("if " + command + "; then exit 1; else echo hidden; fi") ])
                         CancellationToken.None
 
                 Expect.stringContains
@@ -2569,7 +2577,9 @@ let private shellTests =
                         }
                         adapter
 
-                let! denied = run guarded h {| host with command = "touch denied" |}
+                let! denied =
+                    run guarded h (TestJson.overlay host [ "command", box ("touch denied") ])
+
                 Expect.equal denied (Outcome.Denied "blocked") "pre hook denied"
                 Expect.isFalse (File.Exists(Path.Combine(h.directory, "denied"))) "no command ran"
             }
@@ -2596,12 +2606,13 @@ let private shellTests =
                     let pending =
                         shellRun
                             h
-                            {|
-                                command = command
-                                unsandboxed = true
-                                description = "lock test"
-                                timeout_ms = timeout
-                            |}
+                            (TestJson.objectValue
+                                [
+                                    "command", box (command)
+                                    "unsandboxed", box (true)
+                                    "description", box ("lock test")
+                                    "timeout_ms", box (timeout)
+                                ])
                             deadline.Token
 
                     match ending with
@@ -2642,7 +2653,7 @@ let private shellTests =
         <| fun h ->
             task {
                 let marker = Path.Combine(h.directory, "ran")
-                let command = {| command = "printf ran > ran" |}
+                let command = (TestJson.objectValue [ "command", box ("printf ran > ran") ])
 
                 let stale =
                     { h with
@@ -2656,7 +2667,7 @@ let private shellTests =
 
                 match refused.outcome with
                 | Outcome.Failed reason -> Expect.stringContains reason "no longer active" "stale turn is refused"
-                | other -> failtestf "Expected refusal, got %A" other
+                | other -> failtestf "Expected refusal, got %O" other
 
                 Expect.isFalse (File.Exists marker) "stale invocation never spawned a subprocess"
                 let! executed = shellRun h command CancellationToken.None
@@ -2674,9 +2685,8 @@ let private shellTests =
                 let pending =
                     shellRun
                         h
-                        {|
-                            command = "echo first; while [ ! -e release ]; do sleep 0.02; done; echo second"
-                        |}
+                        (JsonElement.Parse
+                            """{"command":"echo first; while [ ! -e release ]; do sleep 0.02; done; echo second"}""")
                         deadline.Token
 
                 let! streamed =
@@ -2706,9 +2716,7 @@ let private shellTests =
                 let! outcome =
                     shellRun
                         h
-                        {|
-                            command = "pwd; echo err >&2; exit 3"
-                        |}
+                        (TestJson.objectValue [ "command", box ("pwd; echo err >&2; exit 3") ])
                         CancellationToken.None
 
                 let text = returnedText outcome.outcome
@@ -2725,10 +2733,7 @@ let private shellTests =
                 let! outcome =
                     shellRun
                         h
-                        {|
-                            command = "sleep 60"
-                            timeout_ms = 500
-                        |}
+                        (TestJson.objectValue [ "command", box ("sleep 60"); "timeout_ms", box (500) ])
                         watchdog.Token
 
                 let text = failedText outcome.outcome
@@ -2752,7 +2757,8 @@ let private shellTests =
                     + quote marker
                     + " & wait"
 
-                let pending = shellRun h {| command = command |} cancellation.Token
+                let pending =
+                    shellRun h (TestJson.objectValue [ "command", box (command) ]) cancellation.Token
 
                 do! Fixtures.eventually 10. "the sandboxed background child starts" (fun () -> File.Exists marker)
                 Expect.isFalse (Fixtures.lockReleased held) "the child holds the lock before cancellation"
@@ -2840,11 +2846,7 @@ let private shellTests =
                                 { h.context with
                                     directory = Some alias
                                 }
-                                (args
-                                    {|
-                                        command = command
-                                        timeout_ms = 10000
-                                    |})
+                                (args (TestJson.objectValue [ "command", box (command); "timeout_ms", box (10000) ]))
                                 CancellationToken.None
 
                         let output = returnedText outcome.outcome
@@ -2879,10 +2881,7 @@ let private shellTests =
                                 { h.context with
                                     directory = Some worktree
                                 }
-                                (args
-                                    {|
-                                        command = "printf worktree > created.txt"
-                                    |})
+                                (args (TestJson.objectValue [ "command", box ("printf worktree > created.txt") ]))
                                 CancellationToken.None
 
                         Expect.stringContains
@@ -3087,7 +3086,7 @@ let private propertyTests =
             | Outcome.Unknown text ->
                 Expect.stringContains text "[Output capture failed: broken]" "capture failure is noted"
                 Expect.stringContains text "process failed: lost" "process failure is unknown"
-            | other -> failtestf "unexpected outcome: %A" other
+            | other -> failtestf "unexpected outcome: %O" other
 
         testCase "Plan and child shells reject root fields even when explicitly false"
         <| fun () ->
@@ -3161,7 +3160,7 @@ let private propertyTests =
                         yield """"unsandboxed":true""" + description
                     for network in [ "true"; "false"; "null" ] do
                         yield """"unsandboxed":true,"description":"reason","network":""" + network
-                    for value in [ "null"; "0"; "[]"; "{}"; JsonSerializer.Serialize "true" ] do
+                    for value in [ "null"; "0"; "[]"; "{}"; TestJson.text "true" ] do
                         yield """"description":"reason","unsandboxed":""" + value
                 ] do
                 Expect.isError (ShellTool.parse true access ("""{"command":"pwd",""" + fields + "}")) fields
@@ -3254,7 +3253,7 @@ let private propertyTests =
 
                 Expect.equal (adapter.inlineWait arguments) wait "the wait follows the request"
 
-            for value in [ "null"; "0"; JsonSerializer.Serialize "true"; "{}"; "[]" ] do
+            for value in [ "null"; "0"; TestJson.text "true"; "{}"; "[]" ] do
                 let arguments = """{"command":"ls","background":""" + value + "}"
 
                 Expect.equal
@@ -3300,7 +3299,7 @@ let private propertyTests =
 let private patchOf =
     function
     | Outcome.Returned [ Part.Text _; Part.Diff(preview, file) ] -> preview, file
-    | result -> failtestf "Expected a diff after a text summary, got %A" result
+    | result -> failtestf "Expected a diff after a text summary, got %O" result
 
 let private diffTests =
     [
@@ -3338,10 +3337,7 @@ let private diffTests =
                     run
                         (FileTools.write h.tracker)
                         h
-                        {|
-                            path = "new.txt"
-                            content = "plain\n"
-                        |}
+                        (TestJson.objectValue [ "path", box ("new.txt"); "content", box ("plain\n") ])
 
                 let patch, saved = patchOf created
                 Expect.equal saved None "small patch is inline"
@@ -3351,10 +3347,7 @@ let private diffTests =
                     run
                         (FileTools.write h.tracker)
                         h
-                        {|
-                            path = "new.txt"
-                            content = "second\n"
-                        |}
+                        (TestJson.objectValue [ "path", box ("new.txt"); "content", box ("second\n") ])
 
                 Expect.stringContains (fst (patchOf overwritten)) "-plain\n+second\n" "overwrite includes old text"
 
@@ -3364,11 +3357,12 @@ let private diffTests =
                     run
                         (FileTools.edit h.tracker)
                         h
-                        {|
-                            path = "new.txt"
-                            old_string = "second\n"
-                            new_string = lines
-                        |}
+                        (TestJson.objectValue
+                            [
+                                "path", box ("new.txt")
+                                "old_string", box ("second\n")
+                                "new_string", box (lines)
+                            ])
 
                 let preview, saved = patchOf edited
 
@@ -3386,11 +3380,14 @@ let private diffTests =
                 File.WriteAllBytes(binary, [| 0uy; 45uy |])
 
                 let! replaced =
-                    run (FileTools.write h.tracker) h {| path = binary; content = "text" |}
+                    run
+                        (FileTools.write h.tracker)
+                        h
+                        (TestJson.objectValue [ "path", box (binary); "content", box ("text") ])
 
                 match replaced with
                 | Outcome.Returned [ Part.Text _ ] -> ()
-                | result -> failtestf "Binary predecessor must not be shown in a diff: %A" result
+                | result -> failtestf "Binary predecessor must not be shown in a diff: %O" result
             }
 
         for operation in [ "edit"; "write" ] do
@@ -3414,14 +3411,17 @@ let private diffTests =
                     let adapter, arguments =
                         if operation = "edit" then
                             FileTools.edit h.tracker,
-                            args
-                                {|
-                                    path = path
-                                    old_string = "before"
-                                    new_string = "after"
-                                |}
+                            args (
+                                TestJson.objectValue
+                                    [
+                                        "path", box (path)
+                                        "old_string", box ("before")
+                                        "new_string", box ("after")
+                                    ]
+                            )
                         else
-                            FileTools.write h.tracker, args {| path = path; content = "after" |}
+                            FileTools.write h.tracker,
+                            args (TestJson.objectValue [ "path", box (path); "content", box ("after") ])
 
                     do!
                         Galatea.TestSupport.throwsTask<OperationCanceledException>
@@ -3458,13 +3458,12 @@ let private diffTests =
                 let operations =
                     [
                         FileTools.edit h.tracker,
-                        args
-                            {|
-                                path = path
-                                old_string = before
-                                new_string = after
-                            |}
-                        FileTools.write h.tracker, args {| path = path; content = after |}
+                        args (
+                            TestJson.objectValue
+                                [ "path", box (path); "old_string", box (before); "new_string", box (after) ]
+                        )
+                        FileTools.write h.tracker,
+                        args (TestJson.objectValue [ "path", box (path); "content", box (after) ])
                     ]
 
                 let saved () =
@@ -3561,7 +3560,7 @@ let private proxyTests =
                 let adapter = WebFetchTool.createWith pool selector (fun _ _ -> Decision.Allow)
 
                 for url in [ "http://localhost/"; "http://192.168.1.1/" ] do
-                    let! outcome = run adapter h {| url = url |}
+                    let! outcome = run adapter h (TestJson.objectValue [ "url", box (url) ])
                     Expect.isNotEmpty (failedText outcome) url
 
                 Expect.isEmpty routed "invalid hosts never reach the selector"
@@ -3592,7 +3591,9 @@ let private proxyTests =
                             do! stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 " + response), timeout.Token)
                     }
 
-                let! outcome = run adapter h {| url = "http://proxy.test/start" |}
+                let! outcome =
+                    run adapter h (TestJson.objectValue [ "url", box ("http://proxy.test/start") ])
+
                 Expect.stringEnds (returnedText outcome) "ok" "both redirects completed"
                 do! serve
 
@@ -3605,7 +3606,10 @@ let private proxyTests =
                 Expect.sequenceEqual lookups [ "proxy.test"; "proxy.test" ] "only non-bypassed hops resolve an endpoint"
                 Expect.sequenceEqual direct [ "http://direct.test/middle" ] "only the bypassed redirect went direct"
                 listener.Stop()
-                let! unavailable = run adapter h {| url = "http://proxy.test/end" |}
+
+                let! unavailable =
+                    run adapter h (TestJson.objectValue [ "url", box ("http://proxy.test/end") ])
+
                 Expect.isNotEmpty (failedText unavailable) "a proxy connection failure fails the fetch"
                 Expect.sequenceEqual direct [ "http://direct.test/middle" ] "failed proxy connection never falls back"
             }
@@ -3776,7 +3780,10 @@ let private webTests =
                 use cancel = new CancellationTokenSource()
 
                 let fetch =
-                    adapter.run h.context (args {| url = "http://direct.test/" |}) cancel.Token
+                    adapter.run
+                        h.context
+                        (args (TestJson.objectValue [ "url", box ("http://direct.test/") ]))
+                        cancel.Token
 
                 try
                     do! entered.Task.WaitAsync(wait)
@@ -3818,7 +3825,7 @@ let private webTests =
                             run
                                 (WebFetchTool.createWith pool selector (fun _ _ -> Decision.Allow))
                                 h
-                                {| url = "http://direct.test/" |}
+                                (TestJson.objectValue [ "url", box ("http://direct.test/") ])
                     }
 
                 let! blocked = fetch (fun _ -> true) (fun _ -> Uri "http://proxy.test/")
@@ -3863,12 +3870,12 @@ let private webTests =
                         "http://127.0.0.1./"
                         "http://192.0.2.1/"
                     ] do
-                    Expect.isError (adapter.target (scope h) (args {| url = url |})) url
-                    let! outcome = run adapter h {| url = url |}
+                    Expect.isError (adapter.target (scope h) (args (TestJson.objectValue [ "url", box (url) ]))) url
+                    let! outcome = run adapter h (TestJson.objectValue [ "url", box (url) ])
                     Expect.isNotEmpty (failedText outcome) url
 
                 Expect.equal
-                    (adapter.target (scope h) (args {| url = "https://192.0.78.24/" |}))
+                    (adapter.target (scope h) (args (TestJson.objectValue [ "url", box ("https://192.0.78.24/") ])))
                     (Ok(Target.Url "https://192.0.78.24/"))
                     "the public address is admitted"
             }
@@ -3895,7 +3902,10 @@ let private webTests =
                     task {
                         use pool = new HttpPool(handler)
                         let adapter = WebFetchTool.createWith pool (WebProxy()) decide
-                        let! outcome = run adapter h {| url = "https://example.com/start" |}
+
+                        let! outcome =
+                            run adapter h (TestJson.objectValue [ "url", box ("https://example.com/start") ])
+
                         return outcome, List.ofSeq seen
                     }
 
@@ -3988,7 +3998,11 @@ let private webTests =
                             }
 
                         let! outcome =
-                            adapter.run context (args {| url = start |}) CancellationToken.None |> outcomeOf
+                            adapter.run
+                                context
+                                (args (TestJson.objectValue [ "url", box (start) ]))
+                                CancellationToken.None
+                            |> outcomeOf
 
                         return outcome, List.ofSeq seen
                     }
@@ -4044,10 +4058,7 @@ let private webTests =
                             run
                                 (WebFetchTool.createWith pool (WebProxy()) (fun _ _ -> Decision.Ask))
                                 h
-                                {|
-                                    url = "https://example.com/"
-                                    max_chars = 1_000
-                                |}
+                                (TestJson.objectValue [ "url", box ("https://example.com/"); "max_chars", box (1_000) ])
                     }
 
                 let oversized =

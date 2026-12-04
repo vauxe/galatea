@@ -72,63 +72,8 @@ module ClientLimits =
     /// Maximum UTF-8 bytes in one approval or user question prompt.
     let maxQuestionUtf8Bytes = 32_768
 
-/// Serialization of host-to-client messages.
-/// An absent value (`None`) is an omitted member, never `null`; a member the host always writes keeps its value.
-module HostJson =
-    let tag = "kind"
-
-    let caseName (name: string) =
-        JsonNamingPolicy.SnakeCaseLower.ConvertName name
-
-    let private wireContracts = WireContract.ConverterFactory(tag, caseName)
-
-    let private options =
-        let value = JsonSerializerOptions(JsonSerializerOptions.Strict)
-        value.RespectRequiredConstructorParameters <- false
-        value.Converters.Add(WireValueConverter())
-        value.Converters.Add wireContracts
-
-        JsonFSharpOptions
-            .Default()
-            .WithTypes(JsonFSharpTypes.Unions ||| JsonFSharpTypes.Options)
-            .WithUnionInternalTag()
-            .WithUnionNamedFields()
-            .WithUnionTagName(tag)
-            .WithUnionTagNamingPolicy(JsonNamingPolicy.SnakeCaseLower)
-            .WithUnionAllowUnorderedTag()
-            .WithSkippableOptionFields(SkippableOptionFields.Always)
-            .AddToJsonSerializerOptions(value)
-
-        value.DefaultIgnoreCondition <- JsonIgnoreCondition.WhenWritingNull
-        value.MakeReadOnly true
-        value
-
-    let private decoder = wireContracts.Decoder options
-
-    let decode<'T> (root: JsonElement) =
-        if WireContract.applies typeof<'T> then
-            WireContract.decode decoder typeof<'T> root |> Result.map unbox<'T>
-        else
-            decoder.Decode<'T> root
-
-    let internal decodeProperties<'T> properties =
-        WireContract.decodeProperties decoder typeof<'T> properties
-        |> Result.map unbox<'T>
-
-    let serialize (value: 'T) =
-        JsonSerializer.Serialize(value, options)
-
-    let serializeToNode (value: 'T) =
-        JsonSerializer.SerializeToNode(value, options)
-
-    let serializeToElement (value: 'T) =
-        JsonSerializer.SerializeToElement(value, options)
-
-    let serializeToUtf8Bytes (value: 'T) =
-        JsonSerializer.SerializeToUtf8Bytes(value, options)
-
 /// An opaque retained-record identity, distinct from a rendered entry key.
-[<Struct; JsonConverter(typeof<WireValueConverter>)>]
+[<Struct>]
 type RecordId =
     private
     | RecordId of string
@@ -145,13 +90,8 @@ type RecordId =
     static member create value =
         RecordId.tryCreate value |> Result.defaultWith (invalidArg (nameof value))
 
-    interface IWireValue<RecordId> with
-        member this.key = this.value
 
-        static member parse value =
-            RecordId.tryCreate value |> Result.mapError (fun _ -> "must not be empty.")
-
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 /// A Session's display state: idle, running a step or task, waiting for a permission answer, or closed.
 type SessionRunState =
     | Idle
@@ -159,38 +99,51 @@ type SessionRunState =
     | Waiting
     | Closed
 
-    member this.key = WireValues.key this
+    member this.key =
+        match this with
+        | SessionRunState.Idle -> "idle"
+        | SessionRunState.Running -> "running"
+        | SessionRunState.Waiting -> "waiting"
+        | SessionRunState.Closed -> "closed"
 
-    static member internal tryOfKey value =
-        WireValues.tryParse<SessionRunState> value
+    static member internal ofWireKey =
+        function
+        | "idle" -> Some SessionRunState.Idle
+        | "running" -> Some SessionRunState.Running
+        | "waiting" -> Some SessionRunState.Waiting
+        | "closed" -> Some SessionRunState.Closed
+        | _ -> None
 
-    interface IWireValue<SessionRunState> with
-        member this.key = this.key
+    static member internal tryOfKey value = SessionRunState.ofWireKey value
 
-        static member parse value =
-            SessionRunState.tryOfKey value |> ofOption "is not a known Session state."
 
 /// How a Session's tool calls are permitted: the same modes as the agent core and `permissions.mode`.
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type SessionPermissionMode =
     | Auto
     | Ask
     | Plan
     | Bypass
 
-    member this.key = WireValues.key this
+    member this.key =
+        match this with
+        | SessionPermissionMode.Auto -> "auto"
+        | SessionPermissionMode.Ask -> "ask"
+        | SessionPermissionMode.Plan -> "plan"
+        | SessionPermissionMode.Bypass -> "bypass"
 
-    static member tryOfKey value =
-        WireValues.tryParse<SessionPermissionMode> value
+    static member internal ofWireKey =
+        function
+        | "auto" -> Some SessionPermissionMode.Auto
+        | "ask" -> Some SessionPermissionMode.Ask
+        | "plan" -> Some SessionPermissionMode.Plan
+        | "bypass" -> Some SessionPermissionMode.Bypass
+        | _ -> None
 
-    interface IWireValue<SessionPermissionMode> with
-        member this.key = this.key
+    static member tryOfKey value = SessionPermissionMode.ofWireKey value
 
-        static member parse value =
-            SessionPermissionMode.tryOfKey value
-            |> ofOption "is not a known permission mode."
 
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type RecordField =
     | Text
     | Reasoning
@@ -206,19 +159,3 @@ type RecordField =
         | RecordField.Diff -> "diff"
         | RecordField.Part index when index >= 0 -> "part:" + string<int> index
         | RecordField.Part _ -> invalidOp "Part index is invalid."
-
-    static member tryOfKey(value: string) =
-        match value with
-        | "text" -> Ok RecordField.Text
-        | "reasoning" -> Ok RecordField.Reasoning
-        | "arguments" -> Ok RecordField.Arguments
-        | "diff" -> Ok RecordField.Diff
-        | value when value.StartsWith("part:", StringComparison.Ordinal) ->
-            match Int32.TryParse(value.Substring(5)) with
-            | true, index when index >= 0 -> Ok(RecordField.Part index)
-            | _ -> Error "Part index is invalid."
-        | _ -> Error "Unknown record text field."
-
-    interface IWireValue<RecordField> with
-        member this.key = this.key
-        static member parse value = RecordField.tryOfKey value

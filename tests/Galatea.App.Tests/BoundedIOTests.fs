@@ -27,13 +27,13 @@ let tests =
 
                     match BoundedIO.tryReadUtf8File (bytes.Length - 1) "text" path with
                     | Error(:? InvalidDataException) -> ()
-                    | result -> failtestf "Expected a bounded read refusal, got %A" result
+                    | result -> failtestf "Expected a bounded read refusal, got %O" result
 
                     File.WriteAllBytes(path, [| 0xffuy |])
 
                     match BoundedIO.tryReadUtf8File 10 "text" path with
                     | Error(:? DecoderFallbackException) -> ()
-                    | result -> failtestf "Expected strict UTF-8 refusal, got %A" result
+                    | result -> failtestf "Expected strict UTF-8 refusal, got %O" result
                 finally
                     File.Delete path
 

@@ -27,10 +27,9 @@ let private historyQuery =
         }
 
 let private historyReply id =
-    HistoryResponseFixtures.notification (
-        id,
-        JsonFixture.objectValue [ "entries", HostJson.serializeToElement ([||]: obj array) ]
-    )
+    HistoryResponseFixtures.notification
+        "s"
+        (id, JsonFixture.objectValue [ "entries", TestJson.element ([||]: obj array) ])
 
 let tests =
     testList
@@ -39,7 +38,7 @@ let tests =
             testList
                 "unit"
                 [
-                    testCase "mismatched responses preserve requests, feedback, and navigation"
+                    testCase "foreign receipts are ignored and owned mismatches complete with a protocol error"
                     <| fun () ->
                         let initial = ClientState.create (TestPaths.absolutePath "/project") "draft"
 
@@ -49,15 +48,32 @@ let tests =
 
                         for notification in
                             [
-                                Notification.Capabilities(id, QueryResponseFixtures.capabilities "s")
-                                Notification.Accepted(id, "unexpected-session", "unexpected-input", 1L)
+                                ServerFrame.Reply(HostReply.Capabilities(id, QueryResponseFixtures.capabilities "s"))
+                                ServerFrame.Reply(
+                                    HostReply.Accepted(
+                                        AdmissionKind.Message,
+                                        id,
+                                        "unexpected-session",
+                                        "unexpected-input",
+                                        1L
+                                    )
+                                )
                                 historyReply "another-id"
                             ] do
                             let after, effects =
                                 ClientTransition.update 0L (ClientEvent.Received notification) waiting
 
-                            Expect.isTrue (after.pending.ContainsKey id) "request remains pending"
-                            Expect.equal after.feedback waiting.feedback "feedback is unchanged"
+                            if Response.requestId notification = Some id then
+                                Expect.isFalse (after.pending.ContainsKey id) "protocol error ends the wait"
+
+                                Expect.isTrue
+                                    (after.feedback.conditions
+                                     |> Map.exists (fun _ condition -> condition.text = Response.mismatch))
+                                    "protocol error is reported"
+                            else
+                                Expect.isTrue (after.pending.ContainsKey id) "foreign ID cannot end the wait"
+                                Expect.equal after.feedback waiting.feedback "feedback is unchanged"
+
                             Expect.equal after.interaction.terminal waiting.interaction.terminal "focus is unchanged"
                             Expect.isEmpty effects "no effects follow a mismatched response"
 
@@ -69,10 +85,9 @@ let tests =
                         let failed, _ =
                             (ClientTransition.update 0L)
                                 (ClientEvent.Received(
-                                    Notification.Problem
+                                    ServerFrame.Problem
                                         {
-                                            id = Some id
-                                            session = None
+                                            owner = ProblemOwner.Request id
                                             code = ProblemCode.Refused
                                             text = "refused"
                                         }

@@ -36,6 +36,7 @@ let private session id title =
         workspace = WorkspaceSnapshot.Dir("/project", SnapshotAccess.ReadWrite)
         head = None
         budget_limit = None
+        revision = 0L
         instance = "fixture"
         tokens_charged = 4L
         context =
@@ -179,7 +180,9 @@ let private existingTests =
                         let current, effects =
                             initial
                             |> (ClientTransition.update 0L) (
-                                ClientEvent.Received(Notification.Host { instance = "fixture"; mode = mode })
+                                ClientEvent.Received(
+                                    ServerFrame.Event(HostEvent.Host { instance = "fixture"; mode = mode })
+                                )
                             )
 
                         Expect.isEmpty effects "host metadata never submits work"
@@ -210,7 +213,9 @@ let private existingTests =
                         let stale, _ =
                             current
                             |> (ClientTransition.update 0L) (
-                                ClientEvent.Received(Notification.Host { instance = "old"; mode = mode })
+                                ClientEvent.Received(
+                                    ServerFrame.Event(HostEvent.Host { instance = "old"; mode = mode })
+                                )
                             )
 
                         Expect.equal stale.host current.host "a stale host cannot replace current ownership"
@@ -223,7 +228,9 @@ let private existingTests =
                         let refreshed, _ =
                             reconnecting
                             |> (ClientTransition.update 0L) (
-                                ClientEvent.Received(Notification.Host { instance = "new"; mode = mode })
+                                ClientEvent.Received(
+                                    ServerFrame.Event(HostEvent.Host { instance = "new"; mode = mode })
+                                )
                             )
 
                         Expect.equal
@@ -554,7 +561,9 @@ let private existingTests =
                     let step reasoning after text state =
                         ClientTransition.update
                             4000L
-                            (ClientEvent.Received(Notification.Delta("abcd-one", after, reasoning, text)))
+                            (ClientEvent.Received(
+                                ServerFrame.Event(HostEvent.Delta("abcd-one", after, reasoning, text))
+                            ))
                             state
                         |> fst
 
@@ -601,7 +610,10 @@ let private existingTests =
                         HistoryResponseFixtures.assistant "abcd-one" "previous" None 1L "reply" []
 
                     let settled =
-                        ClientTransition.update 4100L (ClientEvent.Received(Notification.Message message)) withReply
+                        ClientTransition.update
+                            4100L
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Message message)))
+                            withReply
                         |> fst
 
                     Expect.equal
@@ -635,7 +647,9 @@ let private existingTests =
                         ClientTransition.update
                             4000L
                             (ClientEvent.Received(
-                                Notification.Delta("abcd-one", None, true, String.replicate 16 "trace\n")
+                                ServerFrame.Event(
+                                    HostEvent.Delta("abcd-one", None, true, String.replicate 16 "trace\n")
+                                )
                             ))
                             initial
                         |> fst
@@ -660,7 +674,7 @@ let private existingTests =
                     let delta reasoning text =
                         ClientTransition.update
                             4000L
-                            (ClientEvent.Received(Notification.Delta("abcd-one", None, reasoning, text)))
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Delta("abcd-one", None, reasoning, text))))
                         >> fst
 
                     let reasoning = state () |> delta true "trace"
@@ -1137,15 +1151,17 @@ module private Presentation =
                                 let state =
                                     ready ()
                                     |> note (
-                                        Notification.Session
-                                            { session with
-                                                state = runState
-                                                stepping = stepping
-                                                binding =
-                                                    { session.binding with
-                                                        permission_mode = mode
-                                                    }
-                                            }
+                                        ServerFrame.Event(
+                                            HostEvent.Session
+                                                { session with
+                                                    state = runState
+                                                    stepping = stepping
+                                                    binding =
+                                                        { session.binding with
+                                                            permission_mode = mode
+                                                        }
+                                                }
+                                        )
                                     )
 
                                 let buffer, tree = render width 40 false state
@@ -1175,7 +1191,10 @@ module private Presentation =
                         }
 
                     for runState in [ SessionRunState.Running; SessionRunState.Waiting ] do
-                        let state = ready () |> note (Notification.Session { child with state = runState })
+                        let state =
+                            ready ()
+                            |> note (ServerFrame.Event(HostEvent.Session { child with state = runState }))
+
                         let buffer, tree = render 120 40 false state
                         let chip = bounds "strip.child:child" tree
                         let line = buffer.RowText chip.Y
@@ -1190,10 +1209,12 @@ module private Presentation =
                         let idle =
                             state
                             |> note (
-                                Notification.Session
-                                    { child with
-                                        state = SessionRunState.Idle
-                                    }
+                                ServerFrame.Event(
+                                    HostEvent.Session
+                                        { child with
+                                            state = SessionRunState.Idle
+                                        }
+                                )
                             )
 
                         let _, tree = render 120 40 false idle
@@ -1207,7 +1228,7 @@ module private Presentation =
                     for runState in [ SessionRunState.Idle; SessionRunState.Closed ] do
                         let state =
                             ready ()
-                            |> note (Notification.Session { child with state = runState })
+                            |> note (ServerFrame.Event(HostEvent.Session { child with state = runState }))
                             |> act (ClientAction.SelectSession "child")
 
                         let _, tree = render 120 40 false state
@@ -1325,13 +1346,15 @@ module private Presentation =
                     let horizon ratio =
                         ready ()
                         |> note (
-                            Notification.Session
-                                { session with
-                                    context =
-                                        { session.context with
-                                            estimated_tokens = Some ratio
-                                        }
-                                }
+                            ServerFrame.Event(
+                                HostEvent.Session
+                                    { session with
+                                        context =
+                                            { session.context with
+                                                estimated_tokens = Some ratio
+                                            }
+                                    }
+                            )
                         )
                         |> BottomChrome.horizonSpans palette 100 0
 

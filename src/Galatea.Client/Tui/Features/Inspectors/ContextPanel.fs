@@ -199,7 +199,7 @@ module internal ContextPanel =
                     | Some rate -> rate.ToString("0.#%", CultureInfo.InvariantCulture)
                     | None -> percent value.spent.cache_read value.spent.input
 
-                sprintf "Context · %s (%d / %d usable)" usage input usable, "cache " + rate
+                $"Context · {usage} ({input} / {usable} usable)", "cache " + rate
             | None -> "Context", ""
 
         {

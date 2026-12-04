@@ -4,9 +4,10 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Protocol
 
-let snapshot session : SessionSnapshot =
+let snapshot session : SessionDetail =
     {
         group_id = None
+        revision = 0L
         instance = "fixture"
         session = session
         selector = session
@@ -100,49 +101,62 @@ let context: ContextBreakdownSnapshot =
 let private entryJson (data: JsonElement) =
     let node = (JsonNode.Parse(data.GetRawText()) |> nonNull).AsObject()
 
-    if node.ContainsKey "snapshot" then
+    if node.ContainsKey "summary" then
         data
     else
-        if not (node.ContainsKey "instance") then
-            let defaults =
-                (HostJson.serializeToNode (snapshot "fixture-session") |> nonNull).AsObject()
+        let source =
+            match node["snapshot"] with
+            | :? JsonObject as detail -> detail
+            | _ -> node
 
-            for field in node do
-                if field.Key = "binding" && not (isNull field.Value) then
-                    for binding in (nonNull field.Value).AsObject() do
-                        (nonNull defaults["binding"])[binding.Key] <- (nonNull binding.Value).DeepClone()
-                else
-                    defaults[field.Key] <- (nonNull field.Value).DeepClone()
+        let fallback =
+            snapshot "fixture-session"
+            |> SessionSummary.ofDetail
+            |> TestJson.node
+            |> nonNull
 
-            node.Clear()
+        let summary = JsonObject()
 
-            for field in defaults do
-                node[field.Key] <- (nonNull field.Value).DeepClone()
+        for name in
+            [
+                "session"
+                "group_id"
+                "selector"
+                "title"
+                "preview"
+                "parent"
+                "state"
+                "workspace"
+            ] do
+            if source.ContainsKey name then
+                if not (isNull source[name]) then
+                    summary[name] <- (nonNull source[name]).DeepClone()
+            elif not (source.ContainsKey "instance") && not (isNull fallback[name]) then
+                summary[name] <- (nonNull fallback[name]).DeepClone()
 
         let entry = JsonObject()
+        entry["summary"] <- summary
 
-        let extract name (fallback: JsonNode | null) =
+        for name, defaultValue in
+            [
+                "priority", TestJson.node 2
+                "last_activity", TestJson.node 0
+                "activity", TestJson.node "Idle"
+            ] do
             entry[name] <-
                 if node.ContainsKey name then
                     (nonNull node[name]).DeepClone()
                 else
-                    nonNull fallback
+                    nonNull defaultValue
 
-            node.Remove name |> ignore
-
-        extract "priority" (JsonValue.Create 2L)
-        extract "last_activity" (JsonValue.Create 0L)
-        extract "activity" (JsonValue.Create "Idle")
-
-        entry["snapshot"] <- node
-        JsonSerializer.SerializeToElement entry
+        TestJson.element entry
 
 let entry data =
     let value = entryJson data
 
-    let page = HostJson.serializeToElement {| entries = [ value ] |}
+    let page = TestJson.element (TestJson.objectValue [ "entries", box ([ value ]) ])
 
-    match HostJson.decode<SessionPage> page with
+    match (TestJson.decode ProtocolCodecs.sessionPage) page with
     | Ok page -> List.exactlyOne page.entries
     | Error error -> failwith error
 
@@ -153,39 +167,40 @@ let sessionPage (data: JsonElement) =
         let entries =
             (nonNull node["entries"]).AsArray()
             |> Seq.map (fun item ->
-                JsonSerializer.SerializeToElement item
+                TestJson.element item
                 |> entryJson
                 |> fun value -> JsonNode.Parse(value.GetRawText()))
             |> Seq.toArray
 
         node["entries"] <- JsonArray entries
 
-    JsonSerializer.SerializeToElement node |> HostJson.decode<SessionPage>
+    TestJson.element node |> (TestJson.decode ProtocolCodecs.sessionPage)
 
 let notification (kind, id, data: JsonElement) =
     let decoded =
         match kind with
-        | "sessions" -> sessionPage data |> Result.map (fun page -> Notification.Sessions(id, page))
+        | "sessions" ->
+            sessionPage data
+            |> Result.map (fun page -> ServerFrame.Reply(HostReply.Sessions(id, page)))
         | "settings" ->
             if data.TryGetProperty("entries") |> fst then
-                HostJson.decode<CapabilityPage> data
-                |> Result.map (fun page -> Notification.Capabilities(id, page))
+                (TestJson.decode ProtocolCodecs.capabilityPage) data
+                |> Result.map (fun page -> ServerFrame.Reply(HostReply.Capabilities(id, page)))
             else
-                HostJson.decode<SettingsSnapshot> data
-                |> Result.map (fun snapshot -> Notification.Settings(id, snapshot))
+                (TestJson.decode ProtocolCodecs.settingsSnapshot) data
+                |> Result.map (fun snapshot -> ServerFrame.Reply(HostReply.Settings(id, snapshot)))
         | "renamed" ->
             match data.TryGetProperty "session" with
-            | true, value -> Ok(Notification.Renamed(id, value.GetString() |> nonNull))
+            | true, value -> Ok(ServerFrame.Reply(HostReply.Renamed(id, value.GetString() |> nonNull)))
             | _ -> Error "Rename fixture requires a Session."
         | _ -> failwith ("Unsupported fixture response: " + kind)
 
     match decoded with
     | Ok response -> response
     | Error error ->
-        Notification.Problem
+        ServerFrame.Problem
             {
-                id = Some id
-                session = None
+                owner = ProblemOwner.Request id
                 code = ProblemCode.Refused
                 text = error
             }

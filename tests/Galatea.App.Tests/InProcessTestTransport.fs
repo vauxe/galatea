@@ -27,7 +27,7 @@ module internal InProcessTransport =
                 -> Task<Result<unit, string>>) =
         let gate = obj ()
         let instance = Guid.NewGuid().ToString("N")
-        let notifications = Channel.CreateUnbounded<Notification>()
+        let notifications = Channel.CreateUnbounded<ServerFrame>()
         let stop = new CancellationTokenSource()
         let sends = new SemaphoreSlim(1, 1)
         let sideQuestions = SideQuestionRequests()
@@ -83,16 +83,22 @@ module internal InProcessTransport =
                 lock gate (fun () ->
                     match request, result with
                     | Request.Group(_, GroupRequest.Subscribe _), _ -> groupSubscription.Complete result
-                    | _, Notification.Accepted(_, session, _, _) ->
+                    | _, ServerFrame.Reply(HostReply.Accepted(_, _, session, _, _)) ->
                         admitted.Add session |> ignore
                         publish result
-                    | _, Notification.Subscribed(_, target) ->
+                    | _, ServerFrame.Reply(HostReply.Subscribed(_, target)) ->
                         subscribed <- target
                         publish result
+
+                        target
+                        |> Option.bind current.sessionDetail
+                        |> Option.iter (HostEvent.Session >> ServerFrame.Event >> publish)
                     | _ -> publish result)
 
                 match result with
-                | Notification.Quitting _ -> current.stop ()
+                | ServerFrame.Reply(HostReply.Quitting _) ->
+                    publish (ServerFrame.Event HostEvent.Stopping)
+                    current.stop ()
                 | _ -> ()
             }
 
@@ -108,7 +114,7 @@ module internal InProcessTransport =
                             return
                                 error.InnerException
                                 |> Option.ofObj
-                                |> Option.map (fun failure -> Error failure.Message)
+                                |> Option.map (fun failure -> Error(ClientReadError.Connection failure.Message))
                     }
 
                 member _.Send(request, cancellation) =

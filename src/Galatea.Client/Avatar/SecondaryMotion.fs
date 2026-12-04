@@ -57,9 +57,7 @@ module SecondaryMotion =
             invalidArg "motion" "Secondary motion requires positive finite model height."
 
         if profile.Springs.Length > maxSprings || profile.Colliders.Length > maxColliders then
-            invalidArg
-                "motion"
-                (sprintf "Secondary motion permits at most %d springs and %d capsules." maxSprings maxColliders)
+            invalidArg "motion" ($"Secondary motion permits at most {maxSprings} springs and {maxColliders} capsules.")
 
         let seen = HashSet<int>()
 

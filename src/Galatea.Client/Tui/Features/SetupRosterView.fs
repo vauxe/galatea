@@ -24,7 +24,7 @@ module internal SetupRosterView =
 
     let private progressBar width (palette: TerminalPalette) downloaded total =
         let percentage = percent downloaded total
-        let amount = $"%.1f{mib downloaded} / %.1f{mib total} MiB · %d{percentage}%%"
+        let amount = $"{mib downloaded:F1} / {mib total:F1} MiB · %d{percentage}%%"
         let cells = Math.Clamp(width - TextWidth.measure amount - 1, 4, 16)
         let filled = cells * percentage / 100
 
@@ -99,7 +99,7 @@ module internal SetupRosterView =
                 [ Ui.styled (color palette.Attention) ("Local pack scan: " + first + more) ]
             | [] -> []
 
-        let size (spec: PackReleaseSpec) = $"↓ %.1f{mib spec.Bytes} MiB"
+        let size (spec: PackReleaseSpec) = $"↓ {mib spec.Bytes:F1} MiB"
 
         let card title description details download secondary keys =
             let blank = Ui.empty |> Ui.fixedHeight 1
@@ -206,7 +206,7 @@ module internal SetupRosterView =
 
             card
                 "Character companions"
-                $"Download 8 animated 2D companions (%.1f{mib totalBytes} MiB), or skip for text only."
+                $"Download 8 animated 2D companions ({mib totalBytes:F1} MiB), or skip for text only."
                 [
                     yield! scanWarning
                     CompanionReleaseCatalog.all

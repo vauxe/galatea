@@ -43,7 +43,7 @@ module private Inspect =
             | SKEncodedImageFormat.Png -> "image/png"
             | SKEncodedImageFormat.Jpeg -> "image/jpeg"
             | SKEncodedImageFormat.Webp -> "image/webp"
-            | other -> failtestf "Unexpected encoded image format %A" other
+            | other -> failtestf "Unexpected encoded image format %O" other
 
         {
             width = bitmap.Width

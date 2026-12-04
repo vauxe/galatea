@@ -180,7 +180,7 @@ type internal TransportClient
                         if isCurrent source then
                             match result with
                             | SendOutcome.Sent -> ()
-                            | SendOutcome.Problem problem -> post (ClientEvent.Received(Notification.Problem problem))
+                            | SendOutcome.Problem problem -> post (ClientEvent.Received(ServerFrame.Problem problem))
                             | SendOutcome.TimedOut -> disconnect source "Sending timed out before confirmation."
                             | SendOutcome.Failed error -> disconnect source error.Message)),
                 128,
@@ -215,7 +215,12 @@ type internal TransportClient
                             enqueue (fun () ->
                                 if isCurrent source then
                                     post (ClientEvent.Received notification))
-                    | Some(Error detail) ->
+                    | Some(Error(ClientReadError.InvalidReply(id, reason))) ->
+                        do!
+                            enqueue (fun () ->
+                                if isCurrent source then
+                                    post (ClientEvent.InvalidReply(id, reason)))
+                    | Some(Error(ClientReadError.Connection detail)) ->
                         do! enqueue (fun () -> disconnect source detail)
                         reading <- false
                     | None ->

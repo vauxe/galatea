@@ -161,7 +161,7 @@ let private waitFor (device: TestTerminalDevice) text (cancellation: Cancellatio
 
         while not (device.Contains text) do
             if timer.Elapsed >= TimeSpan.FromSeconds 5. then
-                failtestf "Waiting for %A after %d terminal starts. Screen:\n%s" text device.Starts device.Text
+                failtestf "Waiting for %O after %d terminal starts. Screen:\n%s" text device.Starts device.Text
 
             do! Task.Delay(15, cancellation)
     }
@@ -555,7 +555,9 @@ let private unitTests =
                 match SetupWizard.update (Msg.KeyWritten(keyId, Ok "/private/anthropic.key")) writing with
                 | next, [ Effect.Save(id, _, sections, _) ], Continue ->
                     Expect.isFalse
-                        ((sprintf "%A" sections).Contains "fixture-secret")
+                        ((ClientProtocol.encode (Request.Settings("test", SettingsRequest.Update("version", sections))))
+                            .Contains
+                            "fixture-secret")
                         "wire settings contain only the reference"
 
                     match next.step with
@@ -905,7 +907,7 @@ let private unitTests =
             let config = act (ClientAction.OpenPanel PanelKind.Settings) opening
 
             let settings id value =
-                ClientEvent.Received(Notification.Settings(id, value))
+                ClientEvent.Received(ServerFrame.Reply(HostReply.Settings(id, value)))
 
             let loaded =
                 apply (settings config.panel.Value.requestId.Value baseline) config |> fst
@@ -961,15 +963,14 @@ let private unitTests =
                                 providers = Some updated
                             }
                     }
-                | other -> failtestf "Expected only a provider update, got %A" other
+                | other -> failtestf "Expected only a provider update, got %O" other
 
             let refused, _ =
                 apply
                     (ClientEvent.Received(
-                        Notification.Problem
+                        ServerFrame.Problem
                             {
-                                id = Some id
-                                session = None
+                                owner = ProblemOwner.Request id
                                 code = ProblemCode.Refused
                                 text = "Configuration changed; reopen to retry."
                             }
@@ -990,7 +991,7 @@ let private unitTests =
                         "accepted account"
 
                     id
-                | other -> failtestf "Expected registration check, got %A" other
+                | other -> failtestf "Expected registration check, got %O" other
 
             let managing =
                 { managing with
@@ -1013,7 +1014,7 @@ let private unitTests =
                     Expect.equal actual (Some path) "separate account"
                     Expect.equal (List.sort paths) [ None; Some path; Some path ] "every saved ChatGPT registration"
                     id
-                | other -> failtestf "Expected login, got %A" other
+                | other -> failtestf "Expected login, got %O" other
 
             let verifyClosed ready (closed: ClientSnapshot, effects) =
                 Expect.isNone closed.setup "OAuth finished"
@@ -1037,7 +1038,7 @@ let private unitTests =
                         workdir = (ClientState.conversation closed).workdir
                         ->
                         id
-                    | other -> failtestf "Expected only a readiness refresh, got %A" other
+                    | other -> failtestf "Expected only a readiness refresh, got %O" other
 
                 let status =
                     {
@@ -1103,7 +1104,7 @@ let private unitTests =
                     workdir = (ClientState.conversation existing).workdir
                     ->
                     id
-                | other -> failtestf "Expected an active-workdir settings read, got %A" other
+                | other -> failtestf "Expected an active-workdir settings read, got %O" other
 
             let again, _ =
                 apply (settings verifyId finished.conversationDefaults.Value) verifying
@@ -1159,17 +1160,16 @@ let private unitTests =
                 |> List.pick (function
                     | ClientEffect.Send(Request.Control(id, ControlRequest.Bind("session", binding))) ->
                         Expect.equal binding.model ProviderPresets.anthropic.model "bound model"
-                        Expect.equal binding.reasoning_effort (Some(Some "medium")) "bound effort"
+                        Expect.equal binding.reasoning_effort (Galatea.Protocol.Change.Set "medium") "bound effort"
                         Some id
                     | _ -> None)
 
             let refused, _ =
                 apply
                     (ClientEvent.Received(
-                        Notification.Problem
+                        ServerFrame.Problem
                             {
-                                id = Some id
-                                session = Some "session"
+                                owner = ProblemOwner.Request id
                                 code = ProblemCode.Unavailable
                                 text = "Session busy."
                             }
@@ -2006,7 +2006,7 @@ let private unitTests =
                         Expect.equal (Some id, payload) (wizard.copyAttempt, text) "the wizard owns the copy"
                         copies.Add payload
                     | Msg.Edit _, [] -> ()
-                    | _ -> failtestf "Unexpected editor message or effects for %A" field
+                    | _ -> failtestf "Unexpected editor message or effects for %O" field
 
                 let view () =
                     SetupWizardView.render palette dispatch wizard 100 36 SetupWizardView.Compact None
@@ -2673,14 +2673,16 @@ let private unitTests =
                 let refreshed, _ =
                     apply
                         (ClientEvent.Received(
-                            Notification.Settings(
-                                id,
-                                { saved with
-                                    config =
-                                        { saved.config with
-                                            providers = providers
-                                        }
-                                }
+                            ServerFrame.Reply(
+                                HostReply.Settings(
+                                    id,
+                                    { saved with
+                                        config =
+                                            { saved.config with
+                                                providers = providers
+                                            }
+                                    }
+                                )
                             )
                         ))
                         loading
@@ -2999,13 +3001,22 @@ let private unitTests =
                 let path = Path.Combine(directory, "auth.json")
 
                 let config =
-                    HostJson.serialize
-                        {|
-                            providers =
-                                {|
-                                    team = {| kind = "chatgpt"; auth_file = path |}
-                                |}
-                        |}
+                    TestJson.text (
+                        TestJson.objectValue
+                            [
+                                "providers",
+                                box (
+                                    (TestJson.objectValue
+                                        [
+                                            "team",
+                                            box (
+                                                (TestJson.objectValue
+                                                    [ "kind", box ("chatgpt"); "auth_file", box (path) ])
+                                            )
+                                        ])
+                                )
+                            ]
+                    )
 
                 File.WriteAllText(Config.configurationPath directory, config)
 
@@ -4415,7 +4426,8 @@ let private unitTests =
                         | ClientEffect.Send(Request.Settings(id, SettingsRequest.Get _)) -> Some id
                         | _ -> None)
 
-                apply (ClientEvent.Received(Notification.Settings(id, snapshot))) pending |> fst
+                apply (ClientEvent.Received(ServerFrame.Reply(HostReply.Settings(id, snapshot)))) pending
+                |> fst
 
             let initialState =
                 { ClientState.create (TestPaths.absolutePath "/project") "draft" with
@@ -4557,7 +4569,7 @@ let private terminalTests =
                         else
                             None)
 
-                owner.LoadStartup(Notification.Settings(id, initial))
+                owner.LoadStartup(ServerFrame.Reply(HostReply.Settings(id, initial)))
                 do! scan.Task.WaitAsync stop.Token
                 let ui = owner.CreateUi TerminalClientView.prepare
                 owner.Attach(ui, terminal.Attach)
@@ -5570,7 +5582,7 @@ let private terminalTests =
                                     providers = Some(Map.ofList [ "anthropic", current ])
                                 }
 
-                            File.WriteAllText(Config.configurationPath directory, HostJson.serialize config)
+                            File.WriteAllText(Config.configurationPath directory, TestJson.text config)
                             services.save version sections token
                 }
 

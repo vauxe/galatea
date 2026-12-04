@@ -229,7 +229,7 @@ let tests =
                                                             (session, input)
                                                             ("session", "retained-input")
                                                             "explicit rewind boundary"
-                                                | actual -> return failtestf "Unexpected control: %A" actual
+                                                | actual -> return failtestf "Unexpected control: %O" actual
                                             })
 
                         }
@@ -370,12 +370,12 @@ let tests =
                                             Expect.isSome sent "copy requests a retained read"
 
                                             Expect.equal
-                                                (ClientJson.text "view" sent.Value)
+                                                (ClientJson.text "kind" (sent.Value.GetProperty("view")))
                                                 "record_text"
                                                 "read asks for exact text"
 
                                             Expect.equal
-                                                (ClientJson.text "record" sent.Value)
+                                                (ClientJson.text "record" (sent.Value.GetProperty("view")))
                                                 "record:reply"
                                                 "read targets the message record"
 

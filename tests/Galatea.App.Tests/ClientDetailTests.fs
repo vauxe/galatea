@@ -44,7 +44,7 @@ let private sent effects =
 let private settingsUpdate effects =
     match sent effects with
     | [ Request.Settings(id, SettingsRequest.Update(version, sections)) ] -> id, version, sections
-    | actual -> failtestf "Expected one settings update, got %A" actual
+    | actual -> failtestf "Expected one settings update, got %O" actual
 
 let private snapshotWith patch source =
     let config =
@@ -69,7 +69,7 @@ let private config snapshot =
     |> act (ClientAction.OpenPanel PanelKind.Settings)
     |> fun (opened, effects) ->
         let id = sent effects |> List.exactlyOne |> Request.id
-        receive (Notification.Settings(id, snapshot)) opened |> fst
+        receive (ServerFrame.Reply(HostReply.Settings(id, snapshot))) opened |> fst
 
 let private save state =
     let saving, effects = detail DetailAction.Save state
@@ -77,10 +77,9 @@ let private save state =
 
 let private refuse id code reason state =
     receive
-        (Notification.Problem
+        (ServerFrame.Problem
             {
-                id = Some id
-                session = None
+                owner = ProblemOwner.Request id
                 code = code
                 text = reason
             })
@@ -92,6 +91,7 @@ let private example = SettingsFixtures.defaults
 let private session id parent root state =
     {
         group_id = None
+        revision = 0L
         instance = "instance"
         session = id
         selector = id
@@ -125,7 +125,7 @@ let private session id parent root state =
 
 let private listed snapshot =
     {
-        snapshot = snapshot
+        snapshot = SessionSummary.ofDetail snapshot
         activity = ""
         priority = 0L
         last_activity = 0L
@@ -152,7 +152,7 @@ let private existingTests =
                     let renamed = snapshotWith patch example
                     let picker = apply ClientAction.OpenModelSettings saving
                     Expect.equal picker.panel.Value.name PanelKind.ModelPicker "the shortcut covers the saving form"
-                    let updated, _ = receive (Notification.Settings(id, renamed)) picker
+                    let updated, _ = receive (ServerFrame.Reply(HostReply.Settings(id, renamed))) picker
                     Expect.equal updated.panel.Value.scope picker.panel.Value.scope "the picker stays open"
                     let returned = apply ClientAction.Escape updated
                     let collection = returned.panel.Value
@@ -217,7 +217,7 @@ let private existingTests =
 
                         let keyEnv = ConfigFieldId.Provider ProviderField.KeyEnvironment
                         let keyFile = ConfigFieldId.Provider ProviderField.KeyFile
-                        let initial = HostJson.serialize example.config
+                        let initial = TestJson.text example.config
                         File.WriteAllText(Config.configurationPath directory, initial)
 
                         let host =
@@ -236,7 +236,10 @@ let private existingTests =
 
                         let saving, (id, version, patch) = refused |> field keyEnv "" |> save
                         let updated = host.Update(version, patch) |> Fixtures.requireOk "save"
-                        let returned, _ = receive (Notification.Settings(id, updated)) saving
+
+                        let returned, _ =
+                            receive (ServerFrame.Reply(HostReply.Settings(id, updated))) saving
+
                         let reopened = openDetail (SettingsDetail.Provider(Some "openai")) returned
                         Expect.equal (DetailForms.read reopened.panel.Value keyFile) path "reopened file path"
                         Expect.equal (DetailForms.read reopened.panel.Value keyEnv) "" "environment field stays empty"
@@ -290,7 +293,7 @@ let private existingTests =
                         (Some(PanelNotice.Attention "The configuration changed."))
                         "host error is inline"
 
-                    let updated, _ = receive (Notification.Settings(id, renamed)) saving
+                    let updated, _ = receive (ServerFrame.Reply(HostReply.Settings(id, renamed))) saving
 
                     Expect.equal
                         updated.panel.Value.scope
@@ -323,7 +326,7 @@ let private existingTests =
                         }
                         "ChatGPT saves only its own credentials fields"
 
-                    let updated, _ = receive (Notification.Settings(id, added)) saving
+                    let updated, _ = receive (ServerFrame.Reply(HostReply.Settings(id, added))) saving
 
                     let saving, effects =
                         updated
@@ -345,7 +348,9 @@ let private existingTests =
                         "removal clears both references atomically"
 
                     let deleted = snapshotWith patch added
-                    let returned, _ = receive (Notification.Settings(id, deleted)) saving
+
+                    let returned, _ =
+                        receive (ServerFrame.Reply(HostReply.Settings(id, deleted))) saving
 
                     Expect.equal
                         returned.panel.Value.state
@@ -600,11 +605,13 @@ let private existingTests =
 
                     let collection, _ =
                         receive
-                            (Notification.Settings(
-                                id,
-                                { snapshot with
-                                    restart_required = true
-                                }
+                            (ServerFrame.Reply(
+                                HostReply.Settings(
+                                    id,
+                                    { snapshot with
+                                        restart_required = true
+                                    }
+                                )
                             ))
                             saving
 
@@ -661,7 +668,9 @@ let private existingTests =
                         "removing the last mount clears the collection"
 
                     let cleared = snapshotWith patch snapshot
-                    let returned, _ = receive (Notification.Settings(id, cleared)) saving
+
+                    let returned, _ =
+                        receive (ServerFrame.Reply(HostReply.Settings(id, cleared))) saving
 
                     Expect.equal
                         returned.panel.Value.state
@@ -698,7 +707,7 @@ let private existingTests =
                     let id, _, patch = settingsUpdate effects
                     let saved = snapshotWith patch snapshot
                     Expect.equal saved.config.mcp (Some [ mount ]) "the first mount survives"
-                    let returned, _ = receive (Notification.Settings(id, saved)) saving
+                    let returned, _ = receive (ServerFrame.Reply(HostReply.Settings(id, saved))) saving
 
                     Expect.equal
                         (returned.panel.Value.listSelections.TryFind collectionList)
@@ -729,7 +738,7 @@ let private existingTests =
                     let id, _, patch = settingsUpdate effects
                     let saved = snapshotWith patch snapshot
                     Expect.isEmpty (ConfigForms.hookList group saved.config) "the Stop group is empty"
-                    let returned, _ = receive (Notification.Settings(id, saved)) saving
+                    let returned, _ = receive (ServerFrame.Reply(HostReply.Settings(id, saved))) saving
 
                     Expect.equal
                         (returned.panel.Value.listSelections.TryFind collectionList)
@@ -793,7 +802,8 @@ let private existingTests =
                             [ first; second ]
                             "append maintains order and matcher rules"
 
-                        let collection, _ = receive (Notification.Settings(id, updated)) saving
+                        let collection, _ =
+                            receive (ServerFrame.Reply(HostReply.Settings(id, updated))) saving
 
                         let _, (_, _, patch) =
                             collection
@@ -816,7 +826,7 @@ let private existingTests =
 
                         Expect.equal (ConfigForms.hookList group moved.config) [ second; first ] "reorder on the host"
 
-                        let returned, _ = receive (Notification.Settings(id, moved)) moving
+                        let returned, _ = receive (ServerFrame.Reply(HostReply.Settings(id, moved))) moving
 
                         Expect.equal
                             returned.panel.Value.state
@@ -941,7 +951,7 @@ let private existingTests =
                     let id =
                         match sent effects with
                         | [ Request.Settings(id, SettingsRequest.Get None) ] -> id
-                        | actual -> failtestf "Expected a collection refresh, got %A" actual
+                        | actual -> failtestf "Expected a collection refresh, got %O" actual
 
                     let hook =
                         {
@@ -953,7 +963,9 @@ let private existingTests =
                     let updated =
                         snapshotWith [ ConfigForms.hookSection group example.config [ hook ] ] example
 
-                    let refreshed, _ = receive (Notification.Settings(id, updated)) reconnecting
+                    let refreshed, _ =
+                        receive (ServerFrame.Reply(HostReply.Settings(id, updated))) reconnecting
+
                     Expect.equal refreshed.panel.Value.settings (Some updated) "the active collection shows the refresh"
 
                     let _, effects =
@@ -979,10 +991,10 @@ let private existingTests =
                     let id =
                         match sent effects with
                         | [ Request.Profile(id, ProfileRequest.List) ] -> id
-                        | actual -> failtestf "Expected profiles list, got %A" actual
+                        | actual -> failtestf "Expected profiles list, got %O" actual
 
                     let choosing, _ =
-                        receive (Notification.Profile(id, ProfileReply.Listed [ "reviewer" ])) profiles
+                        receive (ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Listed [ "reviewer" ]))) profiles
 
                     let ready, _ = detail (DetailAction.SetSessionProfile(Some "reviewer")) choosing
                     let ready, _ = detail DetailAction.ToggleRawPrompt ready
@@ -1016,7 +1028,7 @@ let private existingTests =
                                                                               session_id = None
                                                                               profile = Some "reviewer"
                                                                           }) ] -> id
-                        | actual -> failtestf "Expected the draft's catalog, got %A" actual
+                        | actual -> failtestf "Expected the draft's catalog, got %O" actual
 
                     let entries =
                         [
@@ -1032,14 +1044,16 @@ let private existingTests =
 
                     let loaded, _ =
                         receive
-                            (Notification.Capabilities(
-                                id,
-                                {
-                                    session_id = None
-                                    entries = entries
-                                    cursor = None
-                                    inherited_tools = Some [ "probe"; "run" ]
-                                }
+                            (ServerFrame.Reply(
+                                HostReply.Capabilities(
+                                    id,
+                                    {
+                                        session_id = None
+                                        entries = entries
+                                        cursor = None
+                                        inherited_tools = Some [ "probe"; "run" ]
+                                    }
+                                )
                             ))
                             browsing
 
@@ -1064,7 +1078,7 @@ let private existingTests =
                                             target = MessageTarget.Selector("draft", setup)
                                         } ] ->
                         Expect.equal setup.tools (Some []) "all unchecked tools submit an explicit empty whitelist"
-                    | actual -> failtestf "Expected draft admission, got %A" actual
+                    | actual -> failtestf "Expected draft admission, got %O" actual
 
                     let ready =
                         chat
@@ -1086,7 +1100,7 @@ let private existingTests =
                                 tools = Some [ "probe"; "run" ]
                             }
                             "every creation-only selection reaches the wire"
-                    | actual -> failtestf "Expected draft admission, got %A" actual
+                    | actual -> failtestf "Expected draft admission, got %O" actual
 
                 testCase "draft Tools keeps hidden inherited tools on filtered edits and discards stale catalog pages"
                 <| fun () ->
@@ -1098,7 +1112,7 @@ let private existingTests =
                                 | _ -> None)
                         with
                         | [ value ] -> value
-                        | other -> failtestf "expected one catalog query, got %A" other
+                        | other -> failtestf "expected one catalog query, got %O" other
 
                     let entry =
                         {
@@ -1110,14 +1124,16 @@ let private existingTests =
                         }
 
                     let page id baseline =
-                        Notification.Capabilities(
-                            id,
-                            {
-                                session_id = None
-                                entries = [ entry ]
-                                cursor = Some "1"
-                                inherited_tools = baseline
-                            }
+                        ServerFrame.Reply(
+                            HostReply.Capabilities(
+                                id,
+                                {
+                                    session_id = None
+                                    entries = [ entry ]
+                                    cursor = Some "1"
+                                    inherited_tools = baseline
+                                }
+                            )
                         )
 
                     let opened, effects =
@@ -1162,7 +1178,10 @@ let private existingTests =
 
                     let loading, effects = act ClientAction.SearchCapabilities edited
                     let beforeReload, _ = request effects
-                    let reloaded, effects = receive Notification.ToolCatalogChanged loading
+
+                    let reloaded, effects =
+                        receive (ServerFrame.Event HostEvent.ToolCatalogChanged) loading
+
                     let reloadId, reload = request effects
                     Expect.equal reload.query "" "reload retires old pagination and requests a fresh baseline"
                     let stale, _ = receive (page beforeReload None) reloaded
@@ -1203,7 +1222,7 @@ let private existingTests =
                             selector = "draft"
                         }
 
-                    let bound, effects = receive (Notification.Session snapshot) stale
+                    let bound, effects = receive (ServerFrame.Event(HostEvent.Session snapshot)) stale
                     let liveId, liveQuery = request effects
 
                     Expect.equal
@@ -1227,7 +1246,7 @@ let private existingTests =
                     let query effects =
                         match sent effects with
                         | [ Request.Settings(id, SettingsRequest.Capabilities request) ] -> id, request
-                        | other -> failtestf "Expected one capabilities request, got %A" other
+                        | other -> failtestf "Expected one capabilities request, got %O" other
 
                     let respond id names inherited state =
                         let entries =
@@ -1243,14 +1262,16 @@ let private existingTests =
                             ]
 
                         receive
-                            (Notification.Capabilities(
-                                id,
-                                {
-                                    session_id = None
-                                    entries = entries
-                                    cursor = None
-                                    inherited_tools = inherited
-                                }
+                            (ServerFrame.Reply(
+                                HostReply.Capabilities(
+                                    id,
+                                    {
+                                        session_id = None
+                                        entries = entries
+                                        cursor = None
+                                        inherited_tools = inherited
+                                    }
+                                )
                             ))
                             state
 
@@ -1328,14 +1349,16 @@ let private existingTests =
 
                     let loaded, _ =
                         receive
-                            (Notification.Capabilities(
-                                id,
-                                {
-                                    session_id = None
-                                    entries = [ entry ]
-                                    cursor = None
-                                    inherited_tools = None
-                                }
+                            (ServerFrame.Reply(
+                                HostReply.Capabilities(
+                                    id,
+                                    {
+                                        session_id = None
+                                        entries = [ entry ]
+                                        cursor = None
+                                        inherited_tools = None
+                                    }
+                                )
                             ))
                             opened
 
@@ -1427,7 +1450,8 @@ let private existingTests =
                     let saved = session "root" None "root" SessionRunState.Idle
 
                     let settings, _ =
-                        ClientState.create "/work" "root" |> receive (Notification.Session saved)
+                        ClientState.create "/work" "root"
+                        |> receive (ServerFrame.Event(HostEvent.Session saved))
 
                     let settings =
                         PanelRouter.openPanel ((PanelRouter.tryCreate PanelKind.Settings "" |> Option.get)) settings
@@ -1443,14 +1467,16 @@ let private existingTests =
                                 permission_mode = Some SessionPermissionMode.Bypass
                             }
                             "only the Permission mode binding changes"
-                    | actual -> failtestf "Expected permission mode bind, got %A" actual
+                    | actual -> failtestf "Expected permission mode bind, got %O" actual
 
                 testCase "closed Sessions block cycling and direct permission changes"
                 <| fun () ->
                     let draft = ClientState.create "/work" "root"
 
                     let closed, _ =
-                        receive (Notification.Session(session "root" None "root" SessionRunState.Closed)) draft
+                        receive
+                            (ServerFrame.Event(HostEvent.Session(session "root" None "root" SessionRunState.Closed)))
+                            draft
 
                     Expect.equal
                         (ClientState.conversation closed).session
@@ -1482,7 +1508,9 @@ let private existingTests =
                     let initial = ClientState.create "/work" "root"
 
                     let running, _ =
-                        receive (Notification.Session(session "root" None "root" SessionRunState.Idle)) initial
+                        receive
+                            (ServerFrame.Event(HostEvent.Session(session "root" None "root" SessionRunState.Idle)))
+                            initial
 
                     Expect.equal
                         (ClientState.conversation running).provider
@@ -1491,7 +1519,7 @@ let private existingTests =
 
                     let opened, effects = act ClientAction.OpenModelSettings running
                     let id = sent effects |> List.exactlyOne |> Request.id
-                    let picker, _ = receive (Notification.Settings(id, example)) opened
+                    let picker, _ = receive (ServerFrame.Reply(HostReply.Settings(id, example))) opened
 
                     for picker in
                         [
@@ -1515,7 +1543,7 @@ let private existingTests =
                                 { BindingRequest.empty with
                                     provider = Some "openai"
                                     model = Some "new-model"
-                                    reasoning_effort = Some None
+                                    reasoning_effort = Galatea.Protocol.Change.Clear
                                 }
                             ]
                             "same-provider selection asks the host to resolve its current definition"
@@ -1526,8 +1554,10 @@ let private existingTests =
 
                     for panel, reply in
                         [
-                            PanelKind.Profiles, fun id -> Notification.Profile(id, ProfileReply.Listed [ "reviewer" ])
-                            PanelKind.Status, fun id -> Notification.HostStatus(id, QueryResponseFixtures.hostStatus)
+                            PanelKind.Profiles,
+                            fun id -> ServerFrame.Reply(HostReply.Profile(id, ProfileReply.Listed [ "reviewer" ]))
+                            PanelKind.Status,
+                            fun id -> ServerFrame.Reply(HostReply.HostStatus(id, QueryResponseFixtures.hostStatus))
                         ] do
                         let opened, effects = act (ClientAction.OpenPanel panel) initial
                         let id = sent effects |> List.exactlyOne |> Request.id
@@ -1553,12 +1583,14 @@ let private existingTests =
 
                     let browsing, _ =
                         receive
-                            (Notification.Sessions(
-                                id,
-                                {
-                                    entries = [ listed root ]
-                                    cursor = None
-                                }
+                            (ServerFrame.Reply(
+                                HostReply.Sessions(
+                                    id,
+                                    {
+                                        entries = [ listed root ]
+                                        cursor = None
+                                    }
+                                )
                             ))
                             opened
 
@@ -1590,7 +1622,10 @@ let private existingTests =
                     Expect.isNonEmpty failed.feedback.conditions "the original refusal is visible"
                     let deleting, effects = detail DetailAction.AcceptHubConfirmation failed
                     let id = sent effects |> List.exactlyOne |> Request.id
-                    let recovered, _ = receive (Notification.Deleted(id, "root", 2)) deleting
+
+                    let recovered, _ =
+                        receive (ServerFrame.Reply(HostReply.Deleted(id, "root", 2))) deleting
+
                     Expect.equal recovered.selected draft.selected "the originating draft survives deletion"
                     Expect.isEmpty recovered.feedback.conditions "the preceding refusal is resolved"
                     Expect.equal recovered.notice (Some "Deleted 2 session(s).") "the success notice is visible"
@@ -1624,12 +1659,14 @@ let private existingTests =
 
                     let browsing, _ =
                         receive
-                            (Notification.Sessions(
-                                id,
-                                {
-                                    entries = List.map listed [ root; child; survivor ]
-                                    cursor = None
-                                }
+                            (ServerFrame.Reply(
+                                HostReply.Sessions(
+                                    id,
+                                    {
+                                        entries = List.map listed [ root; child; survivor ]
+                                        cursor = None
+                                    }
+                                )
                             ))
                             loading
 
@@ -1641,7 +1678,7 @@ let private existingTests =
                     let id =
                         match sent effects with
                         | [ Request.DeleteSession(id, "root", false) ] -> id
-                        | actual -> failtestf "Expected non-forced deletion, got %A" actual
+                        | actual -> failtestf "Expected non-forced deletion, got %O" actual
 
                     let unrelated =
                         refuse id ProblemCode.Refused "The Session or a descendant is still open or active." deleting
@@ -1668,9 +1705,10 @@ let private existingTests =
                     let id =
                         match sent effects with
                         | [ Request.DeleteSession(id, "root", true) ] -> id
-                        | actual -> failtestf "Expected forced subtree deletion, got %A" actual
+                        | actual -> failtestf "Expected forced subtree deletion, got %O" actual
 
-                    let next, interrupted = receive (Notification.Deleted(id, "root", 2)) deleting
+                    let next, interrupted =
+                        receive (ServerFrame.Reply(HostReply.Deleted(id, "root", 2))) deleting
 
                     Expect.contains
                         interrupted
@@ -1817,7 +1855,10 @@ module private ReadOnlyPanels =
                         }
 
                     let state =
-                        ClientTransition.update 0L (ClientEvent.Received(Notification.HostStatus(id, status))) opened
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.HostStatus(id, status))))
+                            opened
                         |> fst
 
                     let scope = state.panel.Value.keyScope
@@ -1868,7 +1909,7 @@ module private PanelInteraction =
             "dialog gestures/unit"
             [
                 for kind, create in [ PanelKind.Hub, sessions; PanelKind.Profiles, profiles ] do
-                    testCase (sprintf "%A delete confirmation focuses Cancel and Enter cancels" kind)
+                    testCase (sprintf "%O delete confirmation focuses Cancel and Enter cancels" kind)
                     <| fun () ->
                         let confirmation, _ = routeFocused "d" (create ())
 
@@ -1919,11 +1960,13 @@ module private PanelInteraction =
                             ClientTransition.update
                                 0L
                                 (ClientEvent.Received(
-                                    Notification.Session
-                                        { root with
-                                            question = Some q
-                                            state = SessionRunState.Waiting
-                                        }
+                                    ServerFrame.Event(
+                                        HostEvent.Session
+                                            { root with
+                                                question = Some q
+                                                state = SessionRunState.Waiting
+                                            }
+                                    )
                                 ))
                                 state
                             |> fst

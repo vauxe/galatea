@@ -49,48 +49,70 @@ let private launchAttached autoSetup selector =
     let workdir = Directory.GetCurrentDirectory()
 
     withHost true CancellationToken.None (fun connection ->
-        TerminalClient.runWithStartup
-            Seq.empty
-            (SetupCommand.services (AgentDirectory.defaultPath ()) true)
-            autoSetup
-            preferences
-            workdir
-            selector
-            connection
-            CancellationToken.None)
+        let startup = ResizeArray<ServerFrame>()
+
+        let launch session =
+            TerminalClient.runWithStartup
+                startup
+                (SetupCommand.services (AgentDirectory.defaultPath ()) true)
+                autoSetup
+                preferences
+                workdir
+                session
+                connection
+                CancellationToken.None
+
+        task {
+            match selector with
+            | None -> return! launch None
+            | Some name ->
+                let observe =
+                    function
+                    | (ServerFrame.Event(HostEvent.Host _) | ServerFrame.Event(HostEvent.StartupNotice _)) as frame ->
+                        startup.Add frame
+                    | _ -> ()
+
+                match! CliRequest.namedSession observe connection CancellationToken.None name with
+                | Error reason -> return Error reason
+                | Ok session -> return! launch (Some session)
+        })
 
 let private unexpectedReply expected reply =
     let kind =
         match reply with
-        | Notification.History _ -> "History"
-        | Notification.Settings _ -> "Settings"
-        | Notification.AvailableModels _ -> "AvailableModels"
-        | Notification.Host _ -> "Host"
-        | Notification.Accepted _ -> "Accepted"
-        | Notification.Session _ -> "Session"
-        | Notification.Message _ -> "Message"
-        | Notification.Task _ -> "Task"
-        | Notification.Delta _ -> "Delta"
-        | Notification.TurnFinished _ -> "TurnFinished"
-        | Notification.Problem _ -> "Problem"
-        | Notification.StartupNotice _ -> "StartupNotice"
-        | Notification.Quitting _ -> "Quitting"
-        | Notification.Sessions _ -> "Sessions"
-        | Notification.Capabilities _ -> "Capabilities"
-        | Notification.ToolCatalogChanged -> "ToolCatalogChanged"
-        | Notification.Renamed _ -> "Renamed"
-        | Notification.Profile _ -> "Profile"
-        | Notification.Worktree _ -> "Worktree"
-        | Notification.GroupPreset _ -> "GroupPreset"
-        | Notification.Group _ -> "Group"
-        | Notification.GroupUpdated _ -> "GroupUpdated"
-        | Notification.GroupDeleted _ -> "GroupDeleted"
-        | Notification.GroupMessage _ -> "GroupMessage"
-        | Notification.GroupDelta _ -> "GroupDelta"
-        | Notification.Subscribed _ -> "Subscribed"
-        | Notification.Btw _ -> "Btw"
-        | Notification.HostStatus _ -> "HostStatus"
-        | Notification.Deleted _ -> "Deleted"
+        | ServerFrame.Reply(HostReply.History _) -> "History"
+        | ServerFrame.Reply(HostReply.Settings _) -> "Settings"
+        | ServerFrame.Reply(HostReply.AvailableModels _) -> "AvailableModels"
+        | ServerFrame.Event(HostEvent.Host _) -> "Host"
+        | ServerFrame.Reply(HostReply.Accepted _) -> "Accepted"
+        | ServerFrame.Event(HostEvent.Session _) -> "Session"
+        | ServerFrame.Event(HostEvent.Message _) -> "Message"
+        | ServerFrame.Event(HostEvent.Task _) -> "Task"
+        | ServerFrame.Event(HostEvent.Delta _) -> "Delta"
+        | ServerFrame.Event(HostEvent.TurnFinished _) -> "TurnFinished"
+        | ServerFrame.Problem _ -> "Problem"
+        | ServerFrame.Event(HostEvent.StartupNotice _) -> "StartupNotice"
+        | ServerFrame.Reply(HostReply.Quitting _) -> "Quitting"
+        | ServerFrame.Reply(HostReply.Sessions _) -> "Sessions"
+        | ServerFrame.Reply(HostReply.Capabilities _) -> "Capabilities"
+        | ServerFrame.Event HostEvent.Stopping -> "HostStopping"
+        | ServerFrame.Event(HostEvent.ToolCatalogChanged) -> "ToolCatalogChanged"
+        | ServerFrame.Reply(HostReply.Renamed _) -> "Renamed"
+        | ServerFrame.Reply(HostReply.Profile _) -> "Profile"
+        | ServerFrame.Reply(HostReply.Worktree _) -> "Worktree"
+        | ServerFrame.Reply(HostReply.GroupPreset _) -> "GroupPreset"
+        | ServerFrame.Reply(HostReply.Group _) -> "Group"
+        | ServerFrame.Event(HostEvent.GroupUpdated _) -> "GroupUpdated"
+        | ServerFrame.Event(HostEvent.GroupDeleted _) -> "GroupDeleted"
+        | ServerFrame.Event(HostEvent.GroupMessage _) -> "GroupMessage"
+        | ServerFrame.Event(HostEvent.GroupDelta _) -> "GroupDelta"
+        | ServerFrame.Reply(HostReply.Subscribed _) -> "Subscribed"
+        | ServerFrame.Reply(HostReply.Btw _) -> "Btw"
+        | ServerFrame.Reply(HostReply.HostStatus _) -> "HostStatus"
+        | ServerFrame.Reply(HostReply.SessionDetail _) -> "Session detail"
+        | ServerFrame.Event(HostEvent.SummaryUpdated _) -> "Session summary"
+        | ServerFrame.Event(HostEvent.SessionRemoved _) -> "Session removed"
+        | ServerFrame.Reply(HostReply.Deleted _) -> "Deleted"
 
     $"Unexpected host reply {kind} while waiting for {expected}."
 
@@ -112,7 +134,7 @@ let private listSessions () =
 
                 match! CliRequest.send connection CancellationToken.None query with
                 | Error detail -> outcome <- Some(Error detail)
-                | Ok(Notification.Sessions(_, page)) ->
+                | Ok(ServerFrame.Reply(HostReply.Sessions(_, page))) ->
                     for entry in page.entries do
                         let session = entry.snapshot
 
@@ -120,7 +142,7 @@ let private listSessions () =
                             "%s\t%s\t%s\t%s"
                             session.selector
                             session.state.key
-                            (SessionDisplay.snapshot session)
+                            (SessionDisplay.listed entry)
                             (WorkspaceSnapshot.directory session.workspace |> Option.defaultValue "(none)")
 
                     cursor <- page.cursor
@@ -145,14 +167,19 @@ let private stop selector =
                     printfn "The background host is stopping; its running work is cancelled."
                     return Ok()
             | Some selector ->
-                let control =
-                    Request.Control(Guid.NewGuid().ToString("N"), ControlRequest.Cancel(selector, None))
+                let stopSession session connection =
+                    task {
+                        let control =
+                            Request.Control(CliRequest.id (), ControlRequest.Cancel(session, None))
 
-                match! CliRequest.send connection CancellationToken.None control with
-                | Error detail -> return Error detail
-                | Ok _ ->
-                    printfn "Stopped the work of %s." selector
-                    return Ok()
+                        match! CliRequest.send connection CancellationToken.None control with
+                        | Error detail -> return Error detail
+                        | Ok _ ->
+                            printfn "Stopped the work of %s." selector
+                            return Ok()
+                    }
+
+                return! CliRequest.withNamedSession selector CancellationToken.None stopSession connection
         })
 
 /// Runs `work` with a token that Ctrl+C, SIGTERM, and SIGHUP cancel, so shutdown is orderly.
@@ -205,11 +232,12 @@ let private attachSelected selection =
      | Ok connection ->
          withConnection connection (fun connection ->
              task {
-                 let startup = ResizeArray<Notification>()
+                 let startup = ResizeArray<ServerFrame>()
 
                  let observe =
                      function
-                     | (Notification.Host _ | Notification.StartupNotice _) as packet -> startup.Add packet
+                     | (ServerFrame.Event(HostEvent.Host _) | ServerFrame.Event(HostEvent.StartupNotice _)) as packet ->
+                         startup.Add packet
                      | _ -> ()
 
                  let resolved =
@@ -342,7 +370,7 @@ let private status watch json =
                             let query = Request.HostStatus(Guid.NewGuid().ToString("N"))
 
                             match! CliRequest.send connection cancellation query with
-                            | Ok(Notification.HostStatus(_, snapshot)) ->
+                            | Ok(ServerFrame.Reply(HostReply.HostStatus(_, snapshot))) ->
                                 if json then
                                     printfn "%s" (Protocol.encodeStatus snapshot)
                                 else
@@ -385,7 +413,7 @@ let private listWorktrees send cursor pageSize json =
 
         while outcome.IsNone do
             match! send (WorktreeRequest.List(cursor, pageSize)) with
-            | Ok(Notification.Worktree(_, WorktreeReply.Listed(rows, next))) ->
+            | Ok(ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Listed(rows, next)))) ->
                 if json then
                     jsonRows.AddRange rows
                 else
@@ -435,10 +463,10 @@ let private worktrees request json =
         | _ ->
             task {
                 match! send request with
-                | Ok(Notification.Worktree(_, reply)) when json ->
+                | Ok(ServerFrame.Reply(HostReply.Worktree(_, reply))) when json ->
                     printfn "%s" (Protocol.encodeWorktreeReply reply)
                     return Ok()
-                | Ok(Notification.Worktree(_, WorktreeReply.Applied(wt, target, stat))) ->
+                | Ok(ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Applied(wt, target, stat)))) ->
                     printfn "Applied worktree %s to %s." wt.id target
                     printfn "%s" stat
 
@@ -450,10 +478,10 @@ let private worktrees request json =
                             wt.id
 
                     return Ok()
-                | Ok(Notification.Worktree(_, WorktreeReply.Reclaimed wt)) ->
+                | Ok(ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Reclaimed wt))) ->
                     printfn "Reclaimed worktree %s (Session history kept)." wt.id
                     return Ok()
-                | Ok(Notification.Worktree(_, WorktreeReply.Pruned(reclaimed, skipped, failed))) ->
+                | Ok(ServerFrame.Reply(HostReply.Worktree(_, WorktreeReply.Pruned(reclaimed, skipped, failed)))) ->
                     printfn "Reclaimed %d worktree(s). %s" reclaimed.Length (String.concat " " reclaimed)
 
                     if not skipped.IsEmpty then
@@ -476,17 +504,19 @@ let private worktrees request json =
     |> finish
 
 let private deleteSession selector force =
-    withHost true CancellationToken.None (fun connection ->
+    let delete session connection =
         task {
-            let command = Request.DeleteSession(Guid.NewGuid().ToString("N"), selector, force)
+            let command = Request.DeleteSession(CliRequest.id (), session, force)
 
             match! CliRequest.send connection CancellationToken.None command with
-            | Ok(Notification.Deleted(_, _, count)) ->
+            | Ok(ServerFrame.Reply(HostReply.Deleted(_, _, count))) ->
                 printfn "Deleted %s (%d Session(s) removed)." selector count
                 return Ok()
             | Ok reply -> return Error(unexpectedReply "the deletion receipt" reply)
             | Error detail -> return Error detail
-        })
+        }
+
+    withHost true CancellationToken.None (CliRequest.withNamedSession selector CancellationToken.None delete)
     |> finish
 
 let private host background =
@@ -648,7 +678,11 @@ let private run arguments =
         | Error reason -> complete (Error reason)
         | Ok(session, json) ->
             withShutdown (fun cancellation ->
-                withHost false cancellation (DebugRequest.run session json Console.Out cancellation)
+                withHost
+                    false
+                    cancellation
+                    (CliRequest.withNamedSession session cancellation (fun id ->
+                        DebugRequest.run id json Console.Out cancellation))
                 |> finish)
     | args when Array.tryHead args = Some "worktrees" ->
         match CliArgs.worktrees args with

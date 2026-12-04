@@ -4,19 +4,15 @@ open System.Text.Json.Serialization
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type OriginKind =
     | Session
     | Group
 
-    member this.key = WireValues.key this
-
-    interface IWireValue<OriginKind> with
-        member this.key = this.key
-
-        static member parse value =
-            WireValues.tryParse<OriginKind> value |> ofOption "Invalid OriginKind."
-
+    member this.key =
+        match this with
+        | OriginKind.Session -> "session"
+        | OriginKind.Group -> "group"
 
 
 [<RequireQualifiedAccess>]
@@ -33,7 +29,7 @@ type HistoryPart =
     | Saved of reference: string * preview: string * byte_length: int64 option
 
 /// How a tool call ended.
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type OutcomeKind =
     | Returned
     | Failed
@@ -43,13 +39,14 @@ type OutcomeKind =
     /// Started, but its result was not observed.
     | Unknown
 
-    member this.key = WireValues.key this
+    member this.key =
+        match this with
+        | OutcomeKind.Returned -> "returned"
+        | OutcomeKind.Failed -> "failed"
+        | OutcomeKind.Denied -> "denied"
+        | OutcomeKind.Cancelled -> "cancelled"
+        | OutcomeKind.Unknown -> "unknown"
 
-    interface IWireValue<OutcomeKind> with
-        member this.key = this.key
-
-        static member parse value =
-            WireValues.tryParse<OutcomeKind> value |> ofOption "is not a known outcome."
 
 /// One tool call as the model issued it. `subject` is what the call acts on, extracted by its tool for display.
 /// `arguments` is cut at the record text limit when `arguments_complete` is false.

@@ -161,8 +161,9 @@ module HistoryReply =
     let matches request reply =
         match request, reply with
         | HistoryReadView.RequestPreview offset, HistoryReply.RequestPreview preview -> preview.offset = offset
-        | HistoryReadView.InputDraft _, HistoryReply.InputDraft _
+        | HistoryReadView.InputDraft record, HistoryReply.InputDraft draft -> record.value = draft.input
         | HistoryReadView.Context, HistoryReply.Context _
-        | HistoryReadView.Conversation _, HistoryReply.Conversation _
-        | HistoryReadView.RecordText _, HistoryReply.RecordText _ -> true
+        | HistoryReadView.Conversation _, HistoryReply.Conversation _ -> true
+        | HistoryReadView.RecordText(record, field, range), HistoryReply.RecordText slice ->
+            slice.record = record && slice.field = field && range.offset = slice.range_start
         | _ -> false

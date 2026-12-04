@@ -13,7 +13,7 @@ open Galatea.App.TerminalInteractionTests
 open Galatea.App.ClientPresentationFixture
 open Galatea.TestSupport
 
-let private json value = HostJson.serializeToElement value
+let private json value = TestJson.element value
 
 let private transition event state = ClientTransition.update 0L event state
 
@@ -115,7 +115,7 @@ let tests =
                                     |> List.map (fun name ->
                                         {
                                             snapshot =
-                                                { QueryResponseFixtures.snapshot name with
+                                                { SessionSummary.ofDetail (QueryResponseFixtures.snapshot name) with
                                                     title = Some name
                                                     state = SessionRunState.Waiting
                                                 }
@@ -127,7 +127,8 @@ let tests =
                             }
 
                         let receive id data state =
-                            transition (ClientEvent.Received(Notification.Sessions(id, data))) state |> fst
+                            transition (ClientEvent.Received(ServerFrame.Reply(HostReply.Sessions(id, data)))) state
+                            |> fst
 
                         for attentionFirst in [ false; true ] do
                             let initial = ClientState.create (absolutePath "/project") "draft"
@@ -436,7 +437,7 @@ let tests =
                         let query (panel: ClientPanel) =
                             match panel.state with
                             | PanelPage.Search local -> local.query.Text
-                            | page -> failtestf "Expected Search, got %A" page
+                            | page -> failtestf "Expected Search, got %O" page
 
                         let original =
                             ClientState.create (absolutePath "/project") "draft"
@@ -973,9 +974,11 @@ let tests =
                             ClientTransition.update
                                 0L
                                 (ClientEvent.Received(
-                                    Notification.Sessions(
-                                        opened.panel.Value.request.Value,
-                                        { entries = []; cursor = Some "30" }
+                                    ServerFrame.Reply(
+                                        HostReply.Sessions(
+                                            opened.panel.Value.request.Value,
+                                            { entries = []; cursor = Some "30" }
+                                        )
                                     )
                                 ))
                                 opened
@@ -993,7 +996,7 @@ let tests =
                             Expect.equal query.query (Some "project/sub") "the host receives the trimmed directory text"
                             Expect.isNone query.cursor "the search starts at the first page"
                             Expect.isNone query.directory "the host uses text search for directories"
-                        | _ -> failtestf "Expected a Sessions query, got %A" effects
+                        | _ -> failtestf "Expected a Sessions query, got %O" effects
 
                     testCase "opening Sessions omits inactive filters and starts fresh after dismissal"
                     <| fun _ ->

@@ -14,7 +14,7 @@ open Galatea.Tui
 let private ok =
     function
     | Ok value -> value
-    | Error error -> failtestf "%A" error
+    | Error error -> failtestf "%O" error
 
 let private temporary action =
     let root =
@@ -193,7 +193,7 @@ let private integration =
                             Expect.stringContains reason ("$." + removed + " is not a known field") removed
                         | Ok _ -> failtestf "Removed preference %s was accepted." removed
 
-                    let model = JsonSerializer.Serialize(Path.Combine(root, "character.pmx"))
+                    let model = TestJson.text (Path.Combine(root, "character.pmx"))
 
                     for removed in
                         [
@@ -374,7 +374,7 @@ let private integration =
                 for depth in [ TrueColor; Palette256; Palette16 ] do
                     let selected = TerminalTheme.createForBackground None
 
-                    Expect.equal selected palette (sprintf "semantic colors survive %A output" depth)
+                    Expect.equal selected palette (sprintf "semantic colors survive %O output" depth)
 
                 let theme = TerminalTheme.theme palette
                 Expect.equal theme.Selected.Foreground (Indexed 6uy) "selection uses accent foreground on native canvas"
@@ -405,7 +405,7 @@ let private integration =
                         Expect.equal
                             palette.Background
                             Default
-                            (sprintf "%s at %A keeps native terminal canvas" label depth)
+                            (sprintf "%s at %O keeps native terminal canvas" label depth)
 
                         for role in
                             [
@@ -420,17 +420,17 @@ let private integration =
                                 palette.Function
                                 palette.Link
                             ] do
-                            Expect.notEqual role Default (sprintf "%s at %A assigns semantic color" label depth)
+                            Expect.notEqual role Default (sprintf "%s at %O assigns semantic color" label depth)
 
                         Expect.notEqual
                             palette.Accent
                             palette.Foreground
-                            (sprintf "%s at %A distinguishes accent from primary text" label depth)
+                            (sprintf "%s at %O distinguishes accent from primary text" label depth)
 
                         Expect.notEqual
                             palette.Muted
                             palette.Foreground
-                            (sprintf "%s at %A distinguishes muted from primary text" label depth)
+                            (sprintf "%s at %O distinguishes muted from primary text" label depth)
             // PATH and display variables also affect other tests that launch child processes.
             testSequenced
             <| (testCaseTask "clipboard launcher may leave output pipes with its background owner"

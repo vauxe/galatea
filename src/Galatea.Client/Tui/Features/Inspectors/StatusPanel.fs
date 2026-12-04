@@ -14,18 +14,14 @@ module internal StatusPanel =
         let days, hours, minutes, seconds =
             seconds / 86400L, seconds / 3600L % 24L, seconds / 60L % 60L, seconds % 60L
 
-        if days > 0L then
-            sprintf "%dd %dh %dm" days hours minutes
-        elif hours > 0L then
-            sprintf "%dh %dm %ds" hours minutes seconds
-        elif minutes > 0L then
-            sprintf "%dm %ds" minutes seconds
-        else
-            sprintf "%ds" seconds
+        if days > 0L then $"{days}d {hours}h {minutes}m"
+        elif hours > 0L then $"{hours}h {minutes}m {seconds}s"
+        elif minutes > 0L then $"{minutes}m {seconds}s"
+        else $"{seconds}s"
 
     let internal storage bytes =
         if bytes < 1024L then
-            sprintf "%d B" bytes
+            $"{bytes} B"
         else
             let amount, unit =
                 if bytes >= 1_073_741_824L then
@@ -277,7 +273,7 @@ module internal StatusPanel =
 
                         for budget in Option.toList limit do
                             let remaining = max 0L (budget - owner.tokens_charged)
-                            "Budget", plain (sprintf "%d tokens (%d left)" budget remaining)
+                            "Budget", plain ($"{budget} tokens ({remaining} left)")
             ]
 
         let calls =
@@ -354,17 +350,15 @@ module internal StatusPanel =
                     session.session,
                     (SessionDisplay.name session.title session.selector,
                      plain (
-                         sprintf
-                             "%s · %d turn steps · %d consecutive tool failures"
-                             session.state.key
-                             session.turn_steps
-                             session.consecutive_tool_failures
+                         $"{session.state.key} · {session.turn_steps} turn steps · {session.consecutive_tool_failures} consecutive tool failures"
                      )),
                     StatusMsg.VisitSession session.session
 
                     for task in session.tasks do
                         let elapsed =
-                            task.elapsed_ms |> Option.map (sprintf " · %d ms") |> Option.defaultValue ""
+                            task.elapsed_ms
+                            |> Option.map ((fun value1 -> $" · {value1} ms"))
+                            |> Option.defaultValue ""
 
                         session.session + ":" + task.task_id,
                         ("  " + task.name, plain (task.state.key + elapsed)),
@@ -386,11 +380,7 @@ module internal StatusPanel =
                         "Session files", plain (storage status.sessions_dir_bytes)
                         "Leaf task slots",
                         plain (
-                            sprintf
-                                "%d running · %d queued · %d limit"
-                                status.leaf_tasks_running
-                                status.leaf_tasks_pending
-                                status.leaf_tasks_limit
+                            $"{status.leaf_tasks_running} running · {status.leaf_tasks_pending} queued · {status.leaf_tasks_limit} limit"
                         )
                     ]
             yield sectionHeader context.palette context.width "Active sessions and unfinished tasks"

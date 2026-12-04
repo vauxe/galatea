@@ -28,11 +28,17 @@ module internal CliRequest =
 
     let id () = Guid.NewGuid().ToString("N")
 
-    let read (connection: IClientConnection) cancellation =
+    let private readFrame (connection: IClientConnection) cancellation =
         task {
             match! connection.Read cancellation with
-            | None -> return Error "The host closed the connection."
+            | None -> return Error(ClientReadError.Connection "The host closed the connection.")
             | Some reply -> return reply
+        }
+
+    let read connection cancellation =
+        task {
+            let! result = readFrame connection cancellation
+            return Result.mapError (fun (error: ClientReadError) -> error.text) result
         }
 
     let exchangeTracked (connection: IClientConnection) cancellation sendCancellation observe request =
@@ -46,13 +52,19 @@ module internal CliRequest =
                         let mutable reply = None
 
                         while reply.IsNone do
-                            match! read connection stop.Token with
-                            | Error reason -> reply <- Some(Error(ExchangeError.Disconnected reason))
-                            | Ok(Notification.Problem problem) when problem.id = Some(Request.id request) ->
-                                observe (Notification.Problem problem)
+                            match! readFrame connection stop.Token with
+                            | Error(ClientReadError.InvalidReply(id, reason)) ->
+                                if id = Request.id request then
+                                    reply <- Some(Error(ExchangeError.InvalidReply reason))
+                            | Error(ClientReadError.Connection reason) ->
+                                reply <- Some(Error(ExchangeError.Disconnected reason))
+                            | Ok(ServerFrame.Problem problem) when problem.id = Some(Request.id request) ->
+                                observe (ServerFrame.Problem problem)
                                 reply <- Some(Error(ExchangeError.HostProblem problem))
                             | Ok notification when Response.matches request notification ->
                                 reply <- Some(Ok notification)
+                            | Ok notification when Response.requestId notification = Some(Request.id request) ->
+                                reply <- Some(Error(ExchangeError.InvalidReply Response.mismatch))
                             | Ok notification -> observe notification
 
                         return reply.Value
@@ -88,30 +100,34 @@ module internal CliRequest =
     let send connection cancellation request =
         exchange connection cancellation cancellation ignore request
 
-module internal PrintClient =
-    let private subscribeWith observe connection cancellation selector =
+    let subscribe observe connection cancellation request =
         task {
-            match!
-                CliRequest.exchange
-                    connection
-                    cancellation
-                    cancellation
-                    observe
-                    (Request.Subscribe(CliRequest.id (), Some selector))
-            with
-            | Ok(Notification.Subscribed(_, Some session)) -> return Ok session
+            match! exchange connection cancellation cancellation observe request with
+            | Ok(ServerFrame.Reply(HostReply.Subscribed(_, Some session))) -> return Ok session
             | Ok _ -> return Error "The host did not confirm the Session subscription."
             | Error reason -> return Error reason
         }
 
-    let private subscribe = subscribeWith ignore
+    let namedSession observe connection cancellation name =
+        if SessionTarget.canonicalName name then
+            Task.FromResult(Ok name)
+        else
+            subscribe observe connection cancellation (Request.Subscribe(id (), Some name))
 
+    let withNamedSession name cancellation run connection =
+        task {
+            match! namedSession ignore connection cancellation name with
+            | Ok session -> return! run session connection
+            | Error reason -> return Error reason
+        }
+
+module internal PrintClient =
     let private continueSession send workdir =
-        let eligible (entry: SessionListEntry) =
-            entry.snapshot.parent.IsNone
-            && entry.snapshot.group_id.IsNone
-            && entry.snapshot.state <> SessionRunState.Closed
-            && (WorkspaceSnapshot.directory entry.snapshot.workspace
+        let eligible (snapshot: SessionSummary) =
+            snapshot.parent.IsNone
+            && snapshot.group_id.IsNone
+            && snapshot.state <> SessionRunState.Closed
+            && (WorkspaceSnapshot.directory snapshot.workspace
                 |> Option.exists (fun path -> HostFilePath.resolveRealPath path = Ok workdir))
 
         let newer (entry: SessionListEntry) current =
@@ -131,15 +147,26 @@ module internal PrintClient =
                     )
 
                 match! send query with
-                | Ok(Notification.Sessions(_, page)) ->
+                | Ok(ServerFrame.Reply(HostReply.Sessions(_, page))) ->
                     let latest =
                         page.entries
-                        |> List.filter eligible
+                        |> List.filter (_.snapshot >> eligible)
                         |> List.fold (fun current entry -> newer entry current) latest
 
                     match page.cursor, latest with
                     | Some cursor, _ -> return! scan (Some cursor) latest
-                    | None, Some entry -> return Ok entry.snapshot
+                    | None, Some entry ->
+                        match! send (Request.GetSession(CliRequest.id (), entry.snapshot.session)) with
+                        | Ok(ServerFrame.Reply(HostReply.SessionDetail(_, detail))) when
+                            detail.session = entry.snapshot.session
+                            && detail.root = detail.session
+                            && eligible (SessionSummary.ofDetail detail)
+                            ->
+                            return Ok detail
+                        | Ok(ServerFrame.Reply(HostReply.SessionDetail _)) ->
+                            return Error("The selected Session is no longer open and eligible in " + workdir + ".")
+                        | Ok _ -> return Error "Expected Session detail."
+                        | Error detail -> return Error detail
                     | None, None -> return Error("No open Session in " + workdir + " to continue.")
                 | Ok _ -> return Error "The host did not return a Session listing."
                 | Error reason -> return Error reason
@@ -157,24 +184,15 @@ module internal PrintClient =
                 let! latest = continueSession send workdir
                 return Result.map Some latest
             | SessionSelection.Resume selector ->
-                match! subscribeWith observe connection cancellation selector with
+                match! CliRequest.namedSession observe connection cancellation selector with
                 | Error reason -> return Error reason
                 | Ok session ->
-                    let query =
-                        Request.Sessions(
-                            CliRequest.id (),
-                            { SessionsQuery.empty with
-                                session_id = Some session
-                                include_ended = true
-                            }
-                        )
-
-                    match! send query with
-                    | Ok(Notification.Sessions(_, { entries = [ entry ] })) when
-                        entry.snapshot.state <> SessionRunState.Closed
+                    match! send (Request.GetSession(CliRequest.id (), session)) with
+                    | Ok(ServerFrame.Reply(HostReply.SessionDetail(_, detail))) when
+                        detail.state <> SessionRunState.Closed
                         ->
-                        return Ok(Some entry.snapshot)
-                    | Ok(Notification.Sessions(_, { entries = [ _ ] })) -> return Error "The Session is closed."
+                        return Ok(Some detail)
+                    | Ok(ServerFrame.Reply(HostReply.SessionDetail _)) -> return Error "The Session is closed."
                     | Ok _ -> return Error("No open Session matches " + selector + ".")
                     | Error reason -> return Error reason
         }
@@ -292,22 +310,23 @@ module internal PrintClient =
 
     let private belongs session notification =
         match notification with
-        | Notification.TurnFinished(target, _)
-        | Notification.Delta(target, _, _, _) -> session = target
-        | Notification.Session snapshot -> session = snapshot.session
-        | Notification.Message message -> session = message.session
-        | Notification.Task task -> session = task.session
-        | Notification.Problem problem -> problem.session = Some session
+        | ServerFrame.Event(HostEvent.TurnFinished(target, _))
+        | ServerFrame.Event(HostEvent.Delta(target, _, _, _)) -> session = target
+        | ServerFrame.Event(HostEvent.Session snapshot) -> session = snapshot.session
+        | ServerFrame.Event(HostEvent.Message message) -> session = message.session
+        | ServerFrame.Event(HostEvent.Task task) -> session = task.session
+        | ServerFrame.Problem problem -> problem.session = Some session
         | _ -> false
 
     let private endsTurn session receipt notification =
         match notification with
-        | Notification.TurnFinished(target, input) -> target = session && input = receipt
-        | Notification.Session snapshot -> snapshot.session = session && snapshot.state = SessionRunState.Closed
+        | ServerFrame.Event(HostEvent.TurnFinished(target, input)) -> target = session && input = receipt
+        | ServerFrame.Event(HostEvent.Session snapshot) ->
+            snapshot.session = session && snapshot.state = SessionRunState.Closed
         | _ -> false
 
     type private TurnBuffer(session) =
-        let queued = Queue<Notification * int64>()
+        let queued = Queue<ServerFrame * int64>()
         let mutable bytes = 0L
         let mutable overflow = false
         let mutable receipt = None
@@ -372,7 +391,7 @@ module internal PrintClient =
                             CliRequest.ExchangeError.InvalidReply
                                 "Too much output arrived while reading the committed reply."
                         )
-                | Ok(Notification.History(_, HistoryReply.RecordText slice)) when
+                | Ok(ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice))) when
                     slice.record = record
                     && slice.field = RecordField.Text
                     && ClientProtocol.matchesTextRange range total slice
@@ -433,7 +452,7 @@ module internal PrintClient =
                     disarm ()
                 | Ok notification when belongs session notification ->
                     match notification with
-                    | Notification.Session snapshot ->
+                    | ServerFrame.Event(HostEvent.Session snapshot) ->
                         output.Tokens snapshot.tokens_charged
 
                         if
@@ -458,7 +477,7 @@ module internal PrintClient =
                             settled <- true
                             disarm ()
                         | _ -> ()
-                    | Notification.TurnFinished(_, input) when input = receipt ->
+                    | ServerFrame.Event(HostEvent.TurnFinished(_, input)) when input = receipt ->
                         disarm ()
                         output.Notification notification
 
@@ -466,26 +485,26 @@ module internal PrintClient =
                             failure <- Some "The Session settled after streaming without a committed reply."
 
                         settled <- true
-                    | Notification.TurnFinished _ -> ()
-                    | Notification.Message {
-                                               id = id
-                                               body = MessageContent.Input(_, _, false)
-                                           } when id = receipt && not attached ->
+                    | ServerFrame.Event(HostEvent.TurnFinished _) -> ()
+                    | ServerFrame.Event(HostEvent.Message {
+                                                              id = id
+                                                              body = MessageContent.Input(_, _, false)
+                                                          }) when id = receipt && not attached ->
                         attached <- true
                         output.Notification notification
                     | _ when attached ->
                         output.Notification notification
 
                         match notification with
-                        | Notification.Delta(_, _, reasoning, text) when text.Length > 0 ->
+                        | ServerFrame.Event(HostEvent.Delta(_, _, reasoning, text)) when text.Length > 0 ->
                             stepDelta <- true
 
                             if not reasoning then
                                 output.Delta text
-                        | Notification.Message {
-                                                   id = id
-                                                   body = MessageContent.Assistant(content, _, _)
-                                               } ->
+                        | ServerFrame.Event(HostEvent.Message {
+                                                                  id = id
+                                                                  body = MessageContent.Assistant(content, _, _)
+                                                              }) ->
                             stepDelta <- false
 
                             if output.ReadsText then
@@ -507,7 +526,7 @@ module internal PrintClient =
                                         match reason with
                                         | CliRequest.ExchangeError.Disconnected _ -> disarm ()
                                         | _ -> ()
-                        | Notification.Message { body = MessageContent.Notice notice } ->
+                        | ServerFrame.Event(HostEvent.Message { body = MessageContent.Notice notice }) ->
                             stepDelta <- false
                             failure <- Some notice.text
                         | _ -> ()
@@ -547,7 +566,7 @@ module internal PrintClient =
 
             let buffer notification =
                 match notification with
-                | Notification.Problem problem when problem.id = Some(Request.id message) ->
+                | ServerFrame.Problem problem when problem.id = Some(Request.id message) ->
                     output.Notification notification
                 | _ -> buffered.Add notification
 
@@ -563,7 +582,7 @@ module internal PrintClient =
                             CancellationTokenSource.CreateLinkedTokenSource(cancellation, admission.Token)
 
                         match! CliRequest.exchangeTracked connection receive.Token admission.Token buffer message with
-                        | Ok(Notification.Accepted(_, _, receipt, _) as reply) ->
+                        | Ok(ServerFrame.Reply(HostReply.Accepted(_, _, _, receipt, _)) as reply) ->
                             buffered.Follow receipt
 
                             if not buffered.Ended then
@@ -646,9 +665,12 @@ module internal PrintClient =
                     |> Option.map _.selector
                     |> Option.defaultWith (fun () -> "session-" + CliRequest.id ())
 
-                let targetName = current |> Option.map _.session |> Option.defaultValue selector
+                let subscription =
+                    match current with
+                    | Some detail -> Request.SubscribeSession(CliRequest.id (), detail.session)
+                    | None -> Request.Subscribe(CliRequest.id (), Some selector)
 
-                match! subscribe connection cancellation targetName with
+                match! CliRequest.subscribe ignore connection cancellation subscription with
                 | Error reason -> return Error reason
                 | Ok session ->
                     output.Target(session, selector)

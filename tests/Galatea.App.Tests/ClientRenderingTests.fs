@@ -19,7 +19,7 @@ let private rowText width (row: TranscriptRow) =
     |> Seq.map (fun (_, cell) -> cell.text)
     |> String.concat ""
 
-let private makeSession state tokensCharged budgetLimit _balance estimatedTokens windowTokens : SessionSnapshot =
+let private makeSession state tokensCharged budgetLimit _balance estimatedTokens windowTokens : SessionDetail =
     {
         group_id = None
         session = "sess-01"
@@ -44,6 +44,7 @@ let private makeSession state tokensCharged budgetLimit _balance estimatedTokens
         workspace = WorkspaceSnapshot.Dir(absolutePath "/project", SnapshotAccess.ReadWrite)
         head = None
         budget_limit = budgetLimit
+        revision = 0L
         instance = "inst-1"
         tokens_charged = tokensCharged
         context =
@@ -53,7 +54,7 @@ let private makeSession state tokensCharged budgetLimit _balance estimatedTokens
             }
     }
 
-let private makeState (session: SessionSnapshot) (items: ClientItem list) =
+let private makeState (session: SessionDetail) (items: ClientItem list) =
     let workdir = absolutePath "/project"
     let baseState = ClientState.create workdir "main"
     let conversation = baseState.conversations["main"]
@@ -721,9 +722,9 @@ let tests =
                             ClientState.create
                                 (WorkspaceSnapshot.directory session.workspace |> Option.get)
                                 session.selector
-                            |> apply (Notification.Session session)
-                            |> apply (Notification.Message assistant)
-                            |> apply (Notification.Message finished)
+                            |> apply (ServerFrame.Event(HostEvent.Session session))
+                            |> apply (ServerFrame.Event(HostEvent.Message assistant))
+                            |> apply (ServerFrame.Event(HostEvent.Message finished))
 
                         let item = $"call:%s{assistant.id}/%s{call.id}"
 
@@ -752,7 +753,10 @@ let tests =
                             }
 
                         let notify session state =
-                            ClientTransition.update 0L (ClientEvent.Received(Notification.Session session)) state
+                            ClientTransition.update
+                                0L
+                                (ClientEvent.Received(ServerFrame.Event(HostEvent.Session session)))
+                                state
 
                         let attention effects =
                             effects

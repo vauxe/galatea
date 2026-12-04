@@ -18,10 +18,7 @@ let writePreferences path (preferences: ClientPreferences) : Result<unit, string
         match preferences.avatar with
         | None -> "{}"
         | Some options ->
-            System.Text.Json.JsonSerializer.Serialize
-                {|
-                    avatar = Galatea.Avatar.AvatarOptions.toJson (Some options)
-                |}
+            TestJson.text (TestJson.objectValue [ "avatar", box (Galatea.Avatar.AvatarOptions.toJson (Some options)) ])
 
     System.IO.File.WriteAllText(path, text)
     Ok()

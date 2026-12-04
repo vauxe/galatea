@@ -36,7 +36,7 @@ let private listing path entries =
 let private read =
     function
     | [ ClientEffect.ReadPathPicker(id, work) ] -> id, work
-    | effects -> failtestf "Expected a single browse effect, got %A" effects
+    | effects -> failtestf "Expected a single browse effect, got %O" effects
 
 let private reply result (state, effects) =
     let id, _ = read effects
@@ -238,12 +238,12 @@ let private existingTests =
                         match effects with
                         | [ ClientEffect.ReloadThemes; ClientEffect.Send(Request.Settings(id, SettingsRequest.Get None)) ] ->
                             id
-                        | _ -> failtestf "Expected Config read, got %A" effects
+                        | _ -> failtestf "Expected Config read, got %O" effects
 
                     let config =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(Notification.Settings(id, SettingsFixtures.defaults)))
+                            (ClientEvent.Received(ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.defaults))))
                             opened
                         |> fst
 
@@ -306,7 +306,7 @@ let private existingTests =
                                                                                   [ ConfigurationSection.Providers(Some providers) ]))) ] ->
                         Expect.equal version SettingsFixtures.defaults.version "save uses the form's Config version"
                         Expect.equal providers["openai"].auth_file (Some path) "confirmed path is saved"
-                    | _ -> failtestf "Expected versioned provider save, got %A" saves
+                    | _ -> failtestf "Expected versioned provider save, got %O" saves
 
                 testCase
                     "folder previews filter without confirming and folder confirmation applies to the owning setting"
@@ -578,12 +578,12 @@ let private existingTests =
                         | Ok(PathPickerReadResult.Directory(listing, Some highlight)) ->
                             Expect.equal listing.directory assets "existing model starts in its parent"
                             Expect.equal highlight model "existing model highlighted"
-                        | result -> failtestf "Unexpected initial browse result %A" result
+                        | result -> failtestf "Unexpected initial browse result %O" result
 
                         match read (PathPickerRead.Start(PathPickerKind.Folder, "", root.FullName)) with
                         | Ok(PathPickerReadResult.Directory(listing, None)) ->
                             Expect.equal listing.directory root.FullName "unset paths start in the working directory"
-                        | result -> failtestf "Unexpected unset path result %A" result
+                        | result -> failtestf "Unexpected unset path result %O" result
 
                         Expect.equal
                             (read (PathPickerRead.Resolve(model, kind)))
@@ -592,11 +592,11 @@ let private existingTests =
 
                         match read (PathPickerRead.Resolve(model, PathPickerKind.Folder)) with
                         | Error _ -> ()
-                        | result -> failtestf "Folder target resolved a file %A" result
+                        | result -> failtestf "Folder target resolved a file %O" result
 
                         match read (PathPickerRead.List(Path.Combine(assets, "absent"))) with
                         | Error _ -> ()
-                        | result -> failtestf "Missing directory succeeded %A" result
+                        | result -> failtestf "Missing directory succeeded %O" result
 
                         if OperatingSystem.IsLinux() then
                             Directory.CreateSymbolicLink(Path.Combine(assets, "loop"), assets) |> ignore
@@ -618,12 +618,12 @@ let private existingTests =
                                     (listing.entries |> List.map _.name)
                                     [ "loop"; "model.pmx"; "valid.pmx" ]
                                     "dangling links and an I/O failure on one entry leave other rows intact"
-                            | result -> failtestf "Unexpected symlink browse result %A" result
+                            | result -> failtestf "Unexpected symlink browse result %O" result
 
                             for path in [ dangling; unreadable ] do
                                 match read (PathPickerRead.Resolve(path, kind)) with
                                 | Error _ -> ()
-                                | result -> failtestf "Invalid link resolved to a selection %A" result
+                                | result -> failtestf "Invalid link resolved to a selection %O" result
 
                             Expect.equal
                                 (read (PathPickerRead.Resolve(validLink, kind)))
@@ -640,7 +640,7 @@ let private existingTests =
                                     "no alternate-case duplicate"
 
                                 Expect.equal highlighted model "highlight uses the enumerated path"
-                            | result -> failtestf "Mixed-case path did not highlight the model %A" result
+                            | result -> failtestf "Mixed-case path did not highlight the model %O" result
 
                         let crowded =
                             Directory.CreateDirectory(Path.Combine(root.FullName, "crowded")).FullName
@@ -652,7 +652,7 @@ let private existingTests =
                         | Ok(PathPickerReadResult.Directory(listing, _)) ->
                             Expect.isTrue listing.truncated "oversize listing is marked"
                             Expect.equal listing.entries.Length PathPicker.maximumEntries "read stays bounded"
-                        | result -> failtestf "Unexpected bounded listing %A" result
+                        | result -> failtestf "Unexpected bounded listing %O" result
                     finally
                         root.Delete true
 
@@ -685,7 +685,7 @@ let private existingTests =
                                         (Path.GetDirectoryName listing.directory)
                                         root.FullName
                                         "Parent leaves the home directory"
-                                | result -> failtestf "Could not read home %A" result
+                                | result -> failtestf "Could not read home %O" result
                         finally
                             Environment.SetEnvironmentVariable("HOME", saved)
                             root.Delete true
@@ -752,7 +752,9 @@ let private existingTests =
                                             | Request.Settings(id, SettingsRequest.Get directory) ->
                                                 do!
                                                     peer.Notify(
-                                                        Notification.Settings(id, SettingsFixtures.defaults),
+                                                        ServerFrame.Reply(
+                                                            HostReply.Settings(id, SettingsFixtures.defaults)
+                                                        ),
                                                         lifetime.Token
                                                     )
 
@@ -901,7 +903,7 @@ module private PanelInteraction =
                     ] do
                     testCase (
                         sprintf
-                            "PathPicker filter Escape preserves delayed directory read normal=%b query=%A"
+                            "PathPicker filter Escape preserves delayed directory read normal=%b query=%O"
                             normal
                             typed
                     )
@@ -1000,7 +1002,7 @@ module private PanelInteraction =
                         match effects with
                         | [ ClientEffect.ReadPathPicker(_, PathPickerRead.List directory) ] ->
                             Expect.equal directory expected "the picker travels to its history entry"
-                        | other -> failtestf "Expected a single path read, got %A" other
+                        | other -> failtestf "Expected a single path read, got %O" other
 
                     let filtering = picker |> routeFocused "/" |> fst |> typeFocused "abc" |> fst
                     let moved, effects = routeFocused "Left" filtering

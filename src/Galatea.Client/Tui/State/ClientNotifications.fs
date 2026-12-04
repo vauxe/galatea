@@ -12,10 +12,11 @@ module internal ClientNotifications =
     open ClientState
     open ClientDrafts
 
-    let private applySessionFacts key (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+    let private applySessionFacts key (snapshot: SessionDetail) (state: ClientSnapshot) =
         let next =
             { state with
                 sessionInstance = Some snapshot.instance
+                confirmedSessions = state.confirmedSessions.Add snapshot.session
                 sessions = state.sessions.Add(snapshot.session, snapshot)
                 metadataRefresh = state.metadataRefresh |> List.filter ((<>) key)
                 feedback = ClientFeedback.resolve (operationOwner key ClientOperation.SessionMetadata) state.feedback
@@ -93,10 +94,10 @@ module internal ClientNotifications =
 
         { next with pending = pending }
 
-    let private canClearAttention (snapshot: SessionSnapshot) =
+    let private canClearAttention (snapshot: SessionDetail) =
         snapshot.question.IsNone && snapshot.state <> SessionRunState.Waiting
 
-    let private showNewQuestion key (snapshot: SessionSnapshot) (state: ClientSnapshot) (next: ClientSnapshot) =
+    let private showNewQuestion key (snapshot: SessionDetail) (state: ClientSnapshot) (next: ClientSnapshot) =
         let previousQuestion =
             state.sessions.TryFind snapshot.session
             |> Option.bind _.question
@@ -122,7 +123,7 @@ module internal ClientNotifications =
         else
             next
 
-    let private applySession live (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+    let private applySession live (snapshot: SessionDetail) (state: ClientSnapshot) =
         let previousOpt = state.sessions.TryFind snapshot.session
 
         let pathChanged = headRewound snapshot state
@@ -137,7 +138,10 @@ module internal ClientNotifications =
             state.conversations
             |> Map.tryFindKey (fun _ view -> view.session = Some snapshot.session)
             |> Option.defaultWith (fun () ->
-                if state.conversations.ContainsKey snapshot.selector then
+                if
+                    state.conversations.TryFind snapshot.selector
+                    |> Option.exists (fun view -> view.session.IsNone)
+                then
                     snapshot.selector
                 else
                     snapshot.session)
@@ -148,19 +152,21 @@ module internal ClientNotifications =
                 if previous.binding.provider <> snapshot.binding.provider then
                     Some(
                         ClientFeedback.confirm (
-                            sprintf
-                                "Session model: %s / %s."
-                                (defaultArg snapshot.binding.provider "Current provider")
-                                snapshot.binding.model
+                            System.String.Format(
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                "Session model: {0} / {1}.",
+                                ((defaultArg snapshot.binding.provider "Current provider")),
+                                (snapshot.binding.model)
+                            )
                         )
                     )
                 elif previous.binding.model <> snapshot.binding.model then
-                    Some(ClientFeedback.confirm (sprintf "Session model: %s." snapshot.binding.model))
+                    Some(ClientFeedback.confirm ($"Session model: {snapshot.binding.model}."))
                 elif previous.binding.reasoning_effort <> snapshot.binding.reasoning_effort then
                     Some(
                         ClientFeedback.confirm (
                             snapshot.binding.reasoning_effort
-                            |> Option.map (sprintf "Reasoning effort: %s.")
+                            |> Option.map ((fun value1 -> $"Reasoning effort: {value1}."))
                             |> Option.defaultValue "Reasoning effort cleared."
                         )
                     )
@@ -170,9 +176,11 @@ module internal ClientNotifications =
                 then
                     Some(
                         ClientFeedback.confirm (
-                            sprintf
-                                "Working directory: %s."
-                                (defaultArg (WorkspaceSnapshot.directory snapshot.workspace) "(none)")
+                            System.String.Format(
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                "Working directory: {0}.",
+                                ((defaultArg (WorkspaceSnapshot.directory snapshot.workspace) "(none)"))
+                            )
                         )
                     )
                 elif previous.binding.permission_mode <> snapshot.binding.permission_mode then
@@ -183,14 +191,18 @@ module internal ClientNotifications =
                             if snapshot.binding.tools.IsEmpty then
                                 "Allowed tools cleared."
                             else
-                                sprintf "Allowed tools: %s." (String.concat ", " snapshot.binding.tools)
+                                System.String.Format(
+                                    System.Globalization.CultureInfo.InvariantCulture,
+                                    "Allowed tools: {0}.",
+                                    ((String.concat ", " snapshot.binding.tools))
+                                )
                         )
                     )
                 elif previous.budget_limit <> snapshot.budget_limit then
                     Some(
                         ClientFeedback.confirm (
                             match snapshot.budget_limit with
-                            | Some lim -> sprintf "Token budget: %d." lim
+                            | Some lim -> $"Token budget: {lim}."
                             | None -> "Token budget cleared."
                         )
                     )
@@ -361,8 +373,13 @@ module internal ClientNotifications =
 
         next, effects @ Option.toList notice
 
-    let private receivedSession live (snapshot: SessionSnapshot) (state: ClientSnapshot) =
-        if state.sessionInstance |> Option.exists ((<>) snapshot.instance) then
+    let private staleSession (snapshot: SessionDetail) (state: ClientSnapshot) =
+        (state.sessionInstance |> Option.exists ((<>) snapshot.instance))
+        || (state.sessions.TryFind snapshot.session
+            |> Option.exists (fun prior -> prior.instance = snapshot.instance && prior.revision > snapshot.revision))
+
+    let private receivedSession live (snapshot: SessionDetail) (state: ClientSnapshot) =
+        if staleSession snapshot state then
             state, []
         else
             applySession live snapshot state
@@ -619,6 +636,18 @@ module internal ClientNotifications =
                 },
                 []
 
+    let private interveningLiveDetail (pending: PendingRequest) state =
+        match pending.request, pending.context with
+        | Request.GetSession(_, session), RequestContext.SessionMetadata baseline ->
+            let canonical =
+                state.conversations.TryFind pending.target
+                |> Option.bind _.session
+                |> Option.defaultValue session
+
+            let current = liveRevision canonical state
+            if current <> baseline then current else None
+        | _ -> None
+
     let private receivedProblem (problem: ProtocolProblem) (state: ClientSnapshot) =
         let initialState = state
         let pending = problem.id |> Option.bind state.pending.TryFind
@@ -664,6 +693,10 @@ module internal ClientNotifications =
             }
 
         match pending, problem.id with
+        | Some {
+                   request = Request.Group(_, GroupRequest.Subscribe(Some group))
+               },
+          Some _ -> ClientGroups.subscriptionFailed group problem next
         | Some request, Some _ when ClientReads.silentFailure request initialState -> next, []
         | Some { request = Request.Btw _ }, Some _ -> next, []
         | Some { context = RequestContext.SetupBind }, Some _ ->
@@ -718,6 +751,12 @@ module internal ClientNotifications =
                     next
 
             match request.request with
+            | Request.GetSession(_, session) when
+                request.current
+                && problem.code = ProblemCode.NotFound
+                && (next.conversations.TryFind request.target |> Option.bind _.session) = Some session
+                ->
+                ClientManagementReplies.removeSessions session next
             | Request.Group(_, operation) -> ClientGroups.fail problemId operation problem.text next, []
             | Request.Message message ->
                 let waiting =
@@ -1325,89 +1364,55 @@ module internal ClientNotifications =
                     pending = state.pending.Remove id
                 }
 
-            if pending.context = RequestContext.SessionMetadata then
-                if not pending.current then
-                    next, []
-                else
-                    let requestedSession =
-                        match pending.request with
-                        | Request.Sessions(_, query) -> query.session_id |> Option.defaultValue ""
-                        | _ -> ""
+            match pending.request, pending.current with
+            | Request.Sessions _, true when
+                (match pending.context with
+                 | RequestContext.GroupCandidates _ -> true
+                 | _ -> false)
+                ->
+                let apply (panel: ClientPanel) =
+                    match pending.context, panel.state with
+                    | RequestContext.GroupCandidates append, PanelPage.GroupEditor(GroupDetail.Edit editor) ->
+                        let previous = if append then editor.candidates else []
 
-                    let currentSession =
-                        state.conversations.TryFind pending.target |> Option.bind _.session
+                        let candidates =
+                            previous
+                            @ (data.entries
+                               |> List.filter (fun row ->
+                                   row.snapshot.parent.IsNone
+                                   && row.snapshot.group_id.IsNone
+                                   && row.snapshot.state <> SessionRunState.Closed))
+                            |> List.distinctBy (fun entry -> entry.snapshot.session)
 
-                    if defaultArg currentSession pending.target <> requestedSession then
-                        next, []
-                    else
-                        let snapshot =
-                            match data.entries with
-                            | [ entry ] when
-                                entry.snapshot.session = requestedSession
-                                || (currentSession.IsNone && entry.snapshot.selector = requestedSession)
-                                ->
-                                Some entry.snapshot
-                            | _ -> None
+                        { panel with
+                            state =
+                                PanelPage.GroupEditor(
+                                    GroupDetail.Edit
+                                        { editor with
+                                            candidatesLoaded = true
+                                            candidates = candidates
+                                            nextSession = data.cursor
+                                        }
+                                )
 
-                        match snapshot with
-                        | None ->
-                            let reason = "Chat details could not load. Refresh to try again."
+                            request = None
+                            notice = None
+                        }
+                    | _ -> panel
 
-                            { next with
-                                feedback = requestFeedback pending id reason next
-                            },
-                            []
-                        | Some snapshot -> receivedSession false snapshot next
-            else
-                match pending.request, pending.current with
-                | Request.Sessions _, true when
-                    (match pending.context with
-                     | RequestContext.GroupCandidates _ -> true
-                     | _ -> false)
-                    ->
-                    let apply (panel: ClientPanel) =
-                        match pending.context, panel.state with
-                        | RequestContext.GroupCandidates append, PanelPage.GroupEditor(GroupDetail.Edit editor) ->
-                            let previous = if append then editor.candidates else []
-
-                            let candidates =
-                                previous
-                                @ (data.entries
-                                   |> List.filter (fun row ->
-                                       row.snapshot.parent.IsNone
-                                       && row.snapshot.group_id.IsNone
-                                       && row.snapshot.state <> SessionRunState.Closed))
-                                |> List.distinctBy (fun entry -> entry.snapshot.session)
-
-                            { panel with
-                                state =
-                                    PanelPage.GroupEditor(
-                                        GroupDetail.Edit
-                                            { editor with
-                                                candidatesLoaded = true
-                                                candidates = candidates
-                                                nextSession = data.cursor
-                                            }
-                                    )
-
-                                request = None
-                                notice = None
-                            }
-                        | _ -> panel
-
-                    PanelRouter.reply pending id apply next, []
-                | Request.Sessions(_, query), true ->
-                    PanelRouter.reply
-                        pending
-                        id
-                        (fun panel ->
-                            { ClientPanel.updateSessions (HubModel.accept query data) panel with
-                                request = None
-                                notice = None
-                            })
-                        next,
-                    []
-                | _ -> next, []
+                PanelRouter.reply pending id apply next, []
+            | Request.Sessions(_, query), true ->
+                PanelRouter.reply
+                    pending
+                    id
+                    (fun panel ->
+                        { ClientPanel.updateSessions (HubModel.accept query data) panel with
+                            request = None
+                            notice = None
+                        })
+                    next,
+                []
+            | _ -> next, []
 
     let private receivedCapabilities id (data: CapabilityPage) (state: ClientSnapshot) =
         match state.pending.TryFind id with
@@ -1561,9 +1566,7 @@ module internal ClientNotifications =
                                             label =
                                                 match state.turnTimings.TryFind session with
                                                 | Some timing ->
-                                                    sprintf
-                                                        "✕ interrupted after %ds"
-                                                        ((state.nowMs - timing.startedMs) / 1000L)
+                                                    $"✕ interrupted after {((state.nowMs - timing.startedMs) / 1000L)}s"
                                                 | None -> "✕ interrupted · " + reason
                                         }
                                     else
@@ -1654,7 +1657,7 @@ module internal ClientNotifications =
 
     let updateNotification notification (state: ClientSnapshot) =
         match notification with
-        | Notification.Btw(id, session, answer) ->
+        | ServerFrame.Reply(HostReply.Btw(id, session, answer)) ->
             match state.pending.TryFind id with
             | Some({ request = Request.Btw(_, target, _) } as pending) when target = session ->
                 PanelRouter.acceptBtw
@@ -1666,31 +1669,74 @@ module internal ClientNotifications =
                     },
                 []
             | _ -> state, []
-        | Notification.GroupPreset(id, reply) -> ClientManagementReplies.groupPresetReply id reply state
-        | Notification.Profile(id, reply) -> ClientManagementReplies.profileReply id reply state
-        | Notification.HostStatus(id, status) -> ClientManagementReplies.hostStatus id status state
-        | Notification.Worktree(id, reply) -> ClientManagementReplies.worktreeReply id reply state
-        | Notification.Deleted(id, session, count) -> ClientManagementReplies.deleted id session count state
-        | Notification.Group _
-        | Notification.GroupUpdated _
-        | Notification.GroupDeleted _
-        | Notification.GroupMessage _
-        | Notification.GroupDelta _ -> ClientGroups.receive notification state
-        | Notification.Subscribed _ -> state, []
-        | Notification.Quitting _ ->
+        | ServerFrame.Reply(HostReply.GroupPreset(id, reply)) -> ClientManagementReplies.groupPresetReply id reply state
+        | ServerFrame.Reply(HostReply.Profile(id, reply)) -> ClientManagementReplies.profileReply id reply state
+        | ServerFrame.Reply(HostReply.HostStatus(id, status)) -> ClientManagementReplies.hostStatus id status state
+        | ServerFrame.Reply(HostReply.Worktree(id, reply)) -> ClientManagementReplies.worktreeReply id reply state
+        | ServerFrame.Reply(HostReply.Deleted(id, session, count)) ->
+            ClientManagementReplies.deleted id session count state
+        | ServerFrame.Reply(HostReply.Group _)
+        | ServerFrame.Event(HostEvent.GroupUpdated _)
+        | ServerFrame.Event(HostEvent.GroupDeleted _)
+        | ServerFrame.Event(HostEvent.GroupMessage _)
+        | ServerFrame.Event(HostEvent.GroupDelta _) -> ClientGroups.receive notification state
+        | ServerFrame.Reply(HostReply.Subscribed(id, _)) ->
+            { state with
+                pending = state.pending.Remove id
+            },
+            []
+        | ServerFrame.Event HostEvent.Stopping
+        | ServerFrame.Reply(HostReply.Quitting _) ->
             { state with
                 feedback = ClientFeedback.progress "Shutting down…" state.feedback
             },
             []
-        | Notification.Host host when state.sessionInstance |> Option.exists ((<>) host.instance) -> state, []
-        | Notification.Host host ->
+        | ServerFrame.Event(HostEvent.Host host) when state.sessionInstance |> Option.exists ((<>) host.instance) ->
+            state, []
+        | ServerFrame.Event(HostEvent.Host host) ->
             { state with
                 host = Some host
                 sessionInstance = Some host.instance
             },
             []
-        | Notification.Session snapshot ->
-            let next, effects = receivedSession true snapshot state
+        | ServerFrame.Reply(HostReply.SessionDetail(id, detail)) ->
+            match state.pending.TryFind id with
+            | None -> state, []
+            | Some pending ->
+                let next =
+                    { state with
+                        pending = state.pending.Remove id
+                    }
+
+                let selected =
+                    next.conversations.TryFind pending.target
+                    |> Option.bind _.session
+                    |> Option.defaultValue pending.target
+
+                match pending.request with
+                | Request.GetSession(_, requested) when pending.current && selected = requested ->
+                    match interveningLiveDetail pending next with
+                    | Some(instance, revision) when instance = detail.instance && revision >= detail.revision ->
+                        next, []
+                    | _ -> receivedSession false detail next
+                | _ -> next, []
+        | ServerFrame.Event(HostEvent.SummaryUpdated entry) ->
+            let next =
+                PanelRouter.map (ClientPanel.updateSessions (HubModel.updateSummary entry)) state
+
+            next, []
+        | ServerFrame.Event(HostEvent.SessionRemoved session) -> ClientManagementReplies.removeSessions session state
+        | ServerFrame.Event(HostEvent.Session snapshot) when staleSession snapshot state ->
+            if state.sessionInstance = Some snapshot.instance then
+                { state with
+                    confirmedSessions = state.confirmedSessions.Add snapshot.session
+                    liveSessions = state.liveSessions.Add snapshot.session
+                },
+                []
+            else
+                state, []
+        | ServerFrame.Event(HostEvent.Session snapshot) ->
+            let next, effects = applySession true snapshot state
 
             let next =
                 match snapshot.state with
@@ -1728,11 +1774,19 @@ module internal ClientNotifications =
                     settleStep snapshot.session (Some "Stopped.") next
 
             Tools.afterSessionChanged state (next, effects @ refresh)
-        | Notification.Accepted(id, session, input, sequence) ->
+        | ServerFrame.Reply(HostReply.Accepted(_, id, session, input, sequence)) ->
             receivedAccepted id session input sequence state
             |> Tools.afterSessionChanged state
-        | Notification.Problem problem ->
+        | ServerFrame.Problem problem ->
             match problem.id |> Option.bind state.pending.TryFind with
+            | Some pending when
+                problem.code = ProblemCode.NotFound
+                && (interveningLiveDetail pending state).IsSome
+                ->
+                { state with
+                    pending = state.pending.Remove(Request.id pending.request)
+                },
+                []
             | Some {
                        request = Request.Settings(id, SettingsRequest.AvailableModels provider)
                    } -> receiveAvailableModels id provider (Error problem.text) state
@@ -1746,21 +1800,51 @@ module internal ClientNotifications =
                     | _ -> state
 
                 receivedProblem problem next
-        | Notification.StartupNotice(_, _, text) when text = SettingsSnapshot.noModelNotice -> state, []
-        | Notification.StartupNotice(instance, index, text) ->
+        | ServerFrame.Event(HostEvent.StartupNotice(_, _, text)) when text = SettingsSnapshot.noModelNotice -> state, []
+        | ServerFrame.Event(HostEvent.StartupNotice(instance, index, text)) ->
             { state with
                 feedback =
                     ClientFeedback.report (FeedbackOwner.StartupNotice(instance, index)) text None text state.feedback
             },
             []
-        | Notification.Settings(id, settings) -> receivedSettings id settings state
-        | Notification.AvailableModels(id, reply) -> receiveAvailableModels id reply.provider (Ok reply.models) state
-        | Notification.History(id, reply) -> receivedHistory id reply state
-        | Notification.Sessions(id, data) -> receivedSessions id data state |> Tools.afterSessionChanged state
-        | Notification.Capabilities(id, data) -> receivedCapabilities id data state
-        | Notification.ToolCatalogChanged -> invalidateCapabilities state |> Tools.initialize false
-        | Notification.Renamed(id, _) -> receivedRenamed id state
-        | Notification.Message message -> receivedMessage message state
-        | Notification.Task task -> receivedTask task state
-        | Notification.Delta(session, after, reasoning, text) -> receivedStepDelta session after reasoning text state
-        | Notification.TurnFinished _ -> state, []
+        | ServerFrame.Reply(HostReply.Settings(id, settings)) -> receivedSettings id settings state
+        | ServerFrame.Reply(HostReply.AvailableModels(id, reply)) ->
+            receiveAvailableModels id reply.provider (Ok reply.models) state
+        | ServerFrame.Reply(HostReply.History(id, _, reply)) -> receivedHistory id reply state
+        | ServerFrame.Reply(HostReply.Sessions(id, data)) ->
+            receivedSessions id data state |> Tools.afterSessionChanged state
+        | ServerFrame.Reply(HostReply.Capabilities(id, data)) -> receivedCapabilities id data state
+        | ServerFrame.Event(HostEvent.ToolCatalogChanged) -> invalidateCapabilities state |> Tools.initialize false
+        | ServerFrame.Reply(HostReply.Renamed(id, _)) -> receivedRenamed id state
+        | ServerFrame.Event(HostEvent.Message message) -> receivedMessage message state
+        | ServerFrame.Event(HostEvent.Task task) -> receivedTask task state
+        | ServerFrame.Event(HostEvent.Delta(session, after, reasoning, text)) ->
+            receivedStepDelta session after reasoning text state
+        | ServerFrame.Event(HostEvent.TurnFinished _) -> state, []
+
+    let invalidReply id reason (state: ClientSnapshot) =
+        let owner = state.pending[id]
+
+        let next, effects =
+            match owner.request with
+            | Request.Message _
+            | Request.Group(_, GroupRequest.Post _) ->
+                { state with
+                    pending = state.pending.Add(id, { owner with unconfirmed = true })
+                    feedback = requestFeedback owner id reason state
+                },
+                []
+            | _ ->
+                let problem =
+                    {
+                        owner = ProblemOwner.Request id
+                        code = ProblemCode.InvalidRequest
+                        text = reason
+                    }
+
+                updateNotification (ServerFrame.Problem problem) state
+
+        { next with
+            feedback = ClientFeedback.attention reason next.feedback
+        },
+        effects

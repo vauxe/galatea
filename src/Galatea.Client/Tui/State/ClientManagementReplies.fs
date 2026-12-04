@@ -214,7 +214,7 @@ module internal ClientManagementReplies =
     let private subtree root (state: ClientSnapshot) =
         let snapshots =
             seq {
-                yield! state.sessions.Values
+                yield! state.sessions.Values |> Seq.map SessionSummary.ofDetail
 
                 for panel in Seq.append (Option.toList state.panel) (Seq.map fst state.coveredPanels) do
                     for page in Option.toList panel.sessionPage do
@@ -227,6 +227,7 @@ module internal ClientManagementReplies =
                     for parent in Option.toList snapshot.parent do
                         yield parent, snapshot.session
 
+                for snapshot in state.sessions.Values do
                     if snapshot.root = root && snapshot.session <> root then
                         yield root, snapshot.session
 
@@ -249,7 +250,7 @@ module internal ClientManagementReplies =
 
         visit [ root ] Set.empty
 
-    let private removeSessions session (state: ClientSnapshot) =
+    let removeSessions session (state: ClientSnapshot) =
         let ids = subtree session state
 
         let targets =
@@ -267,7 +268,12 @@ module internal ClientManagementReplies =
         let panelUpdate = ClientPanel.updateSessions (HubModel.remove ids)
 
         let pending, retired =
-            state.pending |> Map.partition (fun _ request -> keep request.target)
+            state.pending
+            |> Map.partition (fun _ pending ->
+                keep pending.target
+                || match pending.request with
+                   | Request.DeleteSession _ -> true
+                   | _ -> false)
 
         let drafts, retiredDrafts =
             state.drafts
@@ -322,6 +328,7 @@ module internal ClientManagementReplies =
                 conversations = filter state.conversations
                 sessions = state.sessions |> Map.filter (fun id _ -> keepSession id)
                 turnTimings = state.turnTimings |> Map.filter (fun id _ -> keepSession id)
+                confirmedSessions = Set.difference state.confirmedSessions ids
                 liveSessions = Set.difference state.liveSessions ids
                 records = state.records |> Map.filter (fun id _ -> keepSession id)
                 attention = Set.difference state.attention ids
@@ -419,7 +426,7 @@ module internal ClientManagementReplies =
 
         let next =
             { next with
-                feedback = ClientFeedback.confirm (sprintf "Deleted %d session(s)." count) next.feedback
+                feedback = ClientFeedback.confirm ($"Deleted {count} session(s).") next.feedback
             }
 
         match next.panel with

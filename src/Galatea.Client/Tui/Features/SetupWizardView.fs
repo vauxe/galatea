@@ -475,7 +475,7 @@ module internal SetupWizardView =
                             (if options.IsEmpty then
                                  "No matching models in list. Save uses your custom Model ID."
                              else
-                                 sprintf "%d matching models" options.Length
+                                 $"{options.Length} matching models"
                                  + (if selectedModel options form < 0 then
                                         " · Enter selects the first"
                                     else

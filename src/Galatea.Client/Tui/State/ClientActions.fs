@@ -1161,6 +1161,13 @@ module internal ClientActions =
         let next, panelEffects =
             match next.panel with
             | Some {
+                       state = PanelPage.Hub {
+                                                 refreshNeeded = true
+                                                 confirmation = None
+                                             }
+                       request = None
+                   } when next.connected -> HubActions.search None next
+            | Some {
                        state = PanelPage.PathPicker({ root = None; reading = None } as picker)
                        scope = scope
                    } when before.coveredPanels |> List.exists (fun (covered, _) -> covered.scope = scope) ->

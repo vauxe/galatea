@@ -5,6 +5,9 @@ open Galatea.TestSupport
 
 [<EntryPoint>]
 let main argv =
+    if System.Text.Json.JsonSerializer.IsReflectionEnabledByDefault then
+        failwith "JSON reflection must be disabled."
+
     match argv with
     | [| "--terminal-device-probe" |] ->
         TerminalDeviceTests.runPtyProbe().GetAwaiter().GetResult()

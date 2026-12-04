@@ -18,7 +18,7 @@ open Galatea.App.Transport
 let private ok =
     function
     | Ok value -> value
-    | Error error -> failtestf "%A" error
+    | Error error -> failtestf "%O" error
 
 let private request (text: string) =
     use json = JsonDocument.Parse text in json.RootElement.Clone()
@@ -27,7 +27,7 @@ let private act action state =
     ClientTransition.update 0L (ClientEvent.Act action) state
 
 let private receive id settings state =
-    ClientTransition.update 0L (ClientEvent.Received(Notification.Settings(id, settings))) state
+    ClientTransition.update 0L (ClientEvent.Received(ServerFrame.Reply(HostReply.Settings(id, settings)))) state
     |> fst
 
 let private panelSettings (state: ClientSnapshot) = state.panel |> Option.bind _.settings
@@ -96,23 +96,25 @@ let private integrationTests =
                             "private", "tiny", [ "tiny" ]
                         ] do
                         let raw =
-                            HostJson.serialize
-                                {|
-                                    providers =
-                                        {|
-                                            team =
-                                                {|
-                                                    kind = "openai"
-                                                    key_env = "FIXTURE_KEY"
-                                                |}
-                                        |}
-                                    model =
-                                        {|
-                                            provider = "team"
-                                            model = model
-                                            reasoning_effort = if effort = "" then None else Some effort
-                                        |}
-                                |}
+                            TestJson.text (
+                                TestJson.objectValue
+                                    [
+                                        "providers",
+                                        box (
+                                            (JsonElement.Parse """{"team":{"kind":"openai","key_env":"FIXTURE_KEY"}}""")
+                                        )
+                                        "model",
+                                        box (
+                                            (TestJson.objectValue
+                                                [
+                                                    "provider", box ("team")
+                                                    "model", box (model)
+                                                    if effort <> "" then
+                                                        "reasoning_effort", box effort
+                                                ])
+                                        )
+                                    ]
+                            )
 
                         File.WriteAllText(Config.configurationPath root, raw)
                         let snapshot = ClientSettings.State(root, Config.load root |> ok).Get None |> ok
@@ -124,7 +126,7 @@ let private integrationTests =
                     let snapshot = SettingsFixtures.defaults
                     let notices = "First mount failed" :: List.replicate 300 (String('界', 4_000))
                     let bounded = service.WithReloadNotices(snapshot, notices) |> ok
-                    let bytes = HostJson.serializeToUtf8Bytes bounded
+                    let bytes = TestJson.bytes bounded
 
                     Expect.isLessThanOrEqual
                         bytes.Length
@@ -148,7 +150,7 @@ let private integrationTests =
 
                     let raw =
                         """{"providers":{"gateway":{"kind":"openai-compat","key_file":KEY}},"model":{"provider":"gateway","model":"custom"}}"""
-                            .Replace("KEY", HostJson.serialize key)
+                            .Replace("KEY", TestJson.text key)
 
                     File.WriteAllText(Config.configurationPath root, raw)
                     let config = Config.load root |> ok
@@ -212,7 +214,9 @@ let private integrationTests =
                     let changed, work =
                         ClientTransition.update
                             0L
-                            (ClientEvent.Received(Notification.Settings(verifyId, host.Get(Some root) |> ok)))
+                            (ClientEvent.Received(
+                                ServerFrame.Reply(HostReply.Settings(verifyId, host.Get(Some root) |> ok))
+                            ))
                             checking
 
                     Expect.isEmpty work "stale registration cannot start credential work"
@@ -226,7 +230,7 @@ let private integrationTests =
 
                     match changed.panel.Value.notice with
                     | Some(PanelNotice.Attention _) -> ()
-                    | other -> failtestf "Expected a registration change notice, got %A" other)
+                    | other -> failtestf "Expected a registration change notice, got %O" other)
 
             testCase "ChatGPT save and sign in uses the accepted host revision and repairs renamed provider references"
             <| fun () ->
@@ -298,10 +302,9 @@ let private integrationTests =
                                 ClientTransition.update
                                     0L
                                     (ClientEvent.Received(
-                                        Notification.Problem
+                                        ServerFrame.Problem
                                             {
-                                                id = Some retryId
-                                                session = None
+                                                owner = ProblemOwner.Request retryId
                                                 code = ProblemCode.Refused
                                                 text = reason
                                             }
@@ -324,12 +327,31 @@ let private integrationTests =
                     let before = get ()
 
                     let update version values =
+                        use source = JsonDocument.Parse(values: string)
+
+                        let sections =
+                            [
+                                for section in source.RootElement.EnumerateObject() do
+                                    let field =
+                                        match section.Name with
+                                        | "providers" -> "values"
+                                        | "classifier_model" -> "model_dto"
+                                        | "mcp" -> "mcp_mount_dto"
+                                        | name -> name + "_dto"
+
+                                    TestJson.objectValue
+                                        [
+                                            "kind", box section.Name
+                                            if section.Value.ValueKind <> JsonValueKind.Null then
+                                                field, box section.Value
+                                        ]
+                            ]
+
                         let wire =
-                            """{"kind":"settings","id":"u","operation":"update","expected_version":"""
-                            + JsonSerializer.Serialize version
-                            + ""","values":"""
-                            + values
-                            + "}"
+                            sprintf
+                                """{"v":2,"type":"request","op":"settings","id":"u","args":{"kind":"update","expected_version":%s,"sections":%s}}"""
+                                (TestJson.text version)
+                                (TestJson.text sections)
 
                         match Protocol.decode ClientLimits.maxObjectUtf8Bytes wire with
                         | Ok(Request.Settings(_, SettingsRequest.Update(expected, sections))) ->
@@ -845,14 +867,14 @@ let private unitTests =
                     ] do
                     match act (ClientAction.StepSetting(FormField.Companion field, 1)) config with
                     | pending, [ ClientEffect.SavePreferences(operation, requested) ] ->
-                        Expect.equal requested.companion expected $"%A{field} requests the new option"
+                        Expect.equal requested.companion expected $"{field} requests the new option"
 
                         let saved, effects =
                             ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok requested)) pending
 
-                        Expect.equal saved.preferences.companion expected $"%A{field} commits the new option"
-                        Expect.equal effects expectedEffects $"%A{field} follow-up effects"
-                    | _, effects -> failtestf "Expected one save, got %A" effects
+                        Expect.equal saved.preferences.companion expected $"{field} commits the new option"
+                        Expect.equal effects expectedEffects $"{field} follow-up effects"
+                    | _, effects -> failtestf "Expected one save, got %O" effects
 
             testCase "Config shows Companion as inactive while a PMX model is set and restores its choices after Clear"
             <| fun () ->
@@ -927,7 +949,7 @@ let private unitTests =
 
                         ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok saved)) pending
                         |> fst
-                    | _ -> failtestf "Expected a preference save, got %A" effects
+                    | _ -> failtestf "Expected a preference save, got %O" effects
 
                 let restored = filter "Companion" restored
                 let spec = renderedList restored ignore
@@ -985,7 +1007,7 @@ let private unitTests =
                             (ClientEvent.PreferencesSaved(id, Ok pending.preferencesPending.Value.preferences))
                             pending
                         |> fst
-                    | _ -> failtestf "Expected an Off-to-Auto save, got %A" effects
+                    | _ -> failtestf "Expected an Off-to-Auto save, got %O" effects
 
                 let spec = renderedList restoredFromOff ignore
                 Expect.hasLength spec.Items 5 "Auto makes all companion rows editable again"
@@ -1010,7 +1032,7 @@ let private unitTests =
                 let start change snapshot =
                     match edit change snapshot with
                     | pending, [ ClientEffect.SavePreferences(id, preferences) ] -> pending, id, preferences
-                    | _, effects -> failtestf "Expected one save, got %A" effects
+                    | _, effects -> failtestf "Expected one save, got %O" effects
 
                 for snapshot, change in [ stage, color; hidden, StagePreferenceEdit.CyclePmxDisplay ] do
                     let _, effects = edit change snapshot
@@ -1119,7 +1141,7 @@ let private unitTests =
                     match edit id snapshot with
                     | pending, [ ClientEffect.SavePreferences(operation, preferences) ] ->
                         pending, operation, preferences
-                    | _, effects -> failtestf "Expected one character save, got %A" effects
+                    | _, effects -> failtestf "Expected one character save, got %O" effects
 
                 for id in [ ""; "../claude"; "a b"; "auto"; "AUTO"; "off"; "Off" ] do
                     let updated, effects = edit id hidden
@@ -1215,7 +1237,7 @@ let private unitTests =
                 | [ ClientEffect.SavePreferences(_, saved) ] ->
                     Expect.equal saved.avatar.Value.Color StageColor.Mono "color steps to mono"
                     Expect.equal saved.companion state.preferences.companion "PMX preserves Companion options"
-                | _ -> failtestf "Expected a preference save, got %A" effects
+                | _ -> failtestf "Expected a preference save, got %O" effects
 
                 let disabled =
                     { state with
@@ -1291,7 +1313,7 @@ let private unitTests =
                         "one save for confirmed value"
 
                     Expect.equal confirmed.panel.Value.scope origin.panel.Value.scope "confirmation returns to Config"
-                | other -> failtestf "Expected one save, got %A" other
+                | other -> failtestf "Expected one save, got %O" other
 
             testCase "Backdrop dim steps by five, clamps, and accepts an exact percent"
             <| fun () ->
@@ -1306,7 +1328,7 @@ let private unitTests =
 
                         ClientTransition.update 0L (ClientEvent.PreferencesSaved(operation, Ok preferences)) pending
                         |> fst
-                    | other -> failtestf "Expected one preference write, got %A" other
+                    | other -> failtestf "Expected one preference write, got %O" other
 
                 let saving, writes = act (ClientAction.StepSetting(dim, -1)) state
                 let queued, effects = act (ClientAction.StepSetting(dim, -1)) saving
@@ -1321,7 +1343,7 @@ let private unitTests =
                         |> fun result -> saved result 50
 
                     Expect.equal pending.preferences.backdropDim 50 "repeat reaches 50"
-                | other -> failtestf "Expected the first preference write, got %A" other
+                | other -> failtestf "Expected the first preference write, got %O" other
 
                 let brighter =
                     act (ClientAction.StepSetting(dim, -1)) state |> fun result -> saved result 55
@@ -1391,7 +1413,7 @@ let private unitTests =
                     | [ ClientEffect.SavePreferences(operation, first) ] ->
                         Expect.equal first.backdropDim 65 "the step starts the first write"
                         operation, first
-                    | other -> failtestf "Expected one preference write, got %A" other
+                    | other -> failtestf "Expected one preference write, got %O" other
 
                 Expect.stringContains (renderedList saving ignore).Items[1] "65%" "Config shows the pending value"
                 let editing, effects = activateRow "Backdrop dim" saving
@@ -1436,7 +1458,7 @@ let private unitTests =
                 | [ ClientEffect.SavePreferences(_, write) ] ->
                     Expect.equal write.backdropDim 43 "the newest value replaces the earlier queued edit"
                     Expect.isNone flushed.preferencesPending.Value.queuedBackdropDim "no superseded edit remains queued"
-                | other -> failtestf "Expected just the latest queued write, got %A" other
+                | other -> failtestf "Expected just the latest queued write, got %O" other
 
                 for result in [ Ok first; Error "first write failed" ] do
                     let pending, effects =
@@ -1452,7 +1474,7 @@ let private unitTests =
 
                         Expect.isEmpty effects "the queue is empty"
                         Expect.equal saved.preferences.backdropDim 42 "the exact value is persisted"
-                    | other -> failtestf "Expected the exact preference write, got %A" other
+                    | other -> failtestf "Expected the exact preference write, got %O" other
 
             testCase "all provider presets open a direct form with an inline ChatGPT auth path"
             <| fun () ->
@@ -1475,7 +1497,7 @@ let private unitTests =
                     | PanelPage.SettingsDetail {
                                                    detail = SettingsDetail.AddProvider value
                                                } -> Expect.equal value preset "correct preset"
-                    | other -> failtestf "Expected the provider form, got %A" other
+                    | other -> failtestf "Expected the provider form, got %O" other
 
                     let read = DetailForms.read opened.panel.Value
                     Expect.equal (read (ConfigFieldId.Provider ProviderField.Kind)) preset.kind.key "preset dialect"
@@ -1557,7 +1579,7 @@ let private unitTests =
                              | FeedbackOwner.Local(_, ClientOperation.Avatar) -> condition.text = problem
                              | _ -> false))
                         "the Avatar error survives the notification preference save"
-                | _ -> failtestf "Expected a notification preference save, got %A" effects
+                | _ -> failtestf "Expected a notification preference save, got %O" effects
 
             testCase "the shared model picker chooses a named provider and sends it on creation"
             <| fun () ->
@@ -1682,11 +1704,13 @@ let private unitTests =
                         "request type survives wire encoding"
 
                 let notification =
-                    Notification.Settings(
-                        "request",
-                        { SettingsFixtures.defaults with
-                            notices = Some [ "Reload notice" ]
-                        }
+                    ServerFrame.Reply(
+                        HostReply.Settings(
+                            "request",
+                            { SettingsFixtures.defaults with
+                                notices = Some [ "Reload notice" ]
+                            }
+                        )
                     )
 
                 Expect.equal
@@ -1696,7 +1720,7 @@ let private unitTests =
 
             testCase "settings decoding rejects omitted and malformed response fields"
             <| fun () ->
-                let original = HostJson.serialize SettingsFixtures.defaults
+                let original = TestJson.text SettingsFixtures.defaults
 
                 let remove parent name =
                     let node = JsonNode.Parse original |> Option.ofObj |> Option.get
@@ -1708,7 +1732,7 @@ let private unitTests =
                             node[parent] |> Option.ofObj |> Option.get
 
                     target.AsObject().Remove name |> ignore
-                    HostJson.serializeToElement node
+                    TestJson.element node
 
                 for name in
                     [
@@ -1719,11 +1743,13 @@ let private unitTests =
                         "reasoning_choices"
                         "restart_required"
                     ] do
-                    Expect.isError (HostJson.decode<SettingsSnapshot>(remove "" name)) (name + " is required")
+                    Expect.isError
+                        ((TestJson.decode ProtocolCodecs.settingsSnapshot) (remove "" name))
+                        (name + " is required")
 
                 for name in [ "provider"; "kind"; "model"; "base_url"; "context_window"; "max_tokens" ] do
                     Expect.isError
-                        (HostJson.decode<SettingsSnapshot>(remove "saved" name))
+                        ((TestJson.decode ProtocolCodecs.settingsSnapshot) (remove "saved" name))
                         (name + " cannot silently default")
 
                 for invalid in
@@ -1735,7 +1761,7 @@ let private unitTests =
                         original.Replace("\"version\":", "\"extra\":true,\"version\":")
                     ] do
                     Expect.isError
-                        (HostJson.decode<SettingsSnapshot>(request invalid))
+                        ((TestJson.decode ProtocolCodecs.settingsSnapshot) (request invalid))
                         "malformed data fails at the boundary"
 
             testCase "settings request fields and reply types match their operation"
@@ -1755,7 +1781,9 @@ let private unitTests =
                 let get = Request.Settings("r", SettingsRequest.Get None)
 
                 Expect.isFalse
-                    (Response.matches get (Notification.Capabilities("r", QueryResponseFixtures.capabilities "s")))
+                    (Response.matches
+                        get
+                        (ServerFrame.Reply(HostReply.Capabilities("r", QueryResponseFixtures.capabilities "s"))))
                     "catalog replies cannot satisfy settings reads"
 
                 let catalog =
@@ -1772,7 +1800,7 @@ let private unitTests =
                     )
 
                 Expect.isFalse
-                    (Response.matches catalog (Notification.Settings("r", SettingsFixtures.defaults)))
+                    (Response.matches catalog (ServerFrame.Reply(HostReply.Settings("r", SettingsFixtures.defaults))))
                     "defaults cannot satisfy catalog reads"
 
             testCase
@@ -1793,7 +1821,7 @@ let private unitTests =
 
                         Expect.equal workdir current "picker uses the same working directory as fallback"
                         id
-                    | other -> failtestf "Expected a directory read, got %A" other
+                    | other -> failtestf "Expected a directory read, got %O" other
 
                 Expect.equal (opened.panel |> Option.map _.name) (Some PanelKind.PathPicker) "picker opens directly"
                 Expect.isEmpty opened.coveredPanels "no settings panel is created"
@@ -1832,12 +1860,11 @@ let private unitTests =
 
                     let event =
                         if succeeded then
-                            Notification.Settings(id, SettingsFixtures.defaults)
+                            ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.defaults))
                         else
-                            Notification.Problem
+                            ServerFrame.Problem
                                 {
-                                    id = Some id
-                                    session = None
+                                    owner = ProblemOwner.Request id
                                     code = ProblemCode.Refused
                                     text = "read failed"
                                 }
@@ -2047,11 +2074,11 @@ let private unitTests =
                     }
 
                 match
-                    NotificationLine.encode (Notification.Settings("large-settings", snapshot))
+                    NotificationLine.encode (ServerFrame.Reply(HostReply.Settings("large-settings", snapshot)))
                     |> ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes
                     |> ok
                 with
-                | Notification.Problem problem ->
+                | ServerFrame.Problem problem ->
                     Expect.equal problem.id (Some "large-settings") "bounded fallback matches the request"
                 | _ -> failtest "expected bounded failure"
 
@@ -2161,7 +2188,7 @@ let private unitTests =
 
                         Expect.equal applied [ ClientEffect.ApplyAvatar prefs.avatar ] "saved preferences apply live"
                         next, prefs
-                    | _ -> failtestf "Expected an avatar save, got %A" effects
+                    | _ -> failtestf "Expected an avatar save, got %O" effects
 
                 let withDisplay, displayPrefs =
                     act (ClientAction.StepSetting(FormField.Avatar AvatarSettingField.Display, -1)) withRunning
@@ -2478,7 +2505,7 @@ module private PanelInteraction =
                         match clickActions 20 key state with
                         | [ ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.Detail actual, _)) ] ->
                             Expect.equal actual field "the arrow cycles the provider kind"
-                        | actions -> failtestf "Expected an arrow action, got %A" actions
+                        | actions -> failtestf "Expected an arrow action, got %O" actions
             ]
 
 
@@ -2510,9 +2537,9 @@ let private reasoningSummaryConfig =
                     }
 
                 Expect.isNone ((Config.sessionModel settings |> ok).Value.reasoningSummary) "no synthetic value"
-                let raw = HostJson.serialize SettingsFixtures.defaults
+                let raw = TestJson.text SettingsFixtures.defaults
                 Expect.isFalse (raw.Contains "reasoning_summary") "omitted over wire"
-                let decoded = HostJson.decode<SettingsSnapshot>(request raw) |> ok
+                let decoded = (TestJson.decode ProtocolCodecs.settingsSnapshot) (request raw) |> ok
                 Expect.isNone decoded.saved.Value.reasoning_summary "legacy read"
 
             testCase "reasoning summary round-trips and is validated on both bindings and the snapshot"
@@ -2576,7 +2603,8 @@ let private reasoningSummaryConfig =
                     }
 
                 Expect.equal
-                    (HostJson.decode<SettingsSnapshot>(request (HostJson.serialize changed)) |> ok)
+                    ((TestJson.decode ProtocolCodecs.settingsSnapshot) (request (TestJson.text changed))
+                     |> ok)
                     changed
                     "new wire shape round trip"
 

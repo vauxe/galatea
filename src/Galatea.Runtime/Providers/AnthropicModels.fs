@@ -55,7 +55,7 @@ module internal AnthropicModels =
                     parseModels root
                     |> Result.map (fun models -> models, next, remaining - Utf8.byteCount body)
             else
-                return Error(sprintf "Anthropic model discovery returned HTTP %d." (int response.StatusCode))
+                return Error($"Anthropic model discovery returned HTTP {(int response.StatusCode)}.")
         }
 
     let queryModelsWith (client: HttpClient) (baseUrl: string) (apiKey: string) (cancellation: CancellationToken) =

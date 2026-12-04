@@ -16,7 +16,7 @@ module HttpBody =
             invalidArg (nameof maxBytes) "HTTP response limit must be positive"
 
     let private tooLarge maxBytes =
-        InvalidDataException(sprintf "HTTP response exceeds the configured limit of %d bytes" maxBytes)
+        InvalidDataException($"HTTP response exceeds the configured limit of {maxBytes} bytes")
 
     let private checkDeclaredLength maxBytes (content: HttpContent) =
         let length = content.Headers.ContentLength
@@ -224,9 +224,7 @@ module HttpBody =
                         if lineLength >= maxEventChars - data.Length then
                             raise (
                                 InvalidDataException(
-                                    sprintf
-                                        "HTTP stream event exceeds the configured limit of %d characters"
-                                        maxEventChars
+                                    $"HTTP stream event exceeds the configured limit of {maxEventChars} characters"
                                 )
                             )
 
