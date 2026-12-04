@@ -229,23 +229,32 @@ module internal ChatGptCredentials =
     let write path (registration: Registration) =
         let tokens = registration.tokens
 
-        let value =
-            {|
-                issuer = issuer
-                client_id = registration.clientId
-                subject = registration.subject
-                email = Option.toObj registration.email
-                access_token = tokens |> Option.map _.accessToken |> Option.toObj
-                refresh_token = tokens |> Option.bind _.refreshToken |> Option.toObj
-                id_token = tokens |> Option.map _.idToken |> Option.toObj
-                expires_at =
-                    tokens
-                    |> Option.map (fun t -> t.expiresAt.ToUnixTimeSeconds())
-                    |> Option.defaultValue 0L
-                scopes = tokens |> Option.map _.scopes |> Option.defaultValue []
-            |}
+        JsonCodec.writeString JsonCodec.compact (fun w ->
+            w.WriteStartObject()
+            w.WriteString("access_token", tokens |> Option.map _.accessToken |> Option.toObj)
+            w.WriteString("client_id", registration.clientId)
+            w.WriteString("email", Option.toObj registration.email)
 
-        writeText path (JsonSerializer.Serialize value)
+            w.WriteNumber(
+                "expires_at",
+                tokens
+                |> Option.map (fun t -> t.expiresAt.ToUnixTimeSeconds())
+                |> Option.defaultValue 0L
+            )
+
+            w.WriteString("id_token", tokens |> Option.map _.idToken |> Option.toObj)
+            w.WriteString("issuer", issuer)
+            w.WriteString("refresh_token", tokens |> Option.bind _.refreshToken |> Option.toObj)
+            w.WritePropertyName "scopes"
+
+            JsonCodec.encode
+                (JsonCodec.list JsonCodec.string)
+                w
+                (tokens |> Option.map _.scopes |> Option.defaultValue [])
+
+            w.WriteString("subject", registration.subject)
+            w.WriteEndObject())
+        |> writeText path
 
     // FileStream reports the native flock EWOULDBLOCK errno as the IOException HResult on Unix.
     let private lockContention = if OperatingSystem.IsMacOS() then 35 else 11

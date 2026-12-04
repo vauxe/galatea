@@ -2,8 +2,6 @@ namespace Galatea.App
 
 open System
 open System.IO
-open System.Text.Json
-open System.Text.Json.Serialization
 open System.Threading
 open Galatea.Protocol
 open Galatea.App.Common
@@ -11,9 +9,6 @@ open Galatea.App.Providers
 open ResultWorkflow
 
 module internal ClientSettings =
-    let private fileJson =
-        JsonSerializerOptions(WriteIndented = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)
-
     let private modelView lookup (model: ProviderConfiguration) : ProviderSettings =
         {
             provider = model.provider
@@ -216,9 +211,9 @@ module internal ClientSettings =
         let bytes = output.ToArray()
 
         Config.parse (Utf8.decode bytes)
-        |> Result.bind (fun configuration ->
-            snapshot Config.offlineWindow directory configuration.mcp configuration (Config.version bytes) None
-            |> checkReply)
+        // First-run setup consumes this bundled configuration locally, before there is a host connection.
+        |> Result.map (fun configuration ->
+            snapshot Config.offlineWindow directory configuration.mcp configuration (Config.version bytes) None)
 
     [<RequireQualifiedAccess>]
     type DiscoveryIdentity =
@@ -308,7 +303,10 @@ module internal ClientSettings =
         let replace (saved: HostConfiguration, previous, expected, mounts) edit =
             result {
                 let! next = Config.validate edit
-                let bytes = JsonSerializer.SerializeToUtf8Bytes(edit, fileJson)
+
+                let bytes =
+                    JsonCodec.writeBytes JsonCodec.indented (fun w -> JsonCodec.encode Config.documentFile w edit)
+
                 do! check (bytes.Length <= ClientLimits.maxObjectUtf8Bytes) "Configuration exceeds 1 MiB."
 
                 let preview =

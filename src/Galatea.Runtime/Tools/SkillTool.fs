@@ -217,7 +217,11 @@ Identify each losing child Session and Worktree explicitly. Once cleanup is auth
                         "Session storage directory: " + context.sessionDirectory
                         "Model: " + settings.model
                         "Provider profile: " + defaultArg (providerName settings) "(none)"
-                        $"Permission mode: %A{settings.mode}"
+                        match settings.mode with
+                        | PermissionMode.Plan -> "Permission mode: Plan"
+                        | PermissionMode.Bypass -> "Permission mode: Bypass"
+                        | PermissionMode.Ask -> "Permission mode: Ask"
+                        | PermissionMode.Auto -> "Permission mode: Auto"
                         "Enabled tools: " + names (Set.toList settings.tools)
                         "Mounted MCP servers: " + names prefixes
                         "Installed user Skills: "

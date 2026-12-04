@@ -59,6 +59,41 @@ let private launchAttached autoSetup selector =
             connection
             CancellationToken.None)
 
+let private unexpectedReply expected reply =
+    let kind =
+        match reply with
+        | Notification.History _ -> "History"
+        | Notification.Settings _ -> "Settings"
+        | Notification.AvailableModels _ -> "AvailableModels"
+        | Notification.Host _ -> "Host"
+        | Notification.Accepted _ -> "Accepted"
+        | Notification.Session _ -> "Session"
+        | Notification.Message _ -> "Message"
+        | Notification.Task _ -> "Task"
+        | Notification.Delta _ -> "Delta"
+        | Notification.TurnFinished _ -> "TurnFinished"
+        | Notification.Problem _ -> "Problem"
+        | Notification.StartupNotice _ -> "StartupNotice"
+        | Notification.Quitting _ -> "Quitting"
+        | Notification.Sessions _ -> "Sessions"
+        | Notification.Capabilities _ -> "Capabilities"
+        | Notification.ToolCatalogChanged -> "ToolCatalogChanged"
+        | Notification.Renamed _ -> "Renamed"
+        | Notification.Profile _ -> "Profile"
+        | Notification.Worktree _ -> "Worktree"
+        | Notification.GroupPreset _ -> "GroupPreset"
+        | Notification.Group _ -> "Group"
+        | Notification.GroupUpdated _ -> "GroupUpdated"
+        | Notification.GroupDeleted _ -> "GroupDeleted"
+        | Notification.GroupMessage _ -> "GroupMessage"
+        | Notification.GroupDelta _ -> "GroupDelta"
+        | Notification.Subscribed _ -> "Subscribed"
+        | Notification.Btw _ -> "Btw"
+        | Notification.HostStatus _ -> "HostStatus"
+        | Notification.Deleted _ -> "Deleted"
+
+    $"Unexpected host reply {kind} while waiting for {expected}."
+
 let private listSessions () =
     withHost true CancellationToken.None (fun connection ->
         task {
@@ -92,7 +127,7 @@ let private listSessions () =
 
                     if cursor.IsNone then
                         outcome <- Some(Ok())
-                | Ok other -> outcome <- Some(Error $"Unexpected reply: %A{other}")
+                | Ok reply -> outcome <- Some(Error(unexpectedReply "a Session page" reply))
 
             return outcome.Value
         })
@@ -321,7 +356,7 @@ let private status watch json =
                                 else
                                     running <- false
                             | Ok reply ->
-                                outcome <- Error $"Unexpected reply: %A{reply}"
+                                outcome <- Error(unexpectedReply "the host status" reply)
                                 running <- false
                             | Error detail ->
                                 outcome <- Error detail
@@ -384,7 +419,7 @@ let private listWorktrees send cursor pageSize json =
                         printfn "Use galatea worktrees prune to reclaim eligible sealed checkouts."
 
                     outcome <- Some(Ok())
-            | Ok other -> outcome <- Some(Error $"Unexpected reply: %A{other}")
+            | Ok reply -> outcome <- Some(Error(unexpectedReply "a worktree page" reply))
             | Error reason -> outcome <- Some(Error reason)
 
         return outcome.Value
@@ -435,7 +470,7 @@ let private worktrees request json =
                             Ok()
                         else
                             Error "Worktree pruning failed."
-                | Ok other -> return Error $"Unexpected reply: %A{other}"
+                | Ok reply -> return Error(unexpectedReply "the pruning result" reply)
                 | Error reason -> return Error reason
             })
     |> finish
@@ -449,7 +484,7 @@ let private deleteSession selector force =
             | Ok(Notification.Deleted(_, _, count)) ->
                 printfn "Deleted %s (%d Session(s) removed)." selector count
                 return Ok()
-            | Ok reply -> return Error $"Unexpected reply: %A{reply}"
+            | Ok reply -> return Error(unexpectedReply "the deletion receipt" reply)
             | Error detail -> return Error detail
         })
     |> finish

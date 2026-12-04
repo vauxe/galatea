@@ -1,10 +1,10 @@
 namespace Galatea.Tui
 
+open Galatea.App.Common
 open System
 open System.Collections.Generic
 open System.IO
 open System.Text
-open System.Text.Json
 open Galatea.Terminal
 open Galatea.Protocol
 
@@ -448,7 +448,12 @@ module internal PanelWidgets =
 
         let entry =
             {
-                id = JsonSerializer.Serialize((source, title))
+                id =
+                    JsonCodec.writeString JsonCodec.compact (fun w ->
+                        w.WriteStartObject()
+                        w.WriteString("Item1", source)
+                        w.WriteString("Item2", (title: string))
+                        w.WriteEndObject())
                 kind = TranscriptKind.Message
                 summary = TranscriptSummary.plain (safeDisplay title)
                 text = content

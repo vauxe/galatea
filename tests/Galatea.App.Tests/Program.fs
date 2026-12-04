@@ -10,6 +10,7 @@ let private run argv =
             "Galatea.App"
             [
                 RequestDigestGoldenTests.tests
+                JsonCodecTests.tests
                 MediaGoldenTests.tests
                 ClientSetupWizardTests.tests
                 ClientPanelLayoutTests.tests
@@ -107,6 +108,12 @@ let private runAsyncProbes argv =
 
 [<EntryPoint>]
 let main argv =
-    TerminalPtyTests.tryRunPtyExec argv
-    |> Option.orElseWith (fun () -> ToolAdapterTests.tryRunSandboxProbe argv)
-    |> Option.defaultWith (fun () -> runAsyncProbes argv)
+    match argv with
+    | [| "--json-readers-probe" |] ->
+        System.AppContext.SetSwitch("System.Text.Json.JsonSerializer.IsReflectionEnabledByDefault", false)
+        JsonCodecTests.reflectionDisabledProbe ()
+        0
+    | _ ->
+        TerminalPtyTests.tryRunPtyExec argv
+        |> Option.orElseWith (fun () -> ToolAdapterTests.tryRunSandboxProbe argv)
+        |> Option.defaultWith (fun () -> runAsyncProbes argv)

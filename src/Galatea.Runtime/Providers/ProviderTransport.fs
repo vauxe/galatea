@@ -60,7 +60,9 @@ module internal ProviderHttpStream =
         cancellation
         =
         task {
-            let content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes body)
+            let content =
+                new ByteArrayContent(JsonCodec.writeBytes JsonCodec.compact (fun w -> body.WriteTo w))
+
             content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
             use request = new HttpRequestMessage(HttpMethod.Post, url, Content = content)
 

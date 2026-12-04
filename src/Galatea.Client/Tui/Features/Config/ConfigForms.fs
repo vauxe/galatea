@@ -431,7 +431,7 @@ module internal ConfigForms =
 
     let private argText (arg: string) =
         if arg = "" || arg.Contains '\n' || arg.Contains '\r' || arg.StartsWith('"') then
-            HostJson.serialize arg
+            JsonCodec.encodeToString JsonCodec.string arg
         else
             arg
 
@@ -617,7 +617,7 @@ module internal ConfigForms =
         | McpTransportKind.Stdio ->
             let argument (value: string) =
                 if value.StartsWith('"') then
-                    StrictJson.decode<string> value
+                    JsonCodec.decodeText JsonCodec.string value |> Result.mapError string
                 else
                     Ok value
 

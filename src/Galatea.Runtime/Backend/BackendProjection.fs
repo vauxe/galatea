@@ -2,7 +2,6 @@ namespace Galatea.App.Backend
 
 open System
 open System.Buffers.Text
-open System.Text.Json
 open System.Text
 open Galatea.Protocol
 open Galatea.Agent
@@ -617,6 +616,8 @@ module internal BackendProjection =
             query: string option
         }
 
+    let private cursorFields = JsonCodec.array JsonCodec.string
+
     let private encodeCursor (cursor: PageCursor) =
         let segment =
             match cursor.position.before.segment with
@@ -634,7 +635,7 @@ module internal BackendProjection =
                 cursor.query |> Option.map (fun text -> "1" + text) |> Option.defaultValue "0"
             |]
 
-        Base64Url.EncodeToString(JsonSerializer.SerializeToUtf8Bytes(fields).AsSpan())
+        Base64Url.EncodeToString((JsonCodec.encodeToBytes cursorFields fields).AsSpan())
 
     let decodeCursor (text: string) =
         let invalid = Error(ProblemCode.InvalidRequest, "Conversation cursor is invalid.")
@@ -645,14 +646,8 @@ module internal BackendProjection =
             else
                 let raw = Base64Url.DecodeFromChars(text.AsSpan())
 
-                match JsonSerializer.Deserialize<(string | null) array>(raw.AsSpan()) with
-                | [| NonNull session
-                     NonNull tip
-                     NonNull watermark
-                     NonNull before
-                     NonNull segment
-                     NonNull after
-                     NonNull filter |] when
+                match JsonCodec.decodeBytes 4096 cursorFields (ReadOnlyMemory raw) with
+                | Ok [| session; tip; watermark; before; segment; after; filter |] when
                     not (String.IsNullOrWhiteSpace session)
                     && not (String.IsNullOrWhiteSpace before)
                     && not (String.IsNullOrEmpty filter)
@@ -685,9 +680,8 @@ module internal BackendProjection =
                             }
                     | _ -> invalid
                 | _ -> invalid
-        with
-        | :? FormatException
-        | :? JsonException -> invalid
+        with :? FormatException ->
+            invalid
 
     let private fits (page: ConversationPage) =
         (HostJson.serializeToUtf8Bytes page).Length <= ClientLimits.maxReplyUtf8Bytes

@@ -870,12 +870,23 @@ type internal CompanionView
             None
 
     member _.RenderDiagnostics(avatar: AvatarInteraction, palette: TerminalPalette) =
+        let titleCase (key: string) =
+            Char.ToUpperInvariant(key[0]).ToString() + key.Substring(1)
+
         match selected, output, avatar.display with
         | Some pack, Some value, StageDisplay.Companion mode when avatar.diagnostics && not avatar.uiHidden ->
             [
                 sprintf "GALATEA / COMPANION · %s" pack.Id
-                sprintf "%A / %A / %A" value.Pose value.Emotion value.Gaze
-                sprintf "%A · cache %d hits / %d misses" mode (cacheHits + readyHits) (cacheMisses)
+                sprintf
+                    "%s / %s / %s"
+                    (titleCase (PoseSlot.key value.Pose))
+                    (titleCase (DirectorEmotion.key value.Emotion))
+                    (match value.Gaze with
+                     | DirectorGaze.Viewer -> "Viewer"
+                     | DirectorGaze.Composer -> "Composer"
+                     | DirectorGaze.Workspace -> "Workspace"
+                     | DirectorGaze.Distant -> "Distant")
+                sprintf "%s · cache %d hits / %d misses" (titleCase mode.Key) (cacheHits + readyHits) (cacheMisses)
             ]
             |> List.map (fun line -> [ Ui.span line (TerminalTheme.foreground palette.Muted) ])
             |> Ui.spans Ellipsis

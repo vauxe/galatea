@@ -5,7 +5,6 @@ open System.IO
 open System.Threading.Tasks
 open System.Text
 open System.Text.Json
-open System.Text.Json.Serialization
 open Galatea.Avatar
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
@@ -96,12 +95,6 @@ module ClientPreferences =
 
     let private gate = obj ()
 
-    let private writeOptions =
-        let value = JsonSerializerOptions(WriteIndented = true)
-        value.DefaultIgnoreCondition <- JsonIgnoreCondition.WhenWritingNull
-        value.MakeReadOnly true
-        value
-
     type File =
         {
             companion: JsonElement option
@@ -110,6 +103,22 @@ module ClientPreferences =
             notifications: string option
             backdrop_dim: int option
         }
+
+    let private preferencesFile: JsonCodec.Codec<File> =
+        JsonCodec.record (fun companion avatar theme notifications backdrop_dim ->
+            {
+                companion = companion
+                avatar = avatar
+                theme = theme
+                notifications = notifications
+                backdrop_dim = backdrop_dim
+            })
+        |> JsonCodec.opt "companion" JsonCodec.rawJson _.companion
+        |> JsonCodec.opt "avatar" JsonCodec.rawJson _.avatar
+        |> JsonCodec.opt "theme" JsonCodec.string _.theme
+        |> JsonCodec.opt "notifications" JsonCodec.string _.notifications
+        |> JsonCodec.opt "backdrop_dim" JsonCodec.int _.backdrop_dim
+        |> JsonCodec.objectCodec
 
     let validBackdropDim value = value >= 0 && value <= 100
 
@@ -179,31 +188,31 @@ module ClientPreferences =
         }
 
     let private parse text =
-        result {
-            let! root = StrictJson.parseObject "Preferences" text
+        StrictJson.withParsedObject "Preferences" text (fun root ->
+            result {
+                match root.TryGetProperty "backdrop_dim" with
+                | true, value when value.ValueKind <> JsonValueKind.Number || not (fst (value.TryGetInt32())) ->
+                    do! Error backdropDimError
+                | _ -> ()
 
-            match root.TryGetProperty "backdrop_dim" with
-            | true, value when value.ValueKind <> JsonValueKind.Number || not (fst (value.TryGetInt32())) ->
-                do! Error backdropDimError
-            | _ -> ()
+                let! file = JsonCodec.decode preferencesFile root |> Result.mapError string
+                // Older files use null for the default companion. Other optional fields require omission.
+                let file =
+                    { file with
+                        companion =
+                            file.companion
+                            |> Option.filter (fun value -> value.ValueKind <> JsonValueKind.Null)
+                    }
 
-            let normalized =
-                match root.TryGetProperty "companion" with
-                | true, value when value.ValueKind = JsonValueKind.Null ->
-                    // Older preferences used null for the default companion.
-                    root.EnumerateObject()
-                    |> Seq.choose (fun field ->
-                        if field.Name = "companion" then
-                            None
-                        else
-                            Some(field.Name, field.Value))
-                    |> dict
-                    |> JsonSerializer.SerializeToElement
-                | _ -> root
+                do!
+                    check
+                        (file.avatar
+                         |> Option.forall (fun value -> value.ValueKind <> JsonValueKind.Null))
+                        "$.avatar cannot be null"
 
-            let! file = StrictJson.decodeElement<File> normalized
-            return! fromFile file
-        }
+                return! fromFile file
+            })
+        |> Result.bind id
 
     let private readContents path =
         try
@@ -276,7 +285,8 @@ module ClientPreferences =
                                 Some preferences.backdropDim
                     }
 
-                JsonSerializer.Serialize(file, writeOptions) + "\n"
+                JsonCodec.writeString JsonCodec.indented (fun w -> JsonCodec.encode preferencesFile w file)
+                + "\n"
 
             let encoded = Utf8.encode serialized
             do! check (encoded.Length <= 65_536) "Preferences exceed 64 KiB."

@@ -206,6 +206,15 @@ module HubRows =
             })
 
 module internal Hub =
+    let private rowKey =
+        function
+        | HubRowId.Group id -> "group:" + id
+        | HubRowId.Session id -> "session:" + id
+        | HubRowId.MoreSessions cursor -> "more:" + cursor
+        | HubRowId.Presets -> "presets"
+        | HubRowId.NewGroup -> "new-group"
+
+
     let private attentionDestination (state: ClientSnapshot) (sessionRows: SessionListEntry list) id =
         let snapshot = state.sessions.TryFind id
         let listed = sessionRows |> List.tryFind (fun entry -> entry.snapshot.session = id)
@@ -541,7 +550,7 @@ module internal Hub =
                                 if canAct then
                                     rowAt index |> Option.iter (activate >> dispatch)
                     }
-                |> Ui.pointerRows (rows |> List.map (fst >> Option.map (sprintf "%A")))
+                |> Ui.pointerRows (rows |> List.map (fst >> Option.map rowKey))
                 |> Ui.key (panel.listViewKey "")
                 |> Ui.fixedHeight listHeight
                 |> Ui.bind (fun bindings ->

@@ -469,7 +469,7 @@ module internal ChatGptOAuth =
                     else
                         // Do not echo descriptions or response bodies: OAuth servers can echo credentials.
                         let code =
-                            StrictJson.parseObject "ChatGPT authentication" body
+                            objectOf body
                             |> Result.toOption
                             |> Option.bind (ProviderJson.peekText "error")
                             |> Option.filter (fun c ->

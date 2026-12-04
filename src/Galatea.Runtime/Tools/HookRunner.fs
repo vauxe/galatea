@@ -54,50 +54,74 @@ module internal HookMatcher =
 module internal HookRunner =
     let private maximumOutputBytes = 65_536
 
-    let private outcomeFields outcome =
-        let reason kind text =
-            dict [ "kind", box kind; "text", box text ]
+    let private writeOutcome (w: Utf8JsonWriter) outcome =
+        let reason (kind: string) (text: string) =
+            w.WriteString("kind", kind)
+            w.WriteString("text", text)
+
+        let part (kind: string) (fields: (string * string) list) =
+            w.WriteStartObject()
+            w.WriteString("type", kind)
+
+            for key, value in fields do
+                w.WriteString(key, value)
+
+            w.WriteEndObject()
+
+        w.WriteStartObject()
 
         match outcome with
         | Outcome.Returned parts ->
-            let content =
-                parts
-                |> List.choose (function
-                    | Part.Text text -> Some(dict [ "type", box "text"; "text", box text ])
-                    | Part.TodoList items ->
-                        Some(dict [ "type", box "text"; "text", box (TodoItem.confirmation items) ])
-                    | Part.Image(FileRef path, mediaType) ->
-                        Some(dict [ "type", box "image"; "path", box path; "media_type", box mediaType ])
-                    | Part.Saved(FileRef path, preview) ->
-                        Some(dict [ "type", box "saved"; "path", box path; "preview", box preview ])
-                    | Part.Diff _ -> None)
+            w.WriteString("kind", "returned")
+            w.WriteStartArray "parts"
 
-            dict [ "kind", box "returned"; "parts", box content ]
+            for item in parts do
+                match item with
+                | Part.Text text -> part "text" [ "text", text ]
+                | Part.TodoList items -> part "text" [ "text", TodoItem.confirmation items ]
+                | Part.Image(FileRef path, mediaType) -> part "image" [ "path", path; "media_type", mediaType ]
+                | Part.Saved(FileRef path, preview) -> part "saved" [ "path", path; "preview", preview ]
+                | Part.Diff _ -> ()
+
+            w.WriteEndArray()
         | Outcome.Failed text -> reason "failed" text
         | Outcome.Denied text -> reason "denied" text
         | Outcome.Unknown text -> reason "unknown" text
-        | Outcome.Cancelled -> dict [ "kind", box "cancelled" ]
+        | Outcome.Cancelled -> w.WriteString("kind", "cancelled")
+
+        w.WriteEndObject()
 
     let payload event =
-        let tool (call: ToolCall) =
-            let input =
-                match StrictJson.parseElement "tool input" call.arguments with
-                | Ok value -> box value
-                | Error _ -> box call.arguments
+        JsonCodec.writeString JsonCodec.compact (fun w ->
+            let header (name: string) (SessionId session) (workdir: string option) =
+                w.WriteString("event", name)
+                w.WriteString("session_id", session)
+                w.WriteString("workdir", Option.toObj workdir)
 
-            [ "tool_name", box call.name; "tool_input", input ]
+            let tool (call: ToolCall) =
+                w.WriteString("tool_name", call.name)
+                w.WritePropertyName "tool_input"
 
-        let name, SessionId session, workdir, fields =
+                match JsonCodec.decodeText JsonCodec.rawJson call.arguments with
+                | Ok value -> value.WriteTo w
+                | Error _ -> w.WriteStringValue call.arguments
+
+            w.WriteStartObject()
+
             match event with
-            | HookEvent.PreToolUse(session, workdir, call) -> "pre_tool_use", session, workdir, tool call
+            | HookEvent.PreToolUse(session, workdir, call) ->
+                header "pre_tool_use" session workdir
+                tool call
             | HookEvent.PostToolUse(session, workdir, call, outcome) ->
-                "post_tool_use", session, workdir, tool call @ [ "outcome", box (outcomeFields outcome) ]
-            | HookEvent.Stop(session, workdir, text) -> "stop", session, workdir, [ "assistant_text", box text ]
+                header "post_tool_use" session workdir
+                tool call
+                w.WritePropertyName "outcome"
+                writeOutcome w outcome
+            | HookEvent.Stop(session, workdir, text) ->
+                header "stop" session workdir
+                w.WriteString("assistant_text", text)
 
-        [ "event", box name; "session_id", box session; "workdir", box workdir ]
-        @ fields
-        |> dict
-        |> JsonSerializer.Serialize
+            w.WriteEndObject())
 
     let decide code (output: string) =
         let text = output.Trim()

@@ -3,7 +3,6 @@ namespace Galatea.Avatar
 open System
 open System.IO
 open System.Text.Json
-open System.Text.Json.Serialization
 open Galatea.App.Common
 
 [<RequireQualifiedAccess>]
@@ -30,11 +29,17 @@ type AvatarDto =
 module AvatarOptions =
     open ResultWorkflow
 
-    let private jsonOptions =
-        let value = JsonSerializerOptions()
-        value.DefaultIgnoreCondition <- JsonIgnoreCondition.WhenWritingNull
-        value.MakeReadOnly true
-        value
+    let private avatarFile: JsonCodec.Codec<AvatarDto> =
+        JsonCodec.record (fun model display color ->
+            {
+                model = model
+                display = display
+                color = color
+            })
+        |> JsonCodec.req "model" JsonCodec.string _.model
+        |> JsonCodec.opt "display" JsonCodec.string _.display
+        |> JsonCodec.opt "color" JsonCodec.string _.color
+        |> JsonCodec.objectCodec
 
     let private hasExtension extension (path: string) =
         String.Equals(Path.GetExtension path, extension, StringComparison.OrdinalIgnoreCase)
@@ -80,7 +85,7 @@ module AvatarOptions =
         | JsonValueKind.Null -> Ok None
         | JsonValueKind.Object ->
             result {
-                let! dto = StrictJson.decodeElement<AvatarDto> value
+                let! dto = JsonCodec.decode avatarFile value |> Result.mapError string
                 let! display = parseDisplay (defaultArg dto.display "auto")
 
                 let! color = StageColor.Parse(defaultArg dto.color StageColor.Color.Key)
@@ -102,7 +107,7 @@ module AvatarOptions =
 
     let toJson options =
         match options with
-        | None -> JsonSerializer.SerializeToElement(null: obj | null)
+        | None -> JsonElement.Parse "null"
         | Some options ->
             let dto: AvatarDto =
                 {
@@ -118,4 +123,4 @@ module AvatarOptions =
                             Some options.Color.Key
                 }
 
-            JsonSerializer.SerializeToElement(dto, jsonOptions)
+            JsonCodec.writeElement (fun w -> JsonCodec.encode avatarFile w dto)

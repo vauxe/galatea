@@ -15,6 +15,7 @@
     <Compile Include="Common/ModelCatalog.fs" />
     <Compile Include="Common/ModelReasoning.fs" />
     <Compile Include="Common/Text.fs" />
+    <Compile Include="Common/JsonCodec.fs" />
     <Compile Include="Common/HelperProcess.fs" />
     <Compile Include="Common/ResourceCleanup.fs" />
     <Compile Include="Common/UnicodeText.fs" />

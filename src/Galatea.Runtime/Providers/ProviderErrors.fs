@@ -399,15 +399,12 @@ module internal ProviderErrors =
         let requestId = requestId kind response.Headers
         let delay = responseDelay response.Headers
 
-        match StrictJson.parseObject "Provider error" details with
-        | Ok root ->
-            fromBody
-                status
-                requestId
-                delay
-                details
-                (fun name -> ProviderJson.field name root)
-                (errorFields (fun name -> ProviderJson.field name root))
+        let read root =
+            let field name = ProviderJson.field name root
+            fromBody status requestId delay details field (errorFields field)
+
+        match StrictJson.withParsedObject "Provider error" details read with
+        | Ok failure -> failure
         | Error _ -> refusal status None None None requestId delay details, None
 
     /// An unsuccessful credential-service response and its bounded body.

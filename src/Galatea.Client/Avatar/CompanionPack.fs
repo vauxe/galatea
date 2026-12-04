@@ -8,7 +8,6 @@ open System.Security.Cryptography
 open System.Runtime.InteropServices
 open System.ComponentModel
 open System.Text.Json
-open System.Text.Json.Serialization
 open System.Text
 open System.Threading
 open System.Threading.Tasks
@@ -164,12 +163,19 @@ module CompanionOptions =
             emotes: bool option
         }
 
-    let private jsonOptions =
-        let value =
-            JsonSerializerOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)
-
-        value.MakeReadOnly true
-        value
+    let private optionsFile: JsonCodec.Codec<OptionsJson> =
+        JsonCodec.record (fun mode display color emotes ->
+            {
+                mode = mode
+                display = display
+                color = color
+                emotes = emotes
+            })
+        |> JsonCodec.opt "mode" JsonCodec.string _.mode
+        |> JsonCodec.opt "display" JsonCodec.string _.display
+        |> JsonCodec.opt "color" JsonCodec.string _.color
+        |> JsonCodec.opt "emotes" JsonCodec.bool _.emotes
+        |> JsonCodec.objectCodec
 
     let defaults =
         {
@@ -193,7 +199,7 @@ module CompanionOptions =
 
     let tryParse (element: JsonElement) =
         result {
-            let! dto = StrictJson.decodeElement<OptionsJson> element
+            let! dto = JsonCodec.decode optionsFile element |> Result.mapError string
             let! mode = parseMode (defaultArg dto.mode "auto")
 
             let! display =
@@ -236,7 +242,7 @@ module CompanionOptions =
                 emotes = Some options.Emotes
             }
 
-        JsonSerializer.SerializeToElement(dto, jsonOptions)
+        JsonCodec.writeElement (fun w -> JsonCodec.encode optionsFile w dto)
 
 type FaceRect =
     {
@@ -299,6 +305,71 @@ module CompanionPack =
             overlays: Map<string, string> option
         }
 
+    let private canvasFile: JsonCodec.Codec<CanvasJson> =
+        JsonCodec.record (fun width height -> { width = width; height = height })
+        |> JsonCodec.req "width" JsonCodec.int (fun (value: CanvasJson) -> value.width)
+        |> JsonCodec.req "height" JsonCodec.int _.height
+        |> JsonCodec.objectCodec
+
+    let private faceFile: JsonCodec.Codec<FaceJson> =
+        JsonCodec.record (fun x y width height rotation_deg ->
+            {
+                x = x
+                y = y
+                width = width
+                height = height
+                rotation_deg = rotation_deg
+            })
+        |> JsonCodec.req "x" JsonCodec.int _.x
+        |> JsonCodec.req "y" JsonCodec.int _.y
+        |> JsonCodec.req "width" JsonCodec.int _.width
+        |> JsonCodec.req "height" JsonCodec.int _.height
+        |> JsonCodec.req "rotation_deg" JsonCodec.single _.rotation_deg
+        |> JsonCodec.objectCodec
+
+    let private packFile: JsonCodec.Codec<PackJson> =
+        JsonCodec.record
+            (fun
+                schema_version
+                id
+                display_name
+                author
+                license
+                license_file
+                model_match
+                canvas
+                face_rect
+                poses
+                faces
+                overlays ->
+                {
+                    schema_version = schema_version
+                    id = id
+                    display_name = display_name
+                    author = author
+                    license = license
+                    license_file = license_file
+                    model_match = model_match
+                    canvas = canvas
+                    face_rect = face_rect
+                    poses = poses
+                    faces = faces
+                    overlays = overlays
+                })
+        |> JsonCodec.req "schema_version" JsonCodec.int _.schema_version
+        |> JsonCodec.req "id" JsonCodec.string _.id
+        |> JsonCodec.req "display_name" JsonCodec.string _.display_name
+        |> JsonCodec.req "author" JsonCodec.string _.author
+        |> JsonCodec.req "license" JsonCodec.string _.license
+        |> JsonCodec.req "license_file" JsonCodec.string _.license_file
+        |> JsonCodec.req "model_match" (JsonCodec.list JsonCodec.string) _.model_match
+        |> JsonCodec.req "canvas" canvasFile _.canvas
+        |> JsonCodec.req "face_rect" faceFile _.face_rect
+        |> JsonCodec.req "poses" (JsonCodec.map JsonCodec.string) _.poses
+        |> JsonCodec.opt "faces" (JsonCodec.map (JsonCodec.map JsonCodec.string)) _.faces
+        |> JsonCodec.opt "overlays" (JsonCodec.map JsonCodec.string) _.overlays
+        |> JsonCodec.objectCodec
+
     let private poseBounds (canvas: CanvasJson) (head: SKRect) (bitmap: SKBitmap) =
         let pixels = bitmap.GetPixelSpan()
         let sx = float32 canvas.width / float32 bitmap.Width
@@ -358,8 +429,11 @@ module CompanionPack =
                 do! check (count <= 65536) "pack.json exceeds 64 KiB."
                 use revision = IncrementalHash.CreateHash HashAlgorithmName.SHA256
                 revision.AppendData(SHA256.HashData(ReadOnlySpan<byte>(bytes, 0, count)))
-                use document = JsonDocument.Parse(ReadOnlyMemory(bytes, 0, count))
-                let! dto = StrictJson.decodeElement<PackJson> document.RootElement
+
+                let! dto =
+                    JsonCodec.decodeBytes 65536 packFile (ReadOnlyMemory(bytes, 0, count))
+                    |> Result.mapError string
+
                 do! check (dto.schema_version = 1) "Unsupported companion schema_version."
                 do! check (CompanionValidation.validId dto.id) "Invalid companion ID."
 

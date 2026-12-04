@@ -30,12 +30,6 @@ module StrictJson =
         value.MakeReadOnly()
         value
 
-    // Strict JSON rejects repeated members at any depth and names that are not valid UTF-16.
-    let private strictElementOptions =
-        let value = JsonSerializerOptions(JsonSerializerOptions.Strict)
-        value.MakeReadOnly()
-        value
-
     type private Shape =
         | RawElement
         | Leaf of (string -> JsonElement -> string option)
@@ -481,30 +475,6 @@ module StrictJson =
         with :? JsonException ->
             Error "$ is not valid JSON"
 
-    let private deserializeElement<'T> (raw: string) : 'T =
-        match JsonSerializer.Deserialize<'T>(raw, strictElementOptions) with
-        | null -> invalidOp "Expected a JSON element, including for JSON null."
-        | value -> value
-
-    /// Parse external JSON with unique members and valid UTF-16 names.
-    let internal parseElement (kind: string) (raw: string | null) : Result<JsonElement, string> =
-        match Option.ofObj raw with
-        | None -> Error(kind + " must be valid JSON")
-        | Some raw ->
-            try
-                Ok(deserializeElement<JsonElement> raw)
-            with :? JsonException ->
-                Error(kind + " must be valid JSON")
-
-    /// Parse external JSON text that must be a JSON object.
-    let parseObject (kind: string) (raw: string | null) : Result<JsonElement, string> =
-        parseElement kind raw
-        |> Result.bind (fun root ->
-            if root.ValueKind = JsonValueKind.Object then
-                Ok root
-            else
-                Error(kind + " must be a JSON object"))
-
     /// The callback may use the object until it returns. Clone any element kept beyond that scope.
     let internal withParsedObject kind (raw: string) consume =
         let parsed =
@@ -526,3 +496,9 @@ module StrictJson =
                 Ok(consume root)
             else
                 Error(kind + " must be a JSON object"))
+
+    /// Parse an external object whose elements must outlive the parse.
+    let parseObject kind (raw: string | null) =
+        match raw with
+        | null -> Error(kind + " must be valid JSON")
+        | raw -> withParsedObject kind raw _.Clone()

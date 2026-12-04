@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.App.Common
 open Galatea.Protocol
 
 open System
@@ -12,11 +13,7 @@ module ToolPresentation =
 
 
     let private jsonOptions =
-        JsonSerializerOptions(
-            WriteIndented = true,
-            NewLine = "\n",
-            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-        )
+        JsonWriterOptions(Indented = true, NewLine = "\n", Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping)
 
     let private numberCharacters = SearchValues.Create("0123456789.eE+-".AsSpan())
 
@@ -27,7 +24,7 @@ module ToolPresentation =
         && not (value.ContainsAnyExcept numberCharacters)
 
     let private pretty (value: JsonElement) =
-        JsonSerializer.Serialize(value, jsonOptions)
+        JsonCodec.writeString jsonOptions value.WriteTo
 
     let private marker minimum (value: string) =
         let rec longestRun index run longest =
@@ -43,7 +40,7 @@ module ToolPresentation =
     let private inlineCode (value: string) =
         let value =
             if value.Contains('\n') || value.Contains('\r') then
-                JsonSerializer.Serialize(value, jsonOptions)
+                JsonCodec.writeString jsonOptions (fun w -> w.WriteStringValue value)
             else
                 value
 

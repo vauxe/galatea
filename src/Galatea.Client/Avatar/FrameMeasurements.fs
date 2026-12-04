@@ -1,5 +1,6 @@
 namespace Galatea.Avatar
 
+open Galatea.App.Common
 open System
 open System.Diagnostics
 open System.IO
@@ -88,7 +89,7 @@ type FrameMeasurements(path: string) =
         member _.Dispose() =
             let retained = samples[.. int (min count (int64 samples.Length)) - 1]
 
-            let metric name select =
+            let metric (name: string) select (w: Utf8JsonWriter) =
                 let values =
                     retained |> Array.map select |> Array.filter Double.IsFinite |> Array.sort
 
@@ -98,46 +99,53 @@ type FrameMeasurements(path: string) =
                     else
                         values[min (values.Length - 1) (int (float values.Length * fraction))]
 
-                {|
-                    name = name
-                    samples = values.Length
-                    medianMs = percentile 0.5
-                    p95Ms = percentile 0.95
-                    p99Ms = percentile 0.99
-                    maximumMs = percentile 1.
-                    meanMs = if values.Length = 0 then 0. else Array.average values
-                |}
+                w.WriteStartObject()
+                w.WriteNumber("maximumMs", percentile 1.)
+                w.WriteNumber("meanMs", if values.Length = 0 then 0. else Array.average values)
+                w.WriteNumber("medianMs", percentile 0.5)
+                w.WriteString("name", name)
+                w.WriteNumber("p95Ms", percentile 0.95)
+                w.WriteNumber("p99Ms", percentile 0.99)
+                w.WriteNumber("samples", values.Length)
+                w.WriteEndObject()
 
             let observationSeconds = milliseconds (lastWrittenAt - firstWrittenAt) / 1000.
 
-            let result =
-                {|
-                    scope =
-                        "New GPU frames selected for nonempty terminal output; timestamps end at write completion, not terminal display."
-                    samplePolicy =
+            let json =
+                JsonCodec.writeString JsonCodec.indented (fun w ->
+                    w.WriteStartObject()
+                    w.WriteNumber("completedFrames", count)
+                    w.WriteStartArray "metrics"
+                    metric "frameAgeAtWrite" _.FrameAge w
+                    metric "completedSlotWait" _.SlotWait w
+                    metric "snapshotCapture" _.Capture w
+                    metric "renderReadback" _.Render w
+                    metric "uiComposition" _.Composition w
+                    metric "terminalWrite" _.Write w
+                    metric "newInputSnapshotToWrite" _.InputAge w
+                    metric "writtenFrameInterval" _.Interval w
+                    w.WriteEndArray()
+                    w.WriteNumber("observationSeconds", observationSeconds)
+
+                    w.WriteString(
+                        "samplePolicy",
                         "Last 4096 observations; input age counts the first observed frame after each render-input publication, not physical input latency."
-                    completedFrames = count
-                    observationSeconds = observationSeconds
-                    writtenFramesPerSecond =
+                    )
+
+                    w.WriteString(
+                        "scope",
+                        "New GPU frames selected for nonempty terminal output; timestamps end at write completion, not terminal display."
+                    )
+
+                    w.WriteNumber(
+                        "writtenFramesPerSecond",
                         if observationSeconds > 0. then
                             float (count - 1L) / observationSeconds
                         else
                             0.
-                    metrics =
-                        [|
-                            metric "frameAgeAtWrite" _.FrameAge
-                            metric "completedSlotWait" _.SlotWait
-                            metric "snapshotCapture" _.Capture
-                            metric "renderReadback" _.Render
-                            metric "uiComposition" _.Composition
-                            metric "terminalWrite" _.Write
-                            metric "newInputSnapshotToWrite" _.InputAge
-                            metric "writtenFrameInterval" _.Interval
-                        |]
-                |}
+                    )
 
-            let json =
-                JsonSerializer.Serialize(result, JsonSerializerOptions(WriteIndented = true))
+                    w.WriteEndObject())
 
             try
                 File.WriteAllText(path, json)

@@ -13,6 +13,7 @@
     <Compile Include="TestPaths.fs" />
     <Compile Include="Fixtures.fs" />
     <Compile Include="JsonFixture.fs" />
+    <Compile Include="JsonCodecTests.fs" />
     <Compile Include="SettingsFixtures.fs" />
     <Compile Include="QueryResponseFixtures.fs" />
     <Compile Include="HistoryResponseFixtures.fs" />

@@ -17,9 +17,53 @@ module internal GroupPresets =
             PresetFiles.folder "groups" data
             |> Result.map (PresetFiles.names ".json" >> Seq.sort >> Seq.toList))
 
+    let private workspace =
+        [
+            GroupWorkspace.None
+            GroupWorkspace.DirRo
+            GroupWorkspace.DirRw
+            GroupWorkspace.Worktree
+        ]
+        |> List.map (fun value -> value, value.key)
+        |> JsonCodec.enumeration
+
+    let private memberFile: JsonCodec.Codec<GroupPresetMember> =
+        JsonCodec.record (fun handle role_prompt profile is_coordinator workspace provider model reasoning_effort ->
+            {
+                handle = handle
+                role_prompt = role_prompt
+                profile = profile
+                is_coordinator = is_coordinator
+                workspace = workspace
+                provider = provider
+                model = model
+                reasoning_effort = reasoning_effort
+            })
+        |> JsonCodec.req "handle" JsonCodec.string (fun (value: GroupPresetMember) -> value.handle)
+        |> JsonCodec.opt "role_prompt" JsonCodec.string _.role_prompt
+        |> JsonCodec.opt "profile" JsonCodec.string _.profile
+        |> JsonCodec.req "is_coordinator" JsonCodec.bool _.is_coordinator
+        |> JsonCodec.req "workspace" workspace _.workspace
+        |> JsonCodec.opt "provider" JsonCodec.string _.provider
+        |> JsonCodec.opt "model" JsonCodec.string _.model
+        |> JsonCodec.opt "reasoning_effort" (JsonCodec.option JsonCodec.string) _.reasoning_effort
+        |> JsonCodec.objectCodec
+
+    let private presetFile: JsonCodec.Codec<GroupPreset> =
+        JsonCodec.record (fun name title members ->
+            {
+                name = name
+                title = title
+                members = members
+            })
+        |> JsonCodec.req "name" JsonCodec.string (fun (value: GroupPreset) -> value.name)
+        |> JsonCodec.req "title" JsonCodec.string _.title
+        |> JsonCodec.req "members" (JsonCodec.list memberFile) _.members
+        |> JsonCodec.objectCodec
+
     let private parse (text: string) =
-        StrictJson.parseObject "preset" text
-        |> Result.bind HostJson.decode<GroupPreset>
+        JsonCodec.decodeText presetFile text
+        |> Result.mapError string
         |> Result.bind GroupPreset.validate
 
     let get data name =
@@ -37,7 +81,7 @@ module internal GroupPresets =
             result {
                 let! preset = GroupPreset.validate preset
                 let! folder, path = target data preset.name
-                let text = HostJson.serialize preset
+                let text = JsonCodec.encodeToString presetFile preset
                 do! check (Encoding.UTF8.GetByteCount text <= maximumBytes) "Group preset exceeds the file size limit."
                 do! PresetFiles.write folder path text
                 return preset

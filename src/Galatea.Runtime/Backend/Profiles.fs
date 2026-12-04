@@ -221,19 +221,21 @@ module internal Profiles =
         }
 
     let private serialize (profile: Profile) =
-        let optional field value =
-            value |> Option.map (fun value -> field + ": " + HostJson.serialize value)
+        let optional codec field value =
+            value
+            |> Option.map (fun value -> field + ": " + JsonCodec.encodeToString codec value)
+            |> Option.toList
 
         [
             yield "---"
-            yield "name: " + HostJson.serialize profile.name
-            yield! optional "display_name" profile.display_name |> Option.toList
-            yield! optional "provider" profile.provider |> Option.toList
-            yield! optional "model" profile.model |> Option.toList
-            yield! optional "reasoning_effort" profile.reasoning_effort |> Option.toList
-            yield! optional "permission_mode" profile.permission_mode |> Option.toList
-            yield! optional "tools" profile.tools |> Option.toList
-            yield! optional "raw_prompt" profile.raw_prompt |> Option.toList
+            yield "name: " + JsonCodec.encodeToString JsonCodec.string profile.name
+            yield! optional JsonCodec.string "display_name" profile.display_name
+            yield! optional JsonCodec.string "provider" profile.provider
+            yield! optional JsonCodec.string "model" profile.model
+            yield! optional JsonCodec.string "reasoning_effort" profile.reasoning_effort
+            yield! optional JsonCodec.string "permission_mode" (profile.permission_mode |> Option.map _.key)
+            yield! optional (JsonCodec.list JsonCodec.string) "tools" profile.tools
+            yield! optional JsonCodec.bool "raw_prompt" profile.raw_prompt
             yield "---"
             yield profile.system_prompt
         ]

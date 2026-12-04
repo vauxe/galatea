@@ -4,7 +4,6 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Text
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common
@@ -278,16 +277,15 @@ module internal PrintClient =
                     | Error reason -> "error", (reason: string | null)
 
                 output.WriteLine(
-                    JsonSerializer.Serialize(
-                        {|
-                            session_id = Option.toObj session
-                            selector = Option.toObj selector
-                            status = status
-                            text = collected.ToString()
-                            tokens_charged = defaultArg tokens 0L
-                            error = error
-                        |}
-                    )
+                    JsonCodec.writeString JsonCodec.compact (fun w ->
+                        w.WriteStartObject()
+                        w.WriteString("error", error)
+                        w.WriteString("selector", Option.toObj selector)
+                        w.WriteString("session_id", Option.toObj session)
+                        w.WriteString("status", status)
+                        w.WriteString("text", collected.ToString())
+                        w.WriteNumber("tokens_charged", defaultArg tokens 0L)
+                        w.WriteEndObject())
                 )
             | PrintFormat.Text when streamed && not endedLine -> output.WriteLine()
             | _ -> ()

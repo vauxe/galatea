@@ -5,6 +5,20 @@ open Galatea.Protocol
 open Galatea.Terminal
 
 module internal CommandResults =
+    let rowKey (choice: CommandSuggestion<ClientAction>) =
+        match choice.action with
+        | ClientAction.RetryPending id -> "retry:" + id
+        | ClientAction.RestoreRecovered id -> "restore:" + id
+        | ClientAction.CopyRecovered id -> "copy:" + id
+        | ClientAction.InspectConversationItem id -> "item:" + id
+        | ClientAction.SelectSession id -> "session:" + id
+        | ClientAction.SwitchModel id -> "model:" + id
+        | ClientAction.AskSideQuestion text -> "btw:" + text
+        | ClientAction.CompactContext(Some focus) -> "compact:" + focus
+        | ClientAction.OpenThemePicker(Some theme) -> "theme:" + theme
+        | ClientAction.Avatar AvatarAction.ToggleUiOverlay -> "avatar:toggle-ui"
+        | _ -> "command:" + choice.name
+
     let canvas (palette: TerminalPalette) slash width rows completion onAccept onMove =
         let matches = CommandCompletion.matches completion |> List.toArray
         let selected = CommandCompletion.index completion
@@ -110,8 +124,7 @@ module internal CommandResults =
         |> Ui.pointerRows
             [
                 for index = first to min (matches.Length - 1) (first + rows - 1) do
-                    let choice = matches[index]
-                    yield Some(sprintf "%s %A" choice.name choice.action)
+                    yield Some(rowKey matches[index])
             ]
         |> Ui.bind (fun bindings ->
             bindings.Click <-

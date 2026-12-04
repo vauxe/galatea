@@ -591,7 +591,7 @@ module internal MessagesDialect =
         else
             match Json.parse arguments with
             | Ok parsed ->
-                value["input"] <- JsonSerializer.SerializeToNode parsed
+                value["input"] <- valueNode parsed
                 value
             | Error _ -> invalid
 

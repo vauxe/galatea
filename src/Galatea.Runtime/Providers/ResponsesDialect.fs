@@ -394,7 +394,7 @@ module internal ResponsesDialect =
                 then
                     merged[field.Name] <- valueNode field.Value
 
-            return JsonSerializer.SerializeToElement merged
+            return Json.element merged
         }
 
     let private checkArguments (itemId, arguments) item =

@@ -66,7 +66,8 @@ type internal Delta = { reasoning: bool; text: string }
 /// Result-returning readers for provider JSON. Malformed input is an expected failure, not an exception.
 module internal Json =
     let parse (raw: string) =
-        StrictJson.parseObject "Provider JSON" raw |> Result.mapError Fault.malformed
+        StrictJson.withParsedObject "Provider JSON" raw _.Clone()
+        |> Result.mapError Fault.malformed
 
     let withParsed raw consume =
         StrictJson.withParsedObject "Provider JSON" raw consume
@@ -160,7 +161,8 @@ module internal Json =
 
     let traverse = ResultWorkflow.traverse
 
-    let element (value: JsonNode) = JsonSerializer.SerializeToElement value
+    let element (value: JsonNode) =
+        JsonCodec.writeElement (fun w -> value.WriteTo w)
 
 type internal ChatReplay =
     {

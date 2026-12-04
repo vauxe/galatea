@@ -1,7 +1,7 @@
 namespace Galatea.Tui
 
+open Galatea.App.Common
 open System
-open System.Text.Json
 open System.Text.RegularExpressions
 open Galatea.Terminal
 open Galatea.Protocol
@@ -11,6 +11,59 @@ open PanelWidgets
 module internal ItemPanel =
     type private Button = string -> string -> ItemMsg -> Element
     type private Reader = ReaderSlot -> string -> string -> PanelContent
+
+    let metadataText (metadata: ItemMetadata) =
+        JsonCodec.writeString JsonCodec.indented (fun w ->
+            let range (first: int, last: int) =
+                w.WriteStartObject()
+                w.WriteNumber("Item1", first)
+                w.WriteNumber("Item2", last)
+                w.WriteEndObject()
+
+            w.WriteStartObject()
+            w.WritePropertyName "starts_turn"
+
+            match metadata.starts_turn with
+            | Some value -> w.WriteBooleanValue value
+            | None -> w.WriteNullValue()
+
+            w.WriteBoolean("awaiting_approval", metadata.awaiting_approval)
+            w.WritePropertyName "shell"
+
+            match metadata.shell with
+            | None -> w.WriteNullValue()
+            | Some shell ->
+                w.WriteStartObject()
+
+                match shell with
+                | ShellMetadata.Running command ->
+                    w.WriteString("$type", "Running")
+                    w.WriteString("command", command)
+                | ShellMetadata.Completed value ->
+                    w.WriteString("$type", "Completed")
+                    w.WriteStartObject "Item"
+                    w.WriteString("command", value.command)
+                    w.WriteString("outcome", Option.toObj value.outcome)
+                    w.WriteStartArray "warnings"
+
+                    for warning in value.warnings do
+                        w.WriteStringValue warning
+
+                    w.WriteEndArray()
+                    w.WritePropertyName "outputRange"
+                    range value.outputRange
+                    w.WriteEndObject()
+                | ShellMetadata.Retained value ->
+                    w.WriteString("$type", "Retained")
+                    w.WritePropertyName "outputRange"
+
+                    match value with
+                    | Some pair -> range pair
+                    | None -> w.WriteNullValue()
+
+                w.WriteEndObject()
+
+            w.WriteEndObject())
 
     let private renderToolDiagnostics diagnostics (button: Button) (display: Reader) (toolItem: ClientItem option) =
 
@@ -67,12 +120,7 @@ module internal ItemPanel =
                             "Availability: "
                             + (item.availability |> Option.map _.key |> Option.defaultValue "unspecified")
                             match item.metadata with
-                            | Some metadata ->
-                                "Metadata:\n"
-                                + JsonSerializer.Serialize(
-                                    metadata,
-                                    JsonSerializerOptions(WriteIndented = true, NewLine = "\n")
-                                )
+                            | Some metadata -> "Metadata:\n" + metadataText metadata
                             | None -> ()
                             for index, part in List.indexed item.parts do
                                 "Part " + string<int>(index + 1) + ":\n" + HostJson.serialize part

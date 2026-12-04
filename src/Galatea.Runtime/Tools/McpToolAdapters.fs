@@ -447,10 +447,10 @@ module McpToolAdapters =
                         match ToolJson.parseAnyObject arguments with
                         | Error reason -> return Outcome.Failed reason
                         | Ok arguments ->
-                            let parameters = Dictionary<string, obj>(StringComparer.Ordinal)
+                            let parameters = Dictionary<string, JsonElement>(StringComparer.Ordinal)
 
                             for property in arguments.EnumerateObject() do
-                                parameters.Add(property.Name, box property.Value |> nonNull)
+                                parameters.Add(property.Name, property.Value)
 
                             use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
                             deadline.CancelAfter options.callTimeout
@@ -473,8 +473,10 @@ module McpToolAdapters =
                                                         | Ok() ->
                                                             let! response =
                                                                 connected.Client.CallToolAsync(
-                                                                    name,
-                                                                    parameters,
+                                                                    CallToolRequestParams(
+                                                                        Name = name,
+                                                                        Arguments = parameters
+                                                                    ),
                                                                     cancellationToken = token
                                                                 )
 
@@ -553,13 +555,13 @@ module McpToolAdapters =
                 if Utf8.byteCount schema > 65_536 then
                     Error $"MCP tool '%s{name}' input schema exceeds the schema size limit."
                 else
-                    StrictJson.parseObject "MCP input schema" schema
+                    StrictJson.withParsedObject "MCP input schema" schema _.Clone()
                     |> Result.map (fun parsed ->
                         tool.Name,
                         {
                             name = name
                             description = tool.Description |> Option.ofObj |> Option.defaultValue tool.Name
-                            schema = JsonSerializer.Serialize parsed
+                            schema = JsonCodec.encodeToString JsonCodec.rawJson parsed
                         }))
 
     type Mount =

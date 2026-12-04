@@ -11,7 +11,7 @@ open Galatea.Agent
 module internal ToolJson =
     /// Parses any JSON object, for tools whose schema the harness does not own.
     let parseAnyObject (arguments: string) =
-        StrictJson.parseObject "Arguments" arguments
+        StrictJson.withParsedObject "Arguments" arguments _.Clone()
 
     /// Parses an object, rejecting duplicate members and members outside `allowed`.
     let onlyFields (allowed: string list) (root: JsonElement) =

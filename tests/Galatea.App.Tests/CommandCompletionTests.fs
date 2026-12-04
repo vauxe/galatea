@@ -21,6 +21,34 @@ let private existingTests =
         testList
             "unit"
             [
+                testCase "pointer rows follow the actual target and slash arguments across redraws"
+                <| fun () ->
+                    let key name action =
+                        CommandResults.rowKey
+                            {
+                                name = name
+                                description = ""
+                                disabledReason = None
+                                action = action
+                            }
+
+                    let restore = ClientAction.RestoreRecovered
+
+                    Expect.notEqual
+                        (key "Restore" (restore "1"))
+                        (key "Restore" (restore "2"))
+                        "same label, distinct drafts"
+
+                    Expect.equal (key "Restore" (restore "1")) (key "Recovered" (restore "1")) "same draft"
+
+                    for first, second in
+                        [
+                            ClientAction.AskSideQuestion "one", ClientAction.AskSideQuestion "two"
+                            ClientAction.CompactContext None, ClientAction.CompactContext(Some "")
+                            ClientAction.OpenThemePicker(Some "dark"), ClientAction.OpenThemePicker(Some "light")
+                        ] do
+                        Expect.notEqual (key "command" first) (key "command" second) "changed slash payload"
+
                 testCase "querying matches choices by prefix, description, and subsequence"
                 <| fun _ ->
                     let initial = CommandCompletion.empty |> update "co"
