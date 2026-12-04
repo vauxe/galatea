@@ -6,18 +6,18 @@ Report security vulnerabilities privately following [SECURITY.md](SECURITY.md); 
 
 ## Local development credentials
 
-Standard test suites use fake providers and need no credentials. For ChatGPT access, see [ChatGPT plan](docs/configuration.md#chatgpt-plan). For local API-key runs:
+Standard test suites use fake providers and need no credentials. For ChatGPT access, see [ChatGPT plan](docs/configuration.md#chatgpt-plan). For local API-key runs, either configure an owner-only `key_file` via `/setup` or `config.json`, or inject environment variables from a local `.env` file:
 
 1. Copy `.env.example` to `.env` at the repository root.
 2. Fill in the environment variables required by your configured provider.
 
-Git ignores `.env`. Galatea reads environment variables directly and does not load `.env` files itself. With [uv](https://docs.astral.sh/uv/) installed, launch from the repository root with:
+Git ignores `.env`. Galatea reads environment variables directly and does not load `.env` files itself. Launch from the repository root in a subshell so credentials do not remain exported in your interactive shell:
 
 ```sh
-uv run --no-project --env-file .env -- dotnet run --project src/Galatea.App
+(set -a; . ./.env; set +a; exec dotnet run --project src/Galatea.App)
 ```
 
-Run `galatea stop` (`dotnet run --project src/Galatea.App -- stop`) after changing host environment variables or credentials so the next host starts with the updated environment. Use `/reload` in the terminal client to pick up manual changes to MCP mounts or user Skills without restarting. See [Configuration](docs/configuration.md) for provider settings and workspace defaults.
+Run `galatea stop` (`dotnet run --project src/Galatea.App -- stop`) after changing host environment variables or credentials so the next host starts with the updated environment. Use `/reload` in the terminal client to pick up manual changes to MCP mounts, user Skills, or custom themes without restarting. See [Configuration](docs/configuration.md) for provider settings and workspace defaults.
 
 ## Propose a change
 
