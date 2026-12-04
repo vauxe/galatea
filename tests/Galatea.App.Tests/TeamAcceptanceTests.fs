@@ -2129,6 +2129,7 @@ bin=${0%/*}
 mode=
 for arg do
     case "$arg" in
+        rev-list) mode=inspect ;;
         apply) mode=write ;;
         --check) mode=check ;;
     esac
@@ -2171,6 +2172,32 @@ fi
 
                     try
                         Environment.SetEnvironmentVariable("PATH", bin + string Path.PathSeparator + prior)
+
+                        let inspectGate = Path.Combine(bin, "gate-inspect")
+                        File.WriteAllText(inspectGate, "")
+                        use inspectCancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+
+                        let pending =
+                            WorktreeHost.inspectWorktree data (store.GetWorktree wt.id).Value inspectCancellation.Token
+
+                        try
+                            do!
+                                eventually 10. "inspection reached rev-list" (fun () ->
+                                    File.Exists(Path.Combine(bin, "entered-inspect")))
+
+                            inspectCancellation.Cancel()
+
+                            do!
+                                Galatea.TestSupport.throwsTask<OperationCanceledException>
+                                    (fun () ->
+                                        task {
+                                            let! _ = pending.WaitAsync(TimeSpan.FromSeconds 5.)
+                                            ()
+                                        })
+                                    "cancellation after checkout verification reaches the caller"
+                        finally
+                            inspectCancellation.Cancel()
+                            File.Delete inspectGate
 
                         for phase in [ "check"; "write" ] do
                             let marker = Path.Combine(bin, "gate-" + phase)

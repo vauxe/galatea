@@ -1,6 +1,7 @@
 module Galatea.App.ClientHostTests
 
 open System
+open System.Diagnostics
 open System.Threading
 open System.Threading.Tasks
 open Expecto
@@ -276,10 +277,10 @@ let tests =
                                             terminal.Push "message while blocked"
                                             do! terminal.WaitFor("message while blocked", lifetime.Token)
                                             terminal.Push "\r"
-                                            let draftCleared = DateTime.UtcNow.AddSeconds 5.
+                                            let timer = Stopwatch.StartNew()
 
                                             while (terminal.FocusedEditor |> Option.map fst) <> Some "" do
-                                                if DateTime.UtcNow >= draftCleared then
+                                                if timer.Elapsed >= TimeSpan.FromSeconds 5. then
                                                     failtestf
                                                         "Expected submitted draft to clear; focused editor=%A"
                                                         terminal.FocusedEditor

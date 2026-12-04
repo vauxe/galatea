@@ -1,6 +1,7 @@
 module Galatea.App.ClientJourneyTests
 
 open System
+open System.Diagnostics
 open System.Collections.Concurrent
 open System.IO
 open System.Text.Json
@@ -17,10 +18,10 @@ let private waitUnit (work: Task) = task { return! work }
 
 let private eventually (presentation: TestPresentation) (cancellation: CancellationToken) description condition =
     task {
-        let deadline = DateTime.UtcNow.AddSeconds 5.
+        let timer = Stopwatch.StartNew()
 
         while not (condition ()) do
-            if DateTime.UtcNow >= deadline then
+            if timer.Elapsed >= TimeSpan.FromSeconds 5. then
                 failtestf
                     "Expected %s. Editor=%A. Screen:\n%s"
                     description

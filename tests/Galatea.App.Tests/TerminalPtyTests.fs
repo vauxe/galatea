@@ -1,6 +1,7 @@
 module Galatea.App.TerminalPtyTests
 
 open System
+open System.Diagnostics
 open System.Collections.Concurrent
 open System.IO
 open System.Runtime.InteropServices
@@ -62,13 +63,13 @@ type private PtyScreen() =
 
 // PTY reads can expose a partial frame; clicks need coordinates from a stable visible layout.
 let private clickStableText (screen: PtyScreen) pump write button (label: string) =
-    let deadline = DateTime.UtcNow.AddSeconds 8.
+    let timer = Stopwatch.StartNew()
     let mutable location = None
-    let mutable stableSince = DateTime.UtcNow
+    let mutable stableSince = timer.Elapsed
     let mutable ready = false
 
     while not ready do
-        if DateTime.UtcNow >= deadline then
+        if timer.Elapsed >= TimeSpan.FromSeconds 8. then
             failtestf "Unstable click target %s. Screen:\n%s" label (String.Join("\n", screen.Rows))
 
         pump ()
@@ -80,10 +81,10 @@ let private clickStableText (screen: PtyScreen) pump write button (label: string
             |> Option.map (fun row -> rows[row].IndexOf(label, StringComparison.Ordinal) + 1, row + 1)
 
         if next.IsNone || next <> location then
-            stableSince <- DateTime.UtcNow
+            stableSince <- timer.Elapsed
 
         location <- next
-        ready <- next.IsSome && DateTime.UtcNow - stableSince >= TimeSpan.FromMilliseconds 100.
+        ready <- next.IsSome && timer.Elapsed - stableSince >= TimeSpan.FromMilliseconds 100.
 
     let column, line = location.Value
     write (sprintf "\u001b[<%d;%d;%dM\u001b[<%d;%d;%dm" button column line button column line)
@@ -365,10 +366,10 @@ let private run setupOnly () =
                     failtestf "client exited %A: %s" exitStatus (tail ())
 
             let until condition description =
-                let deadline = DateTime.UtcNow.AddSeconds 8.
+                let timer = Stopwatch.StartNew()
 
                 while not (condition ()) do
-                    if DateTime.UtcNow > deadline then
+                    if timer.Elapsed > TimeSpan.FromSeconds 8. then
                         failtestf
                             "timeout: %s (%d PTY bytes, %d pending requests). Screen:\n%s"
                             description
@@ -846,9 +847,9 @@ let private run setupOnly () =
 
 
                 let shortWait () =
-                    let deadline = DateTime.UtcNow.AddMilliseconds 150.
+                    let timer = Stopwatch.StartNew()
 
-                    while DateTime.UtcNow < deadline do
+                    while timer.Elapsed < TimeSpan.FromMilliseconds 150. do
                         pump false
 
                 // Let the client record the Escape cancellation receipt before the next cancel.
@@ -959,9 +960,9 @@ let private run setupOnly () =
                         + ",\"session\":\"retry-session\",\"input\":\"recovered-input\",\"sequence\":4}"
                     )
 
-            let deadline = DateTime.UtcNow.AddSeconds 8.
+            let timer = Stopwatch.StartNew()
 
-            while exitStatus.IsNone && DateTime.UtcNow < deadline do
+            while exitStatus.IsNone && timer.Elapsed < TimeSpan.FromSeconds 8. do
                 do! backend.FinishHistoryReads()
                 pump true
 
@@ -1083,10 +1084,10 @@ let private runKeyboardWorkflow remoteClipboard () =
                     failtestf "client exited %A: %s" exitStatus (tail ())
 
             let until condition description =
-                let deadline = DateTime.UtcNow.AddSeconds 8.
+                let timer = Stopwatch.StartNew()
 
                 while not (condition ()) do
-                    if DateTime.UtcNow > deadline then
+                    if timer.Elapsed > TimeSpan.FromSeconds 8. then
                         failtestf
                             "timeout: %s. Received %d bytes, %d requests. Last output: %A. Screen:\n%s"
                             description
@@ -1098,13 +1099,13 @@ let private runKeyboardWorkflow remoteClipboard () =
                     pump false
 
             let untilStable condition duration description =
-                let deadline = DateTime.UtcNow.AddSeconds 8.
+                let timer = Stopwatch.StartNew()
                 let mutable stableSince = None
 
                 while stableSince
-                      |> Option.exists (fun since -> DateTime.UtcNow - since >= duration)
+                      |> Option.exists (fun since -> timer.Elapsed - since >= duration)
                       |> not do
-                    if DateTime.UtcNow > deadline then
+                    if timer.Elapsed > TimeSpan.FromSeconds 8. then
                         failtestf
                             "timeout: %s. Received %d bytes, %d requests. Last output: %A. Screen:\n%s"
                             description
@@ -1115,7 +1116,7 @@ let private runKeyboardWorkflow remoteClipboard () =
 
                     if condition () then
                         if stableSince.IsNone then
-                            stableSince <- Some DateTime.UtcNow
+                            stableSince <- Some timer.Elapsed
                     else
                         stableSince <- None
 
@@ -1125,9 +1126,9 @@ let private runKeyboardWorkflow remoteClipboard () =
                 clickStableText screen (fun () -> pump false) write button label
 
             let settle () =
-                let deadline = DateTime.UtcNow.AddMilliseconds 250.
+                let timer = Stopwatch.StartNew()
 
-                while DateTime.UtcNow < deadline do
+                while timer.Elapsed < TimeSpan.FromMilliseconds 250. do
                     pump false
 
             let nextRequest description =
@@ -2039,9 +2040,9 @@ let private runKeyboardWorkflow remoteClipboard () =
             settle ()
             Expect.isNone exitStatus "the client waits for shell-share admission before exiting"
             do! send (Notification.Accepted(text "id" shellShare, "child-id", "shell-input", 5L))
-            let deadline = DateTime.UtcNow.AddSeconds 8.
+            let timer = Stopwatch.StartNew()
 
-            while exitStatus.IsNone && DateTime.UtcNow < deadline do
+            while exitStatus.IsNone && timer.Elapsed < TimeSpan.FromSeconds 8. do
                 do! backend.FinishHistoryReads()
                 pump true
 
@@ -2665,12 +2666,12 @@ let private runSpatialNavigation groupJourney () =
                 failtestf "Spatial PTY exited with %d: %A" status (output.ToString())
 
         let await label ready =
-            let deadline = DateTime.UtcNow.AddSeconds 7.
+            let timer = Stopwatch.StartNew()
 
             while not (ready ()) do
                 pump ()
 
-                if DateTime.UtcNow >= deadline then
+                if timer.Elapsed >= TimeSpan.FromSeconds 7. then
                     failtestf
                         "Spatial PTY expected %s. Clipboard: %A. Screen:\n%s"
                         label

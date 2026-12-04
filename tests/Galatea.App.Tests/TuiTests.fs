@@ -2079,9 +2079,10 @@ let tests =
                             let host =
                                 AgentBackend.start Fixtures.services directory None ignore ignore hostStop.Token
 
-                            let ready = DateTime.UtcNow.AddSeconds 5.
+                            let timer = Stopwatch.StartNew()
 
-                            while not (Fixtures.hasSharedHost directory) && DateTime.UtcNow < ready do
+                            while not (Fixtures.hasSharedHost directory)
+                                  && timer.Elapsed < TimeSpan.FromSeconds 5. do
                                 do! System.Threading.Tasks.Task.Delay(10)
 
                             do!

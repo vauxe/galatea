@@ -1,6 +1,7 @@
 namespace Galatea.App.Providers
 
 open System
+open Galatea.App.Common
 open System.Collections.Generic
 open System.IO
 open System.Threading
@@ -104,7 +105,7 @@ module internal ChatGptAuth =
                 match! refreshFn registration current deadline.Token with
                 | Refreshed next ->
                     ChatGptCredentials.write path { registration with tokens = Some next }
-                    File.Delete marker
+                    SafeFs.delete marker
 
                     cancellation.ThrowIfCancellationRequested()
 
@@ -119,7 +120,7 @@ module internal ChatGptAuth =
                     if revoked then
                         ChatGptCredentials.write path { registration with tokens = None }
 
-                    File.Delete marker
+                    SafeFs.delete marker
 
                     let detail =
                         if revoked then
@@ -137,7 +138,7 @@ module internal ChatGptAuth =
                         )
                 | Uncertain(error, code) -> return Error(error, code)
                 | NotSent error ->
-                    File.Delete marker
+                    SafeFs.delete marker
                     return Error(error, None)
         }
 

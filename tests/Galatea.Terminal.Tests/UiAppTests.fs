@@ -1,6 +1,7 @@
 module Galatea.Terminal.UiAppTests
 
 open System
+open System.Diagnostics
 open System.Threading
 open System.Threading.Tasks
 open Expecto
@@ -9,10 +10,10 @@ open Galatea.Terminal
 
 let private waitUntil (description: string) (condition: unit -> bool) =
     task {
-        let deadline = DateTime.UtcNow.AddSeconds 5.
+        let timer = Stopwatch.StartNew()
 
         while not (condition ()) do
-            if DateTime.UtcNow > deadline then
+            if timer.Elapsed > TimeSpan.FromSeconds 5. then
                 failtestf "Timed out waiting for %s" description
 
             do! System.Threading.Tasks.Task.Delay(10)
@@ -22,10 +23,10 @@ let private waitUntil (description: string) (condition: unit -> bool) =
 
 let private waitScreen (device: TestTerminalDevice) (text: string) =
     task {
-        let deadline = DateTime.UtcNow.AddSeconds 5.
+        let timer = Stopwatch.StartNew()
 
         while not (device.Contains text) do
-            if DateTime.UtcNow > deadline then
+            if timer.Elapsed > TimeSpan.FromSeconds 5. then
                 failtestf "Timed out waiting for %A. Screen:\n%s" text device.Text
 
             do! System.Threading.Tasks.Task.Delay(10)
@@ -165,6 +166,7 @@ let private start (device: TestTerminalDevice) (sample: Sample) =
 
 let private finish (app: UiApp) (running: Task) (cancellation: CancellationTokenSource) =
     task {
+        use _owned = cancellation
         app.Stop()
 
         let! awaited3 =
@@ -173,8 +175,10 @@ let private finish (app: UiApp) (running: Task) (cancellation: CancellationToken
         if not (awaited3) then
             failtest "The loop did not stop."
 
-        return cancellation.Dispose()
     }
+
+let private withRunning app running cancellation action =
+    withAsyncCleanup action (fun () -> finish app running cancellation)
 
 type private FaultingDevice(inner: TestTerminalDevice, ?failStart: bool, ?failRead: bool, ?failRestoreWrite: bool) =
     let mutable stopped = false
@@ -1487,39 +1491,58 @@ let tests =
 
                             let sample = Sample()
                             let app, running, cancellation, _ = start device sample
-                            do! waitScreen device "> "
-                            Expect.equal app.Capabilities.Background (Some(30uy, 37uy, 46uy)) "OSC 11 background"
-                            Expect.equal app.Capabilities.KeyboardFlags (Some 0) "keyboard flags answered"
-                            Expect.isTrue app.Capabilities.SynchronizedOutput "DECRPM answered"
-                            Expect.isTrue (device.Read _.AlternateScreen) "alternate screen"
-                            Expect.equal (device.Read _.KeyboardFlags) 5 "disambiguation and alternate keys pushed"
-                            Expect.equal app.FocusedKey "editor" "first focusable element"
-                            Expect.equal app.FocusedRegion (Some "composer") "region of focus"
-
-                            Expect.isFalse
-                                (device.Contains "Type here")
-                                "focused empty input has no placeholder beneath IME"
-
-                            device.Push "\t"
-                            do! waitScreen device "Type here"
-                            device.Push "\u001b[Z"
 
                             do!
-                                waitUntil "composer focus restored" (fun () ->
-                                    app.FocusedKey = "editor" && not (device.Contains "Type here"))
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        do! waitScreen device "> "
 
-                            device.Push "中文 ok"
-                            do! waitScreen device "> 中文 ok"
-                            Expect.equal sample.Editor.Text "中文 ok" "typed text"
+                                        Expect.equal
+                                            app.Capabilities.Background
+                                            (Some(30uy, 37uy, 46uy))
+                                            "OSC 11 background"
 
-                            do!
-                                waitUntil "cursor" (fun () ->
-                                    device.Read(fun screen -> screen.Cursor = struct (9, 1) && screen.CursorVisible))
+                                        Expect.equal app.Capabilities.KeyboardFlags (Some 0) "keyboard flags answered"
+                                        Expect.isTrue app.Capabilities.SynchronizedOutput "DECRPM answered"
+                                        Expect.isTrue (device.Read _.AlternateScreen) "alternate screen"
 
-                            Expect.isFalse (device.Contains "Type here") "the placeholder hides while typing"
-                            device.Push "\u001b[D\u001b[D\u007f"
-                            do! waitUntil "deletion" (fun () -> sample.Editor.Text = "中文ok")
-                            do! finish app running cancellation
+                                        Expect.equal
+                                            (device.Read _.KeyboardFlags)
+                                            5
+                                            "disambiguation and alternate keys pushed"
+
+                                        Expect.equal app.FocusedKey "editor" "first focusable element"
+                                        Expect.equal app.FocusedRegion (Some "composer") "region of focus"
+
+                                        Expect.isFalse
+                                            (device.Contains "Type here")
+                                            "focused empty input has no placeholder beneath IME"
+
+                                        device.Push "\t"
+                                        do! waitScreen device "Type here"
+                                        device.Push "\u001b[Z"
+
+                                        do!
+                                            waitUntil "composer focus restored" (fun () ->
+                                                app.FocusedKey = "editor" && not (device.Contains "Type here"))
+
+                                        device.Push "中文 ok"
+                                        do! waitScreen device "> 中文 ok"
+                                        Expect.equal sample.Editor.Text "中文 ok" "typed text"
+
+                                        do!
+                                            waitUntil "cursor" (fun () ->
+                                                device.Read(fun screen ->
+                                                    screen.Cursor = struct (9, 1) && screen.CursorVisible))
+
+                                        Expect.isFalse
+                                            (device.Contains "Type here")
+                                            "the placeholder hides while typing"
+
+                                        device.Push "\u001b[D\u001b[D\u007f"
+                                        do! waitUntil "deletion" (fun () -> sample.Editor.Text = "中文ok")
+                                    })
+
                             Expect.isFalse (device.Read _.AlternateScreen) "main screen restored"
                             Expect.isTrue (device.Read _.CursorVisible) "cursor restored"
                             Expect.equal (device.Read _.KeyboardFlags) 0 "keyboard flags popped"
@@ -1573,19 +1596,23 @@ let tests =
                             let device = TestTerminalDevice(40, 10)
                             let sample = Sample()
                             let app, running, cancellation, _ = start device sample
-                            do! waitScreen device "[OK]"
-                            device.Push "\t"
-                            do! waitUntil "button focus" (fun () -> app.FocusedKey = "ok")
-                            device.Push "\r"
-                            do! waitUntil "activation" (fun () -> sample.Activated.Contains "ok")
-                            device.Push "\t\u001b[B\u001b[B"
-                            do! waitUntil "list movement" (fun () -> sample.Selected = 2)
-                            do! waitScreen device "❯ third"
-                            device.Push "\r"
-                            do! waitUntil "list activation" (fun () -> sample.Activated.Contains "item 2")
-                            device.Push "\u001b[Z\u001b[Z"
-                            do! waitUntil "reverse traversal" (fun () -> app.FocusedKey = "editor")
-                            do! finish app running cancellation
+
+                            do!
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        do! waitScreen device "[OK]"
+                                        device.Push "\t"
+                                        do! waitUntil "button focus" (fun () -> app.FocusedKey = "ok")
+                                        device.Push "\r"
+                                        do! waitUntil "activation" (fun () -> sample.Activated.Contains "ok")
+                                        device.Push "\t\u001b[B\u001b[B"
+                                        do! waitUntil "list movement" (fun () -> sample.Selected = 2)
+                                        do! waitScreen device "❯ third"
+                                        device.Push "\r"
+                                        do! waitUntil "list activation" (fun () -> sample.Activated.Contains "item 2")
+                                        device.Push "\u001b[Z\u001b[Z"
+                                        do! waitUntil "reverse traversal" (fun () -> app.FocusedKey = "editor")
+                                    })
                         }
 
                     testCaseTask "enhanced Space and Shift Space insert text after explicit bindings"
@@ -2562,24 +2589,62 @@ let tests =
                             Expect.isFalse device.StoppedDuringWrite "cleanup follows the failed operation"
                         }
 
+                    testCaseTask "an assertion failure stops the UI loop and restores the terminal"
+                    <| fun () ->
+                        task {
+                            let device = TestTerminalDevice(40, 10)
+                            let app, running, cancellation, _ = start device (Sample())
+
+                            let! observed =
+                                task {
+                                    try
+                                        do!
+                                            withRunning app running cancellation (fun () ->
+                                                task {
+                                                    do! waitScreen device "[OK]"
+                                                    failtest "injected assertion failure"
+                                                })
+
+                                        return ""
+                                    with :? AssertException as error ->
+                                        return error.Message
+                                }
+
+                            Expect.stringContains observed "injected assertion failure" "original assertion propagated"
+
+                            Expect.throwsT<ObjectDisposedException>
+                                (fun () -> cancellation.Token |> ignore)
+                                "cancellation source disposed"
+
+                            Expect.isTrue running.IsCompleted "loop joined"
+                            Expect.isFalse app.Running "loop released"
+                            Expect.isFalse (device.Read _.AlternateScreen) "terminal restored"
+                        }
+
                     testCaseTask "clicks focus and activate; the wheel never moves focus"
                     <| fun () ->
                         task {
                             let device = TestTerminalDevice(40, 10)
                             let sample = Sample()
                             let app, running, cancellation, waitForFrame = start device sample
-                            let! rows = waitForFrame "[OK]"
-                            let okRow = rows |> Array.findIndex (fun row -> row.StartsWith "[OK]")
 
-                            device.Push(sprintf "\u001b[<0;2;%dM\u001b[<0;2;%dm" (okRow + 1) (okRow + 1))
-                            do! waitUntil "click activation" (fun () -> sample.Activated.Contains "ok")
-                            Expect.equal app.FocusedKey "ok" "click focus"
-                            device.Push(sprintf "\u001b[<65;2;%dM" (okRow + 2))
+                            do!
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        let! rows = waitForFrame "[OK]"
+                                        let okRow = rows |> Array.findIndex (fun row -> row.StartsWith "[OK]")
 
-                            do! waitUntil "wheel on list" (fun () -> sample.Selected = 3 || sample.Selected = 2)
+                                        device.Push(sprintf "\u001b[<0;2;%dM\u001b[<0;2;%dm" (okRow + 1) (okRow + 1))
+                                        do! waitUntil "click activation" (fun () -> sample.Activated.Contains "ok")
+                                        Expect.equal app.FocusedKey "ok" "click focus"
+                                        device.Push(sprintf "\u001b[<65;2;%dM" (okRow + 2))
 
-                            Expect.equal app.FocusedKey "ok" "wheel keeps focus"
-                            do! finish app running cancellation
+                                        do!
+                                            waitUntil "wheel on list" (fun () ->
+                                                sample.Selected = 3 || sample.Selected = 2)
+
+                                        Expect.equal app.FocusedKey "ok" "wheel keeps focus"
+                                    })
                         }
 
                     testCaseTask "wheel scrolls a focused panel and Tab restores focus visibility"
@@ -2681,17 +2746,26 @@ let tests =
                             let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
                             let waitForFrame = observeScreen device app
                             let running = app.RunAsync cancellation.Token
-                            let! _ = waitForFrame "[Close]"
-                            Expect.equal app.FocusedKey "close" "focus is inside the modal layer"
-                            Expect.equal (app.Targets |> List.map _.Key) [ "close" ] "only modal controls are reachable"
-                            do! checkpoint.Push "\t\t"
-                            Expect.equal app.FocusedKey "close" "Tab stays inside"
-                            device.Push "\u001b[<0;1;10M\u001b[<0;1;10m"
-                            do! waitUntil "dismissal" (fun () -> sample.Dismissed = 1)
-                            app.Invalidate()
-                            do! waitUntil "modal gone" (fun () -> not (device.Contains "[Close]"))
-                            Expect.isEmpty sample.Activated "the click did not reach the screen below"
-                            do! finish app running cancellation
+
+                            do!
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        let! _ = waitForFrame "[Close]"
+                                        Expect.equal app.FocusedKey "close" "focus is inside the modal layer"
+
+                                        Expect.equal
+                                            (app.Targets |> List.map _.Key)
+                                            [ "close" ]
+                                            "only modal controls are reachable"
+
+                                        do! checkpoint.Push "\t\t"
+                                        Expect.equal app.FocusedKey "close" "Tab stays inside"
+                                        device.Push "\u001b[<0;1;10M\u001b[<0;1;10m"
+                                        do! waitUntil "dismissal" (fun () -> sample.Dismissed = 1)
+                                        app.Invalidate()
+                                        do! waitUntil "modal gone" (fun () -> not (device.Contains "[Close]"))
+                                        Expect.isEmpty sample.Activated "the click did not reach the screen below"
+                                    })
                         }
 
                     testCaseTask "masked editor discards undo history while blocking pointer copy and external edit"
@@ -2834,20 +2908,31 @@ let tests =
                             let sample = Sample()
                             sample.Editor <- sample.Editor.Insert "hello world"
                             let app, running, cancellation, waitForFrame = start device sample
-                            let! _ = waitForFrame "> hello world"
-                            device.Push "\u001b[<0;3;2M\u001b[<32;8;2M\u001b[<0;8;2m"
-                            do! waitUntil "selection" (fun () -> sample.Editor.SelectedText = "hello")
-                            device.Push "\t"
-                            do! waitUntil "focus moved" (fun () -> app.FocusedKey = "ok")
-                            do! finish app running cancellation
+
+                            do!
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        let! _ = waitForFrame "> hello world"
+                                        device.Push "\u001b[<0;3;2M\u001b[<32;8;2M\u001b[<0;8;2m"
+                                        do! waitUntil "selection" (fun () -> sample.Editor.SelectedText = "hello")
+                                        device.Push "\t"
+                                        do! waitUntil "focus moved" (fun () -> app.FocusedKey = "ok")
+                                    })
+
                             let cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
                             let again = app.RunAsync cancellation.Token
 
-                            do! waitUntil "second run" (fun () -> device.Starts = 2 && device.Read _.AlternateScreen)
+                            do!
+                                withRunning app again cancellation (fun () ->
+                                    task {
 
-                            do! waitScreen device "> hello world"
-                            Expect.equal app.FocusedKey "ok" "focus survives a handoff"
-                            do! finish app again cancellation
+                                        do!
+                                            waitUntil "second run" (fun () ->
+                                                device.Starts = 2 && device.Read _.AlternateScreen)
+
+                                        do! waitScreen device "> hello world"
+                                        Expect.equal app.FocusedKey "ok" "focus survives a handoff"
+                                    })
                         }
 
                     testCaseTask "pointer selection reaches an editor inside a frosted scrim"
@@ -2992,13 +3077,17 @@ let tests =
                             let device = TestTerminalDevice(40, 10)
                             let sample = Sample()
                             let app, running, cancellation, _ = start device sample
-                            do! waitScreen device "> "
-                            let bytes = Text.Encoding.UTF8.GetBytes "中"
-                            device.PushBytes bytes[..0]
-                            do! System.Threading.Tasks.Task.Delay(80)
-                            device.PushBytes bytes[1..]
-                            do! waitUntil "completed character" (fun () -> sample.Editor.Text = "中")
-                            do! finish app running cancellation
+
+                            do!
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        do! waitScreen device "> "
+                                        let bytes = Text.Encoding.UTF8.GetBytes "中"
+                                        device.PushBytes bytes[..0]
+                                        do! System.Threading.Tasks.Task.Delay(80)
+                                        device.PushBytes bytes[1..]
+                                        do! waitUntil "completed character" (fun () -> sample.Editor.Text = "中")
+                                    })
                         }
 
                     testCaseTask "an unsupported terminal is probed without enabling color notifications"
@@ -3006,17 +3095,27 @@ let tests =
                         task {
                             let device = TestTerminalDevice(40, 10)
                             let app, running, cancellation, _ = start device (Sample())
-                            do! waitScreen device "> "
 
-                            Expect.equal
-                                app.Capabilities.ColorUpdateMode
-                                (Some ModeSetting.Unsupported)
-                                "unsupported mode report"
+                            do!
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        do! waitScreen device "> "
 
-                            Expect.contains (device.Read _.Queries) "DECRQM 2031" "mode was probed"
-                            Expect.isFalse (device.Read(fun screen -> screen.ModeEnabled 2031)) "mode remains disabled"
-                            Expect.isFalse (device.Output.Contains "\u001b[?2031h") "no unsupported mode enable command"
-                            do! finish app running cancellation
+                                        Expect.equal
+                                            app.Capabilities.ColorUpdateMode
+                                            (Some ModeSetting.Unsupported)
+                                            "unsupported mode report"
+
+                                        Expect.contains (device.Read _.Queries) "DECRQM 2031" "mode was probed"
+
+                                        Expect.isFalse
+                                            (device.Read(fun screen -> screen.ModeEnabled 2031))
+                                            "mode remains disabled"
+
+                                        Expect.isFalse
+                                            (device.Output.Contains "\u001b[?2031h")
+                                            "no unsupported mode enable command"
+                                    })
                         }
 
                     testCaseTask "an already enabled color update mode is left in its original state"
@@ -3026,21 +3125,25 @@ let tests =
                                 TestTerminalDevice(40, 10, background = (10uy, 20uy, 30uy), colorUpdateSetting = 1)
 
                             let app, running, cancellation, _ = start device (Sample())
-                            do! waitScreen device "> "
-
-                            Expect.equal
-                                app.Capabilities.ColorUpdateMode
-                                (Some ModeSetting.Enabled)
-                                "preexisting enabled state"
-
-                            device.SetColors((240uy, 240uy, 240uy), (20uy, 20uy, 20uy))
-                            device.Push "\u001b[?997;2n"
 
                             do!
-                                waitUntil "updated background" (fun () ->
-                                    app.Capabilities.Background = Some(240uy, 240uy, 240uy))
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        do! waitScreen device "> "
 
-                            do! finish app running cancellation
+                                        Expect.equal
+                                            app.Capabilities.ColorUpdateMode
+                                            (Some ModeSetting.Enabled)
+                                            "preexisting enabled state"
+
+                                        device.SetColors((240uy, 240uy, 240uy), (20uy, 20uy, 20uy))
+                                        device.Push "\u001b[?997;2n"
+
+                                        do!
+                                            waitUntil "updated background" (fun () ->
+                                                app.Capabilities.Background = Some(240uy, 240uy, 240uy))
+
+                                    })
 
                             Expect.isFalse
                                 (device.Output.Contains "\u001b[?2031h")
@@ -3076,29 +3179,39 @@ let tests =
                             let app = UiApp(device, view sample, themeFor = themeFor)
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                             let running = app.RunAsync cancellation.Token
-                            do! waitScreen device "> "
-
-                            Expect.isTrue
-                                (device.Read(fun screen -> screen.ModeEnabled 2031))
-                                "mode enabled after supported probe"
-
-                            let before = device.Output.Length
-                            device.SetColors((240uy, 240uy, 240uy), (20uy, 20uy, 20uy))
-                            device.Push "\u001b[?997;2nhi"
 
                             do!
-                                waitUntil "updated colors and full frame" (fun () ->
-                                    app.Capabilities.Background = Some(240uy, 240uy, 240uy)
-                                    && app.Capabilities.Foreground = Some(20uy, 20uy, 20uy)
-                                    && device.Cell(0, 0).Style.Foreground = Rgb(20uy, 20uy, 20uy)
-                                    && sample.Editor.Text = "hi")
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        do! waitScreen device "> "
 
-                            let updateOutput = device.Output.Substring before
-                            Expect.stringContains updateOutput "\u001b]11;?" "background requeried"
-                            Expect.stringContains updateOutput "\u001b]10;?" "foreground requeried"
-                            Expect.stringContains updateOutput "\u001b[2J" "new theme forced a full repaint"
-                            Expect.equal sample.Editor.Text "hi" "protocol bytes never become editor text"
-                            do! finish app running cancellation
+                                        Expect.isTrue
+                                            (device.Read(fun screen -> screen.ModeEnabled 2031))
+                                            "mode enabled after supported probe"
+
+                                        let before = device.Output.Length
+                                        device.SetColors((240uy, 240uy, 240uy), (20uy, 20uy, 20uy))
+                                        device.Push "\u001b[?997;2nhi"
+
+                                        do!
+                                            waitUntil "updated colors and full frame" (fun () ->
+                                                app.Capabilities.Background = Some(240uy, 240uy, 240uy)
+                                                && app.Capabilities.Foreground = Some(20uy, 20uy, 20uy)
+                                                && device.Cell(0, 0).Style.Foreground = Rgb(20uy, 20uy, 20uy)
+                                                && sample.Editor.Text = "hi")
+
+                                        let updateOutput = device.Output.Substring before
+                                        Expect.stringContains updateOutput "\u001b]11;?" "background requeried"
+                                        Expect.stringContains updateOutput "\u001b]10;?" "foreground requeried"
+
+                                        Expect.stringContains
+                                            updateOutput
+                                            "\u001b[2J"
+                                            "new theme forced a full repaint"
+
+                                        Expect.equal sample.Editor.Text "hi" "protocol bytes never become editor text"
+                                    })
+
                             Expect.isFalse (device.Read(fun screen -> screen.ModeEnabled 2031)) "owned mode restored"
                         }
 
@@ -3107,13 +3220,17 @@ let tests =
                         task {
                             let device = TestTerminalDevice(40, 10, colorUpdates = true)
                             let app, running, cancellation, _ = start device (Sample())
-                            do! waitScreen device "> "
 
-                            Expect.isTrue
-                                (device.Read(fun screen -> screen.ModeEnabled 2031))
-                                "first run enables reporting"
+                            do!
+                                withRunning app running cancellation (fun () ->
+                                    task {
+                                        do! waitScreen device "> "
 
-                            do! finish app running cancellation
+                                        Expect.isTrue
+                                            (device.Read(fun screen -> screen.ModeEnabled 2031))
+                                            "first run enables reporting"
+
+                                    })
 
                             Expect.isFalse
                                 (device.Read(fun screen -> screen.ModeEnabled 2031))
@@ -3164,8 +3281,11 @@ let tests =
                                 let app = UiApp(device, (fun () -> Ui.text "ready"), themeFor = (fun _ -> theme))
                                 use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                                 let running = app.RunAsync cancellation.Token
-                                do! waitScreen device "ready"
-                                do! finish app running cancellation
+
+                                do!
+                                    withRunning app running cancellation (fun () ->
+                                        task { do! waitScreen device "ready" })
+
                                 Expect.equal (device.Output.Contains "\u001b]12;#010203") managed "frame submission"
                                 Expect.equal (device.Output.Contains "\u001b]112\u001b\\") managed "conditional cleanup"
                         }
@@ -3238,8 +3358,10 @@ let tests =
 
                                 (device :> ITerminalDevice).Write(initial, CancellationToken.None)
                                 let app, running, cancellation, _ = start device (Sample())
-                                do! waitScreen device "Title"
-                                do! finish app running cancellation
+
+                                do!
+                                    withRunning app running cancellation (fun () ->
+                                        task { do! waitScreen device "Title" })
 
                                 for mode in modes do
                                     Expect.equal
@@ -3259,8 +3381,7 @@ let tests =
                                 .Write("\u001b[?25l\u001b[?1003h\u001b[?2004h", CancellationToken.None)
 
                             let app, running, cancellation, _ = start device (Sample())
-                            do! waitScreen device "Title"
-                            do! finish app running cancellation
+                            do! withRunning app running cancellation (fun () -> task { do! waitScreen device "Title" })
 
                             Expect.isFalse
                                 (device.Read _.CursorVisible)

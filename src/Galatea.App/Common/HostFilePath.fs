@@ -7,6 +7,10 @@ open System.Runtime.InteropServices
 /// Path and file identity checks shared by host boundaries.
 module internal HostFilePath =
 
+    [<Struct; StructLayout(LayoutKind.Sequential, Size = 96)>]
+    type StatxFieldsAfterInode =
+        val mutable size: uint64
+
     // statx writes the entire 256-byte structure, including the fields after mode.
     [<Struct; StructLayout(LayoutKind.Sequential, Size = 256)>]
     type LinuxStatus =
@@ -19,6 +23,9 @@ module internal HostFilePath =
         val mutable mode: uint16
         val mutable spare: uint16
         val mutable inode: uint64
+        val mutable other: StatxFieldsAfterInode
+        val mutable deviceMajor: uint32
+        val mutable deviceMinor: uint32
 
     [<DllImport("libc", SetLastError = true)>]
     extern int statx(int directory, string path, int flags, uint32 mask, LinuxStatus& status)
@@ -43,35 +50,74 @@ module internal HostFilePath =
     [<DllImport("libc", EntryPoint = "fstat$INODE64", SetLastError = true)>]
     extern int private fstatInode64(int descriptor, DarwinStatus& status)
 
-    let isOwnedRegularFile (input: FileStream) =
-        let descriptor = int (input.SafeFileHandle.DangerousGetHandle())
+    [<DllImport("libc", SetLastError = true)>]
+    extern int private fstatat(int parent, string name, DarwinStatus& status, int flags)
 
-        let code, mode, owner =
+    [<DllImport("libc", EntryPoint = "fstatat$INODE64", SetLastError = true)>]
+    extern int private fstatat64(int parent, string name, DarwinStatus& status, int flags)
+
+    type FileStatus =
+        {
+            mode: uint16
+            owner: uint32
+            device: uint64
+            inode: uint64
+        }
+
+    // An empty name inspects the open descriptor. Named entries never follow a leaf symlink.
+    let statusAt parent name =
+        let code, status =
             if OperatingSystem.IsLinux() then
                 let mutable status = Unchecked.defaultof<LinuxStatus>
-                let code = statx (descriptor, "", 0x1000, 0x9u, &status)
+                let flags = if name = "" then 0x1000 else 0x100
+                let code = statx (parent, name, flags, 0x10bu, &status)
 
-                if code = 0 && status.mask &&& 0x9u <> 0x9u then
-                    raise (IOException "Cannot verify file type and ownership.")
+                if code = 0 && status.mask &&& 0x10bu <> 0x10bu then
+                    raise (IOException "Cannot verify file identity and permissions.")
 
-                code, status.mode, status.owner
+                code,
+                {
+                    mode = status.mode
+                    owner = status.owner
+                    inode = status.inode
+                    device = (uint64 status.deviceMajor <<< 32) ||| uint64 status.deviceMinor
+                }
             else
                 let mutable status = Unchecked.defaultof<DarwinStatus>
+                let arm = RuntimeInformation.ProcessArchitecture = Architecture.Arm64
 
                 let code =
-                    if RuntimeInformation.ProcessArchitecture = Architecture.Arm64 then
-                        fstat (descriptor, &status)
+                    if name = "" then
+                        if arm then
+                            fstat (parent, &status)
+                        else
+                            fstatInode64 (parent, &status)
+                    elif arm then
+                        fstatat (parent, name, &status, 0x20)
                     else
-                        fstatInode64 (descriptor, &status)
+                        fstatat64 (parent, name, &status, 0x20)
 
-                code, status.mode, status.owner
+                code,
+                {
+                    mode = status.mode
+                    owner = status.owner
+                    inode = status.inode
+                    device = uint64 status.device
+                }
 
-        if code <> 0 then
-            raise (
-                IOException("Cannot inspect open file.", ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()))
-            )
+        if code = 0 then
+            Some status
+        elif Marshal.GetLastPInvokeError() = 2 && name <> "" then
+            None
+        else
+            raise (IOException("Cannot inspect file.", ComponentModel.Win32Exception(Marshal.GetLastPInvokeError())))
 
-        mode &&& 0xF000us = 0x8000us && owner = geteuid ()
+    let isOwnedRegularFile (input: FileStream) =
+        let status =
+            statusAt (Galatea.UnixFileStatus.descriptor input.SafeFileHandle) ""
+            |> Option.get
+
+        status.mode &&& 0xf000us = 0x8000us && status.owner = geteuid ()
 
     let linuxExecutable path =
         let mutable status = Unchecked.defaultof<LinuxStatus>
@@ -81,6 +127,41 @@ module internal HostFilePath =
         && status.mode &&& 0xF000us = 0x8000us
         && status.mode &&& 0o111us <> 0us
         && access (path, 1) = 0
+
+    [<DllImport("libc")>]
+    extern nativeint private realpath(string path, nativeint buffer)
+
+    [<DllImport("libc")>]
+    extern void private free(nativeint buffer)
+
+    let trustedLinuxExecutable path =
+        let buffer = realpath (path, 0n)
+
+        if buffer = 0n then
+            None
+        else
+            try
+                let resolved = Marshal.PtrToStringUTF8 buffer |> nonNull
+
+                let user = geteuid ()
+
+                let rec protectedPath path =
+                    let mutable status = Unchecked.defaultof<LinuxStatus>
+
+                    statx (-100, path, 0x100, 0xbu, &status) = 0
+                    && status.mask &&& 0xbu = 0xbu
+                    && (status.owner = 0u || status.owner = user)
+                    && status.mode &&& 0o022us = 0us
+                    && (match Path.GetDirectoryName path with
+                        | null -> true
+                        | parent -> protectedPath parent)
+
+                if linuxExecutable resolved && protectedPath resolved then
+                    Some resolved
+                else
+                    None
+            finally
+                free buffer
 
     let fullPathFrom = Galatea.HostPaths.fullPathFrom
     let fullPath = Galatea.HostPaths.fullPath

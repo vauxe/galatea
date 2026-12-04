@@ -3198,14 +3198,14 @@ let tests =
 
                                 let waitName expected =
                                     task {
-                                        let deadline = DateTime.UtcNow.AddSeconds 3.
+                                        let timer = Stopwatch.StartNew()
 
                                         try
                                             while not (
                                                 presentation.FocusedNode
                                                 |> Option.exists (fun node -> matchesMetric expected node.MetricName)
                                             ) do
-                                                if DateTime.UtcNow >= deadline then
+                                                if timer.Elapsed >= TimeSpan.FromSeconds 3. then
                                                     raise (OperationCanceledException())
 
                                                 cancellation.Token.ThrowIfCancellationRequested()
@@ -3831,10 +3831,10 @@ let tests =
 
                                     let waitLocalText expected =
                                         task {
-                                            let deadline = DateTime.UtcNow.AddSeconds 3.
+                                            let timer = Stopwatch.StartNew()
 
                                             while presentation.FocusedEditor |> Option.map fst <> Some expected do
-                                                if DateTime.UtcNow >= deadline then
+                                                if timer.Elapsed >= TimeSpan.FromSeconds 3. then
                                                     failtestf
                                                         "Expected local command %A, got %A. Screen: %s"
                                                         expected

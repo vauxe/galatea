@@ -60,7 +60,7 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 
 | area | current qualification |
 |---|---|
-| Managed suites | Verified on Linux/WSL2 (`lint`, `unit`, and `full`, including real PTY and Unix-socket IPC fixtures); earlier full runs also passed on macOS arm64 and Linux arm64 containers. |
+| Managed suites | Verified on Linux/WSL2 (`lint`, `unit`, and `full`, including real PTY and Unix-socket IPC fixtures); earlier full runs also passed on macOS arm64 and Linux arm64 containers. The descriptor-relative file replacement and regular-file offset checks await a run on those two platforms. |
 | Shell execution | Bubblewrap mount and PID-namespace isolation and unsandboxed `setsid` process-group termination verified on Linux/WSL2; macOS Seatbelt and macOS process-tree termination require a host run. |
 | Native avatar and GPU | Verified on a discrete GPU under Linux/WSL2 (`avatar-native`, `check-renderer`, `check-stability`, `check-glyphs`, `check-lifetime`, `check-studio`) plus Vulkan `llvmpipe`; integrated GPUs and macOS remain unqualified. |
 | Providers | Local HTTP fixtures cover standalone and host-backed model discovery, including gateway catalogs larger than 200 entries. Live-provider runs predate current code. |

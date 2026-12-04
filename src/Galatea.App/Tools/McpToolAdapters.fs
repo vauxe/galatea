@@ -222,12 +222,7 @@ module McpToolAdapters =
                 | McpMountTransport.Http(maximum, url) ->
                     let endpoint = Uri url
 
-                    let inner =
-                        new SocketsHttpHandler(
-                            AllowAutoRedirect = false,
-                            UseCookies = false,
-                            AutomaticDecompression = DecompressionMethods.All
-                        )
+                    let inner = HttpPool.CreateHandler()
 
                     let handler = new ResponseHandler(maximum, endpoint, options.auth, inner)
                     let http = new HttpClient(handler, Timeout = Timeout.InfiniteTimeSpan)

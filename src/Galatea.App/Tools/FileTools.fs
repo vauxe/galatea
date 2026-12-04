@@ -163,9 +163,9 @@ module FileText =
 module FileTools =
     let private inlineWait = TimeSpan.FromSeconds 30.
 
-    let private readInput (path: string) read =
+    let private readInput (path: string) openInput read =
         BoundedIO.tryFile (fun () ->
-            use input = BoundedIO.openBoundedFile path
+            use input = openInput ()
             read input)
         |> Result.mapError (fun failure -> $"%s{path}: %s{failure.Message}")
         |> Result.bind id
@@ -306,7 +306,7 @@ module FileTools =
                         do! check (File.Exists path) $"File not found: %s{path}"
 
                         return!
-                            readInput path (fun stream ->
+                            readInput path (fun () -> BoundedIO.openBoundedFile path) (fun stream ->
                                 let prefix = sample stream
 
                                 match FileText.classify detectMedia prefix with
@@ -382,55 +382,27 @@ module FileTools =
                 }
         }
 
-    let private requireUnlinked path =
-        if HostFilePath.containsLink path then
-            raise (IOException("Write path contains a symbolic link: " + path))
-
-    let private writeAtomic
+    let internal writeAtomic
+        syncParent
         (context: ToolContext)
         (tracker: FileTracker)
-        (path: string)
-        (bytes: byte array)
+        path
+        parent
+        name
+        (entry: HostFilePath.FileStatus option)
+        bytes
         (cancellation: CancellationToken)
         =
-        requireUnlinked path
-
         let mode =
-            if File.Exists path then
-                Some(File.GetUnixFileMode path)
-            else
-                None
+            entry |> Option.map (fun value -> enum<UnixFileMode>(int value.mode &&& 0o7777))
 
-        let directory = Path.GetDirectoryName path |> nonNull
+        let record = tracker.PrepareRecord(context.session, path, bytes)
 
-        let temporary =
-            Path.Combine(directory, Guid.NewGuid().ToString("N") + ".galatea.tmp")
-
-        let options =
-            FileStreamOptions(Mode = FileMode.CreateNew, Access = FileAccess.Write)
-
-        mode |> Option.iter (fun bits -> options.UnixCreateMode <- Nullable bits)
-        let stream = new FileStream(temporary, options)
-
-        try
-            do
-                use stream = stream
-                stream.Write bytes
-
-                mode
-                |> Option.iter (fun bits -> File.SetUnixFileMode(stream.SafeFileHandle, bits))
-
-                stream.Flush(flushToDisk = true)
-
+        SafeFs.replaceAt syncParent parent name bytes mode (fun publish ->
             context.CommitIfActive(fun () ->
                 cancellation.ThrowIfCancellationRequested()
-                requireUnlinked path
-                requireUnlinked temporary
-                File.Move(temporary, path, overwrite = true)
-                tracker.Record(context.session, path, bytes))
-        finally
-            if not (HostFilePath.containsLink temporary) then
-                File.Delete temporary
+                publish ()
+                record ()))
 
     let private runEdit (tracker: FileTracker) (context: ToolContext) arguments (cancellation: CancellationToken) =
         let command =
@@ -441,15 +413,15 @@ module FileTools =
                     ToolPaths.resolve context.directory request.path
                     |> Result.bind (ToolPaths.writable context)
 
-                let edit () =
+                let edit parent name openInput verified =
                     result {
-                        do! check (File.Exists path) $"File not found: %s{path}"
-                        let! verified = tracker.VerifyUnchanged(context.session, path)
+                        let entry = HostFilePath.statusAt parent name
+                        do! check entry.IsSome $"File not found: %s{path}"
 
                         let! current, _ =
                             match verified with
                             | Some bytes -> decodeText path bytes
-                            | None -> readInput path (readText path Array.empty)
+                            | None -> readInput path openInput (readText path Array.empty)
 
                         let! edited, count =
                             FileText.replace
@@ -463,7 +435,18 @@ module FileTools =
                         let bytes = FileText.encode { current with text = edited }
 
                         cancellation.ThrowIfCancellationRequested()
-                        do! writeAtomic context tracker path bytes cancellation
+
+                        do!
+                            writeAtomic
+                                SafeFs.syncWorkspaceParent
+                                context
+                                tracker
+                                path
+                                parent
+                                name
+                                entry
+                                bytes
+                                cancellation
 
                         let patch =
                             diff context "Edit applied. Full diff could not be saved." path current.text edited
@@ -472,7 +455,7 @@ module FileTools =
                         return Part.Text $"Edited %s{path}: replaced %d{count} %s{noun}." :: patch
                     }
 
-                return path, edit
+                return path, fun () -> tracker.WithWriteFile(context.session, path, false, edit)
             }
 
         match command with
@@ -504,12 +487,13 @@ module FileTools =
             return { path = path; content = content }
         }
 
-    let private previousText path verified =
+    let private previousText path openInput verified =
         let bytes =
             match verified with
             | Some bytes -> Some bytes
             | None ->
-                readInput path (fun input -> Ok(BoundedIO.readOpenFile FileTracker.maximumTextBytes "text file" input))
+                readInput path openInput (fun input ->
+                    Ok(BoundedIO.readOpenFile FileTracker.maximumTextBytes "text file" input))
                 |> Result.toOption
 
         bytes
@@ -526,20 +510,38 @@ module FileTools =
                     ToolPaths.resolve context.directory request.path
                     |> Result.bind (ToolPaths.writable context)
 
-                let write () =
+                let write parent name openInput verified =
                     result {
-                        do! check (not (Directory.Exists path)) $"%s{path} is a directory."
-                        let! verified = tracker.VerifyUnchanged(context.session, path)
-                        let existed = File.Exists path
-                        let before = if existed then previousText path verified else Some ""
+                        let entry = HostFilePath.statusAt parent name
+
+                        do!
+                            check
+                                (not (entry |> Option.exists (fun value -> value.mode &&& 0xf000us = 0x4000us)))
+                                $"%s{path} is a directory."
+
+                        let existed = entry.IsSome
+
+                        let before =
+                            if existed then
+                                previousText path openInput verified
+                            else
+                                Some ""
 
                         let bytes = FileText.encode { bom = false; text = request.content }
 
                         cancellation.ThrowIfCancellationRequested()
-                        requireUnlinked path
-                        Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
-                        cancellation.ThrowIfCancellationRequested()
-                        do! writeAtomic context tracker path bytes cancellation
+
+                        do!
+                            writeAtomic
+                                SafeFs.syncWorkspaceParent
+                                context
+                                tracker
+                                path
+                                parent
+                                name
+                                entry
+                                bytes
+                                cancellation
 
                         let patch =
                             before
@@ -551,7 +553,7 @@ module FileTools =
                         return Part.Text $"%s{verb} %s{path} (%d{bytes.Length} bytes)." :: patch
                     }
 
-                return path, write
+                return path, fun () -> tracker.WithWriteFile(context.session, path, true, write)
             }
 
         match command with

@@ -59,6 +59,26 @@ module internal ProcessGroup =
                 with :? InvalidOperationException when child.HasExited ->
                     ()
 
+module internal ManagedProcess =
+    // A successful pump can finish before the process. A failed pump can leave a live writer blocked.
+    let waitWithOutput (completion: Task<'T>) (output: Task) (stopped: Task) stop =
+        task {
+            let! first = Task.WhenAny(completion :> Task, stopped, output)
+
+            if first = output && not output.IsCompletedSuccessfully then
+                try
+                    stop ()
+                    let! _ = completion.WaitAsync ResourceCleanup.timeout
+                    ()
+                finally
+                    output.GetAwaiter().GetResult()
+            elif first = output then
+                let! _ = Task.WhenAny(completion :> Task, stopped)
+                ()
+
+            return! completion.WaitAsync ResourceCleanup.timeout
+        }
+
 /// Starts commands with separate output pipes.
 type CommandProcess =
     static member internal StartPrepared(info: ProcessStartInfo, grouped: bool, failureMessage: string) =
@@ -67,9 +87,25 @@ type CommandProcess =
         let lifetime = new CancellationTokenSource()
         let mutable disposed = false
 
+        let outputPipes = ResizeArray<StreamReader>(2)
+
+        let release () =
+            for pipe in outputPipes do
+                pipe.Dispose()
+
+            child.Dispose()
+            lifetime.Dispose()
+
         try
             if not (child.Start()) then
                 raise (IOException failureMessage)
+
+            // Process relinquishes redirected readers once its StandardOutput/Error properties are accessed.
+            if info.RedirectStandardOutput then
+                outputPipes.Add child.StandardOutput
+
+            if info.RedirectStandardError then
+                outputPipes.Add child.StandardError
 
             let stop = ProcessGroup.stopper grouped child
 
@@ -131,14 +167,12 @@ type CommandProcess =
                                     lifetime.Cancel()
                                     stop ()
                                 finally
-                                    child.Dispose()
-                                    lifetime.Dispose())
+                                    release ())
                 }
 
             owned, child.StandardInput.BaseStream
         with _ ->
-            child.Dispose()
-            lifetime.Dispose()
+            release ()
             reraise ()
 
 

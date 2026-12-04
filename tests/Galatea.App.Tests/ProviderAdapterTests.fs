@@ -4195,6 +4195,28 @@ let private boundaryRegressionTests =
                             Expect.equal (File.ReadAllText path) "corrupt" "no key load or repair on startup"
                     })
 
+            testCase "private directory creation syncs every new ancestor entry before key publication"
+            <| fun () ->
+                Fixtures.withDirectorySync "scope-ancestors" (fun directory ->
+                    let root =
+                        HostFilePath.resolveRealPath directory |> Fixtures.requireOk "test directory"
+
+                    let first = Path.Combine(root, "private")
+                    let leaf = Path.Combine(first, "keys")
+                    let synced = ResizeArray<string>()
+
+                    let sync path =
+                        synced.Add path
+                        SafeFs.syncDirectory path
+
+                    ProviderScope.loadKeyWithSync sync leaf
+                    |> Fixtures.requireOk "scope key"
+                    |> ignore
+
+                    Expect.sequenceEqual synced [ root; first; leaf ] "both new directories and the key are durable"
+                    Expect.equal (int (File.GetUnixFileMode first)) 0o700 "private ancestor"
+                    Expect.equal (int (File.GetUnixFileMode leaf)) 0o700 "private parent")
+
             testCaseTask "scope key sync failure after publication recovers on the next API-key request"
             <| fun () ->
                 withKey (fun key ->

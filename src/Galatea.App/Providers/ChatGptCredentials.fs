@@ -39,7 +39,7 @@ module internal ChatGptCredentials =
     let private directory (path: string) =
         let parent = Path.GetDirectoryName(Path.GetFullPath path) |> nonNull
 
-        Directory.CreateDirectory(parent, mode ||| UnixFileMode.UserExecute) |> ignore
+        SafeFs.ensurePrivateDirectory SafeFs.syncDirectory parent
 
         ensure
             (File.GetUnixFileMode parent
@@ -224,17 +224,7 @@ module internal ChatGptCredentials =
         if File.Exists path then
             plainFile path
 
-        let temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp"
-
-        try
-            do
-                use output = openFile temporary FileMode.CreateNew FileShare.None
-                output.Write(Utf8.encode value)
-                output.Flush true
-
-            File.Move(temporary, path, true)
-        finally
-            File.Delete temporary
+        SafeFs.writePrivate path (Utf8.encode value)
 
     let write path (registration: Registration) =
         let tokens = registration.tokens
@@ -257,15 +247,19 @@ module internal ChatGptCredentials =
 
         writeText path (JsonSerializer.Serialize value)
 
+    // FileStream reports the native flock EWOULDBLOCK errno as the IOException HResult on Unix.
+    let private lockContention = if OperatingSystem.IsMacOS() then 35 else 11
+
     let tryAcquire path (cancellation: CancellationToken) =
         task {
-            directory path
             let lockPath = path + ".lock"
             use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
             deadline.CancelAfter(TimeSpan.FromSeconds 30.0)
             let mutable acquired = None
 
             try
+                directory path
+
                 while acquired.IsNone do
                     deadline.Token.ThrowIfCancellationRequested()
 
@@ -274,11 +268,15 @@ module internal ChatGptCredentials =
 
                     try
                         acquired <- Some(openFile lockPath FileMode.OpenOrCreate FileShare.None)
-                    with :? IOException ->
+                    with :? IOException as error when error.HResult = lockContention ->
                         do! Task.Delay(50, deadline.Token)
 
                 return Ok acquired.Value
-            with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
+            with
+            | :? IOException
+            | :? UnauthorizedAccessException ->
+                return Error(localError "ChatGPT credential storage could not be locked.")
+            | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
                 return Error(localError "ChatGPT authentication is busy. Retry after login or refresh completes.")
         }
 

@@ -103,7 +103,7 @@ module ApiKeyStore =
 
             return!
                 BoundedIO.tryFile (fun () ->
-                    Directory.CreateDirectory(parent, directoryMode) |> ignore
+                    SafeFs.ensurePrivateDirectory SafeFs.syncDirectory parent
 
                     if HostFilePath.containsLink parent || File.GetUnixFileMode parent <> directoryMode then
                         Error "API key directory must be private (chmod 700) and must not traverse links."
@@ -123,13 +123,14 @@ module ApiKeyStore =
                                         )
                                     )
 
-                                File.SetUnixFileMode(output.SafeFileHandle, fileMode)
                                 output.Write(Utf8.encode secret)
                                 output.Flush true
+                                File.SetUnixFileMode(output.SafeFileHandle, fileMode)
 
                             checkedPath path
                             |> Result.map (fun path ->
                                 File.Move(temporary, path)
+                                SafeFs.syncDirectory parent
                                 path)
                         finally
                             if File.Exists temporary then

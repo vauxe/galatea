@@ -167,35 +167,6 @@ module ProviderScope =
     [<DllImport("libc", SetLastError = true)>]
     extern int private link(string source, string target)
 
-    [<DllImport("libc", EntryPoint = "open", SetLastError = true)>]
-    extern int private openDirectory(string path, int flags)
-
-    [<DllImport("libc", SetLastError = true)>]
-    extern int private fsync(Microsoft.Win32.SafeHandles.SafeFileHandle descriptor)
-
-    let private syncDirectory directory =
-        let flags = if OperatingSystem.IsLinux() then 0x90000 else 0x1100000
-        let descriptor = openDirectory (directory, flags)
-
-        if descriptor < 0 then
-            raise (
-                IOException(
-                    "Could not open the provider scope directory.",
-                    Win32Exception(Marshal.GetLastPInvokeError())
-                )
-            )
-
-        use handle =
-            new Microsoft.Win32.SafeHandles.SafeFileHandle(nativeint descriptor, true)
-
-        if fsync handle <> 0 then
-            raise (
-                IOException(
-                    "Could not sync the provider scope directory.",
-                    Win32Exception(Marshal.GetLastPInvokeError())
-                )
-            )
-
     let private loadMaterial publish sync directory =
         let path = Path.Combine(directory, "provider-scope.key")
 
@@ -231,8 +202,7 @@ module ProviderScope =
                         Error "Provider scope key must contain exactly 32 bytes."
 
         try
-            Directory.CreateDirectory(directory, keyMode ||| UnixFileMode.UserExecute)
-            |> ignore
+            SafeFs.ensurePrivateDirectory sync directory
 
             if
                 (File.GetUnixFileMode directory
@@ -288,9 +258,13 @@ module ProviderScope =
             loadMaterial publish sync path
             |> Result.map (fun material -> HMACSHA256.HashData(material, Encoding.UTF8.GetBytes path)))
 
-    let internal loadKeyWith publish = loadKeyUsing publish syncDirectory
+    let internal loadKeyWith publish =
+        loadKeyUsing publish SafeFs.syncDirectory
+
     let internal loadKeyWithSync sync = loadKeyUsing link sync
-    let internal loadKey directory = loadKeyWithSync syncDirectory directory
+
+    let internal loadKey directory =
+        loadKeyWithSync SafeFs.syncDirectory directory
 
     let private hashScope (fields: string list) =
         use hash = IncrementalHash.CreateHash HashAlgorithmName.SHA256

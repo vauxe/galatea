@@ -255,7 +255,7 @@ module internal ChatGptLogin =
                     | Ok registration ->
                         ChatGptCredentials.write path registration
                         File.Delete pendingPath
-                        File.Delete(path + ".refreshing")
+                        SafeFs.delete (path + ".refreshing")
                         return Ok registration
                     | Error error -> return Error error
         }
@@ -440,7 +440,7 @@ module internal ChatGptLogin =
             | _ -> return! Error "Invalid ChatGPT revocation endpoint."
         }
 
-    let private revoke (registration: Registration) refresh (cancellation: CancellationToken) =
+    let internal revokeWith getDiscovery send (registration: Registration) refresh (cancellation: CancellationToken) =
         task {
             use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
             deadline.CancelAfter(TimeSpan.FromSeconds 20.0)
@@ -453,7 +453,7 @@ module internal ChatGptLogin =
 
                 try
                     let! discovery =
-                        getJson (issuer + "/.well-known/openid-configuration") deadline.Token
+                        getDiscovery (issuer + "/.well-known/openid-configuration") deadline.Token
 
                     match discovery |> Result.bind (revocationEndpoint >> Result.mapError localError) with
                     | Error _ -> retry <- false
@@ -471,12 +471,7 @@ module internal ChatGptLogin =
                                         ]
                             )
 
-                        use! response =
-                            ProviderClient.http.SendAsync(
-                                request,
-                                HttpCompletionOption.ResponseHeadersRead,
-                                deadline.Token
-                            )
+                        use! (response: HttpResponseMessage) = send request deadline.Token
 
                         confirmed <- response.StatusCode = HttpStatusCode.OK
                         retry <- int response.StatusCode >= 500
@@ -487,7 +482,7 @@ module internal ChatGptLogin =
                 | :? OperationCanceledException -> retry <- false
 
                 if retry && attempts < 3 then
-                    do! Task.Delay(attempts * 250)
+                    do! Task.Delay(attempts * 250, deadline.Token)
 
             return confirmed
         }
@@ -512,11 +507,15 @@ module internal ChatGptLogin =
                         ()
 
                 ChatGptCredentials.write path { registration with tokens = None }
-                File.Delete(path + ".refreshing")
+                SafeFs.delete (path + ".refreshing")
                 return confirmed
         }
 
-    let logout path cancellation = logoutWith revoke path cancellation
+    let logout path cancellation =
+        let send request ct =
+            ProviderClient.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+
+        logoutWith (revokeWith getJson send) path cancellation
 
     let visibleModels root =
         result {

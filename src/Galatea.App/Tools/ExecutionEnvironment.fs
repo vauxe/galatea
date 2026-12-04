@@ -18,7 +18,7 @@ type internal CommandPlan =
         hostWorkingDirectory: string
         keepEnvironment: (string -> bool) option
         additionalEnvironment: (string * string) list
-        processGroup: bool
+        setsid: string option
         seccomp: byte array option
     }
 
@@ -128,15 +128,10 @@ module internal ExecutionEnvironment =
             [ "/bin/sh"; "-c"; restore; "galatea-shell" ] @ invocation,
             (environment |> List.map (fun (_, alias, value) -> alias, value))
 
-    let resolveSetsid isExecutable (path: string) =
-        seq {
-            yield "/usr/bin/setsid"
-
-            for directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries) do
-                yield Path.GetFullPath(Path.Combine(directory, "setsid"))
-        }
-        |> Seq.tryFind isExecutable
-        |> ofOption "setsid is required for unsandboxed commands on Linux and WSL2."
+    let resolveSetsid isExecutable =
+        [ "/usr/bin/setsid"; "/bin/setsid" ]
+        |> List.tryFind isExecutable
+        |> ofOption "setsid is required for process-group execution on Linux and WSL2."
 
     let plan sandbox launch (excluded, passed) (workingDirectory: string) tempDirectory worktrees command =
         result {
@@ -154,7 +149,7 @@ module internal ExecutionEnvironment =
                     hostWorkingDirectory = workingDirectory
                     keepEnvironment = Some(keepEnvironment excluded Set.empty)
                     additionalEnvironment = tempVariables |> List.map (fun name -> name, tempDirectory)
-                    processGroup = false
+                    setsid = None
                     seccomp = None
                 }
 
@@ -177,19 +172,9 @@ module internal ExecutionEnvironment =
                         seccomp = filter
                     }
             | ShellLaunch.Unsandboxed when OperatingSystem.IsLinux() ->
-                let path =
-                    Environment.GetEnvironmentVariable "PATH"
-                    |> Option.ofObj
-                    |> Option.defaultValue ""
+                let! setsid = resolveSetsid HostFilePath.linuxExecutable
 
-                let! setsid = resolveSetsid HostFilePath.linuxExecutable path
-
-                return
-                    { basePlan with
-                        program = setsid
-                        arguments = "--" :: basePlan.program :: basePlan.arguments
-                        processGroup = true
-                    }
+                return { basePlan with setsid = Some setsid }
             | ShellLaunch.Unsandboxed when OperatingSystem.IsMacOS() -> return basePlan
             | ShellLaunch.Unsandboxed -> return! Error "Unsandboxed commands require Linux, WSL2, or macOS."
         }

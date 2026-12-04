@@ -309,8 +309,258 @@ let private diffSaveTests =
                     }
     ]
 
+[<DllImport("libc")>]
+extern uint32 private umask(uint32 mask)
+
 let private atomicWriteTests =
     [
+        testSequenced (
+            fileCase "new workspace files honor umask and private files stay owner only" (fun h ->
+                task {
+                    let original = umask 0o022u
+
+                    try
+                        for mask, expected in [ 0o022u, 0o644; 0o077u, 0o600 ] do
+                            umask mask |> ignore
+                            let path = Path.Combine(h.directory, string mask)
+                            let! result = run (FileTools.write h.tracker) h {| path = path; content = "new" |}
+                            returnedText result |> ignore
+                            Expect.equal (int (File.GetUnixFileMode path)) expected "mode after publication"
+
+                        let privatePath = Path.Combine(h.directory, "private")
+                        umask 0u |> ignore
+                        SafeFs.writePrivate privatePath [| 1uy |]
+                        Expect.equal (int (File.GetUnixFileMode privatePath)) 0o600 "private content"
+                    finally
+                        umask original |> ignore
+                })
+        )
+
+        fileCase "buffered writes retain both set-ID bits after the last kernel write"
+        <| fun h ->
+            task {
+                let path = Path.Combine(h.directory, "executable")
+                File.WriteAllText(path, "original")
+                File.SetUnixFileMode(path, enum 0o6755)
+                let! result = run (FileTools.write h.tracker) h {| path = path; content = "short" |}
+                returnedText result |> ignore
+                Expect.equal (File.ReadAllText path) "short" "small buffered replacement"
+                Expect.equal (int (File.GetUnixFileMode path)) 0o6755 "set-ID mode survived flush"
+            }
+
+        fileCase "workspace writes publish and track files in a search-write-only parent"
+        <| fun h ->
+            task {
+                let directory =
+                    Directory.CreateDirectory(Path.Combine(h.directory, "drop")).FullName
+
+                let path = Path.Combine(directory, "target")
+                File.SetUnixFileMode(directory, enum 0o300)
+
+                try
+                    for value in [ "first"; "second" ] do
+                        let! result = run (FileTools.write h.tracker) h {| path = path; content = value |}
+                        returnedText result |> ignore
+                        Expect.equal (File.ReadAllText path) value "published via search descriptor"
+
+                    File.WriteAllText(path, "external")
+                    Expect.isError (h.tracker.VerifyUnchanged(h.context.session, path)) "recorded published bytes"
+                finally
+                    File.SetUnixFileMode(directory, enum 0o700)
+            }
+
+        fileCase "directory sync failure follows publication and the fingerprint commit"
+        <| fun h ->
+            task {
+                let path = Path.Combine(h.directory, "synced")
+                let bytes = Encoding.UTF8.GetBytes "new"
+                File.WriteAllText(path, "old")
+                h.tracker.Record(h.context.session, path, Encoding.UTF8.GetBytes "old")
+                let mutable inGate = false
+
+                let sync _ =
+                    Expect.isFalse inGate "directory sync is outside the host commit gate"
+                    raise (IOException "directory sync failed")
+
+                let commit publish =
+                    inGate <- true
+
+                    try
+                        publish ()
+
+                        Expect.equal
+                            (h.tracker.VerifyUnchanged(h.context.session, path))
+                            (Ok(Some bytes))
+                            "fingerprint inside gate"
+                    finally
+                        inGate <- false
+
+                Expect.throwsT<IOException>
+                    (fun () ->
+                        SafeFs.withFileParent path false (fun parent name ->
+                            let entry = HostFilePath.statusAt parent name
+
+                            let context =
+                                { h.context with
+                                    commitObservation = commit
+                                }
+
+                            FileTools.writeAtomic
+                                sync
+                                context
+                                h.tracker
+                                path
+                                parent
+                                name
+                                entry
+                                bytes
+                                CancellationToken.None
+                            |> ignore))
+                    "post-publication sync error is reported"
+
+                Expect.equal (File.ReadAllBytes path) bytes "rename succeeded"
+                Expect.equal (h.tracker.VerifyUnchanged(h.context.session, path)) (Ok(Some bytes)) "new fingerprint"
+            }
+
+        fileCase "a replaced ancestor cannot redirect a prepared file or its cleanup"
+        <| fun h ->
+            task {
+                for active in [ true; false ] do
+                    let name = if active then "commit" else "discard"
+                    let parent = Directory.CreateDirectory(Path.Combine(h.directory, name)).FullName
+                    let pinned = parent + ".original"
+
+                    let other =
+                        Directory.CreateDirectory(Path.Combine(h.sessionDirectory, name)).FullName
+
+                    let target = "target"
+                    File.WriteAllText(Path.Combine(other, target), "untouched")
+
+                    let onCommit commit =
+                        Directory.Move(parent, pinned)
+                        Directory.CreateSymbolicLink(parent, other) |> ignore
+
+                        if active then
+                            commit ()
+
+                    let context =
+                        { h.context with
+                            commitObservation = onCommit
+                        }
+
+                    let! result =
+                        (FileTools.write h.tracker).run
+                            context
+                            (args
+                                {|
+                                    path = Path.Combine(parent, target)
+                                    content = "prepared"
+                                |})
+                            CancellationToken.None
+
+                    if active then
+                        returnedText result.outcome |> ignore
+
+                        Expect.equal
+                            (File.ReadAllText(Path.Combine(pinned, target)))
+                            "prepared"
+                            "pinned directory receives replacement"
+                    else
+                        failedText result.outcome |> ignore
+                        Expect.isEmpty (Directory.GetFiles pinned) "failed write removes the pinned temporary"
+
+                    Expect.equal
+                        (File.ReadAllText(Path.Combine(other, target)))
+                        "untouched"
+                        "replacement directory untouched"
+
+                    Expect.throwsT<IOException>
+                        (fun () -> SafeFs.withFileParent (Path.Combine(parent, "missing", target)) true (fun _ _ -> ()))
+                        "no traversal through the new link"
+
+                    Expect.isFalse (Directory.Exists(Path.Combine(other, "missing"))) "mkdir stayed confined"
+            }
+
+        fileCase "a replaced temporary inode is refused and cleanup preserves the external entry"
+        <| fun h ->
+            task {
+                let swap publish =
+                    let temporary = Directory.GetFiles(h.directory, "*.galatea.tmp") |> Array.exactlyOne
+                    File.Delete temporary
+                    File.WriteAllText(temporary, "substitute")
+                    publish ()
+
+                let context =
+                    { h.context with
+                        commitObservation = swap
+                    }
+
+                let attempt () =
+                    task {
+                        let! _ =
+                            (FileTools.write h.tracker).run
+                                context
+                                (args
+                                    {|
+                                        path = "target"
+                                        content = "original"
+                                    |})
+                                CancellationToken.None
+
+                        ()
+                    }
+
+                do! Galatea.TestSupport.throwsTask<IOException> attempt "refuse changed temporary file"
+                Expect.isFalse (File.Exists(Path.Combine(h.directory, "target"))) "target was never published"
+                let replacement = Directory.GetFiles h.directory |> Array.exactlyOne
+                Expect.equal (File.ReadAllText replacement) "substitute" "external inode survives cleanup"
+            }
+
+        fileCase "write refuses a destination symlink installed at the commit gate"
+        <| fun h ->
+            task {
+                let victim = Path.Combine(h.sessionDirectory, "outside")
+                File.WriteAllText(victim, "original")
+                let path = Path.Combine(h.directory, "leaf")
+
+                let onCommit commit =
+                    File.CreateSymbolicLink(path, victim) |> ignore
+                    commit ()
+
+                let context =
+                    { h.context with
+                        commitObservation = onCommit
+                    }
+
+                let attempt () =
+                    task {
+                        let! _ =
+                            (FileTools.write h.tracker).run
+                                context
+                                (args {| path = path; content = "updated" |})
+                                CancellationToken.None
+
+                        ()
+                    }
+
+                do! Galatea.TestSupport.throwsTask<IOException> attempt "late symlink refused"
+                Expect.equal (File.ReadAllText victim) "original" "target preserved"
+                Expect.isEmpty (Directory.GetFiles(h.directory, "*.galatea.tmp")) "temporary removed"
+            }
+
+        fileCase "record windows honor offsets on regular bounded input"
+        <| fun h ->
+            task {
+                let path = Path.Combine(h.directory, "window")
+                File.WriteAllText(path, "abcdefghij")
+
+                for offset, expected in [ 0L, "abc"; 5L, "fgh" ] do
+                    Expect.equal
+                        (BackendFiles.readWindow offset 3 path)
+                        (Ok(10L, Encoding.ASCII.GetBytes expected))
+                        "bytes at offset"
+            }
+
         fileCase "atomic write prepares its temporary file before acquiring the commit gate"
         <| fun h ->
             task {
@@ -1174,10 +1424,10 @@ let private sandboxTests =
 
             let missing path =
                 tried.Add path
-                false
+                None
 
-            let activation = Sandbox.requireLinux missing "/first:/second" "/state"
-            Expect.sequenceEqual tried [ "/first/bwrap"; "/second/bwrap"; "/usr/bin/bwrap" ] "PATH and system location"
+            let activation = Sandbox.requireLinux missing "/state"
+            Expect.sequenceEqual tried [ "/usr/bin/bwrap"; "/bin/bwrap" ] "only trusted system locations"
 
             Expect.equal
                 (Result.map ignore activation)
@@ -1601,8 +1851,7 @@ let private mountPolicyTests =
         <| fun h ->
             task {
                 let sandbox =
-                    Sandbox.requireLinux (fun _ -> true) "/usr/bin" h.sessionDirectory
-                    |> requireOk "workspace sandbox"
+                    Sandbox.requireLinux Some h.sessionDirectory |> requireOk "workspace sandbox"
 
                 let invalid =
                     {
@@ -1715,8 +1964,7 @@ let private optionalToolTests =
         <| fun h ->
             task {
                 let sandbox =
-                    Sandbox.requireLinux (fun _ -> true) "/usr/bin" h.sessionDirectory
-                    |> requireOk "workspace sandbox"
+                    Sandbox.requireLinux Some h.sessionDirectory |> requireOk "workspace sandbox"
 
                 let options =
                     {
@@ -2019,6 +2267,127 @@ let private shellBoundary =
 
 let private shellTests =
     [
+        fileCase "shell log failure stops the command and releases its host task slot"
+        <| fun h ->
+            task {
+                use store = Store.Open(Path.Combine(h.sessionDirectory, "store"))
+                let now = DateTimeOffset.UtcNow
+                let session = store.CreateSession(h.context.settings, None, None, now) |> ok
+
+                let call =
+                    {
+                        id = "log"
+                        name = "shell"
+                        arguments = "{}"
+                    }
+
+                let message =
+                    store.Append(
+                        session.id,
+                        MessageBody.Assistant
+                            {
+                                model = "fixture"
+                                parts = []
+                                calls = [ call ]
+                                stop = StopReason.ToolUse
+                                usage = Usage.zero
+                                reasoning = None
+                                native = None
+                            },
+                        now
+                    )
+
+                let row = store.CreateTask(session.id, call, TaskState.Running, message.message.id)
+                let config = HostConfig.defaults store (fun _ -> failtest "unused") []
+
+                use runner =
+                    new HostTaskRunner(store, { config with maxTasks = 1 }, CancellationToken.None)
+
+                let failure = IOException "injected task log I/O error"
+                let mutable settled = None
+                let sandbox = Sandbox.require h.sessionDirectory |> ok
+
+                let adapter =
+                    ShellTool.create
+                        sandbox
+                        (fun _ -> Set.empty, Set.empty)
+                        (fun () -> true)
+                        (ShellAccess.Workspace NetworkAccess.Offline)
+
+                use watchdog = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                let completion, worker =
+                    runner.Start(
+                        row,
+                        watchdog.Token,
+                        (fun _ -> true),
+                        (fun _ token ->
+                            adapter.run
+                                { h.context with
+                                    write = fun _ -> raise failure
+                                }
+                                (args
+                                    {|
+                                        command = "printf data; exec sleep 30"
+                                        description = "log fixture"
+                                        unsandboxed = true
+                                    |})
+                                token),
+                        (fun result ->
+                            settled <- Some result.outcome
+                            true),
+                        (fun _ release ->
+                            release ()
+                            Report.None),
+                        ignore
+                    )
+
+                do! Task.WhenAll(completion, worker).WaitAsync(watchdog.Token)
+                Expect.equal settled (Some(Outcome.Unknown failure.Message)) "original failure reaches the host"
+                Expect.equal runner.Counts (0, 0) "single worker slot released"
+                Expect.isFalse (runner.IsActive row.id) "task released"
+            }
+
+        fileCase "task output budget retains a UTF-8 prefix and drains later writes"
+        <| fun h ->
+            task {
+                let path = Path.Combine(h.directory, "budget")
+                use file = File.Create path
+                file.SetLength(16L * 1024L * 1024L - 3L)
+                file.Dispose()
+                use log = new TaskOutput(path)
+                log.Write "é界"
+                log.Write "x"
+                use input = File.OpenRead path
+                input.Seek(-2L, SeekOrigin.End) |> ignore
+                let bytes = Array.zeroCreate 2
+                input.ReadExactly(bytes.AsSpan())
+                Expect.equal bytes (Encoding.UTF8.GetBytes "é") "last complete scalar"
+                Expect.equal input.Length (16L * 1024L * 1024L - 1L) "remaining bytes never filled with later text"
+            }
+
+        testSequenced (
+            fileCase "Linux sandbox activation ignores an executable bwrap in writable PATH" (fun h ->
+                task {
+                    if OperatingSystem.IsLinux() then
+                        let fake = Path.Combine(h.directory, "bwrap")
+                        File.WriteAllText(fake, "#!/bin/sh\nexit 1\n")
+                        File.SetUnixFileMode(fake, enum 0o700)
+                        let original = Environment.GetEnvironmentVariable "PATH"
+
+                        try
+                            Environment.SetEnvironmentVariable("PATH", h.directory)
+                            let actual = Sandbox.require h.sessionDirectory
+
+                            let trusted =
+                                Sandbox.requireLinux HostFilePath.trustedLinuxExecutable h.sessionDirectory
+
+                            Expect.equal actual trusted "only system candidates considered"
+                        finally
+                            Environment.SetEnvironmentVariable("PATH", original)
+                })
+        )
+
         testSequenced shellPassEnvironment
         fileCase "host launch checks the active turn and the live permission after commit"
         <| fun h ->
@@ -2688,7 +3057,7 @@ let private propertyTests =
 
             Expect.equal
                 capture.Text
-                "01234\n[... 13 characters omitted; the task output file holds the full output ...]\nijklm"
+                "01234\n[... 13 characters omitted; see the retained task output file ...]\nijklm"
                 "a large chunk and subsequent wrap retain only the newest tail"
 
             Expect.equal (retained.ToString()) "0123456789abcdefghijklm" "every chunk reaches the output sink"
@@ -2722,9 +3091,7 @@ let private propertyTests =
 
         testCase "Plan and child shells reject root fields even when explicitly false"
         <| fun () ->
-            let sandbox =
-                Sandbox.requireLinux (fun _ -> true) "/usr/bin" (Path.GetTempPath())
-                |> requireOk "sandbox"
+            let sandbox = Sandbox.requireLinux Some (Path.GetTempPath()) |> requireOk "sandbox"
 
             for access in [ ShellAccess.ReadOnly; ShellAccess.ChildWorkspace ] do
                 let shell =
@@ -2745,9 +3112,7 @@ let private propertyTests =
         <| fun () ->
             let access = ShellAccess.Workspace NetworkAccess.Offline
 
-            let sandbox =
-                Sandbox.requireLinux (fun _ -> true) "/usr/bin" (Path.GetTempPath())
-                |> requireOk "fixture"
+            let sandbox = Sandbox.requireLinux Some (Path.GetTempPath()) |> requireOk "fixture"
 
             let input =
                 """{"command":"pwd","unsandboxed":true,"background":true,"description":"inspect host"}"""
@@ -2801,16 +3166,44 @@ let private propertyTests =
                 ] do
                 Expect.isError (ShellTool.parse true access ("""{"command":"pwd",""" + fields + "}")) fields
 
-        testCase "setsid resolution prefers the system program then executable PATH entries"
+        testCase "setsid resolution uses both fixed system paths and ignores PATH"
         <| fun () ->
-            let fallback = "/second/setsid"
+            let fallback = "/bin/setsid"
 
             let resolve paths =
-                ExecutionEnvironment.resolveSetsid (fun name -> List.contains name paths) "/first:/second"
+                ExecutionEnvironment.resolveSetsid (fun name -> List.contains name paths)
 
             Expect.equal (resolve [ fallback; "/usr/bin/setsid" ]) (Ok "/usr/bin/setsid") "system path first"
-            Expect.equal (resolve [ fallback ]) (Ok fallback) "PATH fallback"
-            Expect.isError (resolve []) "no process-group launcher"
+            Expect.equal (resolve [ fallback ]) (Ok fallback) "system fallback"
+            Expect.isError (resolve [ "/second/setsid" ]) "no trusted process-group launcher"
+
+        testCase "fixed launcher links resolve to an executable outside writable ancestors"
+        <| fun () ->
+            if not (OperatingSystem.IsLinux()) then
+                skiptest "Linux executable trust"
+
+            Fixtures.withDirectorySync "launcher-trust" (fun directory ->
+                let candidate = Path.Combine(directory, "bwrap")
+                File.CreateSymbolicLink(candidate, "/usr/bin/true") |> ignore
+
+                Expect.equal
+                    (HostFilePath.trustedLinuxExecutable candidate)
+                    (Some "/usr/bin/true")
+                    "resolved system target"
+
+                File.Delete candidate
+                let parent = Directory.CreateDirectory(Path.Combine(directory, "writable")).FullName
+                let target = Path.Combine(parent, "launcher")
+                File.WriteAllText(target, "")
+                File.CreateSymbolicLink(candidate, target) |> ignore
+                File.SetUnixFileMode(parent, enum 0o777)
+                File.SetUnixFileMode(target, enum 0o755)
+                Expect.isNone (HostFilePath.trustedLinuxExecutable candidate) "world-writable resolved parent"
+                File.SetUnixFileMode(parent, enum 0o770)
+                Expect.isNone (HostFilePath.trustedLinuxExecutable candidate) "group-writable resolved parent"
+                File.SetUnixFileMode(parent, enum 0o700)
+                File.SetUnixFileMode(target, enum 0o757)
+                Expect.isNone (HostFilePath.trustedLinuxExecutable candidate) "writable target")
 
         testCase "Linux setsid candidates must be regular executable files"
         <| fun () ->
@@ -2832,8 +3225,7 @@ let private propertyTests =
         testCase "shell background is an optional boolean and controls the inline wait"
         <| fun () ->
             let sandbox =
-                Sandbox.requireLinux (fun _ -> true) "/usr/bin" (Path.GetTempPath())
-                |> requireOk "fixture sandbox"
+                Sandbox.requireLinux Some (Path.GetTempPath()) |> requireOk "fixture sandbox"
 
             let adapter =
                 ShellTool.create
@@ -3165,8 +3557,8 @@ let private proxyTests =
                         response.Headers.Location <- Uri "http://proxy.test/end"
                         response)
 
-                let adapter =
-                    WebFetchTool.createWith directHandler selector (fun _ _ -> Decision.Allow)
+                use pool = new HttpPool(directHandler)
+                let adapter = WebFetchTool.createWith pool selector (fun _ _ -> Decision.Allow)
 
                 for url in [ "http://localhost/"; "http://192.168.1.1/" ] do
                     let! outcome = run adapter h {| url = url |}
@@ -3180,14 +3572,15 @@ let private proxyTests =
 
                 let serve =
                     task {
+                        use! socket = listener.AcceptTcpClientAsync(timeout.Token)
+                        use stream = socket.GetStream()
+                        use reader = new StreamReader(stream)
+
                         for response in
                             [
                                 "302 Found\r\nLocation: http://direct.test/middle\r\nContent-Length: 0\r\n\r\n"
                                 "200 OK\r\nContent-Length: 2\r\n\r\nok"
                             ] do
-                            use! socket = listener.AcceptTcpClientAsync(timeout.Token)
-                            use stream = socket.GetStream()
-                            use reader = new StreamReader(stream)
                             let! line = reader.ReadLineAsync(timeout.Token)
                             requests.Add(nonNull line)
                             let mutable headers = true
@@ -3220,6 +3613,80 @@ let private proxyTests =
 
 let private webTests =
     [
+        testCaseTask "HTTP clients reuse routes and separate proxy credential identities"
+        <| fun () ->
+            task {
+                let mutable created = 0
+
+                use pool =
+                    new HttpPool(fun () ->
+                        created <- created + 1
+                        fakeHttp (fun _ -> new HttpResponseMessage(HttpStatusCode.OK)))
+
+                let client route =
+                    pool.Use(route, Task.FromResult<HttpClient>)
+
+                use transport = HttpPool.CreateHandler()
+
+                Expect.equal
+                    transport.PooledConnectionLifetime
+                    (TimeSpan.FromMinutes 5.)
+                    "finite lifetime for web and MCP connections"
+
+                let endpoint = Uri "http://proxy.test:1234/"
+
+                let route (credentials: ICredentials) = Some(endpoint, credentials)
+
+                let credential = NetworkCredential("user", "first")
+                let! first = client (route credential)
+                let! same = client (route credential)
+                let! changed = client (route (NetworkCredential("user", "second")))
+                Expect.isTrue (obj.ReferenceEquals(first, same)) "same identity reuses cached client"
+                Expect.isFalse (obj.ReferenceEquals(first, changed)) "credential rotation selects a distinct pool"
+                let! direct = client None
+                let! directAgain = client None
+                Expect.isTrue (obj.ReferenceEquals(direct, directAgain)) "direct client reused"
+                Expect.equal created 1 "one direct handler"
+
+                for port in 1..8 do
+                    let! _ = client (Some(Uri($"http://proxy.test:{port}/"), null))
+                    ()
+
+                let! replaced = client (route credential)
+                Expect.isFalse (obj.ReferenceEquals(first, replaced)) "idle clients evicted at capacity"
+                Expect.throwsT<ObjectDisposedException> first.CancelPendingRequests "evicted handler disposed"
+
+                let release =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let held = ResizeArray<HttpClient>()
+
+                let borrow port =
+                    pool.Use(
+                        Some(Uri($"http://proxy.test:{port}/"), null),
+                        fun active ->
+                            held.Add active
+                            release.Task
+                    )
+
+                let pending = [| for port in 1..9 -> borrow port |]
+
+                try
+                    Expect.equal held.Count 9 "eight cached routes and one busy overflow route"
+                    (pool :> IDisposable).Dispose()
+
+                    for client in Seq.append [ direct ] held do
+                        Expect.throwsT<ObjectDisposedException>
+                            client.CancelPendingRequests
+                            "host releases cached and borrowed clients"
+                finally
+                    release.SetResult()
+
+                let! _ = Task.WhenAll pending
+                ()
+
+            }
+
         testCaseTask "public DNS validation rejects any non-public answer and avoids local DNS names"
         <| fun () ->
             task {
@@ -3304,7 +3771,8 @@ let private webTests =
                         Interlocked.Increment(&sends) |> ignore
                         new HttpResponseMessage(HttpStatusCode.OK))
 
-                let adapter = WebFetchTool.createWith handler selector (fun _ _ -> Decision.Allow)
+                use pool = new HttpPool(handler)
+                let adapter = WebFetchTool.createWith pool selector (fun _ _ -> Decision.Allow)
                 use cancel = new CancellationTokenSource()
 
                 let fetch =
@@ -3343,11 +3811,15 @@ let private webTests =
                             lookedUp <- lookedUp + 1
                             get uri)
 
-                    run
-                        (WebFetchTool.createWith (fun () -> WebFetchTool.directHandler resolver) selector (fun _ _ ->
-                            Decision.Allow))
-                        h
-                        {| url = "http://direct.test/" |}
+                    task {
+                        use pool = new HttpPool(fun () -> WebFetchTool.directHandler resolver)
+
+                        return!
+                            run
+                                (WebFetchTool.createWith pool selector (fun _ _ -> Decision.Allow))
+                                h
+                                {| url = "http://direct.test/" |}
+                    }
 
                 let! blocked = fetch (fun _ -> true) (fun _ -> Uri "http://proxy.test/")
 
@@ -3378,11 +3850,9 @@ let private webTests =
         fileCase "web_fetch admits only well-formed public URL literals before HTTP"
         <| fun h ->
             task {
-                let adapter =
-                    WebFetchTool.createWith
-                        (fun () -> failtest "invalid URL must never reach HTTP")
-                        (WebProxy())
-                        (fun _ _ -> Decision.Allow)
+                use pool = new HttpPool(fun () -> failtest "invalid URL must never reach HTTP")
+
+                let adapter = WebFetchTool.createWith pool (WebProxy()) (fun _ _ -> Decision.Allow)
 
                 for url in
                     [
@@ -3422,9 +3892,9 @@ let private webTests =
                                 response
                             | None -> answer ())
 
-                    let adapter = WebFetchTool.createWith handler (WebProxy()) decide
-
                     task {
+                        use pool = new HttpPool(handler)
+                        let adapter = WebFetchTool.createWith pool (WebProxy()) decide
                         let! outcome = run adapter h {| url = "https://example.com/start" |}
                         return outcome, List.ofSeq seen
                     }
@@ -3509,7 +3979,8 @@ let private webTests =
                                     target = Target.Url uri.AbsoluteUri
                                 }
 
-                        let adapter = WebFetchTool.createWith handler (WebProxy()) decide
+                        use pool = new HttpPool(handler)
+                        let adapter = WebFetchTool.createWith pool (WebProxy()) decide
 
                         let context =
                             { h.context with
@@ -3566,13 +4037,18 @@ let private webTests =
                     let handler () =
                         fakeHttp (fun _ -> new HttpResponseMessage(HttpStatusCode.OK, Content = content))
 
-                    run
-                        (WebFetchTool.createWith handler (WebProxy()) (fun _ _ -> Decision.Ask))
-                        h
-                        {|
-                            url = "https://example.com/"
-                            max_chars = 1_000
-                        |}
+                    task {
+                        use pool = new HttpPool(handler)
+
+                        return!
+                            run
+                                (WebFetchTool.createWith pool (WebProxy()) (fun _ _ -> Decision.Ask))
+                                h
+                                {|
+                                    url = "https://example.com/"
+                                    max_chars = 1_000
+                                |}
+                    }
 
                 let oversized =
                     new StreamContent(new NoLengthStream(Array.create (5 * 1024 * 1024 + 1) 65uy))

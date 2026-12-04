@@ -202,9 +202,6 @@ module internal BackendFiles =
                 let total = input.Length
                 do! check (offset <= total) "Record text offset exceeds its length."
                 input.Position <- offset
-                // On .NET 11, exposing the handle synchronizes the O_NONBLOCK descriptor with Position.
-                input.SafeFileHandle |> ignore
-
                 let bytes = Array.zeroCreate<byte>(int (min (total - offset) (int64 count)))
                 input.ReadExactly(bytes.AsSpan())
                 return total, bytes

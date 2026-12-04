@@ -44,10 +44,40 @@ type internal FileTracker() =
             else
                 pathLocks[canonicalPath] <- semaphore, count - 1)
 
-    member _.Record(session: SessionId, canonicalPath: string, bytes: byte array, ?commit: (unit -> unit) -> unit) =
+    let observation session canonicalPath =
+        lock gate (fun () ->
+            match observed.TryGetValue session with
+            | true, files ->
+                match files.TryGetValue canonicalPath with
+                | true, fingerprint -> Some fingerprint
+                | false, _ -> None
+            | false, _ -> None)
+
+    let verify canonicalPath (recorded: byte array option) openInput =
+        match recorded with
+        | None -> Ok None
+        | Some fingerprint ->
+            BoundedIO.tryFile (fun () ->
+                use stream = openInput ()
+
+                BoundedIO.readOpenFile FileTracker.maximumTextBytes "text file" stream)
+            |> Result.mapError (fun failure ->
+                if BoundedIO.isMissing failure then
+                    deleted
+                else
+                    $"%s{canonicalPath}: %s{failure.Message}")
+            |> Result.bind (fun current ->
+                let hash = SHA256.HashData current
+
+                if CryptographicOperations.FixedTimeEquals(hash.AsSpan(), fingerprint.AsSpan()) then
+                    Ok(Some current)
+                else
+                    Error changed)
+
+    member _.PrepareRecord(session: SessionId, canonicalPath: string, bytes: byte array) =
         let fingerprint = SHA256.HashData bytes
 
-        let store () =
+        fun () ->
             lock gate (fun () ->
                 let files =
                     match observed.TryGetValue session with
@@ -59,36 +89,32 @@ type internal FileTracker() =
 
                 files[canonicalPath] <- fingerprint)
 
+    member this.Record(session, canonicalPath, bytes, ?commit) =
+        let store = this.PrepareRecord(session, canonicalPath, bytes)
+
         match commit with
         | Some commit -> commit store
         | None -> store ()
 
-    member _.VerifyUnchanged(session: SessionId, canonicalPath: string) : Result<byte array option, string> =
-        let recorded =
-            lock gate (fun () ->
-                match observed.TryGetValue session with
-                | true, files ->
-                    match files.TryGetValue canonicalPath with
-                    | true, fingerprint -> Some fingerprint
-                    | false, _ -> None
-                | false, _ -> None)
+    member _.VerifyUnchanged(session, canonicalPath) =
+        verify canonicalPath (observation session canonicalPath) (fun () -> BoundedIO.openBoundedFile canonicalPath)
 
-        match recorded with
-        | None -> Ok None
-        | Some _ when not (File.Exists canonicalPath) -> Error deleted
-        | Some fingerprint ->
-            BoundedIO.tryFile (fun () -> BoundedIO.readFile FileTracker.maximumTextBytes "text file" canonicalPath)
-            |> Result.mapError (fun failure ->
-                match failure with
-                | :? IOException when not (File.Exists canonicalPath) -> deleted
-                | _ -> $"%s{canonicalPath}: %s{failure.Message}")
-            |> Result.bind (fun current ->
-                let hash = SHA256.HashData current
+    member _.WithWriteFile(session, canonicalPath, create, action) =
+        let recorded = observation session canonicalPath
 
-                if CryptographicOperations.FixedTimeEquals(hash.AsSpan(), fingerprint.AsSpan()) then
-                    Ok(Some current)
+        try
+            SafeFs.withFileParent canonicalPath (create && recorded.IsNone) (fun parent name ->
+                let openInput () = SafeFs.openAt parent name
+
+                verify canonicalPath recorded openInput
+                |> Result.bind (action parent name openInput))
+        with :? IOException as failure when BoundedIO.isMissing failure ->
+            Error(
+                if recorded.IsSome then
+                    deleted
                 else
-                    Error changed)
+                    $"File not found: %s{canonicalPath}"
+            )
 
     member _.WithPathLock(canonicalPath: string, work: unit -> 'T, ?cancellation: CancellationToken) =
         task {

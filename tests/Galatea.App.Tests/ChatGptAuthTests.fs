@@ -55,6 +55,13 @@ let private run (work: Task<'a>) = task { return! work }
 let private rejection action =
     Expect.throws action "invalid authorization must be rejected"
 
+let private canListDirectory path =
+    try
+        Directory.GetFiles path |> ignore
+        true
+    with :? UnauthorizedAccessException ->
+        false
+
 let private rejectionAsync action =
     Expect.throwsAsync (fun () -> action () |> Async.AwaitTask) "invalid authorization must be rejected"
     |> Async.StartAsTask
@@ -196,6 +203,130 @@ let private unitTests =
                                 Expect.isFalse (error.message.Contains "secret") "no credential disclosure"
                             | other -> failtestf "Expected uncertain grant, got %A" other
                         }
+
+                    testCaseTask "refresh cannot send until its journal has been published"
+                    <| fun () ->
+                        withFileAsync (fun path ->
+                            task {
+                                let expired = registration (DateTimeOffset.UtcNow.AddHours -1.)
+                                ChatGptCredentials.write path expired
+
+                                let source =
+                                    createSourceWith
+                                        (fun _ _ _ -> failtest "refresh started before journal publication")
+                                        path
+                                    |> Option.get
+
+                                Directory.CreateDirectory(path + ".refreshing") |> ignore
+                                let! result = source.authorize CancellationToken.None
+                                Expect.isError result "failed journal publication"
+                                Expect.equal (ChatGptCredentials.read path) (Some expired) "stored grant intact"
+
+                                Expect.isEmpty
+                                    (Directory.GetFiles(Path.GetDirectoryName path |> nonNull, "*.galatea.tmp"))
+                                    "failed publication cleaned up"
+                            })
+
+                    testCaseTask "a permanent credential lock I/O failure returns immediately"
+                    <| fun () ->
+                        withFileAsync (fun path ->
+                            task {
+                                // The registration fits NAME_MAX, but the lock suffix does not.
+                                let longPath = Path.Combine(Path.GetDirectoryName path |> nonNull, String('a', 254))
+                                use watchdog = new CancellationTokenSource(TimeSpan.FromSeconds 2.)
+                                let! result = ChatGptCredentials.tryAcquire longPath watchdog.Token
+
+                                match result with
+                                | Error(error, _) -> Expect.stringContains error.message "storage" "storage failure"
+                                | Ok held ->
+                                    held.Dispose()
+                                    failtest "invalid lock path accepted"
+                            })
+
+                    testCaseTask "revocation cancellation interrupts retry backoff and clears local tokens"
+                    <| fun () ->
+                        withFileAsync (fun path ->
+                            task {
+                                let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
+                                ChatGptCredentials.write path saved
+                                use cancellation = new CancellationTokenSource()
+
+                                let discovery _ _ =
+                                    Task.FromResult(
+                                        Ok(
+                                            JsonSerializer.SerializeToElement
+                                                {|
+                                                    issuer = issuer
+                                                    revocation_endpoint = issuer + "/revoke"
+                                                |}
+                                        )
+                                    )
+
+                                let send _ _ =
+                                    cancellation.Cancel()
+                                    Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable))
+
+                                let mutable interrupted = false
+
+                                let revoke registration refresh token =
+                                    task {
+                                        try
+                                            return! ChatGptLogin.revokeWith discovery send registration refresh token
+                                        with :? OperationCanceledException ->
+                                            interrupted <- true
+                                            return false
+                                    }
+
+                                let! confirmed = ChatGptLogin.logoutWith revoke path cancellation.Token
+                                Expect.isTrue interrupted "the backoff observes cancellation"
+                                Expect.isFalse confirmed "remote revocation unconfirmed"
+                                Expect.isNone (ChatGptCredentials.read path).Value.tokens "local credentials cleared"
+                            })
+
+                    testCaseTask "credential and lock creation stay private and require a readable sync directory"
+                    <| fun () ->
+                        withFileAsync (fun path ->
+                            task {
+                                let parent = Path.Combine(Path.GetDirectoryName(path) |> nonNull, "one", "two")
+                                let file = Path.Combine(parent, "registration.json")
+                                use! held = ChatGptCredentials.acquire file CancellationToken.None
+                                ChatGptCredentials.writeText file "first"
+                                Expect.equal (int (File.GetUnixFileMode file)) 0o600 "registration mode"
+                                Expect.equal (int (File.GetUnixFileMode held.SafeFileHandle)) 0o600 "lock mode"
+                                File.SetUnixFileMode(parent, enum 0o300)
+
+                                try
+                                    if not (canListDirectory parent) then
+                                        Expect.throwsT<UnauthorizedAccessException>
+                                            (fun () -> ChatGptCredentials.writeText file "second")
+                                            "strict replacement requires directory sync"
+
+                                        Expect.equal (File.ReadAllText file) "first" "previous credentials remain"
+                                finally
+                                    File.SetUnixFileMode(parent, enum 0o700)
+                            })
+
+                    testCase "credential write retries sync the new directory entry in a write-only ancestor"
+                    <| fun () ->
+                        Fixtures.withDirectorySync "credential-retry" (fun root ->
+                            let drop = Directory.CreateDirectory(Path.Combine(root, "drop")).FullName
+                            let parent = Path.Combine(drop, "private")
+                            let path = Path.Combine(parent, "auth.json")
+                            File.SetUnixFileMode(drop, enum 0o300)
+
+                            try
+                                if not (canListDirectory drop) then
+                                    for attempt in 1..2 do
+                                        Expect.throwsT<UnauthorizedAccessException>
+                                            (fun () -> ChatGptCredentials.writeText path "value")
+                                            $"credential write {attempt} must fail"
+
+                                    Expect.isFalse (Directory.Exists parent) "the unsynced directory was removed"
+                            finally
+                                File.SetUnixFileMode(drop, enum 0o700)
+
+                            ChatGptCredentials.writeText path "value"
+                            Expect.equal (ChatGptCredentials.readText path) "value" "retry after restoring read access")
 
                     testCaseTask "unsafe ChatGPT lock files return an authorization refusal"
                     <| fun () ->

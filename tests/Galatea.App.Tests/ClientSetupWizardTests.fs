@@ -157,10 +157,10 @@ let private fixtureServices baseline : Services =
 
 let private waitFor (device: TestTerminalDevice) text (cancellation: CancellationToken) =
     task {
-        let deadline = DateTime.UtcNow.AddSeconds 5.
+        let timer = Stopwatch.StartNew()
 
         while not (device.Contains text) do
-            if DateTime.UtcNow >= deadline then
+            if timer.Elapsed >= TimeSpan.FromSeconds 5. then
                 failtestf "Waiting for %A after %d terminal starts. Screen:\n%s" text device.Starts device.Text
 
             do! Task.Delay(15, cancellation)

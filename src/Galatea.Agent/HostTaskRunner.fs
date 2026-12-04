@@ -13,31 +13,52 @@ type internal TaskDelivery =
     | Background
     | Suspended
 
-type private TaskOutput(path: string) =
+/// A task keeps the first 16 MiB of UTF-8 output. Writers continue draining after the budget is spent.
+type internal TaskOutput(path: string) =
     let gate = obj ()
     let mutable disposed = false
+    let mutable full = false
+    let maximum = 16L * 1024L * 1024L
 
-    let writer =
+    let file =
         lazy
             (Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
-
-             let file =
-                 new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)
-
-             new StreamWriter(file, UTF8Encoding(false), AutoFlush = true))
+             new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite, 1))
 
     member _.Write(text: string) =
         lock gate (fun () ->
             ObjectDisposedException.ThrowIf(disposed, "TaskOutput")
-            writer.Value.Write text)
+
+            if not full then
+                let stream = file.Value
+                let remaining = max 0L (maximum - stream.Position)
+                let length = Encoding.UTF8.GetByteCount text
+
+                if int64 length <= remaining then
+                    stream.Write(Encoding.UTF8.GetBytes text)
+                    full <- int64 length = remaining
+                else
+                    let mutable count = 0
+                    let mutable used = 0L
+                    let mutable runes = text.EnumerateRunes()
+
+                    while used <= remaining && runes.MoveNext() do
+                        let rune = runes.Current
+                        used <- used + int64 rune.Utf8SequenceLength
+
+                        if used <= remaining then
+                            count <- count + rune.Utf16SequenceLength
+
+                    stream.Write(Encoding.UTF8.GetBytes(text.Substring(0, count)))
+                    full <- true)
 
     interface IDisposable with
         member _.Dispose() =
             lock gate (fun () ->
                 disposed <- true
 
-                if writer.IsValueCreated then
-                    writer.Value.Dispose())
+                if file.IsValueCreated then
+                    file.Value.Dispose())
 
 type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: CancellationToken) =
     // Host callbacks run outside this gate; token removal and scheduling settlement are atomic in HostRuntime.

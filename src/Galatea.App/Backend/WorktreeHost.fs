@@ -727,8 +727,10 @@ module internal WorktreeHost =
                             ahead
         }
 
-    let inspectWorktree data (wt: WorktreeRecord) ct =
+    let inspectWorktree data (wt: WorktreeRecord) (ct: CancellationToken) =
         task {
+            ct.ThrowIfCancellationRequested()
+
             if wt.state = WorktreeState.Reclaimed then
                 return WorktreeStatus.Reclaimed, None
             else
@@ -774,8 +776,9 @@ module internal WorktreeHost =
 
                                     return status, ahead
                                 | _ -> return WorktreeStatus.Dirty, ahead
-                        // boundary: An unreadable checkout cannot establish that default pruning is safe.
-                        with _ ->
+                        with
+                        | :? IOException
+                        | :? UnauthorizedAccessException ->
                             let status =
                                 if wt.state = WorktreeState.Active then
                                     WorktreeStatus.Active

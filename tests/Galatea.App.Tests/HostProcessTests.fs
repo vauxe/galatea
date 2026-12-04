@@ -1811,9 +1811,7 @@ let private forcedRetirementTest =
                 let script = Path.Combine(root, "mcp.sh")
                 File.WriteAllText(script, mcpFixtureScript)
 
-                let sandbox =
-                    Sandbox.requireLinux (fun _ -> true) "/usr/bin" root
-                    |> Result.defaultWith failtest
+                let sandbox = Sandbox.requireLinux Some root |> Result.defaultWith failtest
 
                 let mount =
                     {

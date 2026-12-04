@@ -78,7 +78,10 @@ module internal ToolSet =
 
         let files = readers @ [ FileTools.edit tracker; FileTools.write tracker ]
 
-        let web = WebFetchTool.create options.webRedirectDecision
+        let pool = WebFetchTool.createPool ()
+
+        let web =
+            WebFetchTool.createWith pool System.Net.Http.HttpClient.DefaultProxy options.webRedirectDecision
 
         let decorate (adapter: ToolAdapter) =
             { adapter with
@@ -282,6 +285,7 @@ module internal ToolSet =
         let closing =
             lazy
                 (task {
+                    use _pool = pool
                     do! reloadGate.Close()
                     let current = closeAll (Map.toList (read ()).mounts)
 

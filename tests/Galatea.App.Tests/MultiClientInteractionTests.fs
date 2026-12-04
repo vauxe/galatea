@@ -1,6 +1,7 @@
 module Galatea.App.MultiClientInteractionTests
 
 open System
+open System.Diagnostics
 open System.IO
 open System.Text.Json
 open System.Threading
@@ -73,9 +74,9 @@ let private occurrenceCount (needle: string) (value: string) =
 
 let private expectNoAutomaticMessage (connection: ClientConnectionFixture) reader writer cancellation =
     task {
-        let until = DateTime.UtcNow.AddMilliseconds 600.
+        let timer = Stopwatch.StartNew()
 
-        while DateTime.UtcNow < until do
+        while timer.Elapsed < TimeSpan.FromMilliseconds 600. do
             if connection.PendingRequests > 0 then
                 let! awaited10 = readRequest reader cancellation
 

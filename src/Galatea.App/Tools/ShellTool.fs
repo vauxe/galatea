@@ -44,9 +44,7 @@ type internal ShellCapture(limit: int, write: string -> unit) =
             output.Append(head) |> ignore
 
             if omitted > 0L then
-                output.Append(
-                    $"\n[... %d{omitted} characters omitted; the task output file holds the full output ...]\n"
-                )
+                output.Append($"\n[... %d{omitted} characters omitted; see the retained task output file ...]\n")
                 |> ignore
 
             if tailLength > 0 then
@@ -74,7 +72,7 @@ type ShellCaptureEnd =
     | Failed of reason: string
 
 module ShellTool =
-    /// Retained characters of combined output; the task output file holds all of it.
+    /// Retained characters of combined output; the task output file has a separate byte limit.
     [<Literal>]
     let private capturedCharacters = 1_000_000
 
@@ -362,19 +360,12 @@ module ShellTool =
                             stopped.TrySetResult() |> ignore
                             child.stop ())
 
-                    let! _ = Task.WhenAny(child.completion :> Task, stopped.Task)
-                    let stoppedFirst = not child.completion.IsCompleted
-
                     let! ending =
                         task {
                             try
-                                let completion =
-                                    if stoppedFirst then
-                                        child.completion.WaitAsync ResourceCleanup.timeout
-                                    else
-                                        child.completion
-
-                                match! completion with
+                                match!
+                                    ManagedProcess.waitWithOutput child.completion output stopped.Task child.stop
+                                with
                                 | Error reason -> return ShellEnd.ProcessFailed reason
                                 | Ok code -> return ShellEnd.Exited code
                             with :? TimeoutException as failure ->
@@ -384,6 +375,10 @@ module ShellTool =
                     timeout.CancelAfter Timeout.Infinite
                     cancellation.ThrowIfCancellationRequested()
                     let! captured = drain output
+
+                    if output.IsCompleted && not output.IsCompletedSuccessfully then
+                        do! output
+
                     stopRegistration.Dispose()
 
                     let ending =

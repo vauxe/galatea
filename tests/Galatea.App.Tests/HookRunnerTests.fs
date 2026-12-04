@@ -116,6 +116,90 @@ let tests =
             testList
                 "integration"
                 [
+                    integration "Linux pre-hook blocks when both trusted setsid paths are missing" (fun directory ->
+                        task {
+                            if not (OperatingSystem.IsLinux()) then
+                                skiptest "Linux process groups"
+
+                            let tried = ResizeArray<string>()
+
+                            let runner =
+                                HookRunner.createWithLauncher
+                                    (fun path ->
+                                        tried.Add path
+                                        false)
+                                    (fun ms (deadline: CancellationTokenSource) -> deadline.CancelAfter(int ms))
+                                    { HooksConfiguration.empty with
+                                        preToolUse = [ write "exit 2" 5000 ]
+                                    }
+
+                            let! outcome =
+                                runner (HookEvent.PreToolUse(session, Some directory, call)) CancellationToken.None
+
+                            match outcome with
+                            | HookOutcome.Block reason -> Expect.stringContains reason "setsid" "operator diagnostic"
+                            | other -> failtestf "blocking hook was bypassed: %A" other
+
+                            Expect.sequenceEqual tried [ "/usr/bin/setsid"; "/bin/setsid" ] "trusted candidates"
+                        })
+
+                    integration "32 completed hooks release their output pipe descriptors" (fun directory ->
+                        task {
+                            if not (OperatingSystem.IsLinux()) then
+                                skiptest "Linux procfs pipe identities"
+
+                            let runner =
+                                HookRunner.create
+                                    { HooksConfiguration.empty with
+                                        stop = [ write "readlink /proc/self/fd/1; printf drained >&2" 5000 ]
+                                    }
+
+                            let owned = ResizeArray<string>()
+
+                            for _ in 1..32 do
+                                let! result =
+                                    runner (HookEvent.Stop(session, Some directory, "")) CancellationToken.None
+
+                                match result with
+                                | HookOutcome.Continue(Some text) ->
+                                    match text.Split '\n' with
+                                    | [| pipe; "drained" |] ->
+                                        Expect.stringStarts pipe "pipe:[" "kernel pipe identity"
+                                        owned.Add pipe
+                                    | _ -> failtestf "incomplete hook output: %s" text
+                                | other -> failtestf "expected captured pipe identity, got %A" other
+
+                            let live =
+                                Directory.GetFiles "/proc/self/fd"
+                                |> Array.choose (fun fd -> FileInfo(fd).LinkTarget |> Option.ofObj)
+                                |> Set.ofArray
+
+                            Expect.isEmpty (Set.intersect live (Set.ofSeq owned)) "none of the 32 pipes remain open"
+                        })
+
+                    integration "command disposal closes both captured streams after draining" (fun directory ->
+                        task {
+                            use child =
+                                Galatea.App.Common.CommandProcess.Start("printf out; printf err >&2", directory)
+
+                            let stdout, stderr = child.StandardOutput, child.StandardError
+                            use outText = new StreamReader(stdout)
+                            use errText = new StreamReader(stderr)
+                            let! code = child.WaitForExitAsync CancellationToken.None
+                            Expect.equal code 0 "normal exit"
+                            Expect.equal (outText.ReadToEnd()) "out" "stdout drains after exit"
+                            Expect.equal (errText.ReadToEnd()) "err" "stderr drains after exit"
+                            child.Dispose()
+
+                            Expect.throwsT<ObjectDisposedException>
+                                (fun () -> stdout.ReadByte() |> ignore)
+                                "stdout closed without GC"
+
+                            Expect.throwsT<ObjectDisposedException>
+                                (fun () -> stderr.ReadByte() |> ignore)
+                                "stderr closed without GC"
+                        })
+
                     integration
                         "POSIX hooks receive JSON up to EOF and combine successful feedback in config order"
                         (fun directory ->
@@ -279,6 +363,46 @@ let tests =
                                 (File.Exists(Path.Combine(directory, "ran-after-block")))
                                 "remaining hook never starts"
                         })
+                    integration
+                        "Linux hook leader exit reaps a pipe-holding child before its deadline"
+                        (fun directory ->
+                            task {
+                                if OperatingSystem.IsLinux() then
+                                    let runner =
+                                        HookRunner.create
+                                            { HooksConfiguration.empty with
+                                                stop =
+                                                    [
+                                                        write
+                                                            "sleep 30 & echo $! > pid; printf feedback >&2; exit 2"
+                                                            10000
+                                                    ]
+                                            }
+
+                                    let! result =
+                                        (runner
+                                            (HookEvent.Stop(session, Some directory, "answer"))
+                                            CancellationToken.None)
+                                            .WaitAsync(TimeSpan.FromSeconds 4.)
+
+                                    Expect.equal
+                                        result
+                                        (HookOutcome.Block "feedback")
+                                        "merged stderr and exit code survive leader exit"
+
+                                    let pid = File.ReadAllText(Path.Combine(directory, "pid")).Trim()
+
+                                    do!
+                                        Fixtures.eventually 3. "descendant terminated" (fun () ->
+                                            let stat = Path.Combine("/proc", pid, "stat")
+
+                                            try
+                                                (File.ReadAllText stat).Contains(") Z ", StringComparison.Ordinal)
+                                            with
+                                            | :? FileNotFoundException
+                                            | :? DirectoryNotFoundException -> true)
+                            })
+
                     integration "timeout stops the owned process tree and later hooks still run" (fun directory ->
                         task {
                             let marker = Path.Combine(directory, "descendant")

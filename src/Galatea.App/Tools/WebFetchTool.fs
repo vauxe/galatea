@@ -110,16 +110,9 @@ module internal WebFetchTool =
             | None -> return! connectAddress cancellation port addresses (index + 1)
         }
 
-    let private transport () =
-        new SocketsHttpHandler(
-            UseCookies = false,
-            AllowAutoRedirect = false,
-            AutomaticDecompression = DecompressionMethods.All,
-            ConnectTimeout = TimeSpan.FromSeconds 10.
-        )
-
     let directHandler resolve =
-        let handler = transport ()
+        let handler = HttpPool.CreateHandler()
+        handler.ConnectTimeout <- TimeSpan.FromSeconds 10.
         handler.UseProxy <- false
 
         let connect (context: SocketsHttpConnectionContext) (cancellation: CancellationToken) =
@@ -165,26 +158,6 @@ module internal WebFetchTool =
             cancellation.ThrowIfCancellationRequested()
             return endpoint
         }
-
-    let private proxyClient endpoint =
-        endpoint
-        |> Option.map (fun (uri, selectedCredentials) ->
-            let mutable credentials = selectedCredentials
-
-            let fixedProxy =
-                { new IWebProxy with
-                    member _.GetProxy _ = uri
-                    member _.IsBypassed _ = false
-
-                    member _.Credentials
-                        with get () = credentials
-                        and set value = credentials <- value
-                }
-
-            let handler = transport ()
-            handler.Proxy <- fixedProxy
-            handler.MaxResponseDrainSize <- 0
-            new HttpClient(handler, Timeout = Timeout.InfiniteTimeSpan))
 
     let private validate raw =
         match Permissions.tryHttpUri raw with
@@ -332,7 +305,7 @@ module internal WebFetchTool =
         }
 
     let rec private fetch
-        (direct: HttpClient)
+        (pool: HttpPool)
         proxy
         checkRedirect
         settings
@@ -345,52 +318,59 @@ module internal WebFetchTool =
             let! step =
                 task {
                     let! route = resolveProxyRoute proxy url cancellation
-                    use proxied = proxyClient route |> Option.toObj
 
-                    let client =
-                        match proxied with
-                        | null -> direct
-                        | client -> client
+                    return!
+                        pool.Use(
+                            route,
+                            fun client ->
+                                task {
+                                    use request = new HttpRequestMessage(HttpMethod.Get, url)
 
-                    use request = new HttpRequestMessage(HttpMethod.Get, url)
+                                    request.Headers.Accept.ParseAdd(
+                                        "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.7"
+                                    )
 
-                    request.Headers.Accept.ParseAdd(
-                        "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.7"
-                    )
+                                    use! response =
+                                        client.SendAsync(
+                                            request,
+                                            HttpCompletionOption.ResponseHeadersRead,
+                                            cancellation
+                                        )
 
-                    use! response =
-                        client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
-
-                    match int response.StatusCode with
-                    | 301
-                    | 302
-                    | 303
-                    | 307
-                    | 308 when redirects = maxRedirects -> return Error "The redirect limit was reached."
-                    | 301
-                    | 302
-                    | 303
-                    | 307
-                    | 308 ->
-                        match response.Headers.Location with
-                        | null -> return Error "The redirect has no valid Location header."
-                        | location -> return redirect checkRedirect settings url location |> Result.map Choice1Of2
-                    | _ when response.IsSuccessStatusCode ->
-                        let! result = content response url maximum cancellation
-                        return Result.map Choice2Of2 result
-                    | status -> return Error $"HTTP %d{status} from %s{url.AbsoluteUri}."
+                                    match int response.StatusCode with
+                                    | 301
+                                    | 302
+                                    | 303
+                                    | 307
+                                    | 308 when redirects = maxRedirects ->
+                                        return Error "The redirect limit was reached."
+                                    | 301
+                                    | 302
+                                    | 303
+                                    | 307
+                                    | 308 ->
+                                        match response.Headers.Location with
+                                        | null -> return Error "The redirect has no valid Location header."
+                                        | location ->
+                                            return redirect checkRedirect settings url location |> Result.map Choice1Of2
+                                    | _ when response.IsSuccessStatusCode ->
+                                        let! result = content response url maximum cancellation
+                                        return Result.map Choice2Of2 result
+                                    | status -> return Error $"HTTP %d{status} from %s{url.AbsoluteUri}."
+                                }
+                        )
                 }
 
             match step with
             | Error reason -> return Outcome.Failed reason
             | Ok(Choice1Of2 next) ->
-                return! fetch direct proxy checkRedirect settings maximum cancellation (redirects + 1) next
+                return! fetch pool proxy checkRedirect settings maximum cancellation (redirects + 1) next
             | Ok(Choice2Of2 text) ->
                 cancellation.ThrowIfCancellationRequested()
                 return Outcome.Returned [ Part.Text text ]
         }
 
-    let createWith makeHandler proxy checkRedirect : ToolAdapter =
+    let createWith pool proxy checkRedirect : ToolAdapter =
         let run (context: ToolContext) arguments (cancellation: CancellationToken) =
             task {
                 match parse arguments with
@@ -398,10 +378,9 @@ module internal WebFetchTool =
                 | Ok(url, maximum) ->
                     use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
                     deadline.CancelAfter timeout
-                    use client = new HttpClient(makeHandler (), Timeout = Timeout.InfiniteTimeSpan)
 
                     try
-                        return! fetch client proxy checkRedirect context.settings maximum deadline.Token 0 url
+                        return! fetch pool proxy checkRedirect context.settings maximum deadline.Token 0 url
                     with
                     | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
                         return Outcome.Failed "The web request timed out."
@@ -427,8 +406,5 @@ module internal WebFetchTool =
             run = fun context arguments ct -> run context arguments ct |> ToolResult.fromTask
         }
 
-    let create checkRedirect =
-        createWith
-            (fun () -> directHandler (fun host ct -> Dns.GetHostAddressesAsync(host, ct)))
-            HttpClient.DefaultProxy
-            checkRedirect
+    let createPool () =
+        new HttpPool(fun () -> directHandler (fun host ct -> Dns.GetHostAddressesAsync(host, ct)))

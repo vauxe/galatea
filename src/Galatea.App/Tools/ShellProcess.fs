@@ -19,7 +19,13 @@ module internal ShellProcess =
     let private startInfo (plan: CommandPlan) =
         let info = ProcessStartInfo()
 
-        info.FileName <- "/bin/sh"
+        match plan.setsid with
+        | Some launcher ->
+            info.FileName <- launcher
+            info.ArgumentList.Add "--"
+            info.ArgumentList.Add "/bin/sh"
+        | None -> info.FileName <- "/bin/sh"
+
         info.ArgumentList.Add "-c"
 
         info.ArgumentList.Add(
@@ -30,6 +36,7 @@ module internal ShellProcess =
         )
 
         info.ArgumentList.Add "galatea-shell"
+
         info.ArgumentList.Add plan.program
 
         plan.arguments |> List.iter info.ArgumentList.Add
@@ -54,7 +61,7 @@ module internal ShellProcess =
         let info = startInfo plan
 
         let child, input =
-            CommandProcess.StartPrepared(info, plan.processGroup, "shell command did not start")
+            CommandProcess.StartPrepared(info, plan.setsid.IsSome, "shell command did not start")
 
         let completion =
             task {

@@ -1,6 +1,7 @@
 module Galatea.App.ClientTransportTests
 
 open System
+open System.Diagnostics
 open System.IO
 open System.Text
 open System.Text.Json
@@ -74,11 +75,11 @@ let private query id items =
 
 let private waitBackend (server: Task<Result<unit, string>>) path =
     task {
-        let until = DateTime.UtcNow.AddSeconds 5.
+        let timer = Stopwatch.StartNew()
 
         while not (Fixtures.hasSharedHost path)
               && not server.IsCompleted
-              && DateTime.UtcNow < until do
+              && timer.Elapsed < TimeSpan.FromSeconds 5. do
             do! System.Threading.Tasks.Task.Delay(5)
 
         if server.IsCompleted then

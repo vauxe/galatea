@@ -331,25 +331,16 @@ module Sandbox =
                  ||| UnixFileMode.OtherExecute))
            <> enum<UnixFileMode> 0
 
-    let internal requireLinux (isExecutable: string -> bool) (path: string) dataDirectory =
-        [
-            for directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries) do
-                Path.GetFullPath(Path.Combine(directory, "bwrap"))
-            "/usr/bin/bwrap"
-        ]
-        |> List.tryFind isExecutable
+    let internal requireLinux resolveExecutable dataDirectory =
+        [ "/usr/bin/bwrap"; "/bin/bwrap" ]
+        |> List.tryPick resolveExecutable
         |> Option.map (fun program -> Bubblewrap(program, dataDirectory))
         |> ofOption
             "bubblewrap (bwrap) is required on Linux and WSL2. Install it (for example: sudo apt install bubblewrap) and restart Galatea."
 
     let require dataDirectory =
         if OperatingSystem.IsLinux() then
-            let path =
-                Environment.GetEnvironmentVariable "PATH"
-                |> Option.ofObj
-                |> Option.defaultValue ""
-
-            requireLinux executable path dataDirectory
+            requireLinux HostFilePath.trustedLinuxExecutable dataDirectory
         elif OperatingSystem.IsMacOS() then
             if executable "/usr/bin/sandbox-exec" then
                 Ok(Seatbelt dataDirectory)

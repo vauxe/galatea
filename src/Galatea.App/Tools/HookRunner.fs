@@ -142,7 +142,7 @@ module internal HookRunner =
                 ()
         }
 
-    let private run armTimeout workdir input hook (cancellation: CancellationToken) =
+    let private run armTimeout setsid workdir input hook (cancellation: CancellationToken) =
         task {
             use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
             armTimeout hook.timeoutMs deadline
@@ -158,7 +158,7 @@ module internal HookRunner =
                             hostWorkingDirectory = defaultArg workdir "/"
                             keepEnvironment = None
                             additionalEnvironment = []
-                            processGroup = false
+                            setsid = setsid
                             seccomp = None
                         }
 
@@ -191,6 +191,8 @@ module internal HookRunner =
                 deadline.IsCancellationRequested && not cancellation.IsCancellationRequested
                 ->
                 return HookOutcome.Continue None
+            | :? Win32Exception as failure when setsid.IsSome ->
+                return HookOutcome.Block("Could not launch hook with setsid: " + failure.Message)
             | :? IOException
             | :? Win32Exception
             | :? UnauthorizedAccessException
@@ -198,7 +200,7 @@ module internal HookRunner =
             | :? TimeoutException -> return HookOutcome.Continue None
         }
 
-    let createWithTimeout armTimeout config event (cancellation: CancellationToken) =
+    let createWithLauncher isExecutable armTimeout config event (cancellation: CancellationToken) =
         let workdir, selected =
             match event with
             | HookEvent.PreToolUse(_, workdir, call) ->
@@ -211,7 +213,7 @@ module internal HookRunner =
                 |> List.filter (fun hook -> HookMatcher.matches hook.matcher call.name)
             | HookEvent.Stop(_, workdir, _) -> workdir, config.stop
 
-        let rec runHooks input feedback =
+        let rec runHooks setsid input feedback =
             function
             | _ when cancellation.IsCancellationRequested -> Task.FromCanceled<HookOutcome>(cancellation)
             | [] ->
@@ -223,7 +225,7 @@ module internal HookRunner =
                 |> Task.FromResult
             | hook :: rest ->
                 task {
-                    match! run armTimeout workdir input hook cancellation with
+                    match! run armTimeout setsid workdir input hook cancellation with
                     | HookOutcome.Block _ as outcome -> return outcome
                     | HookOutcome.Continue text ->
                         let feedback =
@@ -231,12 +233,25 @@ module internal HookRunner =
                             | Some line -> line :: feedback
                             | None -> feedback
 
-                        return! runHooks input feedback rest
+                        return! runHooks setsid input feedback rest
                 }
 
         match selected with
         | [] -> Task.FromResult(HookOutcome.Continue None)
-        | _ -> runHooks (Encoding.UTF8.GetBytes(payload event)) [] selected
+        | _ when cancellation.IsCancellationRequested -> Task.FromCanceled<HookOutcome>(cancellation)
+        | _ ->
+            let launcher =
+                if OperatingSystem.IsLinux() then
+                    ExecutionEnvironment.resolveSetsid isExecutable |> Result.map Some
+                else
+                    Ok None
+
+            match launcher with
+            | Error reason -> Task.FromResult(HookOutcome.Block reason)
+            | Ok setsid -> runHooks setsid (Encoding.UTF8.GetBytes(payload event)) [] selected
+
+    let createWithTimeout armTimeout =
+        createWithLauncher HostFilePath.linuxExecutable armTimeout
 
 
     let create config =
