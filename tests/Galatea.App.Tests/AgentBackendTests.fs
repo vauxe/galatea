@@ -1874,7 +1874,10 @@ let private todoJourney =
                             {
                                 id = id
                                 name = "todo"
-                                arguments = Json.write {| items = items |}
+                                arguments =
+                                    items
+                                    |> List.map (fun item -> item.title, item.status)
+                                    |> JsonOutput.todoArguments
                             }
                         ]
                     )

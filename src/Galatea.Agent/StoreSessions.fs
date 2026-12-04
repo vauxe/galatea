@@ -33,11 +33,11 @@ module internal StoreSessions =
             lineage = lineage
             title = text reader 3
             head = text reader 4 |> Option.map MessageId
-            settings = Json.read<Settings>(reader.GetString 5) |> sessionSettings parent
-            spent = Json.read<Usage>(reader.GetString 6)
+            settings = StoreJson.decodeSettings (reader.GetString 5) |> sessionSettings parent
+            spent = StoreJson.decodeUsage (reader.GetString 6)
             budget = integer reader 7
             autoClose = reader.GetBoolean 12
-            activatedTools = Json.read<string list>(reader.GetString 13) |> Set.ofList
+            activatedTools = StoreJson.readStrings (reader.GetString 13) |> Set.ofList
             closed = reader.GetInt64 8 <> 0L
             createdAt = ofUnix (reader.GetInt64 9)
         }
@@ -77,7 +77,7 @@ module internal StoreSessions =
             transaction
             "SELECT json_extract(body, @parts) FROM messages WHERE id = @id;"
             [ "@id", box id; "@parts", box inputPartsPath ]
-            (fun reader -> text reader 0 |> Option.map Json.read<Part list>)
+            (fun reader -> text reader 0 |> Option.map StoreJson.readParts)
         |> List.tryHead
 
     let todoColumn head =
@@ -85,7 +85,7 @@ module internal StoreSessions =
 
     let readTodos =
         Option.map (fun body ->
-            match Json.read<MessageBody> body |> StoredTodo.ofBody with
+            match StoreJson.decodeBody body |> StoredTodo.ofBody with
             | Some items -> items
             | None -> raise (InvalidDataException "Invalid stored todo pointer."))
 
@@ -101,7 +101,7 @@ module internal StoreSessions =
     let readSummaryRow (reader: SqliteDataReader) =
         readSession reader,
         ofUnix (reader.GetInt64 14),
-        (text reader 15 |> Option.map Json.read<Part list>),
+        (text reader 15 |> Option.map StoreJson.readParts),
         (text reader 16 |> readTodos)
 
     let metadata unfinishedTasks (session, lastActivityAt, firstUserParts, todos) : SessionSummaryRecord =
@@ -177,10 +177,10 @@ module internal StoreSessions =
                     "@root", box (root |> Option.map (fun (SessionId r) -> r) |> Option.defaultValue id)
                     "@title", optional title
                     "@selector", optional selector
-                    "@settings", box (Json.write (sessionSettings parent settings))
-                    "@spent", box (Json.write Usage.zero)
+                    "@settings", box (StoreJson.encodeSettings (sessionSettings parent settings))
+                    "@spent", box (StoreJson.encodeUsage Usage.zero)
                     "@budget", optional budget
-                    "@activated", box (Json.write (Set.toList activatedTools))
+                    "@activated", box (StoreJson.strings (Set.toList activatedTools))
                     "@autoClose", box autoClose
                     "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
                     "@at", box (toUnix now)

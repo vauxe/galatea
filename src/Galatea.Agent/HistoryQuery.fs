@@ -210,14 +210,14 @@ module internal HistoryQuery =
         | Unsupported of string
 
     let private jsonOptions =
-        JsonSerializerOptions(Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping)
+        JsonWriterOptions(Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping)
 
     // The relaxed encoder still escapes supplementary scalars. Skip escaped backslashes in literal SQL text.
     let private surrogateEscapes =
         Regex(@"\\\\|\\uD[89AB][0-9A-F]{2}\\uD[C-F][0-9A-F]{2}")
 
-    let private encode value =
-        let json = JsonSerializer.Serialize(value, jsonOptions)
+    let private encode write =
+        let json = JsonOutput.renderWith jsonOptions write
 
         if json.Contains(@"\uD", StringComparison.Ordinal) then
             surrogateEscapes.Replace(json, fun m -> if m.Length = 2 then m.Value else Regex.Unescape m.Value)
@@ -232,7 +232,7 @@ module internal HistoryQuery =
             let value = raw.sqlite3_column_double (stmt, index)
 
             if Double.IsFinite value then
-                Encoded(JsonSerializer.Serialize value)
+                Encoded(JsonOutput.render (fun w -> w.WriteNumberValue value))
             else
                 Unsupported "Non-finite numbers cannot be represented in JSON."
         | raw.SQLITE_TEXT ->
@@ -242,7 +242,7 @@ module internal HistoryQuery =
             then
                 TooLarge
             else
-                Encoded(encode (Encoding.UTF8.GetString(raw.sqlite3_column_blob (stmt, index))))
+                Encoded(encode (JsonOutput.text (Encoding.UTF8.GetString(raw.sqlite3_column_blob (stmt, index)))))
         | _ -> Unsupported "BLOB values cannot be returned by session_query."
 
     let private results handle stmt maxChars interrupted =
@@ -252,7 +252,9 @@ module internal HistoryQuery =
             Array.init count (fun i -> raw.sqlite3_column_name(stmt, i).utf8_to_string())
 
         let output =
-            StringBuilder("{\"columns\":").Append(encode columns).Append(",\"rows\":[")
+            StringBuilder("{\"columns\":")
+                .Append(encode (JsonOutput.items JsonOutput.text columns))
+                .Append(",\"rows\":[")
 
         let partialEnd = "],\"truncated\":true}"
         let fullEnd = "],\"truncated\":false}"

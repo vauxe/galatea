@@ -2,7 +2,6 @@ namespace Galatea.Agent
 
 open System
 open System.Text.Json
-open System.Text.Json.Serialization
 
 /// A task record. `output` names the file its output streams to, relative to the Session directory.
 type TaskRecord =
@@ -115,31 +114,15 @@ module internal StorePath =
         + "[0]."
         + nameof Unchecked.defaultof<AssistantTurn>.usage
 
-module internal Json =
-    let options =
-        let options = JsonSerializerOptions()
-
-        JsonFSharpOptions.Default().WithUnionExternalTag().WithUnionUnwrapFieldlessTags().AddToJsonSerializerOptions
-            options
-
-        options
-
-    let write value =
-        JsonSerializer.Serialize(value, options)
-
-    let read<'T> (text: string) =
-        match JsonSerializer.Deserialize(text, typeof<'T>, options) with
-        | null -> raise (JsonException "A stored value is null.")
-        | value -> unbox<'T> value
-
 module internal TaskFactsJson =
     let write (TaskFacts.Shell(exitCode, timedOut)) =
-        Json.write
-            {|
-                kind = "shell"
-                exitCode = exitCode
-                timedOut = timedOut
-            |}
+        JsonOutput.fields
+            [
+                "exitCode", JsonOutput.optional (int64 >> JsonOutput.number) exitCode
+                "kind", JsonOutput.text "shell"
+                "timedOut", JsonOutput.boolean timedOut
+            ]
+        |> JsonOutput.render
 
     let read (text: string) =
         use doc = JsonDocument.Parse text

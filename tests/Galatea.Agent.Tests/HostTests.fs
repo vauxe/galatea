@@ -301,7 +301,7 @@ let private withUnreadableBody (f: Fixture) (message: Message) action =
     try
         action ()
     finally
-        body.Value <- Json.write message.body
+        body.Value <- StoreJson.encodeBody message.body
         command.ExecuteNonQuery() |> ignore
 
 let private lastText (bodies: MessageBody list) =
@@ -542,10 +542,12 @@ let private historyCalls (f: Fixture) caller arguments =
                     | _ -> None))
     }
 
-let private sqlCall (sql: string) = Json.write {| sql = sql |}
+module J = JsonOutput
+
+let private sqlCall (sql: string) = J.objectText [ "sql", J.text sql ]
 
 let private historyRows (text: string) =
-    (Json.read<System.Text.Json.JsonElement> text).GetProperty("rows")
+    (System.Text.Json.JsonElement.Parse text).GetProperty("rows")
 
 let private historyText =
     function
@@ -1000,7 +1002,7 @@ let private compactionTests =
                 let rows = results |> List.exactlyOne |> historyText |> historyRows
 
                 Expect.equal
-                    (rows[0].[0].GetString() |> nonNull |> Json.read<MessageBody>)
+                    (rows[0].[0].GetString() |> nonNull |> StoreJson.decodeBody)
                     old.body
                     "cleared result SQL returns the original body"
 
@@ -2220,7 +2222,7 @@ let private compactionFallbackTests =
                 let rows = results |> List.exactlyOne |> historyText |> historyRows
                 Expect.equal (rows.GetArrayLength()) 1 "FTS finds the pre-summary result across Sessions"
                 Expect.equal (rows[0].[0].GetString()) (messageText old.id) "stored message ID"
-                Expect.equal (rows[0].[1].GetString() |> nonNull |> Json.read<MessageBody>) old.body "original content"
+                Expect.equal (rows[0].[1].GetString() |> nonNull |> StoreJson.decodeBody) old.body "original content"
             }
 
         testCaseTask "summary retries stop after two attempts to reduce context and never retry a started request"
@@ -4254,12 +4256,8 @@ let private todoTests =
 
     let arguments (items: TodoItem list) =
         items
-        |> List.map (fun item ->
-            {|
-                title = item.title
-                status = TodoStatus.key item.status
-            |})
-        |> fun values -> Json.write {| items = values |}
+        |> List.map (fun item -> item.title, TodoStatus.key item.status)
+        |> JsonOutput.todoArguments
 
     let active (f: Fixture) session =
         (f.store.ObserveActive(session).Value |> fst).todos
@@ -4589,11 +4587,7 @@ let private todoTests =
                                 call
                                     "delegate"
                                     "agent_spawn"
-                                    (Json.write
-                                        {|
-                                            prompt = "delegated"
-                                            tools = tools
-                                        |})
+                                    (J.objectText [ "prompt", J.text "delegated"; "tools", J.items J.text tools ])
                             ])
 
                     let reply (request: ModelRequest) =
@@ -4770,14 +4764,13 @@ let private delegationPolicyTests =
 
                             let parameters =
                                 [
-                                    yield "prompt", box "fetch page"
+                                    yield "prompt", J.text "fetch page"
                                     if writable then
-                                        yield "workspace", box "worktree"
+                                        yield "workspace", J.text "worktree"
                                     for names in Option.toList filter do
-                                        yield "tools", box names
+                                        yield "tools", J.items J.text names
                                 ]
-                                |> dict
-                                |> Json.write
+                                |> J.objectText
 
                             f.model.Reply(fun _ -> turn "" [ call "spawn" "agent_spawn" parameters ])
 
@@ -4790,7 +4783,7 @@ let private delegationPolicyTests =
                             for _ in 1..5 do
                                 f.model.Reply(fun request ->
                                     if isFetchRequest request then
-                                        turn "" [ call "fetch" "web_fetch" (Json.write {| url = url |}) ]
+                                        turn "" [ call "fetch" "web_fetch" (J.objectText [ "url", J.text url ]) ]
                                     else
                                         turn "finished" [])
 
@@ -5324,13 +5317,14 @@ let private commandModel onRequest =
 
                 let calls =
                     match (List.last request.messages).body with
-                    | MessageBody.Input(Source.User, [ Part.Text command ]) -> Json.read<ToolCall list> command
+                    | MessageBody.Input(Source.User, [ Part.Text command ]) -> StoreJson.decodeCalls command
                     | _ -> []
 
                 Task.FromResult(Ok(turn "handled" calls))
     }
 
-let private invoke (f: Fixture) (parent: Session) calls = send f parent.id (Json.write calls)
+let private invoke (f: Fixture) (parent: Session) calls =
+    send f parent.id (StoreJson.encodeCalls calls)
 
 let private outcomeOf (f: Fixture) (parent: Session) id =
     f.Bodies parent.id
@@ -5386,7 +5380,7 @@ let private discoveryTests =
                     """{"names":"a"}"""
                     """{"query":"a","query":"b"}"""
                     """{"query":"ok","extra":false}"""
-                    Json.write {| names = List.replicate 21 "x" |}
+                    J.objectText [ "names", J.items J.text (List.replicate 21 "x") ]
                 ]
                 @ [
                     for limit in [ "0"; "21"; "2.5"; "null"; "\"3\"" ] -> """{"query":"ok","limit":""" + limit + "}"
@@ -5395,18 +5389,14 @@ let private discoveryTests =
 
             Expect.isOk
                 (ToolSearch.parse (
-                    Json.write
-                        {|
-                            names = List.replicate 20 "x"
-                            limit = 20
-                        |}
+                    J.objectText [ "limit", J.number 20L; "names", J.items J.text (List.replicate 20 "x") ]
                 ))
                 "both upper bounds"
 
         testCase "discovery bounds UTF-8 bytes and ranks at most sixteen distinct case-insensitive terms"
         <| fun () ->
             let parse q =
-                ToolSearch.parse (Json.write {| query = q |})
+                ToolSearch.parse (J.objectText [ "query", J.text q ])
 
             Expect.isOk (parse (String('é', 256))) "512 encoded bytes"
 
@@ -5616,7 +5606,7 @@ let private discoveryTests =
 
                 let result id =
                     match outcomeOf f s id with
-                    | Outcome.Returned [ Part.Text json ] -> Json.read<System.Text.Json.JsonElement> json
+                    | Outcome.Returned [ Part.Text json ] -> System.Text.Json.JsonElement.Parse json
                     | other -> failtestf "Expected an inline discovery result for %s, got %A" id other
 
                 let loaded (result: System.Text.Json.JsonElement) =
@@ -5661,7 +5651,7 @@ let private discoveryTests =
                 Expect.equal (named.GetProperty("total_matches").GetInt32()) 11 "unique matches"
 
                 Expect.equal
-                    (Json.read<string list>(named.GetProperty("not_found").GetRawText()))
+                    (StoreJson.readStrings (named.GetProperty("not_found").GetRawText()))
                     [ "excluded"; "absent" ]
                     "only selected tools searchable"
 
@@ -5886,7 +5876,8 @@ let private privateChildTests =
                             tools = Set.add "write" (settings PermissionMode.Bypass).tools
                         }
 
-                let invoke calls = send f parent.id (Json.write calls)
+                let invoke calls =
+                    send f parent.id (StoreJson.encodeCalls calls)
 
                 let result id =
                     f.Bodies parent.id
@@ -5895,7 +5886,7 @@ let private privateChildTests =
                         | _ -> None)
 
                 let receipt id =
-                    result id |> historyText |> Json.read<System.Text.Json.JsonElement>
+                    result id |> historyText |> System.Text.Json.JsonElement.Parse
 
                 let finished id =
                     eventually
@@ -5948,10 +5939,10 @@ let private privateChildTests =
                     Expect.equal (spawn.GetProperty(key: string).GetString()) expected key
 
                 let follow text =
-                    Json.write {| session = sid; message = text |}
+                    J.objectText [ "message", J.text text; "session", J.text sid ]
 
                 let manage id action =
-                    call id "agent_manage" (Json.write {| session = sid; action = action |})
+                    call id "agent_manage" (J.objectText [ "action", J.text action; "session", J.text sid ])
 
                 worker.Reply(fun _ -> turn "" [ call "edit2" "write" "two" ])
                 worker.Reply(fun _ -> turn "second reply" [])
@@ -5984,14 +5975,14 @@ let private privateChildTests =
                 Expect.equal (f.store.GetWorktree wt.id).Value.state WorktreeState.Active "writer is active"
 
                 let binding =
-                    Json.write
-                        {|
-                            session = sid
-                            action = "bind_model"
-                            model = "worker2"
-                            provider = "provider"
-                            reasoning_effort = "high"
-                        |}
+                    J.objectText
+                        [
+                            "action", J.text "bind_model"
+                            "model", J.text "worker2"
+                            "provider", J.text "provider"
+                            "reasoning_effort", J.text "high"
+                            "session", J.text sid
+                        ]
 
                 worker.Block()
                 invoke [ call "work" "agent_send" (follow "wait") ]
@@ -6010,47 +6001,18 @@ let private privateChildTests =
                 let invalidArgs =
                     [
                         for action in [ "stop"; "bind_model"; "close" ] do
-                            Json.write
-                                {|
-                                    action = action
-                                    session = sid
-                                    reclaim = true
-                                |}
-                        Json.write
-                            {|
-                                action = "apply"
-                                session = sid
-                                reclaim = "true"
-                            |}
-                        Json.write
-                            {|
-                                action = "stop"
-                                session = sid
-                                provider = "extra"
-                            |}
-                        Json.write
-                            {|
-                                action = "close"
-                                session = sid
-                                model = "extra"
-                            |}
-                        Json.write
-                            {|
-                                action = "bind_model"
-                                session = sid
-                            |}
-                        Json.write
-                            {|
-                                action = "bind_model"
-                                session = sid
-                                model = " "
-                            |}
-                        Json.write
-                            {|
-                                action = "bind_model"
-                                session = sid
-                                provider = 1
-                            |}
+                            J.objectText [ "action", J.text action; "reclaim", J.boolean true; "session", J.text sid ]
+                        J.objectText [ "action", J.text "apply"; "reclaim", J.text "true"; "session", J.text sid ]
+                        J.objectText [ "action", J.text "stop"; "provider", J.text "extra"; "session", J.text sid ]
+                        J.objectText [ "action", J.text "close"; "model", J.text "extra"; "session", J.text sid ]
+                        J.objectText [ "action", J.text "bind_model"; "session", J.text sid ]
+                        J.objectText [ "action", J.text "bind_model"; "model", J.text " "; "session", J.text sid ]
+                        J.objectText
+                            [
+                                "action", J.text "bind_model"
+                                "provider", J.number 1L
+                                "session", J.text sid
+                            ]
                     ]
 
                 invoke (invalidArgs |> List.mapi (fun i args -> call (string i) "agent_manage" args))
@@ -6067,13 +6029,13 @@ let private privateChildTests =
 
                 Expect.equal
                     (result "bind" |> historyText)
-                    (Json.write
-                        {|
-                            session_id = sid
-                            provider = "provider"
-                            model = "worker2"
-                            reasoning_effort = "high"
-                        |})
+                    (J.objectText
+                        [
+                            "model", J.text "worker2"
+                            "provider", J.text "provider"
+                            "reasoning_effort", J.text "high"
+                            "session_id", J.text sid
+                        ])
                     "resolved binding"
 
                 let bound = (f.store.Session child.id).Value.settings
@@ -6089,14 +6051,14 @@ let private privateChildTests =
 
                 Expect.equal
                     (result "close" |> historyText)
-                    (Json.write
-                        {|
-                            session_id = sid
-                            closed = true
-                            worktree_id = wt.id
-                            worktree_state = "sealed"
-                            diff_summary = "modified edits"
-                        |})
+                    (J.objectText
+                        [
+                            "closed", J.boolean true
+                            "diff_summary", J.text "modified edits"
+                            "session_id", J.text sid
+                            "worktree_id", J.text wt.id
+                            "worktree_state", J.text "sealed"
+                        ])
                     "settled close receipt"
 
                 Expect.equal
@@ -6134,22 +6096,22 @@ let private privateChildTests =
 
                     let args =
                         if keepOpen then
-                            Json.write
-                                {|
-                                    prompt = "work"
-                                    model = "worker"
-                                    workspace = workspace
-                                    wait = true
-                                    auto_close = false
-                                |}
+                            J.objectText
+                                [
+                                    "auto_close", J.boolean false
+                                    "model", J.text "worker"
+                                    "prompt", J.text "work"
+                                    "wait", J.boolean true
+                                    "workspace", J.text workspace
+                                ]
                         else
-                            Json.write
-                                {|
-                                    prompt = "work"
-                                    model = "worker"
-                                    workspace = workspace
-                                    wait = true
-                                |}
+                            J.objectText
+                                [
+                                    "model", J.text "worker"
+                                    "prompt", J.text "work"
+                                    "wait", J.boolean true
+                                    "workspace", J.text workspace
+                                ]
 
                     invoke f parent [ call "spawn" "agent_spawn" args ]
 
@@ -6164,9 +6126,7 @@ let private privateChildTests =
                         Expect.equal child.autoClose (not keepOpen) "stored option"
 
                         let receipt =
-                            outcomeOf f parent "spawn"
-                            |> historyText
-                            |> Json.read<System.Text.Json.JsonElement>
+                            outcomeOf f parent "spawn" |> historyText |> System.Text.Json.JsonElement.Parse
 
                         Expect.equal
                             (receipt.GetProperty("auto_close").GetBoolean())
@@ -6190,12 +6150,12 @@ let private privateChildTests =
                                 call
                                     "send"
                                     "agent_send"
-                                    (Json.write
-                                        {|
-                                            session = sessionText child.id
-                                            message = "follow up"
-                                            wait = true
-                                        |})
+                                    (J.objectText
+                                        [
+                                            "message", J.text "follow up"
+                                            "session", J.text (sessionText child.id)
+                                            "wait", J.boolean true
+                                        ])
                             ]
 
                         do!
@@ -6299,12 +6259,12 @@ let private privateChildTests =
                             call
                                 "send"
                                 "agent_send"
-                                (Json.write
-                                    {|
-                                        session = sessionText child.id
-                                        message = "follow up"
-                                        wait = true
-                                    |})
+                                (J.objectText
+                                    [
+                                        "message", J.text "follow up"
+                                        "session", J.text (sessionText child.id)
+                                        "wait", J.boolean true
+                                    ])
                         ]
 
                     do!
@@ -6406,11 +6366,7 @@ let private privateChildTests =
                                     call
                                         "apply"
                                         "agent_manage"
-                                        (Json.write
-                                            {|
-                                                session = writerId
-                                                action = "apply"
-                                            |})
+                                        (J.objectText [ "action", J.text "apply"; "session", J.text writerId ])
                                 ])
 
                     parentModel.Reply(fun _ -> turn "applied A" [])
@@ -6482,12 +6438,12 @@ let private privateChildTests =
                                             }
                                     }
 
-                            Json.write
-                                {|
-                                    session = sessionText child.id
-                                    message = "wait"
-                                    wait = true
-                                |}
+                            J.objectText
+                                [
+                                    "message", J.text "wait"
+                                    "session", J.text (sessionText child.id)
+                                    "wait", J.boolean true
+                                ]
 
                     let release = signal ()
 
@@ -6861,21 +6817,13 @@ let private privateChildTests =
                     call
                         id
                         "agent_manage"
-                        (Json.write
-                            {|
-                                action = "close"
-                                session = sessionText child.id
-                            |})
+                        (J.objectText [ "action", J.text "close"; "session", J.text (sessionText child.id) ])
 
                 let follow =
                     call
                         "late"
                         "agent_send"
-                        (Json.write
-                            {|
-                                session = sessionText child.id
-                                message = "late"
-                            |})
+                        (J.objectText [ "message", J.text "late"; "session", J.text (sessionText child.id) ])
 
                 let approve () =
                     task {
@@ -6927,7 +6875,7 @@ let private privateChildTests =
                     f.Bodies root.id
                     |> List.pick (function
                         | MessageBody.Result("retry", TaskReply.Finished(Outcome.Returned [ Part.Text text ])) ->
-                            Some(Json.read<System.Text.Json.JsonElement> text)
+                            Some(System.Text.Json.JsonElement.Parse text)
                         | _ -> None)
 
                 Expect.equal
@@ -7275,14 +7223,9 @@ let private worktreeReclamationTests =
                 let apply caller id reclaim =
                     let args =
                         match reclaim with
-                        | None -> Json.write {| session = sid; action = "apply" |}
+                        | None -> J.objectText [ "action", J.text "apply"; "session", J.text sid ]
                         | Some value ->
-                            Json.write
-                                {|
-                                    session = sid
-                                    action = "apply"
-                                    reclaim = value
-                                |}
+                            J.objectText [ "action", J.text "apply"; "reclaim", J.boolean value; "session", J.text sid ]
 
                     invoke f caller [ call id "agent_manage" args ]
 
@@ -7375,15 +7318,15 @@ let private worktreeReclamationTests =
                 let check id state =
                     Expect.equal
                         (outcomeOf f parent id |> historyText)
-                        (Json.write
-                            {|
-                                session_id = sid
-                                worktree_id = wt.id
-                                applied = true
-                                target_dir = "/work"
-                                worktree_state = state
-                                stat = "one file"
-                            |})
+                        (J.objectText
+                            [
+                                "applied", J.boolean true
+                                "session_id", J.text sid
+                                "stat", J.text "one file"
+                                "target_dir", J.text "/work"
+                                "worktree_id", J.text wt.id
+                                "worktree_state", J.text state
+                            ])
                         "apply receipt"
 
                 check "keep" "sealed"
@@ -8136,13 +8079,13 @@ let private unifiedHostTests =
                 Expect.isNone record.facts "spawn has no task-specific facts"
 
                 let receipt =
-                    Json.write
-                        {|
-                            session_id = sessionText child.id
-                            worktree_id = wt.id
-                            auto_close = false
-                            base_commit = "abc"
-                        |}
+                    J.objectText
+                        [
+                            "auto_close", J.boolean false
+                            "base_commit", J.text "abc"
+                            "session_id", J.text (sessionText child.id)
+                            "worktree_id", J.text wt.id
+                        ]
 
                 Expect.equal
                     record.state
@@ -8684,12 +8627,12 @@ let private groupTests =
                         call
                             id
                             "group_post"
-                            (Json.write
-                                {|
-                                    message = text
-                                    wake = targets
-                                    wait = wait
-                                |})
+                            (J.objectText
+                                [
+                                    "message", J.text text
+                                    "wait", J.boolean wait
+                                    "wake", J.items J.text targets
+                                ])
 
                     f.model.Reply(fun _ ->
                         turn
@@ -8763,12 +8706,12 @@ let private groupTests =
                             call
                                 "send"
                                 "agent_send"
-                                (Json.write
-                                    {|
-                                        session = sessionText child.id
-                                        message = "private"
-                                        wait = true
-                                    |})
+                                (J.objectText
+                                    [
+                                        "message", J.text "private"
+                                        "session", J.text (sessionText child.id)
+                                        "wait", J.boolean true
+                                    ])
                         ])
 
                 f.model.Reply(fun _ -> turn "lead finished" [])

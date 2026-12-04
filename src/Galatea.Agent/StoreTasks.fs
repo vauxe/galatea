@@ -14,7 +14,7 @@ module internal StoreTasks =
             callId = reader.GetString 2
             name = reader.GetString 3
             arguments = reader.GetString 4
-            state = Json.read<TaskState>(reader.GetString 5)
+            state = StoreJson.decodeTaskState (reader.GetString 5)
             facts = text reader 10 |> Option.map TaskFactsJson.read
             output = FileRef(reader.GetString 6)
             startedAt = integer reader 7 |> Option.map ofUnix
@@ -31,7 +31,7 @@ module internal StoreTasks =
 
     let taskStateIn transaction (TaskId id) =
         query transaction "SELECT state FROM tasks WHERE id = @id;" [ "@id", box id ] (fun reader ->
-            Json.read<TaskState>(reader.GetString 0))
+            StoreJson.decodeTaskState (reader.GetString 0))
         |> List.tryHead
 
     let setTaskStateWithFacts transaction (TaskId id) state now (facts: TaskFacts option) =
@@ -45,7 +45,7 @@ module internal StoreTasks =
                WHERE id = @id;"""
             [
                 "@facts", optional (Option.map TaskFactsJson.write facts)
-                "@state", box (Json.write state)
+                "@state", box (StoreJson.encodeTaskState state)
                 "@running", box (if state = TaskState.Running then 1L else 0L)
                 "@done", box doneValue
                 "@now", box (toUnix now)
@@ -93,8 +93,8 @@ module internal StoreTasks =
                   ORDER BY rowid;"
                 [
                     "@session", box session
-                    "@turns", box (Json.write turns)
-                    "@tasks", box (Json.write explicitIds)
+                    "@turns", box (StoreJson.strings turns)
+                    "@tasks", box (StoreJson.strings explicitIds)
                 ]
                 readTask
 
@@ -123,7 +123,7 @@ module internal StoreTasks =
             query
                 transaction
                 $"SELECT %s{taskColumns} FROM tasks WHERE done = 0 AND session_id IN (SELECT value FROM json_each(@ids)) ORDER BY rowid;"
-                [ "@ids", box (Json.write ids) ]
+                [ "@ids", box (StoreJson.strings ids) ]
                 readTask
             |> List.groupBy _.session
             |> Map.ofList
@@ -145,7 +145,7 @@ module internal StoreTasks =
                 "@call", box call.id
                 "@name", box call.name
                 "@arguments", box call.arguments
-                "@state", box (Json.write state)
+                "@state", box (StoreJson.encodeTaskState state)
                 "@done", box doneValue
                 "@output", box outputText
             ]

@@ -39,8 +39,8 @@ module internal ToolArguments =
     let tryText (value: JsonElement) =
         if value.ValueKind = JsonValueKind.String then
             try
-                JsonSerializer.Deserialize<string>(value) |> Option.ofObj
-            with :? JsonException ->
+                value.GetString() |> Option.ofObj
+            with :? InvalidOperationException ->
                 None
         else
             None

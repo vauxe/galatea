@@ -140,7 +140,7 @@ module Permissions =
     let urlHost (uri: Uri) =
         match parseIp uri.IdnHost with
         | Some ip when ip.IsIPv4MappedToIPv6 -> ip.MapToIPv4().ToString()
-        | Some ip when ip.AddressFamily = AddressFamily.InterNetworkV6 -> $"[%O{ip}]"
+        | Some ip when ip.AddressFamily = AddressFamily.InterNetworkV6 -> "[" + ip.ToString() + "]"
         | Some ip -> ip.ToString()
         | None -> uri.IdnHost.ToLowerInvariant().TrimEnd('.')
 

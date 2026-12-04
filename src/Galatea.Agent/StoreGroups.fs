@@ -248,7 +248,7 @@ module internal GroupStore =
                     postId
                     |> Option.map (fun key ->
                         let digest =
-                            Json.write (id, sender, content, dispatch)
+                            StoreJson.groupPost id sender content dispatch
                             |> Encoding.UTF8.GetBytes
                             |> SHA256.HashData
                             |> Convert.ToHexString
@@ -387,7 +387,7 @@ module internal GroupStore =
                          + " FROM group_messages WHERE group_id=@group AND seq>@after AND seq IN (SELECT value FROM json_each(@seqs)) ORDER BY seq LIMIT @limit")
                         [
                             group id
-                            "@seqs", box (Json.write seqs)
+                            "@seqs", box (JsonOutput.items JsonOutput.number seqs |> JsonOutput.render)
                             "@after", box after
                             "@limit", box limit
                         ]

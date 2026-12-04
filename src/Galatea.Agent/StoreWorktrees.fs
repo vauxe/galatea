@@ -63,7 +63,7 @@ module internal StoreWorktrees =
             then
                 None
             else
-                match (Json.read<Settings>(r.GetString 1)).workspace with
+                match (StoreJson.decodeSettings (r.GetString 1)).workspace with
                 | Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) when wt.id = worktreeId -> Some id
                 | Workspace.Dir(path, _) when tree |> Option.exists (fun wt -> overlaps path wt.path) -> Some id
                 | _ -> None)

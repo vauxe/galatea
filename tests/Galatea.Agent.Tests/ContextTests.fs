@@ -760,7 +760,11 @@ let tests =
                     <| fun () ->
                         let parse = SessionQuery.parse
                         let sql = String('界', 5461) + "x"
-                        Expect.equal (parse (Json.write {| sql = sql |})) (Ok sql) "16384 UTF-8 bytes"
+
+                        Expect.equal
+                            (parse (JsonOutput.objectText [ "sql", JsonOutput.text sql ]))
+                            (Ok sql)
+                            "16384 UTF-8 bytes"
 
                         for arguments in
                             [
@@ -772,7 +776,7 @@ let tests =
                                 """{"sql":"x","limit":2}"""
                                 """{"sql":"x","sql":"y"}"""
                                 """{"\uD800":"x","sql":"SELECT 1"}"""
-                                Json.write {| sql = sql + "x" |}
+                                JsonOutput.objectText [ "sql", JsonOutput.text (sql + "x") ]
                             ] do
                             Expect.isError (parse arguments) "invalid arguments"
 

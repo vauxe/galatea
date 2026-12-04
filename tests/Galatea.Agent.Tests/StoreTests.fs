@@ -822,11 +822,11 @@ let private storageRegressions =
                         CancellationToken.None
                     )
                     |> Result.defaultWith failtest
-                    |> Json.read<JsonElement>
+                    |> JsonElement.Parse
 
                 Expect.equal
                     (stored.GetProperty("rows").[0].[0].GetString() |> nonNull)
-                    (Json.write (Set.toList expected))
+                    (StoreJson.strings (Set.toList expected))
                     "sorted persisted JSON"
 
                 store.CloseSessions([ s.id ], now) |> ignore
@@ -1301,10 +1301,13 @@ let private todoTests =
                            VALUES ('first', 'legacy', 'user', @body, 0, 'first');
                            INSERT INTO messages_fts(rowid, body_text) VALUES (1, 'old input');"""
 
-                    command.Parameters.AddWithValue("@settings", Json.write settings) |> ignore
-                    command.Parameters.AddWithValue("@spent", Json.write Usage.zero) |> ignore
+                    command.Parameters.AddWithValue("@settings", StoreJson.encodeSettings settings)
+                    |> ignore
 
-                    command.Parameters.AddWithValue("@body", Json.write (user "old input"))
+                    command.Parameters.AddWithValue("@spent", StoreJson.encodeUsage Usage.zero)
+                    |> ignore
+
+                    command.Parameters.AddWithValue("@body", StoreJson.encodeBody (user "old input"))
                     |> ignore
 
                     command.ExecuteNonQuery() |> ignore
@@ -2024,6 +2027,62 @@ let tests =
         "store"
         [
             testList
+                "SQLite v1 JSON/unit"
+                [
+                    testCase "agent post receipts retain escaped content, handles and routing order"
+                    <| fun () ->
+                        for dispatch, expected in
+                            [
+                                GroupDispatch.NoteOnly, "\"NoteOnly\""
+                                GroupDispatch.Coordinator, "\"Coordinator\""
+                                GroupDispatch.All GroupOrder.Parallel, """{"All":["Parallel"]}"""
+                                GroupDispatch.Handles([ "é"; "乙" ], GroupOrder.Serial),
+                                """{"Handles":[["\u00E9","\u4E59"],"Serial"]}"""
+                            ] do
+                            Expect.equal
+                                (StoreJson.groupPost (GroupId "g") (Some(SessionId "s")) "中😀" dispatch)
+                                ("""["g","s","\u4E2D\uD83D\uDE00",""" + expected + "]")
+                                "receipt input bytes"
+
+                    testCase "v1 readers require complete fields and exact union arity"
+                    <| fun () ->
+                        for body in
+                            [
+                                """{"Summary":[]}"""
+                                """{"Notice":["one","two"]}"""
+                                """{"Input":["User",[{"Text":[null]}]]}"""
+                                """{"Summary":["one"],"Notice":["two"]}"""
+                                """{"Assistant":[{"model":"m"}]}"""
+                            ] do
+                            Expect.throwsT<JsonException> (fun () -> StoreJson.decodeBody body |> ignore) body
+
+                    testCase "v1 records validate every occurrence of known fields"
+                    <| fun () ->
+                        let body model =
+                            """{"Assistant":[{"""
+                            + model
+                            + """"parts":[],"calls":[],"reasoning":null,"native":null,"usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"stop":"Natural"}]}"""
+
+                        Expect.throwsT<JsonException>
+                            (fun () -> body """"model":null,"model":"m",""" |> StoreJson.decodeBody |> ignore)
+                            "a later model cannot hide an invalid model"
+
+                        Expect.equal
+                            (body """"model":"old","extra":5,"model":"m",""" |> StoreJson.decodeBody)
+                            (body """"model":"m",""" |> StoreJson.decodeBody)
+                            "valid duplicates keep the last value and unknown fields are ignored"
+
+                    testCase "v1 records reject malformed property names in any position"
+                    <| fun () ->
+                        let usage = """"input":0,"output":0,"cacheRead":0,"cacheWrite":0"""
+                        let invalid = """"\uD800":null"""
+
+                        for fields in [ invalid + "," + usage; usage + "," + invalid ] do
+                            Expect.throwsT<JsonException>
+                                (fun () -> StoreJson.decodeUsage ("{" + fields + "}") |> ignore)
+                                "an unknown property name must still decode"
+                ]
+            testList
                 "facts/unit"
                 [
                     testCase "only complete shell facts round-trip"
@@ -2152,7 +2211,7 @@ let tests =
                                 let json =
                                     store.QueryHistory(root, sql, 30000, CancellationToken.None)
                                     |> Result.defaultWith failtest
-                                    |> Json.read<JsonElement>
+                                    |> JsonElement.Parse
 
                                 json.GetProperty("rows").GetRawText()
 
@@ -2263,7 +2322,7 @@ let tests =
                             let result =
                                 store.QueryHistory(session, sql, 30000, CancellationToken.None)
                                 |> Result.defaultWith failtest
-                                |> Json.read<JsonElement>
+                                |> JsonElement.Parse
 
                             Expect.equal
                                 (result.GetProperty("rows").GetRawText())
@@ -2289,7 +2348,7 @@ let tests =
 
                             Expect.stringContains result "\"文字😀\"" "readable column name"
                             Expect.stringContains result text "12,000 readable Chinese characters fit inline"
-                            let data = Json.read<JsonElement> result
+                            let data = JsonElement.Parse result
                             let row = data.GetProperty("rows").[0]
                             Expect.equal (row.[1].GetString()) @"😀\uD83D\uDE00" "literal escapes survive"
                             Expect.isFalse (data.GetProperty("truncated").GetBoolean()) "complete row")
@@ -2304,7 +2363,7 @@ let tests =
                             let rows sql =
                                 store.QueryHistory(session, sql, 30000, CancellationToken.None)
                                 |> Result.defaultWith failtest
-                                |> Json.read<JsonElement>
+                                |> JsonElement.Parse
                                 |> fun value -> value.GetProperty("rows")
 
                             Expect.equal
@@ -2428,7 +2487,7 @@ let tests =
                             let read limit sql =
                                 let text = query limit sql |> Result.defaultWith failtest
                                 Expect.isLessThanOrEqual text.Length limit "entire encoded envelope"
-                                Json.read<JsonElement> text
+                                JsonElement.Parse text
 
                             let verify limit sql count truncated =
                                 let result = read limit sql

@@ -28,6 +28,8 @@ type internal HostBuiltInsPorts =
     }
 
 module internal HostBuiltIns =
+    module J = JsonOutput
+
     let todo arguments =
         let parseItem (item: JsonElement) =
             if item.ValueKind <> JsonValueKind.Object then
@@ -257,13 +259,13 @@ module internal HostBuiltIns =
                             yieldPrivateTurn ports current.id yieldTurn
 
                         let text =
-                            Json.write
-                                {|
-                                    session_id = sid
-                                    auto_close = child.autoClose
-                                    worktree_id = wt |> Option.map _.id
-                                    base_commit = wt |> Option.map _.baseCommit
-                                |}
+                            J.objectText
+                                [
+                                    "auto_close", J.boolean child.autoClose
+                                    "base_commit", J.optional J.text (wt |> Option.map _.baseCommit)
+                                    "session_id", J.text sid
+                                    "worktree_id", J.optional J.text (wt |> Option.map _.id)
+                                ]
 
                         return ToolResult.ofOutcome (Outcome.Returned [ Part.Text text ])
         }
@@ -384,20 +386,20 @@ module internal HostBuiltIns =
                         ports.runtime.Close(fun () ->
                             if authorized () then
                                 ports.stopSession child
-                                Ok(Json.write {| session_id = sid; stopped = true |})
+                                Ok(J.objectText [ "session_id", J.text sid; "stopped", J.boolean true ])
                             else
                                 Error "An open owned private child is required.")
                         |> Task.FromResult
                     | Bind request ->
                         ports.bindChild authorized child request
                         |> Result.map (fun s ->
-                            Json.write
-                                {|
-                                    session_id = sid
-                                    provider = s.providerProfile
-                                    model = s.model
-                                    reasoning_effort = s.effort
-                                |})
+                            J.objectText
+                                [
+                                    "model", J.text s.model
+                                    "provider", J.optional J.text s.providerProfile
+                                    "reasoning_effort", J.optional J.text s.effort
+                                    "session_id", J.text sid
+                                ])
                         |> Task.FromResult
                     | Apply reclaim ->
                         ports.runtime.Close(fun () ->
@@ -422,15 +424,15 @@ module internal HostBuiltIns =
                                             return
                                                 applied
                                                 |> Result.map (fun (row, stat) ->
-                                                    Json.write
-                                                        {|
-                                                            session_id = sid
-                                                            worktree_id = wt.id
-                                                            applied = true
-                                                            target_dir = dir
-                                                            worktree_state = StoreWorktrees.key row.state
-                                                            stat = stat
-                                                        |})
+                                                    J.objectText
+                                                        [
+                                                            "applied", J.boolean true
+                                                            "session_id", J.text sid
+                                                            "stat", J.text stat
+                                                            "target_dir", J.text dir
+                                                            "worktree_id", J.text wt.id
+                                                            "worktree_state", J.text (StoreWorktrees.key row.state)
+                                                        ])
                                         }
                                     | _, None -> Task.FromResult(Error "The child must own a managed worktree.")
                                     | _ ->
@@ -446,14 +448,15 @@ module internal HostBuiltIns =
                             return
                                 closed
                                 |> Result.map (fun wt ->
-                                    Json.write
-                                        {|
-                                            session_id = sid
-                                            closed = true
-                                            worktree_id = wt |> Option.map _.id
-                                            worktree_state = wt |> Option.map (_.state >> StoreWorktrees.key)
-                                            diff_summary = wt |> Option.bind _.diffSummary
-                                        |})
+                                    J.objectText
+                                        [
+                                            "closed", J.boolean true
+                                            "diff_summary", J.optional J.text (wt |> Option.bind _.diffSummary)
+                                            "session_id", J.text sid
+                                            "worktree_id", J.optional J.text (wt |> Option.map _.id)
+                                            "worktree_state",
+                                            J.optional J.text (wt |> Option.map (_.state >> StoreWorktrees.key))
+                                        ])
                         }
 
                 return
@@ -627,28 +630,25 @@ module internal HostBuiltIns =
                     | None -> Outcome.Cancelled
                     | Some(Error reason) -> Outcome.Failed reason
                     | Some(Ok()) ->
-                        let rows =
-                            loaded
-                            |> List.map (fun a ->
-                                {|
-                                    name = a.spec.name
-                                    server = ToolSearch.server a
-                                    description = a.spec.description
-                                    already_loaded = current.activatedTools.Contains a.spec.name
-                                |})
+                        let row (adapter: ToolAdapter) =
+                            J.fields
+                                [
+                                    "already_loaded", J.boolean (current.activatedTools.Contains adapter.spec.name)
+                                    "description", J.text adapter.spec.description
+                                    "name", J.text adapter.spec.name
+                                    "server", J.text (ToolSearch.server adapter)
+                                ]
 
-                        Outcome.Returned
-                            [
-                                Part.Text(
-                                    Json.write
-                                        {|
-                                            loaded = rows
-                                            total_matches = total
-                                            truncated = total > loaded.Length
-                                            not_found = missing
-                                        |}
-                                )
-                            ]
+                        let result =
+                            J.objectText
+                                [
+                                    "loaded", J.items row loaded
+                                    "not_found", J.items J.text missing
+                                    "total_matches", J.number (int64 total)
+                                    "truncated", J.boolean (total > loaded.Length)
+                                ]
+
+                        Outcome.Returned [ Part.Text result ]
 
     let runTool
         (ports: HostBuiltInsPorts)

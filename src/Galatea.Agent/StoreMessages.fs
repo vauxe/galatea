@@ -38,7 +38,7 @@ module internal StoreMessages =
             session = SessionId(reader.GetString 1)
             parent = text reader 2 |> Option.map MessageId
             at = ofUnix (reader.GetInt64 3)
-            body = Json.read<MessageBody>(reader.GetString 4)
+            body = StoreJson.decodeBody (reader.GetString 4)
         }
 
     let messageColumns = "id, session_id, parent_id, created_at, body"
@@ -127,7 +127,7 @@ module internal StoreMessages =
                     "@background", optional (backgroundTaskId body)
                     "@todo", box (StoredTodo.ofBody body).IsSome
                     "@error", box (MessageClassification.hasError body)
-                    "@body", box (Json.write body)
+                    "@body", box (StoreJson.encodeBody body)
                     "@at", box (toUnix at)
                 ]
                 (fun reader -> reader.GetInt64 0)

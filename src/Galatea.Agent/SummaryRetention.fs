@@ -75,13 +75,10 @@ module internal SummaryRetention =
             | None -> ""
             | Some items ->
                 let json =
-                    items
-                    |> List.map (fun (item: TodoItem) ->
-                        {|
-                            title = item.title
-                            status = TodoStatus.key item.status
-                        |})
-                    |> Json.write
+                    JsonOutput.items
+                        (fun (item: TodoItem) -> JsonOutput.todoItem item.title (TodoStatus.key item.status))
+                        items
+                    |> JsonOutput.render
 
                 "\n\nCurrent todo list:\n" + json
 

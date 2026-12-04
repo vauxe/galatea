@@ -439,7 +439,7 @@ type Store
                 query
                     tx
                     (StoreWorktrees.select + " WHERE id IN (SELECT value FROM json_each(@ids))")
-                    [ "@ids", box (Json.write ids) ]
+                    [ "@ids", box (StoreJson.strings ids) ]
                     StoreWorktrees.read
                 |> List.map (fun tree -> tree.id, tree)
                 |> Map.ofList
@@ -518,7 +518,7 @@ type Store
                 tx
                 (StoreWorktrees.select
                  + " WHERE owner_session_id IN (SELECT value FROM json_each(@owners)) ORDER BY id")
-                [ "@owners", box (Json.write owners) ]
+                [ "@owners", box (StoreJson.strings owners) ]
                 StoreWorktrees.read)
 
     member internal _.ReserveCheckoutSlot(limit) =
@@ -818,7 +818,7 @@ type Store
                     execute
                         tx
                         "UPDATE sessions SET activated_tools=@tools WHERE id=@id;"
-                        [ "@id", box sid; "@tools", box (Json.write (Set.toList activated)) ]
+                        [ "@id", box sid; "@tools", box (StoreJson.strings (Set.toList activated)) ]
                     |> ignore
 
                 Ok activated
@@ -960,8 +960,8 @@ type Store
                     "UPDATE sessions SET title = @title, settings = @settings, spent = @spent, budget = @budget, closed = @closed WHERE id = @id;"
                     [
                         "@title", optional next.title
-                        "@settings", box (Json.write next.settings)
-                        "@spent", box (Json.write next.spent)
+                        "@settings", box (StoreJson.encodeSettings next.settings)
+                        "@spent", box (StoreJson.encodeUsage next.spent)
                         "@budget", optional next.budget
                         "@closed", box (if next.closed then 1L else 0L)
                         "@id", box id
@@ -978,13 +978,16 @@ type Store
                     """SELECT id, spent FROM sessions
                        WHERE id = @id OR id = (SELECT root_id FROM sessions WHERE id = @id);"""
                     [ "@id", box id ]
-                    (fun reader -> reader.GetString 0, Json.read<Usage>(reader.GetString 1))
+                    (fun reader -> reader.GetString 0, StoreJson.decodeUsage (reader.GetString 1))
 
             for target, spent in targets do
                 execute
                     transaction
                     "UPDATE sessions SET spent = @spent WHERE id = @id;"
-                    [ "@id", box target; "@spent", box (Json.write (Usage.add spent usage)) ]
+                    [
+                        "@id", box target
+                        "@spent", box (StoreJson.encodeUsage (Usage.add spent usage))
+                    ]
                 |> ignore)
 
     member internal _.Bind(SessionId id as session, change: Settings -> Settings) =
@@ -1010,7 +1013,7 @@ type Store
                         execute
                             transaction
                             "UPDATE sessions SET settings = @settings WHERE id = @id;"
-                            [ "@settings", box (Json.write next); "@id", box id ]
+                            [ "@settings", box (StoreJson.encodeSettings next); "@id", box id ]
                         |> ignore
 
                         Ok()))
@@ -1177,7 +1180,7 @@ type Store
                                 transaction
                                 "UPDATE sessions SET settings = @settings, budget = COALESCE(@budget, budget) WHERE id = @id;"
                                 [
-                                    "@settings", box (Json.write next)
+                                    "@settings", box (StoreJson.encodeSettings next)
                                     "@budget", optional budget
                                     "@id", box id
                                 ]
@@ -1277,7 +1280,7 @@ type Store
                                      AND b.kind = 'result' AND json_extract(m.body, @resultCall) = @call
                                    ORDER BY b.depth DESC LIMIT 1;""")
                             ([ "@call", box call; "@resultCall", box StorePath.resultCallId ] @ parameters)
-                            (fun reader -> Json.read<MessageBody>(reader.GetString 0))
+                            (fun reader -> StoreJson.decodeBody (reader.GetString 0))
                         |> List.tryPick (function
                             | MessageBody.Result(_, TaskReply.Finished outcome) -> Some outcome
                             | MessageBody.Result(_, TaskReply.Started(TaskId task, _)) ->
@@ -1285,7 +1288,7 @@ type Store
                                     transaction
                                     "SELECT state FROM tasks WHERE id = @task AND session_id = @session AND done = 1;"
                                     [ "@task", box task; "@session", box sid ]
-                                    (fun reader -> Json.read<TaskState>(reader.GetString 0))
+                                    (fun reader -> StoreJson.decodeTaskState (reader.GetString 0))
                                 |> List.tryPick (function
                                     | TaskState.Done outcome -> Some outcome
                                     | _ -> None)
@@ -1434,7 +1437,7 @@ type Store
                         """SELECT m.id,m.session_id,m.parent_id,m.created_at,m.body
                            FROM json_each(@ids) AS keys JOIN messages m ON m.id=keys.value
                            WHERE m.session_id=@session ORDER BY keys.key"""
-                        [ "@ids", box (Json.write keys); "@session", box sid ]
+                        [ "@ids", box (StoreJson.strings keys); "@session", box sid ]
                         readMessage
 
             if
@@ -1511,11 +1514,10 @@ type Store
                             title = text r 2
                             lastActivity = r.GetInt64 3
                             closed = r.GetBoolean 4
-                            directory = text r 5 |> Option.bind (fun json -> (Json.read<Settings> json).directory)
-                            firstUser = text r 6 |> Option.map Json.read<Part list>
-                            taskStates =
-                                Json.read<(string * TaskState) list>(r.GetString 7)
-                                |> List.map (fun (id, state) -> TaskId id, state)
+                            directory =
+                                text r 5 |> Option.bind (fun json -> (StoreJson.decodeSettings json).directory)
+                            firstUser = text r 6 |> Option.map StoreJson.readParts
+                            taskStates = StoreJson.readTaskStates (r.GetString 7)
                         })
 
             version, rows)
@@ -1529,7 +1531,10 @@ type Store
             else
                 let keys = ids |> List.map (fun (SessionId id) -> id)
 
-                listDetails tx "WHERE id IN (SELECT value FROM json_each(@ids))" [ "@ids", box (Json.write keys) ]
+                listDetails
+                    tx
+                    "WHERE id IN (SELECT value FROM json_each(@ids))"
+                    [ "@ids", box (StoreJson.strings keys) ]
                 |> List.map (fun ((row, _, _) as details) -> row.session.id, details)
                 |> Map.ofList
                 |> fun rows -> Some(ids |> List.map (fun id -> rows[id])))
@@ -1602,7 +1607,7 @@ type Store
                         CacheAuditEntry.Assistant(
                             MessageId(row.GetString 1),
                             row.GetString 2,
-                            Json.read<Usage>(row.GetString 3)
+                            StoreJson.decodeUsage (row.GetString 3)
                         ))
 
         transaction.Commit()
@@ -1685,13 +1690,16 @@ type Store
                 GroupRows.cancelSession transaction (SessionId sid) DateTimeOffset.UtcNow
                 |> ignore
 
-            let json = Json.write removed
+            let json = StoreJson.strings removed
 
             execute
                 transaction
                 """DELETE FROM worktrees WHERE state IN ('reclaim_pending', 'reclaimed')
                                    AND id IN (SELECT value FROM json_each(@reclaimed)) AND owner_session_id IN (SELECT value FROM json_each(@ids))"""
-                [ "@reclaimed", box (Json.write (defaultArg reclaimed [])); "@ids", box json ]
+                [
+                    "@reclaimed", box (StoreJson.strings (defaultArg reclaimed []))
+                    "@ids", box json
+                ]
             |> ignore
 
             execute

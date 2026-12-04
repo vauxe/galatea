@@ -30,7 +30,7 @@ module internal HostModel =
                     return
                         Error
                             { error with
-                                message = $"%s{error.message} Automatic retry stopped. Retry after %O{wait}."
+                                message = $"%s{error.message} Automatic retry stopped. Retry after %s{wait.ToString()}."
                             }
                 | Error error, delay :: rest ->
                     match Loop.jitteredRetryWait (Random.Shared.NextDouble()) error delay with
