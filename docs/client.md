@@ -238,7 +238,7 @@ Problem codes (`problem.code`):
 | `unavailable` | Host or Session is stopping, request timed out, or a provider retry is pending. |
 | `internal` | Unexpected host error; other requests continue normally. |
 
-[`protocol.schema.json`](../src/Galatea.App/Protocol/protocol.schema.json) is the generated JSON Schema for every request and notification. A test fails when it drifts; regenerate it with `GALATEA_UPDATE_SCHEMA=1`. Both ends decode strictly and reject unknown fields. Host payloads omit absent members and never emit `null`; requests accept `null` only where documented.
+[`protocol.schema.json`](../src/Galatea.Protocol/Protocol/protocol.schema.json) is the generated JSON Schema for every request and notification. A test fails when it drifts; regenerate it with `GALATEA_UPDATE_SCHEMA=1`. Both ends decode strictly and reject unknown fields. Host payloads omit absent members and never emit `null`; requests accept `null` only where documented.
 
 ### Session snapshots
 
@@ -308,7 +308,7 @@ Send `{"kind":"settings","id":"read","operation":"get"}` to retrieve a snapshot.
 | `restart_required` | `true` if the saved MCP configuration differs from the last successfully loaded configuration. |
 | `notices` | Optional messages from the reload, including a failure to activate newly saved MCP settings. The host may summarize omitted notices to fit the reply byte limit. |
 
-`SettingsSnapshot` includes the additive `provider_readiness` and `preset_env_present` fields (plus optional `default_chatgpt`) as defined in the [protocol schema](../src/Galatea.App/Protocol/protocol.schema.json). They reveal no secret values and do not test remote authentication. See [Setup wizard](configuration.md#setup-wizard) for host restart and setup behavior.
+`SettingsSnapshot` includes the additive `provider_readiness` and `preset_env_present` fields (plus optional `default_chatgpt`) as defined in the [protocol schema](../src/Galatea.Protocol/Protocol/protocol.schema.json). They reveal no secret values and do not test remote authentication. See [Setup wizard](configuration.md#setup-wizard) for host restart and setup behavior.
 
 An update replaces each supplied top-level section in one transaction from the client's perspective. Omitted sections retain their saved values. A `null` section removes it and restores its default. Send dependent changes together, for example when introducing a provider and selecting it.
 
@@ -332,11 +332,11 @@ Socket lines are capped at 1 MiB before decoding and blank lines are ignored. Ma
 
 ## Wire codec flow
 
-`Galatea.Protocol` (`src/Galatea.App/Protocol/`) defines the shared `Request` and `Notification` types and codecs without referencing `Galatea.Agent` domain or storage types:
+`Galatea.Protocol` (`src/Galatea.Protocol/Protocol/`) defines the shared `Request` and `Notification` types and codecs without referencing `Galatea.Agent` domain or storage types:
 
 ```text
 Client Request      -> ClientProtocol.encode -> JSON line -> Protocol.decode -> backend handler
 Client Notification <- ClientProtocol.decode <- JSON line <- Protocol.encode <- backend
 ```
 
-Transports use `BoundedLineReader` (`src/Galatea.App/Common/BoundedIO.fs`) for bounded UTF-8 framing; App validates domain preconditions after decoding.
+Transports use `BoundedLineReader` (`src/Galatea.Protocol/Common/BoundedIO.fs`) for bounded UTF-8 framing; App validates domain preconditions after decoding.

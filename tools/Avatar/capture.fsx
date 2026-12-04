@@ -1,5 +1,6 @@
 // Build avatar-native and the Debug App before running this opt-in hardware tool.
-#r "Galatea.App.dll"
+#r "Galatea.Protocol.dll"
+#r "Galatea.Client.dll"
 #r "StbImageSharp.dll"
 #r "Wcwidth.dll"
 
@@ -206,10 +207,11 @@ let reconstruct coverage fg bg =
         int (float bg + coverage * float (fg - bg) + 0.5)
 
 let width, height = columns * 8, rows * 16
-let sourceRoot = Path.Combine(repository, "src/Galatea.App/Avatar")
 
 let sources =
-    Directory.EnumerateFiles(sourceRoot, "*", SearchOption.AllDirectories)
+    [ "src/Galatea.Client/Avatar"; "src/Galatea.App/Avatar" ]
+    |> Seq.collect (fun path ->
+        Directory.EnumerateFiles(Path.Combine(repository, path), "*", SearchOption.AllDirectories))
     |> Seq.filter (fun p ->
         [ ".fs"; ".c"; ".cpp"; ".h"; ".wgsl"; ".bin" ]
         |> List.contains (Path.GetExtension p))
@@ -233,7 +235,8 @@ let textures =
 
 let binaryFiles =
     [|
-        yield Path.Combine(NativeLibraries.Directory, "Galatea.App.dll")
+        yield Path.Combine(NativeLibraries.Directory, "Galatea.Client.dll")
+        yield Path.Combine(NativeLibraries.Directory, "Galatea.Protocol.dll")
         yield!
             Directory.GetFiles(NativeLibraries.AssetDirectory)
             |> Array.filter (fun p -> [ ".so"; ".dll"; ".dylib" ] |> List.contains (Path.GetExtension p))

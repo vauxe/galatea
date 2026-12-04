@@ -30,7 +30,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="../../src/Galatea.App/Galatea.App.fsproj" />
+    <ProjectReference Include="../../src/Galatea.Client/Galatea.Client.fsproj" />
+    <ProjectReference Include="../../src/Galatea.Protocol/Galatea.Protocol.fsproj" />
   </ItemGroup>
 
 </Project>

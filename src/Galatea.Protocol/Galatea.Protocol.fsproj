@@ -1,0 +1,59 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <Compile Include="../Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
+    <Compile Include="../Shared/HostPaths.fs" Link="HostPaths.fs" />
+    <Compile Include="../Shared/GroupHandle.fs" Link="GroupHandle.fs" />
+    <Compile Include="Common/StrictJson.fs" />
+    <Compile Include="Common/WireValueContracts.fs" />
+    <Compile Include="Common/WireValue.fs" />
+    <Compile Include="Common/ResultWorkflow.fs" />
+    <Compile Include="Common/WireContract.fs" />
+    <Compile Include="Common/ProviderKind.fs" />
+    <Compile Include="Common/ProviderPresets.fs" />
+    <Compile Include="Common/ModelWindows.fs" />
+    <Compile Include="Common/ModelCatalog.fs" />
+    <Compile Include="Common/ModelReasoning.fs" />
+    <Compile Include="Common/Text.fs" />
+    <Compile Include="Common/HelperProcess.fs" />
+    <Compile Include="Common/ResourceCleanup.fs" />
+    <Compile Include="Common/UnicodeText.fs" />
+    <Compile Include="Common/HostFilePath.fs" />
+    <Compile Include="Common/SafeFs.fs" />
+    <Compile Include="Common/BoundedIO.fs" />
+    <Compile Include="Common/CommandProcess.fs" />
+    <Compile Include="Common/AgentDirectory.fs" />
+    <Compile Include="Common/ApiKeyStore.fs" />
+    <Compile Include="Common/HttpPool.fs" />
+    <Compile Include="Common/HttpBody.fs" />
+    <Compile Include="Common/ContentMedia.fs" />
+    <Compile Include="Protocol/ClientValues.fs" />
+    <Compile Include="Protocol/ClientContracts.fs" />
+    <Compile Include="Protocol/ConversationRecords.fs" />
+    <Compile Include="Protocol/SettingsContracts.fs" />
+    <Compile Include="Protocol/HistoryResponse.fs" />
+    <Compile Include="Protocol/SessionSnapshots.fs" />
+    <Compile Include="Protocol/CapabilityPage.fs" />
+    <Compile Include="Protocol/Collaboration.fs" />
+    <Compile Include="Protocol/Protocol.fs" />
+    <Compile Include="Protocol/ClientProtocol.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="default-config.json" LogicalName="Galatea.default-config.json" />
+    <EmbeddedResource Include="models.json" LogicalName="Galatea.models.json" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FSharp.SystemTextJson" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Galatea.Client" />
+    <InternalsVisibleTo Include="Galatea.Runtime" />
+    <InternalsVisibleTo Include="Galatea.App" />
+    <InternalsVisibleTo Include="Galatea.App.Tests" />
+    <InternalsVisibleTo Include="Galatea.Terminal.Tests" />
+  </ItemGroup>
+
+</Project>

@@ -179,7 +179,7 @@ let private startPty assembly arguments repository agentDirectory (environmentOv
         Linux.close master |> ignore
         reraise ()
 
-let private startClientWith = startPty typeof<HostConfiguration>.Assembly.Location
+let private startClientWith = startPty typeof<CliInvocation>.Assembly.Location
 let private startClient = startClientWith [ "attach" ]
 
 let private requireText (item: JsonElement) (key: string) =

@@ -49,7 +49,7 @@ This file defines the development workflow for Galatea. See [CONTRIBUTING.md](CO
 - Give each contract one owning document and link to it instead of duplicating rules. Check root summaries and links when a contract changes.
 - Keep `README.md`, `docs/configuration.md`, `docs/execution.md`, `docs/avatar.md`, and `SECURITY.md` aligned with running code. Record gaps and qualification boundaries only in `docs/status.md`.
 - Commit English source documents and localized README files under `docs/i18n/` (`README.md` and `docs/` remain authoritative). Optional root `*.zh-CN.md` mirrors stay local and CI ignores them.
-- Keep entry points and policy at the repository root and subsystem documentation in `docs/`. Reserve `src/Galatea.App/Instructions.md` for bundled runtime instructions and `src/Galatea.App/Guide.md` for the bundled offline guide.
+- Keep entry points and policy at the repository root and subsystem documentation in `docs/`. Reserve `src/Galatea.Runtime/Instructions.md` for bundled runtime instructions and `src/Galatea.Runtime/Guide.md` for the bundled offline guide.
 - Add ADRs only for expensive-to-reverse decisions once a repository ADR convention is established.
 
 ## Store compatibility
@@ -73,8 +73,8 @@ dotnet run --project tools/Build -- --target check
 | `build` | Locked restore and solution build |
 | `unit` | Build and unit suites |
 | `full` | Build, integration, and e2e suites |
-| `lint` | Tool restore, formatting check, source checks, doc link checks, locked restore, and dependency audit |
-| `quick` | Local lint checks (`source-check`, `doc-check`, `format-check`) and `unit` suites (skips online `audit` and `full`) |
+| `lint` | Tool restore, formatting check, doc link checks, locked restore, and dependency audit |
+| `quick` | Local lint checks (`doc-check`, `format-check`) and `unit` suites (skips online `audit` and `full`) |
 | `check` | `lint`, `unit`, and `full` (shared dependencies run once) |
 | `install` | Locked restore, Release publish of `Galatea.App`, and local install to `~/.local/bin/galatea` |
 | `format` | Tool restore and Fantomas formatting of `src`, `tests`, and `tools` |
@@ -104,7 +104,7 @@ Read [Testing](docs/testing.md) when adding tests or changing the runner. It own
 ## Formatting and CI
 
 - `Directory.Build.props` treats compiler warnings as errors.
-- `tools/Build/SourceChecks.fs` (run by the `source-check` target) enforces module-boundary dependencies across `src/` and catch-all handler rules and explicit `StringComparison` on `StartsWith`/`EndsWith` across `src/` and `tools/Build/`. Add catch-all handlers only to clean up before rethrowing, or at an owning operation or lifecycle boundary with a colocated `// boundary: <reason>` comment.
+- Keep project references aligned with the [dependency graph](ARCHITECTURE.md#responsibilities-and-dependencies). Use explicit `StringComparison` with `StartsWith` and `EndsWith`. Add catch-all handlers only to clean up before rethrowing, or at an owning operation or lifecycle boundary with a colocated `// boundary: <reason>` comment.
 - Application and build dependencies use NuGet Central Package Management with committed `packages.lock.json` files. The Build project restores itself in locked mode.
 - `.config/dotnet-tools.json` pins Fantomas.
 

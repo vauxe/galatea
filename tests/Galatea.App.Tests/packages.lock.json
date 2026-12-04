@@ -113,16 +113,39 @@
       "galatea.app": {
         "type": "Project",
         "dependencies": {
-          "AngleSharp": "[1.11.0, )",
-          "FSharp.SystemTextJson": "[1.4.36, )",
           "Galatea.Agent": "[1.0.0, )",
+          "Galatea.Client": "[1.0.0, )",
+          "Galatea.Protocol": "[1.0.0, )",
+          "Galatea.Runtime": "[1.0.0, )"
+        }
+      },
+      "galatea.client": {
+        "type": "Project",
+        "dependencies": {
+          "Galatea.Protocol": "[1.0.0, )",
           "Markdig": "[1.5.0, )",
+          "SkiaSharp": "[3.119.4, )",
+          "SkiaSharp.NativeAssets.Linux.NoDependencies": "[3.119.4, )",
+          "StbImageSharp": "[2.30.16, )",
+          "Wcwidth": "[4.0.1, )"
+        }
+      },
+      "galatea.protocol": {
+        "type": "Project",
+        "dependencies": {
+          "FSharp.SystemTextJson": "[1.4.36, )"
+        }
+      },
+      "galatea.runtime": {
+        "type": "Project",
+        "dependencies": {
+          "AngleSharp": "[1.11.0, )",
+          "Galatea.Agent": "[1.0.0, )",
+          "Galatea.Protocol": "[1.0.0, )",
           "Microsoft.IdentityModel.JsonWebTokens": "[8.23.0, )",
           "ModelContextProtocol.Core": "[2.4.0, )",
           "SkiaSharp": "[3.119.4, )",
           "SkiaSharp.NativeAssets.Linux.NoDependencies": "[3.119.4, )",
-          "StbImageSharp": "[2.30.16, )",
-          "Wcwidth": "[4.0.1, )",
           "YamlDotNet": "[18.1.0, )"
         }
       },

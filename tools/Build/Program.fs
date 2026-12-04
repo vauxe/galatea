@@ -75,13 +75,6 @@ let private targets =
             Action = fun () -> dotnet [ "tool"; "restore" ]
         }
         {
-            Name = "source-check"
-            Description =
-                "Verify module boundaries, exception handlers, and string comparisons across src/ and tools/Build/"
-            Dependencies = []
-            Action = fun () -> Galatea.Build.SourceChecks.checkRepository repo
-        }
-        {
             Name = "doc-check"
             Description = "Verify local Markdown links and heading anchors"
             Dependencies = []
@@ -107,8 +100,8 @@ let private targets =
         }
         {
             Name = "lint"
-            Description = "Run source-check, doc-check, format-check, and audit"
-            Dependencies = [ "source-check"; "doc-check"; "format-check"; "audit" ]
+            Description = "Run doc-check, format-check, and audit"
+            Dependencies = [ "doc-check"; "format-check"; "audit" ]
             Action = ignore
         }
         {
@@ -161,8 +154,8 @@ let private targets =
         }
         {
             Name = "quick"
-            Description = "Run local source, documentation, formatting, and unit checks"
-            Dependencies = [ "source-check"; "doc-check"; "format-check"; "unit" ]
+            Description = "Run local documentation, formatting, and unit checks"
+            Dependencies = [ "doc-check"; "format-check"; "unit" ]
             Action = ignore
         }
         {

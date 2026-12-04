@@ -35,23 +35,10 @@ module ModelReasoning =
 
     let private catalog =
         lazy
-            use stream =
-                typeof<ReasoningSupport>.Assembly.GetManifestResourceStream("Galatea.models.json")
-                |> nonNull
-
-            use document = JsonDocument.Parse stream
-
-            document.RootElement.GetProperty("models").EnumerateArray()
-            |> Seq.map (fun item ->
-                let get name =
-                    item.GetProperty(name: string).GetString() |> nonNull
-
-                let levels =
-                    item.GetProperty("supported_reasoning_levels").EnumerateArray()
-                    |> Seq.map (fun level -> level.GetString() |> nonNull)
-                    |> sanitizeLevels
-
-                (get "slug").ToLowerInvariant(), (levels, chooseDefault levels (Some(get "default_reasoning_level"))))
+            ModelCatalog.models.Value
+            |> Seq.map (fun model ->
+                let levels = sanitizeLevels model.reasoningLevels
+                model.slug.ToLowerInvariant(), (levels, chooseDefault levels (Some model.defaultReasoningLevel)))
             |> Map.ofSeq
 
     let private knownSupport kind endpoint (slug: string) =

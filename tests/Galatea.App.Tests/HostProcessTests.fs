@@ -328,6 +328,24 @@ let private helperProcessTests =
     testList
         "helper launch/unit"
         [
+            testCase "a foreign host resolves the app DLL from loaded assemblies before its base directory"
+            <| fun () ->
+                Fixtures.withDirectorySync "helper-locations-" (fun root ->
+                    let host = Path.Combine(root, "host")
+                    let protocol = Path.Combine(root, "library", "Galatea.Protocol.dll")
+                    let app = typeof<CliInvocation>.Assembly
+
+                    let resolve assemblies location =
+                        HelperProcess.hostedAppPath assemblies location host
+
+                    Expect.equal (resolve [ app ] protocol) app.Location "loaded app in its own directory"
+
+                    Expect.equal
+                        (resolve [] protocol)
+                        (Path.Combine(root, "library", "Galatea.App.dll"))
+                        "protocol sibling"
+
+                    Expect.equal (resolve [] "") (Path.Combine(host, "Galatea.App.dll")) "empty helper location")
             testCase "dotnet uses the running host even beside a native apphost"
             <| fun () ->
                 Fixtures.withDirectorySync "helper-host-" (fun directory ->

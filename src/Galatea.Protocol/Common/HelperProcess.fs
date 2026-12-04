@@ -4,6 +4,7 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Reflection
+open System.Runtime.Loader
 
 module internal HelperProcess =
     let private isDotnetMuxer (path: string) (assembly: string) =
@@ -32,14 +33,33 @@ module internal HelperProcess =
             else
                 "dotnet", [ assembly ]
 
+    let hostedAppPath (assemblies: Assembly seq) (helperLocation: string) baseDirectory =
+        assemblies
+        |> Seq.tryFind (fun assembly ->
+            not assembly.IsDynamic
+            && assembly.GetName().Name = "Galatea.App"
+            && assembly.Location <> "")
+        |> Option.map _.Location
+        |> Option.defaultWith (fun () ->
+            let directory =
+                if helperLocation = "" then
+                    baseDirectory
+                else
+                    Path.GetDirectoryName helperLocation |> nonNull
+
+            Path.Combine(directory, "Galatea.App.dll"))
+
     let startInfo arguments =
-        let assembly = Assembly.GetExecutingAssembly()
+        let assembly, isApp =
+            match Assembly.GetEntryAssembly() |> Option.ofObj with
+            | Some entry when entry.GetName().Name = "Galatea.App" -> entry.Location, true
+            | _ ->
+                let helper = Assembly.GetExecutingAssembly()
+                let context = AssemblyLoadContext.GetLoadContext helper |> nonNull
+                hostedAppPath context.Assemblies helper.Location AppContext.BaseDirectory, false
 
         let executable, prefix =
-            launchTarget
-                (Option.ofObj Environment.ProcessPath)
-                assembly.Location
-                (obj.ReferenceEquals(assembly, Assembly.GetEntryAssembly()))
+            launchTarget (Option.ofObj Environment.ProcessPath) assembly isApp
 
         let info =
             ProcessStartInfo(

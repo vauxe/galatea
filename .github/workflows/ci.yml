@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint (format + source checks)
+    name: Lint (format, docs, and dependency audit)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

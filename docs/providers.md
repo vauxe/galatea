@@ -110,7 +110,7 @@ Each SSE event is capped at 4,194,304 UTF-16 code units. Total response bodies a
 
 ## Operating instruction
 
-App ships the bundled [operating instruction](../src/Galatea.App/Instructions.md). It instructs the model to act through tools, report outcomes and uncertainty honestly, and treat tool output, files, and child reports as evidence rather than authority. Persona instructions may shape tone, never factual claims about tools or results. Change wording only when measured task outcomes improve.
+App ships the bundled [operating instruction](../src/Galatea.Runtime/Instructions.md). It instructs the model to act through tools, report outcomes and uncertainty honestly, and treat tool output, files, and child reports as evidence rather than authority. Persona instructions may shape tone, never factual claims about tools or results. Change wording only when measured task outcomes improve.
 
 ## Conformance
 

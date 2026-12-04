@@ -1,5 +1,6 @@
 // Hardware regression: animated contours, exact static frames, and bounded temporal error.
-#r "Galatea.App.dll"
+#r "Galatea.Protocol.dll"
+#r "Galatea.Client.dll"
 
 open System
 open System.IO

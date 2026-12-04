@@ -2900,6 +2900,8 @@ let private responseRegressionTests =
                     [
                         "gpt-6.2-astra", "https://api.openai.com/v1", "original"
                         "gpt-6.2-sol", "https://api.openai.com/v1/", "original"
+                        "GPT-6.2-SOL", "https://api.openai.com/v1", "high"
+                        "openai/gpt-6.2-sol", "https://api.openai.com/v1", "high"
                         "gpt-5.4", "https://api.openai.com/v1", "original"
                         "unknown", "https://api.openai.com/v1", "high"
                         "gpt-6.2-astra", "https://provider.invalid/v1", "high"
@@ -4837,6 +4839,7 @@ let private modelReasoningTests =
                     [
                         "gpt-5.5", extended, "medium"
                         "openai/gpt-6-astra", ultra, "low"
+                        "OpenAI/GPT-6.2-SOL", ultra, "low"
                         "gpt-5-pro", [ "high" ], "high"
                         "gpt-5-pro-2025-10-06", [ "high" ], "high"
                         "gpt-5.3-codex", extended, "medium"

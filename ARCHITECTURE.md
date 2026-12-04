@@ -163,62 +163,23 @@ Budgets are post-hoc: once recorded spend reaches the budget, no new step starts
 
 ## Responsibilities and dependencies
 
-`Galatea.Agent` is the core; `Galatea.App` supplies providers, tools, configuration, transports, and clients. Compile-time dependencies point strictly inward:
+The five production projects declare their compile-time dependencies in their project files.
 
-```text
-+-----------------------------------------------------------------------------+
-| Galatea.App  (CLI entry, adapters, transports, protocol, UI)                |
-|                                                                             |
-|  +-----------------------------------------------------------------------+  |
-|  | Program / Supervisor / Config / PrintClient / Maintenance            |  |
-|  +--------------+----------------------------------------+---------------+  |
-|                 |                                        |                  |
-|                 v                                        v                  |
-|  +-----------------------------+         +-------------------------------+  |
-|  | App.Tui (MVU state & views) |         | Backend (AgentBackend,        |  |
-|  |    |         |          |   |         |  Projection, Composition)     |  |
-|  |    v         v          |   |         |    |          |           |   |  |
-|  | Terminal   Avatar       |   |         |    v          v           v   |  |
-|  | (generic)  (wgpu)       |   |         | Transport  Providers    Tools |  |
-|  +-------------------------|---+         +----|----------+-----------|---+  |
-|                            |                  |          |           |      |
-|                            v                  v          |           |      |
-|             +------------------------------------+       |           |      |
-|             | App.Protocol (wire types & codecs) |       |           |      |
-|             +------------------------------------+       |           |      |
-|               (Tui has no dependency on Agent)           |           |      |
-+----------------------------------------------------------|-----------|------+
-                            compile-time dep (inward only) v           v
-+-----------------------------------------------------------------------------+
-| Galatea.Agent  (Core engine, zero dependency on App)                        |
-|  Pure logic : Types, Context, Permissions, Transcript, Classifier,          |
-|               HostState, Loop, SessionHistory, Recovery.plan                |
-|  Effects    : Host (runtime loops/handles), Store (SQLite WAL), Backup      |
-+-----------------------------------------------------------------------------+
-```
+| project under `src/` | direct project references | responsibility |
+|---|---|---|
+| `Galatea.Agent` | None | Session loop, permissions, recovery, store, backup, and core host |
+| `Galatea.Protocol` | None | Client wire types and codecs, shared I/O, paths, process helpers, and the bundled model catalog |
+| `Galatea.Client` | Protocol | Terminal input and rendering, TUI state and views, and managed Avatar rendering and worker control |
+| `Galatea.Runtime` | Agent, Protocol | Host configuration, settings, maintenance, image preparation, providers, tools, socket transport, and backend composition |
+| `Galatea.App` | Agent, Protocol, Client, Runtime | CLI commands, host supervision, socket client connection, and published Avatar assets |
 
-| source path | responsibility |
-|---|---|
-| `src/Galatea.Agent` | Core types, context and permission rules, store, recovery, backup, Session loop, and host |
-| `src/Galatea.App/Common` | JSON, text, bounded I/O and line framing, local paths, data directory, and subprocesses |
-| `src/Galatea.App/Media` | Image detection and preparation |
-| `src/Galatea.App/Providers` | Provider kinds, model adapters, capability catalog, and ChatGPT OAuth credentials |
-| `src/Galatea.App/Tools` | File tools, `web_fetch`, sandboxed shell, lifecycle hooks, MCP mounts, and Skills |
-| `src/Galatea.App/Transport` | Host discovery, Unix socket NDJSON, and client transport boundaries |
-| `src/Galatea.App/Backend` | Profiles, Group presets, managed Git worktree lifecycle, permission scoping, and thin client projection on the core host |
-| `src/Galatea.App` | Configuration, settings, maintenance, auth commands, print client, host supervision, and CLI entry |
-| `src/Galatea.App/Protocol` | Client wire types and JSON codecs |
-| `src/Galatea.App/Terminal` | Input decoding, editing, layout, cell drawing, and differential frame output |
-| `src/Galatea.App/Tui` | MVU client state, conversation presentation, panels, and bounded subprocess output capture |
-| `src/Galatea.App/Avatar` | Optional PMX assets, animation, GPU rendering, and renderer worker ownership |
-
-App delegates MCP wire handling to `ModelContextProtocol.Core` and ChatGPT OIDC JWT verification to `Microsoft.IdentityModel.JsonWebTokens`, while owning mount config, resource bounds, and ChatGPT registration checks.
+Agent and Protocol link the shared filesystem and Group handle helpers from `src/Shared`. Runtime delegates MCP wire handling to `ModelContextProtocol.Core` and ChatGPT OIDC JWT verification to `Microsoft.IdentityModel.JsonWebTokens`. It owns mount configuration, resource bounds, and ChatGPT registration checks.
 
 `Galatea.Agent` has no dependency on App: its decisions live in pure modules (`Context`, `Permissions`, `Loop`, `HostState`, `Recovery.plan`), while `Host` coordinates effects and `Store` owns SQLite transactions. Host modules handle tool admission and execution, model retries, and history reads in compile order. Session lineage distinguishes root selectors from child workspace authority. `Terminal` has no protocol or conversation dependencies. `Tui` uses `Protocol`, `Terminal`, and `Avatar` without reaching `Galatea.Agent`. See [TUI architecture](docs/tui-architecture.md) and [Avatar architecture](docs/avatar-architecture.md).
 
 ### Startup path
 
-`Program` routes CLI commands and owns foreground shutdown signals. Interactive launches, `attach`, `-p`, `list`, and `delete` find or start the background host via `Supervisor` (`Galatea.App.Transport`) and attach over `SocketClientConnection`. `host` runs `AgentBackend.start` over `SocketInput` under `supervisor.lock`. `AgentBackend` loads config, wires providers and tools through `Composition`, opens `Store`, runs startup recovery, and serves requests via `AgentService`, `BackendProjection`, and `BackendPresentation`. See `src/Galatea.App/Galatea.App.fsproj` for compile order.
+`Program` routes CLI commands and owns foreground shutdown signals. Interactive launches, `attach`, `-p`, `list`, and `delete` find or start the background host via `Supervisor` (`Galatea.App.Transport`) and attach over `SocketClientConnection`. `host` runs `AgentBackend.start` over `SocketInput` under `supervisor.lock`. `AgentBackend` loads config, wires providers and tools through `Composition`, opens `Store`, runs startup recovery, and serves requests via `AgentService`, `BackendProjection`, and `BackendPresentation`. Each project lists its sources in F# compile order.
 
 ## Guarantees and limits
 

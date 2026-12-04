@@ -1,5 +1,6 @@
 // Run after building avatar-native and the Debug App. Uses the selected WebGPU adapter.
-#r "Galatea.App.dll"
+#r "Galatea.Protocol.dll"
+#r "Galatea.Client.dll"
 
 open System
 open System.Numerics

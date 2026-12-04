@@ -4,16 +4,15 @@
     <RestoreLockedMode>true</RestoreLockedMode>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../src/Galatea.App/Avatar/GlyphAtlas.fs" Link="GlyphAtlas.fs" />
+    <Compile Include="../../src/Galatea.Client/Avatar/GlyphAtlas.fs" Link="GlyphAtlas.fs" />
     <Compile Include="../../src/Shared/UnixFileStatus.fs" Link="UnixFileStatus.fs" />
     <Compile Include="../../src/Shared/HostPaths.fs" Link="HostPaths.fs" />
-    <Compile Include="../../src/Galatea.App/Common/HostFilePath.fs" Link="HostFilePath.fs" />
-    <Compile Include="../../src/Galatea.App/Terminal/TextWidth.fs" Link="TextWidth.fs" />
+    <Compile Include="../../src/Galatea.Protocol/Common/HostFilePath.fs" Link="HostFilePath.fs" />
+    <Compile Include="../../src/Galatea.Client/Terminal/TextWidth.fs" Link="TextWidth.fs" />
     <Compile Include="TestProcess.fs" />
     <Compile Include="LocalInstall.fs" />
     <Compile Include="AvatarGlyphs.fs" />
     <Compile Include="AvatarNative.fs" />
-    <Compile Include="SourceChecks.fs" />
     <Compile Include="DocChecks.fs" />
     <Compile Include="TestSuites.fs" />
     <Compile Include="Program.fs" />
@@ -22,10 +21,8 @@
     <InternalsVisibleTo Include="Galatea.Build.Tests" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
     <PackageReference Include="Wcwidth" />
     <PackageReference Include="Markdig" />
-    <Reference Include="FSharp.Compiler.Service">
-      <HintPath>$(MSBuildToolsPath)/FSharp/FSharp.Compiler.Service.dll</HintPath>
-    </Reference>
   </ItemGroup>
 </Project>

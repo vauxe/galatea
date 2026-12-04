@@ -121,6 +121,10 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/Galatea.App/Galatea.App.fsproj" />
+    <ProjectReference Include="../../src/Galatea.Agent/Galatea.Agent.fsproj" />
+    <ProjectReference Include="../../src/Galatea.Client/Galatea.Client.fsproj" />
+    <ProjectReference Include="../../src/Galatea.Protocol/Galatea.Protocol.fsproj" />
+    <ProjectReference Include="../../src/Galatea.Runtime/Galatea.Runtime.fsproj" />
   </ItemGroup>
 
 </Project>

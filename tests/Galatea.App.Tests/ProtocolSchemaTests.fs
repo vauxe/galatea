@@ -12,7 +12,7 @@ open Galatea.Protocol
 open Galatea.App.Common
 
 let private schemaPath =
-    Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../src/Galatea.App/Protocol/protocol.schema.json"))
+    Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../src/Galatea.Protocol/Protocol/protocol.schema.json"))
 
 let private flags = BindingFlags.Public ||| BindingFlags.NonPublic
 

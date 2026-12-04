@@ -1,6 +1,6 @@
 # Avatar architecture
 
-`Galatea.Avatar` (`src/Galatea.App/Avatar/`) implements Galatea's unified stage director, zero-GPU 2D companion renderer, and optional 3D terminal character renderer inside `Galatea.App`, with no dependency on `Galatea.Agent`. See [Terminal avatar](avatar.md) for user setup and controls, [Implementation status](status.md#terminal-rendering-and-avatar) for GPU and terminal qualification limits, and `src/Galatea.App/Galatea.App.fsproj` for the file list and compile order.
+`Galatea.Avatar` (`src/Galatea.Client/Avatar/`) implements Galatea's unified stage director, zero-GPU 2D companion renderer, and optional 3D terminal character renderer inside `Galatea.Client`, with no dependency on `Galatea.Agent`. See [Terminal avatar](avatar.md) for user setup and controls, [Implementation status](status.md#terminal-rendering-and-avatar) for GPU and terminal qualification limits, and `src/Galatea.Client/Galatea.Client.fsproj` for the file list and compile order.
 
 ## Unified stage director
 
@@ -147,7 +147,7 @@ Before GPU init, the worker converts eligible PMX dynamic rigid bodies and 6DOF 
 
 ## Resources and builds
 
-Source lives under `src/Galatea.App/Avatar/` (native C/WGSL in `Native/` and `Assets/shaders/`). Managed builds and tests require neither a GPU nor the native library; when built, native binaries, shaders, `studio.bin`, `glyphs.bin`, and third-party notices copy into `avatar/` beside `Galatea.App`.
+Managed sources live under `src/Galatea.Client/Avatar/`. Native C and bundled shaders live under `src/Galatea.App/Avatar/Native/` and `src/Galatea.App/Avatar/Assets/shaders/`. Managed builds and tests require neither a GPU nor the native library; when built, native binaries, shaders, `studio.bin`, `glyphs.bin`, and third-party notices copy into `avatar/` beside `Galatea.App`.
 
 ### Budgets and PMX support
 

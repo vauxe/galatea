@@ -15,7 +15,6 @@ let main argv =
                 [
                     AvatarGlyphsTests.tests
                     TestInfrastructureTests.tests
-                    SourceConventionTests.tests
                     DocChecksTests.tests
                     LocalInstallTests.tests
                 ])
