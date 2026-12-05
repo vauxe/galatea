@@ -50,9 +50,10 @@ let build repo =
         $"https://github.com/gfx-rs/wgpu-native/releases/download/{version}/{name}"
 
     let expected =
-        if name = "wgpu-linux-x86_64-release.zip" then
-            "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
-        else
+        match name with
+        | "wgpu-linux-x86_64-release.zip" -> "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
+        | "wgpu-macos-aarch64-release.zip" -> "a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e"
+        | _ ->
             Environment.GetEnvironmentVariable "GALATEA_WGPU_SHA256"
             |> Option.ofObj
             |> Option.defaultValue ""
@@ -114,6 +115,8 @@ let build repo =
             "-B"
             build
             "-DCMAKE_BUILD_TYPE=Release"
+            if OperatingSystem.IsMacOS() then
+                "-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0"
             $"-DWGPU_ROOT={native}"
         ]
 

@@ -14,6 +14,14 @@
     <Compile Include="AvatarGlyphs.fs" />
     <Compile Include="AvatarNative.fs" />
     <Compile Include="SqliteNative.fs" />
+    <Compile Include="../../src/Galatea.Client/Terminal/UnixTerminalNative.fs" Link="UnixTerminalNative.fs" />
+    <Compile Include="../../tests/TerminalSupport/UnixPty.fs" Link="UnixPty.fs" />
+    <Compile Include="../../tests/LoopbackHttp.fs" Link="LoopbackHttp.fs" />
+    <Compile Include="AotProcess.fs" />
+    <Compile Include="AotTerminal.fs" />
+    <Compile Include="AotGraphics.fs" />
+    <Compile Include="AotProvider.fs" />
+    <Compile Include="AotSmoke.fs" />
     <Compile Include="Aot.fs" />
     <Compile Include="DocChecks.fs" />
     <Compile Include="TestSuites.fs" />

@@ -13,6 +13,7 @@
     <Compile Include="ImageFixture.fs" />
     <Compile Include="TestPaths.fs" />
     <Compile Include="TestJson.fs" />
+    <Compile Include="../LoopbackHttp.fs" Link="LoopbackHttp.fs" />
     <Compile Include="Fixtures.fs" />
     <Compile Include="JsonFixture.fs" />
     <Compile Include="JsonCodecTests.fs" />

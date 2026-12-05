@@ -39,6 +39,7 @@
     <Compile Include="Terminal/UiPointer.fs" />
     <Compile Include="Terminal/TerminalRunLoop.fs" />
     <Compile Include="Terminal/UiApp.fs" />
+    <Compile Include="Terminal/UnixTerminalNative.fs" />
     <Compile Include="Terminal/TerminalDevice.fs" />
     <Compile Include="Avatar/AvatarAssets.fs" />
     <Compile Include="Avatar/StageVisuals.fs" />

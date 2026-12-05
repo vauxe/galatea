@@ -2125,8 +2125,8 @@ let private ignoredApply =
             })
 
 let private applyCancellation =
-    let wrapper =
-        """#!/bin/sh
+    let wrapper realGit =
+        $$"""#!/bin/sh
 bin=${0%/*}
 mode=
 for arg do
@@ -2136,7 +2136,7 @@ for arg do
         --check) mode=check ;;
     esac
 done
-"$bin/real-git" "$@" || exit $?
+{{realGit}} "$@" || exit $?
 if [ -n "$mode" ] && [ -f "$bin/gate-$mode" ]; then
     touch "$bin/entered-$mode"
     while [ ! -f "$bin/release" ]; do sleep 0.02; done
@@ -2158,14 +2158,8 @@ fi
                     let prior = Environment.GetEnvironmentVariable("PATH") |> nonNull
                     let bin = Directory.CreateDirectory(Path.Combine(data, "git-test")).FullName
 
-                    let realGit =
-                        prior.Split(Path.PathSeparator)
-                        |> Array.map (fun dir -> Path.Combine(dir, "git"))
-                        |> Array.find File.Exists
-
-                    File.CreateSymbolicLink(Path.Combine(bin, "real-git"), realGit) |> ignore
                     let shim = Path.Combine(bin, "git")
-                    File.WriteAllText(shim, wrapper)
+                    File.WriteAllText(shim, wrapper (Galatea.GitFixture.quotedGitPath prior))
 
                     File.SetUnixFileMode(
                         shim,

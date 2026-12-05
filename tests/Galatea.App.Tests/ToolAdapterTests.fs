@@ -349,6 +349,12 @@ let private atomicWriteTests =
                 let path = Path.Combine(h.directory, "executable")
                 File.WriteAllText(path, "original")
                 File.SetUnixFileMode(path, enum 0o6755)
+                let applied = int (File.GetUnixFileMode path)
+
+                if OperatingSystem.IsLinux() then
+                    Expect.equal applied 0o6755 "fixture applied both set-ID bits"
+                else
+                    Expect.equal (applied &&& 0o4000) 0o4000 "fixture applied set-UID"
 
                 let! result =
                     run
@@ -358,7 +364,7 @@ let private atomicWriteTests =
 
                 returnedText result |> ignore
                 Expect.equal (File.ReadAllText path) "short" "small buffered replacement"
-                Expect.equal (int (File.GetUnixFileMode path)) 0o6755 "set-ID mode survived flush"
+                Expect.equal (int (File.GetUnixFileMode path)) applied "full applied mode survived flush"
             }
 
         fileCase "workspace writes publish and track files in a search-write-only parent"
@@ -1375,6 +1381,142 @@ let private sandboxTests =
 
             Expect.equal (Sandbox.seatbeltProfile policy) expected "the full profile preserves rule order and escaping"
 
+        testCase "read-only Seatbelt permits writes only to the null device"
+        <| fun () ->
+            let policy =
+                {
+                    workdir = "/project"
+                    tempDirectory = "/scratch"
+                    dataDirectory = "/project/state"
+                    worktreeRoot = None
+                    allowedReadWorktrees = []
+                    readOnlyPaths = []
+                    access = ShellAccess.ReadOnly
+                }
+
+            let rules = (Sandbox.seatbeltProfile policy).Split('\n')
+            let writes = rules |> Array.filter (fun rule -> rule.Contains "file-write")
+
+            Expect.sequenceEqual
+                writes
+                [
+                    "(deny file-write*)"
+                    """(allow file-write-data (literal "/dev/null"))"""
+                    """(deny file-read* file-write* (subpath "/project/state"))"""
+                ]
+                "write exceptions follow the blanket deny and leave nested data protected"
+
+        fileCase "Seatbelt masks a future worktree root before the first checkout"
+        <| fun h ->
+            task {
+                let root = Path.Combine(h.directory, "trees")
+                Expect.isFalse (Directory.Exists root) "root has not been acquired"
+
+                let policy =
+                    {
+                        workdir = h.directory
+                        tempDirectory = "/scratch"
+                        dataDirectory = h.sessionDirectory
+                        worktreeRoot = Some root
+                        allowedReadWorktrees = []
+                        readOnlyPaths = []
+                        access = ShellAccess.Workspace NetworkAccess.Offline
+                    }
+
+                let rules = (Sandbox.seatbeltProfile policy).Split('\n')
+                let metadata = $"(allow file-read-metadata (literal \"%s{root}\"))"
+
+                Expect.contains
+                    rules
+                    $"(deny file-read* file-write* (subpath \"%s{root}\"))"
+                    "future checkouts are hidden"
+
+                Expect.isFalse (Array.contains metadata rules) "unrelated shells cannot stat the root"
+
+                let peer =
+                    { policy with
+                        allowedReadWorktrees = [ Path.Combine(root, "peer") ]
+                    }
+
+                Expect.contains
+                    ((Sandbox.seatbeltProfile peer).Split('\n'))
+                    metadata
+                    "an authorized peer requires traversal"
+            }
+
+        fileCase "review Seatbelt allows shell startup and traversal while hiding foreign worktrees"
+        <| fun h ->
+            task {
+                let root = Directory.CreateDirectory(Path.Combine(h.directory, "trees")).FullName
+                let own = Path.Combine(root, "reviews", "own")
+                let peer = Path.Combine(root, "writers", "peer")
+                let data = Path.Combine(own, "state")
+
+                let policy =
+                    {
+                        workdir = own
+                        tempDirectory = "/scratch"
+                        dataDirectory = data
+                        worktreeRoot = Some root
+                        allowedReadWorktrees = [ own; peer ]
+                        readOnlyPaths = []
+                        access = ShellAccess.ReviewWorktree
+                    }
+
+                let read path =
+                    $"(allow file-read* (subpath \"%s{path}\"))"
+
+                let metadata path =
+                    $"(allow file-read-metadata (literal \"%s{path}\"))"
+
+                let deny path =
+                    $"(deny file-read* file-write* (subpath \"%s{path}\"))"
+
+                let rules =
+                    (Sandbox.seatbeltProfile policy).Split('\n')
+                    |> Array.filter (fun rule -> rule.Contains "file-read" || rule.Contains "file-write")
+
+                let mask = rules |> Array.findIndex ((=) (deny root))
+                let maskData = rules |> Array.findIndex ((=) (deny data))
+
+                Expect.sequenceEqual
+                    rules[..mask]
+                    [
+                        "(deny file-write*)"
+                        "(deny file-read*)"
+                        for path in [ "/System"; "/usr"; "/bin"; "/sbin"; "/Library/Apple"; "/dev"; own ] do
+                            read path
+                        """(allow file-read* (literal "/") (literal "/private/var/select/sh"))"""
+                        """(allow file-read-metadata (literal "/var") (literal "/private") (literal "/private/var") (literal "/private/var/select"))"""
+                        """(allow file-write-data (literal "/dev/null"))"""
+                        deny root
+                    ]
+                    "shell startup and null-device exceptions precede the worktree mask"
+
+                let ancestorMetadata =
+                    DirectoryInfo root
+                    |> Seq.unfold (fun (dir: DirectoryInfo) ->
+                        match dir.Parent with
+                        | null -> None
+                        | parent -> Some(metadata dir.FullName, parent))
+
+                let grants =
+                    [
+                        yield! ancestorMetadata
+                        metadata (Path.Combine(root, "reviews"))
+                        metadata (Path.Combine(root, "writers"))
+                        read own
+                        read peer
+                    ]
+
+                Expect.equal
+                    (set rules[mask + 1 .. maskData - 1])
+                    (set grants)
+                    "only ancestor metadata and authorized checkout reads"
+
+                Expect.sequenceEqual rules[maskData..] [ deny data ] "nested data stays hidden"
+            }
+
         fileCase "shell sandboxes hide the managed root and reopen just the owned and authorized worktrees"
         <| fun h ->
             task {
@@ -1421,6 +1563,12 @@ let private sandboxTests =
                     profile.IndexOf(rule, StringComparison.Ordinal)
 
                 let deny = pos $"(deny file-read* file-write* (subpath \"%s{root}\"))"
+
+                Expect.isLessThan
+                    deny
+                    (pos $"(allow file-read-metadata (literal \"%s{root}\"))")
+                    "owner can traverse root"
+
                 Expect.isLessThan deny (pos $"(allow file-read* (subpath \"%s{peer}\"))") "read-only peer"
                 let owner = pos $"(allow file-read* file-write* (subpath \"%s{own}\"))"
                 Expect.isLessThan deny owner "writable owner"

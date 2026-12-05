@@ -13,6 +13,7 @@ let main argv =
             (testList
                 "Galatea.Build"
                 [
+                    AotTests.tests
                     AvatarGlyphsTests.tests
                     TestInfrastructureTests.tests
                     DocChecksTests.tests

@@ -2208,24 +2208,24 @@ let private admission =
             })
 
 let private blockedGit =
-    let shim =
-        """#!/bin/sh
+    let shim realGit =
+        $$"""#!/bin/sh
 bin=${0%/*}
 case " $* " in
   *" read-tree "*) phase=checkout ;;
   *" --path-format=absolute --git-common-dir "*) phase=probe ;;
-  *) exec "$bin/real-git" "$@" ;;
+  *) exec {{realGit}} "$@" ;;
 esac
 if [ "$phase" = checkout ] && [ -f "$bin/first" ]; then
     rm "$bin/first"
-    exec "$bin/real-git" "$@"
+    exec {{realGit}} "$@"
 fi
 if [ -f "$bin/$phase" ]; then
     touch "$bin/entered-$phase"
     while [ -f "$bin/$phase" ]; do sleep 0.02; done
     if [ -f "$bin/fail" ]; then exit 1; fi
 fi
-exec "$bin/real-git" "$@"
+exec {{realGit}} "$@"
 """
 
     testSequenced (
@@ -2254,14 +2254,8 @@ exec "$bin/real-git" "$@"
 
                     let prior = Environment.GetEnvironmentVariable("PATH") |> nonNull
 
-                    let real =
-                        prior.Split(Path.PathSeparator)
-                        |> Array.map (fun dir -> Path.Combine(dir, "git"))
-                        |> Array.find File.Exists
-
-                    File.CreateSymbolicLink(Path.Combine(bin, "real-git"), real) |> ignore
                     let marker name = Path.Combine(bin, name)
-                    File.WriteAllText(marker "git", shim)
+                    File.WriteAllText(marker "git", shim (Galatea.GitFixture.quotedGitPath prior))
 
                     File.SetUnixFileMode(
                         marker "git",

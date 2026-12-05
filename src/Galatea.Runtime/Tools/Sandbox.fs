@@ -276,6 +276,14 @@ module Sandbox =
         let literal = pathFilter "literal"
         let temp = subpath policy.tempDirectory
         let data = subpath policy.dataDirectory
+        let root = policy.worktreeRoot
+        let worktrees = policy.workdir :: policy.allowedReadWorktrees
+
+        let rec ancestors (path: string) =
+            match Path.GetDirectoryName path with
+            | null
+            | "/" -> []
+            | parent -> parent :: ancestors parent
 
         [
             "(version 1)"
@@ -287,7 +295,8 @@ module Sandbox =
                 for path in [ "/System"; "/usr"; "/bin"; "/sbin"; "/Library/Apple"; "/dev"; policy.workdir ] do
                     $"(allow file-read* %s{subpath path})"
 
-                "(allow file-read-metadata (literal \"/\"))"
+                """(allow file-read* (literal "/") (literal "/private/var/select/sh"))"""
+                """(allow file-read-metadata (literal "/var") (literal "/private") (literal "/private/var") (literal "/private/var/select"))"""
             if offline policy.access then
                 "(deny network*)"
                 """(allow network-bind (local ip "localhost:*"))"""
@@ -298,13 +307,16 @@ module Sandbox =
                 $"(allow network-outbound (remote unix-socket %s{temp}))"
             match policy.access with
             | ShellAccess.ReadOnly
-            | ShellAccess.ReviewWorktree -> ()
+            | ShellAccess.ReviewWorktree -> """(allow file-write-data (literal "/dev/null"))"""
             | ShellAccess.Workspace _
             | ShellAccess.ChildWorkspace ->
                 $"""(allow file-write* %s{subpath policy.workdir} %s{temp} (literal "/dev/null"))"""
-            match policy.worktreeRoot |> Option.filter Directory.Exists with
+            match root with
             | Some root ->
                 $"(deny file-read* file-write* %s{subpath root})"
+
+                if worktrees |> List.exists (HostFilePath.within root) then
+                    $"(allow file-read-metadata %s{literal root})"
 
                 for path in policy.allowedReadWorktrees do
                     match policy.access with
@@ -313,6 +325,11 @@ module Sandbox =
                         $"(allow file-read* file-write* %s{subpath path})"
                     | _ -> $"(allow file-read* %s{subpath path})"
             | None -> ()
+            if policy.access = ShellAccess.ReviewWorktree then
+                // getcwd needs each parent, including intermediate directories inside the masked root.
+                for path in worktrees |> List.collect ancestors |> List.distinct do
+                    if Some path <> root then
+                        $"(allow file-read-metadata %s{literal path})"
             for path in policy.readOnlyPaths do
                 $"(deny file-write* %s{subpath path})"
             $"(deny file-read* file-write* %s{data})"

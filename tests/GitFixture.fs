@@ -4,6 +4,22 @@ open System
 open System.Diagnostics
 open System.IO
 
+let quotedGitPath (searchPath: string) =
+    let execute =
+        UnixFileMode.UserExecute
+        ||| UnixFileMode.GroupExecute
+        ||| UnixFileMode.OtherExecute
+
+    let path =
+        searchPath.Split(Path.PathSeparator)
+        |> Array.map (fun directory -> Path.GetFullPath(Path.Combine(directory, "git")))
+        |> Array.find (fun candidate ->
+            File.Exists candidate
+            && (OperatingSystem.IsWindows()
+                || File.GetUnixFileMode candidate &&& execute <> enum<UnixFileMode> 0))
+
+    "'" + path.Replace("'", "'\\''", StringComparison.Ordinal) + "'"
+
 let run directory arguments =
     let config = Path.GetTempFileName()
 

@@ -19,7 +19,7 @@ Protocol v2 changes the shared-host connection and stream-JSON format. Clients a
 ## Tools and providers
 
 - Tool reload refreshes the mounted catalog and open root Sessions, while running subprocesses keep their launch environment.
-- The Linux offline seccomp filter covers x86-64 and arm64. macOS Seatbelt execution still requires a host run.
+- The Linux offline seccomp filter covers x86-64 and arm64. macOS Seatbelt execution is verified on macOS 26.3 ARM64 (including read-only review worktrees and absent managed worktree roots).
 - Background shell commands terminate when the host exits and recover as `Unknown` (their output files remain readable).
 - Third-party Chat Completions endpoints and live providers—including ChatGPT browser login, account eligibility, subscription inference, and SSH port forwarding—are not yet qualified.
 - Wizard fixtures cover Step 3 sign-in with a copyable URL, an SSH tunnel command for remote sessions, and cancellation with `Esc` while the TUI stays active. They also exercise saved multi-account `auth_file` paths managed through `config.json` or **Providers** in `/config`. The separate `galatea auth login` flow prints its prompt to stderr.
@@ -36,7 +36,7 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 - Local `!` shell output sharing is capped at 64 KiB below the capture limit; oversized output stays local with a refusal notice.
 - Cross-machine OSC 52 delivery over SSH and Mosh still needs verification with real receiving clipboards, both directly and through tmux and GNU screen. Automated checks can observe the bytes and client feedback.
 - Real-terminal acceptance (glyph width, font fallback, theme, OSC 12/112 cursor color, and backdrop-scrim contrast, IME composition, screen readers, and real Wayland/X11/macOS/Windows clipboard interoperability) and end-to-end reflow/table latency remain unqualified.
-- A blocked terminal can prevent escape-based mode restoration on exit, terminals without color-scheme notifications keep startup colors until restart, and the non-Linux alternate-case branch in `ClientPathPickerTests` still needs a macOS run.
+- A blocked terminal can prevent escape-based mode restoration on exit, and terminals without color-scheme notifications keep startup colors until restart.
 
 ## Terminal rendering and avatar
 
@@ -44,23 +44,23 @@ TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock 
 - 3D PMX rendering is terminal-only, disabled by default, and tuned for anime-style humanoid PMX 2.0 rigs using common Japanese bone and expression names (no rest-pose retargeting, external HDR environments, or ray-traced reflection occlusion).
 - Secondary motion uses a bounded bone-spring and capsule solver without mesh collision, spring self-collision, or VMD camera/light tracks; single-map PCSS soft shadows are bounded by depth-map resolution around tightly layered hair and collar geometry.
 - Driver initialization and serial submission/readback delay the first frame. Auto can fall back to a WebGPU software adapter during device creation. Hung kernel graphics drivers fall outside managed cleanup timeouts.
-- Real desktop terminal acceptance for Kitty, Sixel, Chars, Pixel, and Braille, as well as integrated GPUs and macOS native builds, remains open.
+- Real desktop terminal acceptance for Kitty, Sixel, Chars, Pixel, and Braille, as well as non-Apple integrated GPUs, remains open.
 
 ## Deployment limits
 
 - Project `.galatea/config.json` sets Session model defaults only; parent-directory discovery, trust registries, and project hooks are intentionally absent.
 - Managed Git worktrees require a Git repository and run under a sibling directory outside `GALATEA_HOME` so the OS sandbox masks `GALATEA_HOME` and `<worktreeRoot>` selectively; non-Git directories reject `worktree` requests cleanly. Dirty or foreign-root worktrees are sealed and preserved on startup recovery rather than deleted automatically. Host Git filter sanitization clears static repository-local `filter.*` entries before checkout, diff inspection, and controlled apply (which applies non-ignored changes up to 16 MiB as unstaged edits into clean same-repository roots while refusing managed worktree targets and submodule gitlink changes); concurrent untrusted modification of `.git/config` during worktree creation falls outside the single-user host threat model.
-- Directory identity and no-follow backup traversal have Linux regression coverage. Native verification on both case-sensitive and case-insensitive macOS volumes remains pending.
+- Directory identity and no-follow backup traversal have Linux and case-insensitive macOS APFS regression coverage. Native verification on a case-sensitive macOS volume remains pending.
 - Linux offline commands run in a private network namespace and deny `AF_UNIX` `socket` calls via seccomp, so commands that need local pathname Unix sockets require online mode or macOS.
 - macOS Seatbelt permits the host loopback interface, which sandboxed commands share with loopback services.
 - On Linux, the shell sandbox overlays existing `.git/hooks` read-only while other Git metadata inside the workspace stays writable. See the [deployment checklist](../SECURITY.md#deployment-checklist).
-- Unsandboxed `shell` commands require `setsid` process-group termination on Linux/WSL2 and use process-tree termination on macOS; user `!` commands use `setsid` on Linux/WSL2 when available and process-tree fallback on macOS (macOS host runs remain unverified).
+- Unsandboxed `shell` commands require `setsid` process-group termination on Linux/WSL2 and use process-tree termination on macOS (verified on macOS ARM64); user `!` commands use `setsid` on Linux/WSL2 when available and process-tree fallback on macOS.
 
 ### Standalone executable
 
 The Linux x64 NativeAOT artifact runs without an installed .NET runtime. Its static SQLite 3.53.4 archive comes from the official amalgamation pinned by SHA-256 and SHA3-256. JIT builds retain the SQLite bundle and dynamic renderer. [Configuration and operation](configuration.md#standalone-executable) describes publishing and artifact inspection.
 
-The Linux artifact gate opens the frozen v1 store, runs FTS5 queries, exercises backup and restore, and checks a real PTY setup and attach. Three local SSE endpoints each receive MCP output and six prepared images, including ICC and EXIF fixtures. The PTY renders the golden Chars companion and reads a studio-lit RGB frame from a self-spawned worker on Vulkan llvmpipe. The attach client starts the supervisor-managed host from the copied executable. The gate checks the decoded triangle and backdrop pixels at the PTY dimensions, hook descendants after each turn, and MCP descendants at host shutdown.
+The Linux artifact gate opens the frozen v1 store, runs FTS5 queries, exercises backup and restore, and checks a real PTY setup and attach. Three local SSE endpoints each receive MCP output and six prepared images, including ICC and EXIF fixtures. The PTY renders the golden Chars companion and decodes two studio-lit RGB frames from a self-spawned worker on Vulkan llvmpipe. The attach client starts the supervisor-managed host from the copied executable. The gate checks the decoded triangle and backdrop pixels at the PTY dimensions, hook descendants after each turn, and MCP descendants at host shutdown.
 
 Local Linux x64 / WSL2 measurements from one Release run:
 
@@ -76,7 +76,7 @@ Local Linux x64 / WSL2 measurements from one Release run:
 
 Startup samples measure a fresh process, include process launch, and use the existing OS page cache. The status client contacted an already running host. The Linux artifact CI job saves its own measurements with the executable.
 
-macOS ARM64 framework declarations await a native link and run. Windows x64 still needs a native avatar build and Windows host support. Linux musl, hardware GPU execution of the packaged executable and live provider accounts remain unqualified.
+Local macOS 26.3 ARM64 (Apple M1) NativeAOT builds link cleanly with zero IL2xxx/IL3xxx warnings, producing one 53,182,728-byte (50.719 MiB) Mach-O executable whose `otool -L` dependencies stay within `/usr/lib/` and `/System/Library/Frameworks/`. Isolated clean-environment runs verify warm `--help` (~20 ms, 38.0 MiB peak RSS), `status --json` (~20 ms, 46.8 MiB peak RSS), and frozen v1 store `list`, `backup`, and `restore`. Automated macOS PTY and self-spawned packaged avatar-worker smoke runs, Windows x64 (native avatar build and host support), Linux ARM64/musl, hardware GPU execution of the packaged executable, and live provider accounts remain unqualified.
 
 ## Verification
 
@@ -84,9 +84,9 @@ macOS ARM64 framework declarations await a native link and run. Windows x64 stil
 
 | area | current qualification |
 |---|---|
-| Managed suites | Verified on Linux/WSL2 (`lint`, `unit`, and `full`, including real PTY and Unix-socket IPC fixtures); earlier full runs also passed on macOS arm64 and Linux arm64 containers. The descriptor-relative file replacement and regular-file offset checks await a run on those two platforms. |
-| Shell execution | Bubblewrap mount and PID-namespace isolation and unsandboxed `setsid` process-group termination verified on Linux/WSL2; macOS Seatbelt and macOS process-tree termination require a host run. |
-| Native avatar and GPU | The embedded asset ABI has Vulkan `llvmpipe` coverage. Earlier renderer revisions were verified on a discrete GPU under Linux/WSL2 (`avatar-native`, `check-renderer`, `check-stability`, `check-glyphs`, `check-lifetime`, `check-studio`) plus Vulkan `llvmpipe`; integrated GPUs and macOS remain unqualified. |
+| Managed suites | Verified on Linux/WSL2 (`lint`, `unit`, `terminal-lifecycle`, and `full`) and on macOS 26.3 ARM64 (`doc-check`, `format-check`, `unit`, `terminal-device`, `terminal-lifecycle`, and `full`, including descriptor-relative file replacement, regular-file offset checks, and alternate-case path completion). Earlier full runs passed on Linux arm64 containers; descriptor-relative file replacement and regular-file offset checks await a Linux arm64 run. |
+| Shell execution | Bubblewrap mount and PID-namespace isolation and unsandboxed `setsid` process-group termination verified on Linux/WSL2; macOS Seatbelt (including read-only review worktrees and absent managed worktree roots) and macOS process-tree termination verified on macOS 26.3 ARM64. |
+| Native avatar and GPU | The embedded asset ABI has Vulkan `llvmpipe` coverage on Linux x64. Apple M1 Metal (`avatar-native`, `check-studio`, `check-lifetime`, `check-glyphs`, `check-renderer`, `check-stability`) is verified on macOS 26.3 ARM64. Earlier renderer revisions were verified on a discrete GPU under Linux/WSL2; non-Apple integrated GPUs remain unqualified. |
 | Providers | Local HTTP fixtures cover standalone and host-backed model discovery, including gateway catalogs larger than 200 entries. Live-provider runs predate current code. |
 | Terminal UI | Automated virtual-terminal and Linux PTY journeys pass; real desktop terminal, IME, clipboard, and screen-reader checks remain open (see [real-terminal acceptance](testing.md#real-terminal-acceptance)). |
 

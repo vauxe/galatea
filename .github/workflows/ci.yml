@@ -133,7 +133,7 @@ jobs:
           cache: true
           cache-dependency-path: '**/packages*.lock.json'
       - name: Install native link and headless graphics dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang lld zlib1g-dev bubblewrap mesa-vulkan-drivers time
+        run: sudo apt-get update && sudo apt-get install -y clang lld zlib1g-dev bubblewrap mesa-vulkan-drivers sqlite3 time
       - name: Publish and exercise the isolated executable
         shell: bash
         run: |

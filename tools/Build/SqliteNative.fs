@@ -1,5 +1,6 @@
 module SqliteNative
 
+open System
 open System.IO
 open System.Runtime.InteropServices
 
@@ -17,6 +18,8 @@ let build repo =
             "-B"
             buildDir
             "-DCMAKE_BUILD_TYPE=Release"
+            if OperatingSystem.IsMacOS() then
+                "-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0"
         ]
 
     run [ "--build"; buildDir; "--config"; "Release" ]

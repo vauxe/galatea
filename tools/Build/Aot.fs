@@ -3,6 +3,8 @@ module Aot
 open System
 open System.IO
 open System.Runtime.InteropServices
+open System.Text.RegularExpressions
+open System.Threading
 
 let private rid = RuntimeInformation.RuntimeIdentifier
 
@@ -48,14 +50,104 @@ let private validate directory =
         then
             invalidOp $"Expected a regular file with execute permission: {path}."
 
-let private inspect repo directory =
+let private underRoot roots (path: string) =
+    roots
+    |> List.exists (fun root -> path.StartsWith(root + "/", StringComparison.Ordinal))
+
+let private systemLibrary roots (path: string) =
+    underRoot roots path && not (path.Split('/') |> Array.contains "..")
+
+let private linuxRoots = [ "/lib"; "/lib64"; "/usr/lib"; "/usr/lib64" ]
+
+let internal linuxLibraryPath path = systemLibrary linuxRoots path
+
+let internal validateMachOLibraries binary output =
+    use reader = new StringReader(output)
+    AotProcess.require (reader.ReadLine() = binary + ":") "Unexpected otool -L header."
+    let mutable entry = reader.ReadLine()
+    AotProcess.require (not (isNull entry)) "Missing otool -L dependencies."
+
+    while not (isNull entry) do
+        let line = nonNull entry
+        let m = Regex.Match(line, @"\A\s+(/.+) \(compatibility version [^()]+\)\z")
+
+        AotProcess.require
+            (m.Success
+             && systemLibrary [ "/usr/lib"; "/System/Library/Frameworks" ] m.Groups[1].Value)
+            $"Unexpected otool -L entry: {line}"
+
+        entry <- reader.ReadLine()
+
+let private inspect token repo directory =
     validate directory
+    let binary = Path.Combine(directory, executableName)
+    let environment = Map.ofList [ "PATH", "/bin:/usr/bin"; "LC_ALL", "C" ]
+
+    let run tool args =
+        AotProcess.capture token repo environment (Path.Combine("/usr/bin", tool)) args
+
+    let size = FileInfo(binary).Length
+    let mib = float size / 1048576.
 
     if OperatingSystem.IsLinux() then
-        TestProcess.runCommand
-            repo
-            "python3"
-            [ "-E"; "-B"; "tools/Build/elf.py"; Path.Combine(directory, executableName) ]
+
+        let allowed =
+            set
+                [
+                    "libc.so.6"
+                    "libm.so.6"
+                    "libgcc_s.so.1"
+                    "libstdc++.so.6"
+                    "libdl.so.2"
+                    "libpthread.so.0"
+                    "librt.so.1"
+                    "ld-linux-x86-64.so.2"
+                    "ld-linux-aarch64.so.1"
+                ]
+
+        let canonical option path =
+            (run "realpath" [ option; "--"; path ]).TrimEnd('\n')
+
+        let roots = linuxRoots |> List.map (canonical "-m") |> List.distinct
+
+        let deps = run "ldd" [ binary ]
+        Console.Write deps
+        use reader = new StringReader(deps)
+        let mutable entry = reader.ReadLine()
+
+        while not (isNull entry) do
+            let line = (nonNull entry).Trim()
+
+            if not (Regex.IsMatch(line, @"\Alinux-vdso\.so\.1 \(0x[0-9a-f]+\)\z")) then
+                let m = Regex.Match(line, @"\A(?:(\S+) => )?(/\S+) \(0x[0-9a-f]+\)\z")
+                AotProcess.require m.Success $"Unresolved or unexpected ldd entry: {line}"
+                let path = m.Groups[2].Value
+                AotProcess.require (linuxLibraryPath path) $"Unexpected ldd library path: {line}"
+                let file = Path.GetFileName path
+                let name = if m.Groups[1].Success then m.Groups[1].Value else file
+                let resolved = canonical "-e" path
+
+                AotProcess.require
+                    (allowed.Contains name && allowed.Contains file && underRoot roots resolved)
+                    $"Unexpected shared library: {line}"
+
+            entry <- reader.ReadLine()
+
+        let versions = run "readelf" [ "--version-info"; "--wide"; binary ]
+
+        let maximum =
+            Regex.Matches(versions, @"Name: GLIBC_(\d+(?:\.\d+)+)")
+            |> Seq.map (fun m -> m.Groups[1].Value.Split('.') |> Array.map int |> Array.toList)
+            |> Seq.max
+            |> List.map string
+            |> String.concat "."
+
+        printfn "%d bytes (%.3f MiB); highest GLIBC_%s" size mib maximum
+    elif OperatingSystem.IsMacOS() then
+        let deps = run "otool" [ "-L"; binary ]
+        Console.Write deps
+        validateMachOLibraries binary deps
+        printfn "%d bytes (%.3f MiB)" size mib
 
 let publish repo =
     let destination = output repo
@@ -94,7 +186,7 @@ let publish repo =
                 else
                     File.Move(path, Path.Combine(symbols.FullName, name), true)
 
-        inspect repo staging.FullName
+        inspect CancellationToken.None repo staging.FullName
         Directory.CreateDirectory destination |> ignore
         rejectLink destination
 
@@ -113,5 +205,7 @@ let smoke repo =
         invalidOp "The packaged PTY, process lifetime and llvmpipe checks require Linux."
 
     let directory = output repo
-    inspect repo directory
-    TestProcess.runCommand repo "python3" [ "-E"; "-B"; "tests/Aot/smoke.py"; Path.Combine(directory, executableName) ]
+
+    AotProcess.withDescendants (fun token root ->
+        inspect token repo directory
+        AotSmoke.run token repo (Path.Combine(directory, executableName)) root)
