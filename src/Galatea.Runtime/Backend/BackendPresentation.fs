@@ -377,37 +377,23 @@ module internal Listing =
             lastActivity = summary.lastActivityAt.ToUnixTimeMilliseconds()
         }
 
-    /// A page of matching Sessions: those needing attention first, then the most recently active.
-    let select (query: SessionsQuery) key matches rows =
-        result {
-            let pageSize = defaultArg query.page_size 30
-            let culture = CultureInfo.InvariantCulture
+    let parseCursor (cursor: string) =
+        let culture = CultureInfo.InvariantCulture
 
-            let parseCursor (cursor: string) =
-                match cursor.Split(':', 3) with
-                | [| priority; activity; session |] ->
-                    match
-                        Int64.TryParse(priority, NumberStyles.None, culture),
-                        Int64.TryParse(activity, NumberStyles.AllowLeadingSign, culture)
-                    with
-                    | (true, priority), (true, activity) when
-                        activity <> Int64.MinValue
-                        && Result.isOk (RequestChecks.identity "Session cursor" session)
-                        ->
-                        Ok(priority, -activity, session)
-                    | _ -> Error "Session cursor is invalid."
-                | _ -> Error "Session cursor is invalid."
+        match cursor.Split(':', 3) with
+        | [| priority; activity; session |] ->
+            match
+                Int64.TryParse(priority, NumberStyles.None, culture),
+                Int64.TryParse(activity, NumberStyles.AllowLeadingSign, culture)
+            with
+            | (true, priority), (true, activity) when
+                activity <> Int64.MinValue
+                && Result.isOk (RequestChecks.identity "Session cursor" session)
+                ->
+                Ok(priority, activity, session)
+            | _ -> Error "Session cursor is invalid."
+        | _ -> Error "Session cursor is invalid."
 
-            let! after = traverseOption parseCursor query.cursor
-
-            let found =
-                rows
-                |> List.filter (fun row -> matches row && Option.forall (fun cursor -> key row > cursor) after)
-                |> List.sortBy key
-                |> List.truncate (pageSize + 1)
-
-            return List.truncate pageSize found, found.Length
-        }
 
     let finish (rows: SessionRow list, foundCount) =
         let culture = CultureInfo.InvariantCulture

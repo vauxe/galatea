@@ -1028,8 +1028,8 @@ let private unitTests =
                 Expect.equal closed.panel.Value.scope collection.panel.Value.scope "Providers restored"
 
                 Expect.equal
-                    (closed.panel.Value.listSelections |> Map.values |> Seq.toList)
-                    [ "provider:chatgpt" ]
+                    (ClientConfigTestFixture.detailSelection closed.panel.Value)
+                    (Some "provider:chatgpt")
                     "account selected"
 
                 let read =

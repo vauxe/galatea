@@ -15,13 +15,13 @@ open Galatea.Tui
 open Galatea.Tui.SetupWizard
 
 module internal SetupCommand =
-    let private io action =
+    let private io refuse action =
         try
             action ()
         with
         | :? InvalidDataException
         | :? IOException
-        | :? UnauthorizedAccessException as failure -> Error failure.Message
+        | :? UnauthorizedAccessException as failure -> Error(refuse failure.Message)
 
     let private querySettings (connection: IClientConnection) request cancellation =
         CliRequest.send connection cancellation (Request.Settings(CliRequest.id (), request))
@@ -38,7 +38,7 @@ module internal SetupCommand =
         }
 
     let private offlineSettings directory =
-        io (fun () ->
+        io id (fun () ->
             if
                 Galatea.HostPaths.hasDatabase (Config.storeDirectory directory)
                 || File.Exists(Config.configurationPath directory)
@@ -66,8 +66,8 @@ module internal SetupCommand =
 
     let private classifySave refresh =
         function
-        | Error reason when reason = ClientSettings.conflict -> Error(SaveFailure.Conflict(refresh ()))
-        | Error reason -> Error(SaveFailure.Refused reason)
+        | Error SettingsWriteError.Conflict -> Error(SaveFailure.Conflict(refresh ()))
+        | Error(SettingsWriteError.Refused reason) -> Error(SaveFailure.Refused reason)
         | Ok settings -> Ok settings
 
     let private saveOnHost directory version sections cancellation =
@@ -81,9 +81,7 @@ module internal SetupCommand =
                         match! CliRequest.exchangeTracked connection cancellation cancellation ignore request with
                         | Ok(ServerFrame.Reply(HostReply.Settings(_, settings))) -> return Ok(Ok settings)
                         | Ok _ -> return Ok(Error(SaveFailure.Uncertain "Expected a settings reply."))
-                        | Error(CliRequest.ExchangeError.HostProblem problem) when
-                            problem.text = ClientSettings.conflict
-                            ->
+                        | Error(CliRequest.ExchangeError.HostProblem problem) when problem.code = ProblemCode.Conflict ->
                             let! refreshed = getSettings connection cancellation
                             return Ok(Error(SaveFailure.Conflict refreshed))
                         | Error(CliRequest.ExchangeError.HostProblem {
@@ -110,10 +108,11 @@ module internal SetupCommand =
                 use _claim = claim
 
                 let outcome =
-                    io (fun () ->
+                    io SettingsWriteError.Refused (fun () ->
                         AgentDirectory.initialize directory
 
                         Config.load directory
+                        |> Result.mapError SettingsWriteError.Refused
                         |> Result.bind (fun config ->
                             ClientSettings.State(directory, config).Update(version, sections)))
 

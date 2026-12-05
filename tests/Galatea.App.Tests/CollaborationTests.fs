@@ -269,9 +269,26 @@ let private profileServiceTests =
                                     release.Wait(TimeSpan.FromSeconds 5.) |> ignore
                                     Ok()
                             )
-                            |> ok)
+                            |> fun work -> work.GetAwaiter().GetResult() |> ok)
 
                     Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 5.)) "a message admission holds shared access"
+
+                    use cancellation = new CancellationTokenSource()
+
+                    let cancelled =
+                        service.ChangeSessions(
+                            [ source.id ],
+                            (fun () -> failtest "cancelled waiter acquired the root"),
+                            cancellation = cancellation.Token
+                        )
+
+                    cancellation.Cancel()
+
+                    Expect.throwsT<TaskCanceledException>
+                        (fun () -> cancelled.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult() |> ignore)
+                        "only this waiter leaves"
+
+                    Expect.isFalse reader.IsCompleted "the holder retains its lease"
 
                     let pending =
                         AgentRequests.handle
@@ -323,16 +340,9 @@ let private profileServiceTests =
                             mode = PermissionMode.Ask
                         }
 
-                    let create, _ =
-                        service.PrepareRootSession(
-                            settings,
-                            SessionId "profile-root",
-                            "profile-root",
-                            None,
-                            (fun _ -> failtest "fresh root")
-                        )
-
-                    let root = create () |> ok
+                    let root =
+                        service.Host.CreateSession(settings, id = SessionId "profile-root", selector = "profile-root")
+                        |> ok
 
                     let child =
                         service.Store.CreateSession(
@@ -397,6 +407,11 @@ let private profileServiceTests =
                                 }
                             ),
                             ProblemCode.InvalidRequest
+                            Request.Settings(
+                                "stale",
+                                SettingsRequest.Update("stale", [ ConfigurationSection.Model None ])
+                            ),
+                            ProblemCode.Conflict
                             Request.DeleteSession("delete", id, false), ProblemCode.ActiveSubtree
                         ] do
                         let frame =
@@ -416,6 +431,143 @@ let private profileServiceTests =
                             (Ok frame)
                             "complete refusal survives the wire")
 
+            testCase "host status splits a single Session by task ID and preserves its full waiting state"
+            <| fun () ->
+                withProfileService (fun service _ ->
+                    let root = service.Host.CreateSession(settings service.Directory) |> ok
+
+                    service.Store.Append(
+                        root.id,
+                        MessageBody.Input(Source.User, [ Part.Text "turn" ]),
+                        DateTimeOffset.UtcNow
+                    )
+                    |> ignore
+
+                    let database = Path.Combine(service.Store.Directory, "galatea.sqlite")
+                    use db = new SqliteConnection($"Data Source={database};Pooling=False")
+                    db.Open()
+                    use insert = db.CreateCommand()
+
+                    insert.CommandText <-
+                        """WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2050)
+                        INSERT INTO tasks(id,session_id,turn_id,call_id,name,arguments,state,output)
+                        SELECT printf('task-%04d',i),session_id,id,printf('call-%d',i),@name,'{}',
+                               CASE WHEN i=2050 THEN '"WaitingForAnswer"' ELSE '"Running"' END,'output'
+                        FROM messages,n WHERE session_id=@session"""
+
+                    insert.Parameters.AddWithValue("@name", String('<', 512)) |> ignore
+
+                    insert.Parameters.AddWithValue("@session", BackendProjection.sessionText root.id)
+                    |> ignore
+
+                    insert.ExecuteNonQuery() |> ignore
+                    let pages = ResizeArray<HostStatusSnapshot>()
+
+                    let rec read cursor =
+                        let page = service.HostStatus(cursor, None, CancellationToken.None) |> ok
+                        pages.Add page
+                        let row = List.exactlyOne page.sessions
+                        Expect.equal row.state SessionRunState.Waiting "waiting task may be on another page"
+                        Expect.isNonEmpty row.tasks "every continuation advances"
+                        let frame = Protocol.encode (ServerFrame.Reply(HostReply.HostStatus("q", page)))
+                        Expect.isLessThanOrEqual (Utf8.byteCount frame) ClientLimits.maxObjectUtf8Bytes "wire envelope"
+
+                        Expect.isLessThanOrEqual
+                            (Utf8.byteCount (Protocol.encodeStatus page))
+                            ClientLimits.maxReplyUtf8Bytes
+                            "payload"
+
+                        page.cursor |> Option.iter (Some >> read)
+
+                    read None
+                    Expect.isGreaterThan pages.Count 2 "multiple task continuations"
+                    let ids = [ for i in 1..2050 -> sprintf "task-%04d" i ]
+
+                    let tasks =
+                        pages
+                        |> Seq.collect _.sessions
+                        |> Seq.collect _.tasks
+                        |> Seq.map _.task_id
+                        |> Seq.toList
+
+                    Expect.equal tasks ids "wire chunks neither skip nor repeat IDs"
+                    let merged = HostStatusSnapshot.merge pages
+
+                    Expect.equal
+                        ((List.exactlyOne merged.sessions).tasks |> List.map _.task_id)
+                        ids
+                        "one complete Session")
+
+            testCase "settling a lookahead task does not skip its open Session"
+            <| fun () ->
+                withProfileService (fun service _ ->
+                    let settings = settings service.Directory
+                    service.Host.CreateSession(settings, id = SessionId "aaa") |> ok |> ignore
+                    let golden = service.Host.CreateSession(settings, id = SessionId "golden") |> ok
+                    let now = DateTimeOffset.UtcNow
+                    let turn = service.Store.Append(golden.id, MessageBody.Notice "turn", now)
+
+                    let call =
+                        {
+                            id = "call"
+                            name = "tool"
+                            arguments = "{}"
+                        }
+
+                    let pending =
+                        service.Store.CreateTask(golden.id, call, TaskState.Pending, turn.message.id)
+
+                    let page cursor =
+                        service.HostStatus(cursor, Some 1, CancellationToken.None) |> ok
+
+                    let first = page None
+                    Expect.equal (List.exactlyOne first.sessions).session "aaa" "first page"
+                    Expect.isSome first.cursor "lookahead sees golden"
+
+                    service.Store.SetTaskState(pending.id, TaskState.Done Outcome.Cancelled, now)
+                    |> ignore
+
+                    let second = page first.cursor
+                    let row = List.exactlyOne second.sessions
+                    Expect.equal row.session "golden" "unseen Session survives task settlement"
+                    Expect.isEmpty row.tasks "settled task disappears"
+                    Expect.isNone second.cursor "last Session")
+
+            testCase "a one-row status cursor keeps children with their parent across pages"
+            <| fun () ->
+                withProfileService (fun service _ ->
+                    let settings = settings service.Directory
+                    let root = service.Host.CreateSession(settings, id = SessionId "middle") |> ok
+
+                    let child =
+                        service.Store.CreateSession(
+                            settings,
+                            Some root.id,
+                            None,
+                            DateTimeOffset.UtcNow,
+                            id = SessionId "aaa",
+                            ?origin = originFor service.Store (Some root.id)
+                        )
+                        |> ok
+
+                    let other = service.Host.CreateSession(settings, id = SessionId "other") |> ok
+
+                    let next cursor =
+                        service.HostStatus(cursor, Some 1, CancellationToken.None) |> ok
+
+                    let first = next None
+                    let second = next first.cursor
+                    let last = next second.cursor
+                    Expect.isSome first.cursor "child continuation"
+                    Expect.isSome second.cursor "next root continuation"
+                    Expect.isNone last.cursor "last root ends the page stream"
+
+                    Expect.equal
+                        ([ first; second; last ]
+                         |> List.map (fun page -> SessionId (List.exactlyOne page.sessions).session))
+                        [ root.id; child.id; other.id ]
+                        "tree order survives page boundaries")
+
             testCase "host status bounds escaped titles before encoding the frame"
             <| fun () ->
                 withProfileService (fun service _ ->
@@ -424,7 +576,7 @@ let private profileServiceTests =
                     let statusSession =
                         service.Host.CreateSession(settings, title = String('<', 180000)) |> ok
 
-                    let status = service.HostStatus CancellationToken.None |> ok
+                    let status = service.HostStatus(None, None, CancellationToken.None) |> ok
 
                     let row =
                         status.sessions
@@ -487,109 +639,88 @@ let private profileServiceTests =
                         (ServerFrame.Reply(HostReply.Subscribed("sub", Some id)))
                         "bound subscription cannot move to B")
 
-            testCase "committed provisional rows are invisible to paging and status until publication"
+            testCase "caller cancellation during subtree closure still deletes the Session rows"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let settings = settings service.Directory
-                    let stable = service.Host.CreateSession(settings) |> ok
+                    use caller = new CancellationTokenSource()
+                    let root = service.Host.CreateSession(settings service.Directory) |> ok
+                    let writer = service.Store.ConnectionHandles[0]
+                    // closeSession has updated the Session row when it begins sealing owned worktrees.
+                    let trace =
+                        SQLitePCL.strdelegate_trace (fun _ sql ->
+                            if sql.StartsWith("UPDATE worktrees SET state='sealed'", StringComparison.Ordinal) then
+                                caller.Cancel())
 
-                    let checkRows expected =
-                        let first =
-                            service.SessionPage
-                                { SessionsQuery.empty with
-                                    page_size = Some 1
-                                }
-                            |> ok
+                    SQLitePCL.raw.sqlite3_trace (writer, trace, null)
 
-                        Expect.equal
-                            first.cursor.IsSome
-                            (List.length expected > 1)
-                            "provisional rows do not count toward pagination"
+                    try
+                        let result =
+                            service
+                                .DeleteSession(BackendProjection.sessionText root.id, true, caller.Token)
+                                .GetAwaiter()
+                                .GetResult()
 
-                        let all = service.SessionPage SessionsQuery.empty |> ok
+                        Expect.isTrue caller.IsCancellationRequested "cancellation reached destructive work"
+                        Expect.equal result (Ok(root.id, 1)) "deletion finished"
+                        Expect.isNone (service.Store.Session root.id) "closed row removed"
+                    finally
+                        SQLitePCL.raw.sqlite3_trace (writer, Unchecked.defaultof<SQLitePCL.strdelegate_trace>, null))
 
-                        Expect.equal
-                            (all.entries |> List.map _.snapshot.session |> Set.ofList)
-                            (Set.ofList expected)
-                            "visible listing"
-
-                        let status = service.HostStatus CancellationToken.None |> ok
-
-                        Expect.equal
-                            (status.sessions |> List.map _.session |> Set.ofList)
-                            (Set.ofList expected)
-                            "visible status"
-
-                    let stableId = BackendProjection.sessionText stable.id
-
-                    for rollback in [ true; false ] do
-                        let id = Selectors.session "pending"
-
-                        let create, publish =
-                            service.PrepareRootSession(
-                                settings,
-                                id,
-                                "pending",
-                                None,
-                                (fun _ -> failtest "unexpected row"),
-                                publishImmediately = false
-                            )
-
-                        create () |> ok |> ignore
-                        Expect.isSome (service.Store.Session id) "SQLite committed the new root"
-                        checkRows [ stableId ]
-
-                        if rollback then
-                            service.DiscardNewRootSession id
-                            checkRows [ stableId ]
-                        else
-                            service.Store.Append(
-                                id,
-                                MessageBody.Input(Source.User, [ Part.Text "first" ]),
-                                DateTimeOffset.UtcNow
-                            )
-                            |> ignore
-
-                            publish ()
-                            checkRows [ stableId; BackendProjection.sessionText id ])
-
-            testCase "subscribing between root creation and rollback leaves no published detail or summary"
+            testCase "uncommitted first input leaves no receipt, root, occupied selector or publication"
             <| fun () ->
                 withProfileService (fun service _ ->
-                    let settings = settings service.Directory
+                    let id = Selectors.session "pending"
+                    let key = BackendProjection.sessionText id
+                    let path = service.Store.SessionDirectory id
+                    Directory.CreateDirectory path |> ignore
+                    let foreign = Path.Combine(path, "existing")
+                    File.WriteAllText(foreign, "owned elsewhere")
 
-                    let provisional = Selectors.session "provisional"
+                    let send () =
+                        use stage = service.Store.StageRoot()
 
-                    let create, _ =
-                        service.PrepareRootSession(
-                            settings,
-                            provisional,
-                            "provisional",
+                        service.Host.CreateRootInput(
+                            settings service.Directory,
+                            id,
+                            "pending",
                             None,
-                            (fun _ -> failtest "unexpected row"),
-                            publishImmediately = false
+                            None,
+                            stage,
+                            Source.System "user-shell",
+                            [ Part.Text "first" ],
+                            { id = "request"; digest = "digest" },
+                            false,
+                            0
                         )
 
-                    create () |> ok |> ignore
+                    Expect.throwsT<IOException> (fun () -> send () |> ignore) "target cannot be overwritten"
+                    Expect.isTrue (File.Exists foreign) "foreign file survives"
+                    Expect.isNone (service.Store.Session id) "rolled back root"
+                    Expect.isNone (service.Store.Received(id, "request")) "rolled back receipt"
+                    Expect.isNone (service.PublishedDetail key) "no published detail"
+                    Expect.isEmpty (service.SessionPage SessionsQuery.empty |> ok).entries "listing"
+                    Expect.isEmpty (service.HostStatus(None, None, CancellationToken.None) |> ok).sessions "status"
+                    Directory.Delete(path, true)
+                    let stored = send () |> ok
+                    service.PublishSession id
 
-                    let subscribed =
-                        AgentRequests.handle
-                            service
-                            (Request.Subscribe("probe", Some "provisional"))
-                            CancellationToken.None
-                        |> fun work -> work.GetAwaiter().GetResult()
+                    Expect.equal
+                        (service.Store.Received(id, "request"))
+                        (Some(
+                            { stored with
+                                message =
+                                    { stored.message with
+                                        at =
+                                            DateTimeOffset.FromUnixTimeMilliseconds(
+                                                stored.message.at.ToUnixTimeMilliseconds()
+                                            )
+                                    }
+                            },
+                            Some "digest"
+                        ))
+                        "retried first message"
 
-                    Expect.isOk subscribed "subscription can wait for first publication"
-                    let provisionalId = BackendProjection.sessionText provisional
-                    Expect.isNone (service.PublishedDetail provisionalId) "no uncommitted subscription baseline"
-                    service.DiscardNewRootSession provisional
-
-                    Expect.isFalse
-                        (service.OpenSessionSnapshots()
-                         |> List.exists (function
-                             | ServerFrame.Event(HostEvent.SummaryUpdated row) -> row.snapshot.session = provisionalId
-                             | _ -> false))
-                        "rollback leaves no summary")
+                    Expect.isSome (service.PublishedDetail key) "committed root publishes")
 
             testCase "fork failures roll back copied files and history before publishing"
             <| fun () ->
@@ -600,7 +731,10 @@ let private profileServiceTests =
 
                         service.Store.Append(
                             source.id,
-                            MessageBody.Input(Source.User, [ Part.Text "kept" ]),
+                            MessageBody.Input(
+                                Source.User,
+                                [ Part.Text "kept"; Part.Saved(FileRef "files/kept", "preview") ]
+                            ),
                             DateTimeOffset.UtcNow
                         )
                         |> ignore
@@ -626,8 +760,10 @@ let private profileServiceTests =
                         use command = connection.CreateCommand()
 
                         if fault = "copy" then
+                            File.Delete(Path.Combine(files, "kept"))
+
                             File.CreateSymbolicLink(
-                                Path.Combine(files, "broken"),
+                                Path.Combine(files, "kept"),
                                 Path.Combine(service.Directory, "missing")
                             )
                             |> ignore
@@ -650,7 +786,7 @@ let private profileServiceTests =
                             |> fun work -> work.GetAwaiter().GetResult()
 
                         if fault = "copy" then
-                            Expect.throwsT<FileNotFoundException> (fun () -> fork () |> ignore) "copy fails"
+                            Expect.isError (fork ()) "a referenced symlink is refused"
                         else
                             use inserting = new ManualResetEventSlim(false)
                             use resume = new ManualResetEventSlim(false)
@@ -698,7 +834,7 @@ let private profileServiceTests =
                                         (listed.entries |> List.exists (fun row -> row.snapshot.session = id))
                                         "fork hidden during history copy"
 
-                                    let status = service.HostStatus CancellationToken.None |> ok
+                                    let status = service.HostStatus(None, None, CancellationToken.None) |> ok
 
                                     Expect.isFalse
                                         (status.sessions |> List.exists (fun row -> row.session = id))
@@ -731,12 +867,18 @@ let private profileServiceTests =
                             "no orphan publication"
 
                         if fault = "copy" then
-                            File.Delete(Path.Combine(files, "broken"))
+                            File.Delete(Path.Combine(files, "kept"))
+                            File.WriteAllText(Path.Combine(files, "kept"), "copied")
                         else
                             command.CommandText <- "DROP TRIGGER refuse_fork;"
                             command.ExecuteNonQuery() |> ignore
 
+                        File.WriteAllText(Path.Combine(files, "unreferenced"), "unrelated")
                         Expect.isOk (fork ()) "retry reuses the selector"
+
+                        Expect.isFalse
+                            (File.Exists(Path.Combine(service.Store.SessionDirectory target, "files", "unreferenced")))
+                            "fork copies only referenced files"
 
                         Expect.equal
                             (service.Store.Path target |> List.map _.body)
@@ -792,7 +934,8 @@ let private profileServiceTests =
                                             do! release.Task
                                             let service = owner.Value
                                             service.Store.Session context.session |> ignore
-                                            service.ChangeSessions([ context.session ], fun () -> Ok()) |> ok
+                                            let! changed = service.ChangeSessions([ context.session ], fun () -> Ok())
+                                            changed |> ok
                                             checkedResources <- true
                                             return ToolResult.ofOutcome (Outcome.Returned [])
                                         }
@@ -941,7 +1084,7 @@ let private profileServiceTests =
 
                             Ok()
                     )
-                    |> ok)
+                    |> fun work -> work.GetAwaiter().GetResult() |> ok)
 
             testCase "settings requests after service shutdown return a clean refusal"
             <| fun () ->
@@ -955,7 +1098,7 @@ let private profileServiceTests =
 
                     Expect.equal
                         (service.UpdateSettings("stale", [], CancellationToken.None).GetAwaiter().GetResult())
-                        (Error "The host is stopping.")
+                        (Error(SettingsWriteError.Refused "The host is stopping."))
                         "update refusal")
 
             testCase "committed settings refresh the shell after a canceled MCP reload"
@@ -992,13 +1135,14 @@ let private profileServiceTests =
 
                         let running =
                             if operation = "reload" then
-                                service.ReloadSettings caller.Token
+                                service.ReloadSettings caller.Token :> Task
                             else
                                 service.UpdateSettings(
                                     current.version,
                                     [ ConfigurationSection.Mcp(Some []) ],
                                     caller.Token
                                 )
+                                :> Task
 
                         try
                             running.GetAwaiter().GetResult() |> ignore
@@ -1962,6 +2106,105 @@ let private routingTests =
 
         ]
 
+let private restoreStartup =
+    testCaseTask "frozen v1 restore and exclusive host startup agree on lineage and recover marked root directories"
+    <| fun () ->
+        withDirectory "root-startup" (fun directory ->
+            task {
+                let archive = Directory.CreateDirectory(Path.Combine(directory, "archive")).FullName
+                let app = Path.Combine(directory, "host")
+                let target = Config.storeDirectory app
+                let database = Path.Combine(archive, "galatea.sqlite")
+
+                do
+                    use compressed =
+                        File.OpenRead(
+                            Path.Combine(__SOURCE_DIRECTORY__, "..", "Galatea.Agent.Tests", "Golden", "v1.sqlite.gz")
+                        )
+
+                    use input =
+                        new Compression.GZipStream(compressed, Compression.CompressionMode.Decompress)
+
+                    use output = File.Create database
+                    input.CopyTo output
+
+                let change sql =
+                    use connection = new SqliteConnection($"Data Source={database};Pooling=False")
+                    connection.Open()
+                    use command = connection.CreateCommand()
+                    command.CommandText <- sql
+                    command.ExecuteNonQuery() |> ignore
+
+                change
+                    "INSERT INTO sessions(id,parent_id,root_id,settings,spent,created_at,last_activity_at,origin_turn_id) SELECT 'child',id,id,settings,spent,created_at,last_activity_at,head_id FROM sessions"
+
+                let start () =
+                    TestAgentBackend.standalone
+                        (factory [] (fun _ _ _ -> failtest "no model"))
+                        app
+                        (fun _ -> InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok())))
+                        CancellationToken.None
+
+                Directory.CreateDirectory target |> ignore
+                File.WriteAllText(Config.configurationPath app, "{}")
+                let installed = Path.Combine(target, "galatea.sqlite")
+
+                for invalid in
+                    [
+                        "origin_turn_id=NULL"
+                        "origin_turn_id=(SELECT head_id FROM sessions WHERE id='golden'),selector='child'"
+                    ] do
+                    change $"UPDATE sessions SET {invalid} WHERE id='child'"
+                    let refusal = Error "Invalid stored Session lineage."
+                    Expect.equal (Backup.restore archive target) refusal "invalid restore never publishes its database"
+                    Expect.isEmpty (Directory.GetFileSystemEntries target) "restore target remains retryable"
+                    File.Copy(database, installed)
+                    let! refused = start ()
+                    Expect.equal refused refusal "same corrupt rows fail through host startup"
+                    File.Delete installed
+
+                change "UPDATE sessions SET selector=NULL WHERE id='child'"
+                change "UPDATE tasks SET state='{}' WHERE done=0"
+                let refusal = Error "Invalid stored union tag."
+                Expect.equal (Backup.restore archive target) refusal "invalid unfinished task rejected"
+                Expect.isEmpty (Directory.GetFileSystemEntries target) "unstartable database was never published"
+                File.Copy(database, installed)
+                let! refused = start ()
+                Expect.equal refused refusal "Host rejects the same unfinished task"
+                File.Delete installed
+                change """UPDATE tasks SET state='{"WaitingForPermission":["/work"]}' WHERE done=0"""
+                Backup.restore archive target |> ok
+                let folder name = Path.Combine(target, "sessions", name)
+                let payload path = Path.Combine(path, "payload")
+
+                let stagePath, marker =
+                    use store = Store.Open target
+                    let stage = store.StageRoot()
+
+                    for name in [ "uncommitted"; "golden" ] do
+                        let moved = store.StageRoot()
+                        File.WriteAllText(payload moved.Path, name)
+                        moved.Move(folder name)
+
+                    stage.Path, (Directory.GetFiles stage.Path |> Array.exactlyOne |> Path.GetFileName)
+
+                let emptyStage =
+                    Directory.CreateDirectory(Path.Combine(folder ".staging", Guid.NewGuid().ToString("N")))
+
+                Directory.CreateDirectory(folder "foreign") |> ignore
+                File.WriteAllText(payload (folder "foreign"), "foreign")
+                Store.Validate target
+                Expect.isTrue (Directory.Exists stagePath) "validation leaves staging untouched"
+                let! started = start ()
+                Expect.isOk started "host starts from the repaired restore"
+                Expect.isFalse (Directory.Exists emptyStage.FullName) "stage abandoned before marker creation removed"
+                Expect.isFalse (Directory.Exists stagePath) "abandoned stage removed"
+                Expect.isFalse (Directory.Exists(folder "uncommitted")) "uncommitted move removed"
+                Expect.equal (File.ReadAllText(payload (folder "golden"))) "golden" "committed payload retained"
+                Expect.isFalse (File.Exists(Path.Combine(folder "golden", marker))) "committed marker cleared"
+                Expect.equal (File.ReadAllText(payload (folder "foreign"))) "foreign" "foreign files preserved"
+            })
+
 let private subscriptionBoundary =
     testCaseTask "socket Group subscription cuts old state at capture and retains subsequent edits"
     <| fun () ->
@@ -1997,9 +2240,44 @@ let private subscriptionBoundary =
                     task {
                         rename "one"
                         rename "two"
-                        let! reply = AgentRequests.handle service request ct
-                        rename "three"
-                        return reply
+                        use capturedRead = new ManualResetEventSlim()
+                        use resume = new ManualResetEventSlim()
+                        use editing = new ManualResetEventSlim()
+                        let reader = store.ConnectionHandles[1]
+
+                        let trace =
+                            SQLitePCL.strdelegate_trace (fun _ sql ->
+                                if sql.StartsWith("SELECT input_id,group_id", StringComparison.Ordinal) then
+                                    capturedRead.Set()
+                                    resume.Wait(deadline.Token))
+
+                        SQLitePCL.raw.sqlite3_trace (reader, trace, null)
+
+                        try
+                            let subscription = AgentRequests.handle service request ct
+
+                            Expect.isTrue
+                                (capturedRead.Wait(TimeSpan.FromSeconds 3.))
+                                "subscription holds its group snapshot"
+
+                            let edit =
+                                Task.Run(fun () ->
+                                    editing.Set()
+                                    rename "three")
+
+                            editing.Wait(deadline.Token)
+                            resume.Set()
+                            let! reply = subscription
+                            do! edit
+                            return reply
+                        finally
+                            resume.Set()
+
+                            SQLitePCL.raw.sqlite3_trace (
+                                reader,
+                                Unchecked.defaultof<SQLitePCL.strdelegate_trace>,
+                                null
+                            )
                     }
 
                 let server =
@@ -2164,12 +2442,11 @@ let private admission =
                                             text = "private"
                                             attachments = []
                                             context_only = false
-                                            require_idle = requireIdle
-                                            idle_overrides = None
+                                            admission = requireIdle
                                         })
                                     CancellationToken.None
 
-                            for idle in [ None; Some true ] do
+                            for idle in [ MessageAdmission.Default; MessageAdmission.RequireIdle None ] do
                                 let! refused = direct idle
                                 Expect.isError refused "interactive and print messages refused"
 
@@ -2192,7 +2469,7 @@ let private admission =
                             let! refused = coordinator ()
                             Expect.isError refused "muted coordinator cannot expand to all"
                             let! _ = edit [ GroupMemberEdit.Remove sid ]
-                            let! resumed = direct (Some true)
+                            let! resumed = direct (MessageAdmission.RequireIdle None)
                             Expect.isOk resumed "removal restores standalone print admission"
                             do! drain service
                             let other = BackendProjection.sessionText b.id
@@ -2327,8 +2604,7 @@ exec {{realGit}} "$@"
                                                         text = "ordinary"
                                                         attachments = []
                                                         context_only = false
-                                                        require_idle = None
-                                                        idle_overrides = None
+                                                        admission = MessageAdmission.Default
                                                     })
                                                 CancellationToken.None
 
@@ -2532,5 +2808,5 @@ let tests =
             wireTests
             creationTests
             routingTests
-            testList "integration" [ admission; ordering; subscriptionBoundary; blockedGit ]
+            testList "integration" [ restoreStartup; admission; ordering; subscriptionBoundary; blockedGit ]
         ]

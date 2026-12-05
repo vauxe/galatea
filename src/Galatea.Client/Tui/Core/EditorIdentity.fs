@@ -21,9 +21,6 @@ type EditorKey =
             EditorKey.Message conversation
 
 module internal PanelKeys =
-    let list panel slot =
-        ({ panel = panel; slot = slot }: ListSelection).terminalKey
-
     let button (panel: PanelKind) (local: string) = panel.key + ":button:" + local
     let entry (panel: PanelKind) (field: FormField) = panel.key + ":entry:" + field.key
     let scroll (panel: PanelKind) (local: string) = panel.key + ":scroll:" + local

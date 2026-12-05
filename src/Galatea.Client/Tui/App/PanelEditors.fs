@@ -55,7 +55,7 @@ module ClientPanelUpdate =
         match next.panel, action with
         | Some panel, PanelAction.SetHubRow _ when panel.name = PanelKind.Hub ->
             let terminal = next.interaction.terminal
-            let key = panel.listViewKey ""
+            let key = panel.listViewKey PanelList.Hub
 
             { next with
                 interaction =
@@ -93,7 +93,7 @@ module ClientPanelUpdate =
                         focusIntent =
                             FocusIntent.Return(
                                 {
-                                    key = Some(panel.listViewKey "")
+                                    key = Some(panel.listViewKey PanelList.Models)
                                     region = FocusRegion.Panel
                                 },
                                 false

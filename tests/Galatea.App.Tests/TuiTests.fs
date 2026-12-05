@@ -2251,8 +2251,7 @@ let tests =
                                                                             )
                                                                         text = String('中', 180000)
                                                                         attachments = []
-                                                                        require_idle = None
-                                                                        idle_overrides = None
+                                                                        admission = MessageAdmission.Default
                                                                         context_only = false
                                                                     }
 

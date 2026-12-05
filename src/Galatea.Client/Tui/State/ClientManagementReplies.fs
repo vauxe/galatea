@@ -209,7 +209,23 @@ module internal ClientManagementReplies =
                     changed, [])
 
     let hostStatus id status =
-        finish id (fun pending next -> PanelRouter.acceptHostStatus pending id status next, [])
+        finish id (fun pending next ->
+            match pending.request with
+            | Request.HostStatus(_, cursor, size) when PanelRouter.exists (PanelRouter.matchesRequest pending id) next ->
+                let accepted = PanelRouter.acceptHostStatus pending id cursor.IsSome status next
+
+                match status.cursor with
+                | None -> accepted, []
+                | Some token ->
+                    let nextId, next = requestId accepted
+
+                    sendBackground
+                        pending.target
+                        pending.panelScope
+                        RequestContext.Default
+                        (Request.HostStatus(nextId, Some token, size))
+                        next
+            | _ -> next, [])
 
     let private subtree root (state: ClientSnapshot) =
         let children =

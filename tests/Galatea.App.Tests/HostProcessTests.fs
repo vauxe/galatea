@@ -228,6 +228,32 @@ let private withDirectory action =
             Directory.Delete(root, true)
     }
 
+let rec private checkStatusPage (raw: Client) cursor count =
+    task {
+        raw.SendRaw(ClientProtocol.encode (Request.HostStatus("bounded", cursor, None)))
+        let! frame = raw.Until(hasId "bounded")
+        let wire = frame.GetRawText()
+
+        Expect.isLessThanOrEqual
+            (Encoding.UTF8.GetByteCount wire)
+            ClientLimits.maxObjectUtf8Bytes
+            "actual reply envelope"
+
+        match ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes wire with
+        | Ok(ServerFrame.Reply(HostReply.HostStatus(_, page))) ->
+            Expect.isLessThanOrEqual
+                (Encoding.UTF8.GetByteCount(Protocol.encodeStatus page))
+                ClientLimits.maxReplyUtf8Bytes
+                "status budget"
+
+            let total = count + page.sessions.Length
+
+            match page.cursor with
+            | None -> Expect.equal total 1600 "all rows sent"
+            | Some _ -> return! checkStatusPage raw page.cursor total
+        | other -> failtestf "Expected status page: %O" other
+    }
+
 let private commandWithInput data work arguments (input: string) =
     task {
         use child = start data work arguments
@@ -859,7 +885,10 @@ let private printOutputTests =
                         scriptedPrint ignore (fun emit _ -> emit (ServerFrame.Reply(HostReply.Quitting "q")))
 
                     use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 2.)
-                    let! reply = CliRequest.send connection deadline.Token (Request.HostStatus "q")
+
+                    let! reply =
+                        CliRequest.send connection deadline.Token (Request.HostStatus("q", None, None))
+
                     Expect.equal reply (Error Response.mismatch) "owned protocol error"
                 })
 
@@ -1227,10 +1256,6 @@ let private printCancelGatingTests =
                         let handle emit =
                             function
                             | Request.Message message ->
-                                Expect.equal
-                                    message.require_idle
-                                    (Some true)
-                                    "idle admission is requested in the Message"
 
                                 Expect.equal
                                     message.target
@@ -1238,16 +1263,18 @@ let private printCancelGatingTests =
                                     "existing Session is explicit"
 
                                 Expect.equal
-                                    message.idle_overrides
-                                    (Some
-                                        {
-                                            binding =
-                                                Some
-                                                    { BindingRequest.empty with
-                                                        model = Some "override"
-                                                    }
-                                            max_budget = Some 70L
-                                        })
+                                    message.admission
+                                    (MessageAdmission.RequireIdle(
+                                        Some
+                                            {
+                                                binding =
+                                                    Some
+                                                        { BindingRequest.empty with
+                                                            model = Some "override"
+                                                        }
+                                                max_budget = Some 70L
+                                            }
+                                    ))
                                     "binding and budget ride with the prompt"
 
                                 if stage = "pre-ACK overflow" then
@@ -4614,6 +4641,25 @@ let tests =
                                     |> ignore
 
                                     create "extra" None |> ignore
+                                    let database = Path.Combine(store.Directory, "galatea.sqlite")
+
+                                    use db =
+                                        new Microsoft.Data.Sqlite.SqliteConnection(
+                                            $"Data Source={database};Pooling=False"
+                                        )
+
+                                    db.Open()
+                                    use insert = db.CreateCommand()
+
+                                    insert.CommandText <-
+                                        """WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1597)
+                                        INSERT INTO sessions(id,root_id,title,settings,spent,created_at,last_activity_at)
+                                        SELECT printf('bulk-%04d',i),printf('bulk-%04d',i),@title,settings,spent,created_at,last_activity_at
+                                        FROM sessions,n WHERE selector='extra';
+                                        UPDATE sessions SET title=@title WHERE closed=0"""
+
+                                    insert.Parameters.AddWithValue("@title", String('<', 512)) |> ignore
+                                    insert.ExecuteNonQuery() |> ignore
                                     let (SessionId child) = child.id
                                     child
 
@@ -4649,8 +4695,21 @@ let tests =
 
                                                 Expect.hasLength
                                                     sessions
-                                                    3
-                                                    "status includes the open parent, child, and other root"
+                                                    1600
+                                                    "status merges every page including the parent and child"
+
+                                                Expect.equal
+                                                    (sessions |> List.map (text "session") |> Set.ofList |> Set.count)
+                                                    1600
+                                                    "unique IDs"
+
+                                                Expect.isTrue
+                                                    (sessions
+                                                     |> List.forall (fun row -> text "title" row = String('<', 512)))
+                                                    "512-byte titles"
+
+                                                use raw = new Client(data, root)
+                                                do! checkStatusPage raw None 0
 
                                                 let parent =
                                                     sessions
@@ -4664,6 +4723,16 @@ let tests =
                                                     (text "parent" child)
                                                     (text "session" parent)
                                                     "the JSON identifies the parent"
+
+                                                let parentIndex =
+                                                    sessions
+                                                    |> List.findIndex (fun row ->
+                                                        text "session" row = text "session" parent)
+
+                                                Expect.equal
+                                                    (text "session" sessions[parentIndex + 1])
+                                                    (text "session" child)
+                                                    "merged JSON retains tree order"
 
                                                 let! code, output, error = command data root [ "status" ]
                                                 Expect.equal code 0 error
@@ -4765,7 +4834,14 @@ let tests =
 
                                                 Expect.equal
                                                     ((parse output).GetProperty("sessions").GetArrayLength())
-                                                    0
+                                                    1597
+                                                    "only bulk Sessions survive"
+
+                                                Expect.isTrue
+                                                    (((parse output).GetProperty("sessions").EnumerateArray())
+                                                     |> Seq.forall (fun row ->
+                                                         (nonNull (text "session" row))
+                                                             .StartsWith("bulk-", StringComparison.Ordinal)))
                                                     "deleted Sessions disappear"
                                             })
                                         (fun () -> stopHost host)

@@ -10,14 +10,15 @@ open FormWidgets
 
 module internal ConfigDetailPanel =
     let private action frame value =
-        send frame (PanelMsg.ConfigDetail value)
+        send frame (PanelMsg.ConfigDetail(ListInput.Invoke value))
 
     let private command frame key label value =
         renderButton frame key label (fun () -> action frame value)
 
-    let private listKey frame = { panel = frame.panel.name; slot = "" }
+    let private select frame =
+        ListInput.Select >> PanelMsg.ConfigDetail >> send frame
 
-    let private collection (frame: PanelRenderFrame) collection (settings: SettingsSnapshot) =
+    let private collection (frame: PanelRenderFrame) selected collection (settings: SettingsSnapshot) =
         let entry id label value detail =
             id, (label, plain value), fun () -> action frame (DetailAction.Open detail)
 
@@ -91,18 +92,25 @@ module internal ConfigDetailPanel =
             yield
                 groups
                 |> flattenMenuGroups
-                |> renderGroupedMenuList listFrame "" (standardListHeight listFrame) id
+                |> renderGroupedMenuList
+                    listFrame
+                    PanelList.ConfigCollection
+                    selected
+                    (select frame)
+                    (standardListHeight listFrame)
+                    id
 
             yield renderMenuHint frame "↑↓ move · Enter open · Esc back"
         }
 
-    let settings (frame: PanelRenderFrame) detail (settings: SettingsSnapshot option) =
+    let settings (frame: PanelRenderFrame) (local: ConfigDetailModel) =
+        let detail, settings = local.detail, local.settings
         let view = ClientState.conversation frame.state
 
         match detail with
         | SettingsDetail.Collection target ->
             settings
-            |> Option.map (collection frame target)
+            |> Option.map (collection frame local.selected target)
             |> Option.defaultValue PanelContent.empty
         | SettingsDetail.SessionProfile _ when frame.panel.request.IsSome ->
             PanelContent.build { yield mutedNote frame "Loading profiles…" }
@@ -115,21 +123,26 @@ module internal ConfigDetailPanel =
             PanelContent.empty
         | SettingsDetail.SessionProfile names ->
             PanelContent.build {
-                let select name =
+                let activate name =
                     fun () -> action frame (DetailAction.SetSessionProfile name)
 
                 yield
-                    renderDefaultList
+                    renderList
                         frame
+                        PanelList.ConfigCollection
+                        local.selected
+                        (select frame)
+                        (standardListHeight frame)
+                        None
                         [
-                            "", "None", select None
+                            "", "None", activate None
                             for name in names do
                                 name,
                                 (if view.setup.profile = Some name then
                                      name + " · ✓"
                                  else
                                      name),
-                                select (Some name)
+                                activate (Some name)
                         ]
 
                 yield renderMenuHint frame "↑↓ select · Enter open · Esc back"
@@ -194,7 +207,9 @@ module internal ConfigDetailPanel =
                 (ConfigForms.fieldsFor settings (DetailForms.read frame.panel) detail)
                 actions
 
-    let presentation frame detail snapshot =
+    let presentation frame (local: ConfigDetailModel) =
+        let detail = local.detail
+
         let title =
             match detail with
             | SettingsDetail.Collection collection -> collection.label
@@ -217,5 +232,5 @@ module internal ConfigDetailPanel =
             | SettingsDetail.Collection _ -> ()
             | _ -> TerminalKeys.bind bindings "Ctrl+S" (fun () -> action frame DetailAction.Save)
 
-        settings frame detail snapshot
+        settings frame local
         |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.Title(title, "")) "" shortcuts

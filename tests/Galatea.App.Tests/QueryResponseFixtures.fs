@@ -86,6 +86,7 @@ let hostStatus: HostStatusSnapshot =
         leaf_tasks_running = 0
         leaf_tasks_pending = 0
         leaf_tasks_limit = 4
+        cursor = None
         sessions = []
     }
 

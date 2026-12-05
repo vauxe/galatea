@@ -128,12 +128,12 @@ module internal PanelView =
         | PanelPage.Hub local -> Hub.presentation frame width local |> render
         | PanelPage.GroupEditor local -> GroupEditor.presentation frame local |> render
         | PanelPage.Question local -> Question.presentation frame width local |> render
-        | PanelPage.Settings local -> SettingsPanel.presentation frame width local.settings |> render
-        | PanelPage.SettingsDetail local -> ConfigDetailPanel.presentation frame local.detail local.settings |> render
+        | PanelPage.Settings local -> SettingsPanel.presentation frame width local |> render
+        | PanelPage.SettingsDetail local -> ConfigDetailPanel.presentation frame local |> render
         | PanelPage.ModelPicker local -> ModelPicker.presentation frame local |> render
         | PanelPage.BackdropDim _ -> BackdropDimPanel.presentation frame |> render
         | PanelPage.ChoicePicker picker -> ChoicePickerView.view (context PanelMsg.ChoicePicker) picker |> render
-        | PanelPage.Profiles local -> Profiles.listPresentation frame width local.names |> render
+        | PanelPage.Profiles local -> Profiles.listPresentation frame width local |> render
         | PanelPage.ProfileDetail local -> Profiles.detailPresentation frame local.mode |> render
         | PanelPage.PathPicker picker ->
             PathPickerView.view
@@ -144,7 +144,7 @@ module internal PanelView =
                 (ClientAction.Copy >> scoped)
                 picker
             |> render
-        | PanelPage.Tools _ -> ToolsView.presentation frame width |> render
+        | PanelPage.Tools local -> ToolsView.presentation frame width local |> render
         | PanelPage.Status local -> StatusPanel.view (context PanelMsg.Status) state local |> render
         | PanelPage.Rename local ->
             let session =

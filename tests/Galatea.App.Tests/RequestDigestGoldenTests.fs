@@ -19,8 +19,7 @@ let private plain =
         target = selector Change.Keep
         attachments = []
         context_only = false
-        require_idle = None
-        idle_overrides = None
+        admission = MessageAdmission.Default
     }
 
 let private binding =
@@ -32,13 +31,14 @@ let private binding =
 let private idleOverrides binding budget =
     { plain with
         target = MessageTarget.Session "main"
-        require_idle = Some true
-        idle_overrides =
-            Some
-                {
-                    binding = binding
-                    max_budget = budget
-                }
+        admission =
+            MessageAdmission.RequireIdle(
+                Some
+                    {
+                        binding = binding
+                        max_budget = budget
+                    }
+            )
     }
 
 let tests =

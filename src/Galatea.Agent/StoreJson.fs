@@ -155,16 +155,6 @@ module internal StoreJson =
         | OneField("Done", result) -> TaskState.Done(readOutcome result)
         | _ -> invalid "TaskState"
 
-    let readTaskStates json =
-        let pair (e: JsonElement) =
-            if e.GetArrayLength() <> 2 then
-                invalid "task state pair"
-
-            TaskId(stringValue e[0]), readTaskState e[1]
-
-        read (list pair) json
-
-
     let private peer =
         function
         | PeerOrigin.Session(SessionId id) -> tagged "Session" [ text id ]

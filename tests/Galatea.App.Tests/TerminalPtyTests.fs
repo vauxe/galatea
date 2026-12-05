@@ -639,7 +639,9 @@ let private run setupOnly () =
                             [ "providers"; "model" ]
                             "atomic provider and model write"
 
-                        settings.Update(version, sections) |> Result.defaultWith failtest
+                        settings.Update(version, sections)
+                        |> Result.mapError _.text
+                        |> Result.defaultWith failtest
                     | other -> failtestf "Expected versioned setup save: %O" other
 
                 let provider = saved.config.providers.Value["openai"]
@@ -3161,6 +3163,30 @@ let tests =
 
                                 let! result = saving
                                 Expect.equal result (Ok saved) "updated host readiness is preserved"
+                                let stale = setup.save snapshot.version edits stop.Token
+                                do! Fixtures.eventually 4. "stale update" (fun () -> not backend.Requests.IsEmpty)
+                                let _, request = backend.Requests.TryDequeue()
+
+                                do!
+                                    ServerFrame.Problem
+                                        {
+                                            owner = ProblemOwner.Request(requireText request "id")
+                                            code = ProblemCode.Conflict
+                                            text = "arbitrary human explanation"
+                                        }
+                                    |> Protocol.encode
+                                    |> backend.Emit
+
+                                match! reply stale saved with
+                                | Ok(Request.Settings(_, SettingsRequest.Get None)) -> ()
+                                | other -> failtestf "Expected settings refresh, got %O" other
+
+                                let! rejected = stale
+
+                                Expect.equal
+                                    rejected
+                                    (Error(SetupWizard.SaveFailure.Conflict(Ok saved)))
+                                    "online setup refreshes by code"
                             })
                     testCaseTask "Hub spatial shortcuts route real PTY escape bytes"
                     <| fun () ->

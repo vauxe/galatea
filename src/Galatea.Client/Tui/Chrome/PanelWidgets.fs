@@ -310,14 +310,15 @@ module internal PanelWidgets =
 
     let private renderRows
         (frame: PanelRenderFrame)
-        slot
+        (slot: PanelList)
+        selectedOption
+        select
         height
         emptyFocus
         describe
         (values: PanelListRow<'item> list)
         =
         let panel = frame.panel
-        let changePage = renderChangePage frame
         let rows = max 1 (min height values.Length)
 
         if values.IsEmpty then
@@ -330,7 +331,6 @@ module internal PanelWidgets =
                 |> Ui.bind TerminalKeys.configureControl
             | None -> mutedNote frame "No matching items." |> Ui.fixedHeight rows
         else
-            let key = { panel = panel.name; slot = slot }
 
             let headers, dividers =
                 values
@@ -355,11 +355,6 @@ module internal PanelWidgets =
                 |> List.unzip3
 
             let initial = actions |> List.findIndex Option.isSome
-
-            let selectedOption = panel.selectedList key
-
-            let select id =
-                changePage (PanelAction.SelectList(key, id))
 
             let selected =
                 match selectedOption with
@@ -392,29 +387,28 @@ module internal PanelWidgets =
                                 |> Option.iter (fun (_, activate) -> activate ())
                     }
                 |> Ui.pointerRows (actions |> List.map (Option.map fst))
-                |> Ui.key (panel.keyScope.key key.terminalKey)
+                |> Ui.key (panel.listViewKey slot)
                 |> Ui.bind TerminalKeys.configureControl
 
             widget.FixedHeight(rows)
 
-    let renderGroupedList frame slot height emptyFocus rows =
+    let renderGroupedList frame slot selected select height emptyFocus rows =
         renderRows
             frame
             slot
+            selected
+            select
             height
             emptyFocus
             (fun (id, label, activate) -> id, PanelRowText.Plain label, activate)
             rows
 
-    let renderList frame slot height emptyFocus values =
+    let renderList frame slot selected select height emptyFocus values =
         values
         |> List.map PanelListRow.Item
-        |> renderGroupedList frame slot height emptyFocus
+        |> renderGroupedList frame slot selected select height emptyFocus
 
     let standardListHeight (frame: PanelRenderFrame) = min 10 (frame.height - 6)
-
-    let renderDefaultList frame values =
-        renderList frame "" (standardListHeight frame) None values
 
     let private describeMenuRow (id, (label, value), activate) =
         id, PanelRowText.WithValue(label, value), activate
@@ -431,8 +425,8 @@ module internal PanelWidgets =
                 yield! List.map PanelListRow.Item items
         ]
 
-    let renderGroupedMenuList frame slot height describe rows =
-        renderRows frame slot height None (describe >> describeMenuRow) rows
+    let renderGroupedMenuList frame slot selected select height describe rows =
+        renderRows frame slot selected select height None (describe >> describeMenuRow) rows
 
     let renderClose (frame: PanelRenderFrame) () =
         renderDispatch frame ClientAction.ClosePanel

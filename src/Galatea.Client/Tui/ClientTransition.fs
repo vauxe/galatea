@@ -660,7 +660,7 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.FocusPanelFilter field) ->
             finish (fun state -> PanelRouter.requestFocus (fun panel -> PanelKeys.entry panel.name field) state, [])
         | ClientEvent.Act(ClientAction.FocusPanelList slot) ->
-            finish (fun state -> PanelRouter.requestFocus (fun panel -> PanelKeys.list panel.name slot) state, [])
+            finish (fun state -> PanelRouter.requestFocus (fun _ -> slot.terminalKey) state, [])
         | ClientEvent.Act(ClientAction.ModelPicker action) -> finish (ModelPicker.update action)
         | ClientEvent.Act ClientAction.BrowseTools -> finish actBrowseTools
         | ClientEvent.Act(ClientAction.BrowseSetting field) -> finish (PanelPickers.openSetting field)

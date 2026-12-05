@@ -211,10 +211,7 @@ let tests =
                                 "the transcript still has reading rows above the divider"
 
                             Expect.equal
-                                (bounds
-                                    (picker.panel.Value.keyScope.key (PanelKeys.list PanelKind.ModelPicker ""))
-                                    compact)
-                                    .X
+                                (bounds (picker.panel.Value.keyScope.key (PanelList.Models.terminalKey)) compact).X
                                 2
                                 "the drawer has two horizontal padding cells"
 

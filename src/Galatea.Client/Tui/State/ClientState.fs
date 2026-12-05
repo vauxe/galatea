@@ -120,7 +120,6 @@ module internal ClientState =
             groupListError = None
             subscribedGroup = None
             groupOpenVersion = 0L
-            groupAnswerOptions = Map.empty
             requestPrefix = Guid.NewGuid().ToString("N")
             requestSequence = 0L
             panelSequence = 0L
@@ -836,7 +835,7 @@ module internal ClientState =
             requestGroupCandidates None state
         | PanelPage.Status _ when state.connected ->
             let id, next = requestId state
-            sendRequest RequestContext.Default (Request.HostStatus id) next
+            sendRequest RequestContext.Default (Request.HostStatus(id, None, None)) next
         | _ -> state, []
 
     let listProfiles (state: ClientSnapshot) =
@@ -1925,15 +1924,9 @@ module internal ClientState =
 
             let closed, cleanup = closePanel state
 
-            let list =
-                {
-                    panel = PanelKind.SettingsDetail
-                    slot = ""
-                }
-
             let selected =
                 closed
-                |> PanelRouter.update (PanelInteraction.update (PanelAction.SelectList(list, "provider:" + name)))
+                |> PanelRouter.update (PanelRouter.selectRow PanelMsg.ConfigDetail ("provider:" + name))
 
             { selected with
                 setup = Some wizard

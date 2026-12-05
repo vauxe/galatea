@@ -297,14 +297,10 @@ let private printHostStatus (status: HostStatusSnapshot) =
         $"Host PID {status.pid} | uptime {uptime} | clients {status.connected_clients} | leaf slots {status.leaf_tasks_running}/{status.leaf_tasks_limit} ({status.leaf_tasks_pending} pending) | storage db {status.db_bytes} B, wal {status.wal_bytes} B, sessions {status.sessions_dir_bytes} B"
     )
 
-    let ids = status.sessions |> List.map _.session |> Set.ofList
+let private printStatusSessions previous (sessions: HostSessionStatus list) =
+    for session in sessions do
+        let indent = if session.parent.IsSome then "  " else ""
 
-    let byParent =
-        status.sessions
-        |> List.groupBy (fun session -> session.parent |> Option.filter ids.Contains)
-        |> Map.ofList
-
-    let rec print indent (session: HostSessionStatus) =
         let identity =
             if session.selector = session.session then
                 session.session
@@ -322,9 +318,15 @@ let private printHostStatus (status: HostStatusSnapshot) =
             |> Option.map (fun value -> $"/%d{value}")
             |> Option.defaultValue ""
 
-        Console.WriteLine(
-            $"{indent}{identity} | {session.state.key} | {session.model} | steps {session.turn_steps}{failures} | tokens {session.tokens_charged}{budget} | {session.workdir}"
-        )
+        if previous <> Some session.session then
+            let parent =
+                session.parent
+                |> Option.map (fun id -> " | parent " + id)
+                |> Option.defaultValue ""
+
+            Console.WriteLine(
+                $"{indent}{identity} | {session.state.key} | {session.model} | steps {session.turn_steps}{failures} | tokens {session.tokens_charged}{budget} | {session.workdir}{parent}"
+            )
 
         let childIndent = indent + "  "
 
@@ -336,12 +338,6 @@ let private printHostStatus (status: HostStatusSnapshot) =
 
             Console.WriteLine($"{childIndent}{task.task_id} | {task.name} | {task.state.key}{elapsed}")
 
-        for child in Map.tryFind (Some session.session) byParent |> Option.defaultValue [] do
-            print childIndent child
-
-    for root in Map.tryFind None byParent |> Option.defaultValue [] do
-        print "" root
-
 let private status watch json =
     withShutdown (fun cancellation ->
         try
@@ -352,28 +348,45 @@ let private status watch json =
                         let mutable running = true
 
                         while running && not cancellation.IsCancellationRequested do
-                            let query = Request.HostStatus(Guid.NewGuid().ToString("N"))
+                            let pages = ResizeArray<HostStatusSnapshot>()
+                            let mutable cursor = None
+                            let mutable previous = None
+                            let mutable more = true
 
-                            match! CliRequest.send connection cancellation query with
-                            | Ok(ServerFrame.Reply(HostReply.HostStatus(_, snapshot))) ->
-                                if json then
-                                    Console.WriteLine(Protocol.encodeStatus snapshot)
-                                else
-                                    if watch && not Console.IsOutputRedirected then
-                                        Console.Write("\u001b[2J\u001b[H")
+                            while more do
+                                let query = Request.HostStatus(CliRequest.id (), cursor, None)
 
-                                    printHostStatus snapshot
+                                match! CliRequest.send connection cancellation query with
+                                | Ok(ServerFrame.Reply(HostReply.HostStatus(_, snapshot))) ->
+                                    if json then
+                                        pages.Add snapshot
+                                    else
+                                        if cursor.IsNone then
+                                            if watch && not Console.IsOutputRedirected then
+                                                Console.Write("\u001b[2J\u001b[H")
 
-                                if watch then
-                                    do! Task.Delay(TimeSpan.FromSeconds 1., cancellation)
-                                else
-                                    running <- false
-                            | Ok reply ->
-                                outcome <- Error(unexpectedReply "the host status" reply)
-                                running <- false
-                            | Error detail ->
-                                outcome <- Error detail
-                                running <- false
+                                            printHostStatus snapshot
+
+                                        printStatusSessions previous snapshot.sessions
+                                        previous <- snapshot.sessions |> List.tryLast |> Option.map _.session
+
+                                    cursor <- snapshot.cursor
+                                    more <- cursor.IsSome
+                                | reply ->
+                                    outcome <-
+                                        match reply with
+                                        | Ok frame -> Error(unexpectedReply "the host status" frame)
+                                        | Error detail -> Error detail
+
+                                    more <- false
+
+                            if Result.isOk outcome && json then
+                                Console.WriteLine(Protocol.encodeStatus (HostStatusSnapshot.merge pages))
+
+                            running <- watch && Result.isOk outcome
+
+                            if running then
+                                do! Task.Delay(TimeSpan.FromSeconds 1., cancellation)
 
                         return
                             if cancellation.IsCancellationRequested then

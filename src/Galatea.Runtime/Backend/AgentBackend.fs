@@ -258,13 +258,16 @@ module internal AgentRequests =
         | MessageTarget.Selector(_, { max_budget = Some budget }) -> stringValue (string<int64> budget)
         | _ -> ()
 
-        if request.require_idle = Some true then
+        match request.admission with
+        | MessageAdmission.RequireIdle overrides ->
             stringValue "require_idle"
 
-            match request.idle_overrides with
+            match overrides with
             | Some overrides when overrides.binding.IsSome || overrides.max_budget.IsSome ->
                 stringValue (digestOverrides overrides)
             | _ -> ()
+
+        | _ -> ()
 
         Convert.ToHexStringLower(hash.GetHashAndReset())
 
@@ -346,6 +349,11 @@ module internal AgentRequests =
                     (not (String.IsNullOrEmpty request.text) || not request.attachments.IsEmpty)
                     "A message needs text or an attachment."
 
+            let requireIdle, overrides =
+                match request.admission with
+                | MessageAdmission.RequireIdle overrides -> true, overrides
+                | _ -> false, None
+
             let existing session =
                 result {
                     do! usable session
@@ -356,16 +364,16 @@ module internal AgentRequests =
                             "This Session belongs to a Group. Post in the Group instead."
 
                     let! binding =
-                        request.idle_overrides
+                        overrides
                         |> Option.bind _.binding
                         |> traverseOption (prepareBinding service session)
 
                     let workdir = binding |> Option.bind fst |> Option.orElse session.settings.directory
 
-                    return workdir, Option.map snd binding, None, (fun () -> Ok session)
+                    return workdir, Option.map snd binding, None
                 }
 
-            let! workdir, binding, newRoot, create =
+            let! workdir, binding, newRoot =
                 match request.target with
                 | MessageTarget.Session id ->
                     service.FindSession(SessionId id)
@@ -380,105 +388,101 @@ module internal AgentRequests =
                             ({ setup with workdir = None } = SessionSetup.empty)
                             "Session creation options are accepted only with a new root selector."
                         |> Result.bind (fun () -> existing session)
-                    | None when request.idle_overrides.IsSome -> Error "Idle overrides require an existing Session."
+                    | None when overrides.IsSome -> Error "Idle overrides require an existing Session."
                     | None ->
                         prepareSession service setup
                         |> Result.map (fun (settings, title, _) ->
-                            let create () =
-                                let create, _ =
-                                    service.PrepareRootSession(
-                                        settings,
-                                        id,
-                                        selector,
-                                        title,
-                                        (fun _ ->
-                                            Error
-                                                "Session creation options are accepted only with a new root selector."),
-                                        publishImmediately = false,
-                                        ?budget = setup.max_budget
-                                    )
+                            settings.directory, None, Some(settings, selector, title, setup.max_budget))
 
-                                create ()
-
-                            settings.directory, None, Some id, create)
-
+            let id = namedSession request
             let! attached = BackendFiles.read workdir request.attachments
             let! plans = BackendContent.plan attached
-            let! session = create ()
-            let owned = ResizeArray<string>()
-            let mutable committed = false
 
-            let rollback () =
-                let failure = BackendFiles.discard owned
+            let source =
+                if request.context_only then
+                    Source.System "user-shell"
+                else
+                    Source.User
 
+
+            let! stored =
                 try
-                    newRoot |> Option.iter service.DiscardNewRootSession
-                    failure
-                with
-                | :? IOException
-                | :? UnauthorizedAccessException as error -> Some error
-
-            let mutable rollbackFailure = None
-
-            let sent =
-                try
-                    try
-                        let files =
-                            BackendFiles.save (service.Store.SessionDirectory session.id) owned plans
+                    match newRoot with
+                    | Some(settings, selector, title, budget) ->
+                        use stage = service.Store.StageRoot()
+                        let files = BackendFiles.save stage.Path (ResizeArray()) plans
 
                         BackendContent.messageParts request.text files
                         |> Result.bind (fun parts ->
-                            service.SendInput(
-                                session.id,
+                            let length = service.RootInstructionLength(settings, Set.empty)
+
+                            service.Host.CreateRootInput(
+                                settings,
+                                id,
+                                selector,
+                                title,
+                                budget,
+                                stage,
+                                source,
                                 parts,
                                 client,
-                                request.context_only,
-                                request.require_idle = Some true,
-                                binding,
-                                request.idle_overrides |> Option.bind _.max_budget
+                                requireIdle,
+                                length
                             ))
-                        |> Result.map (fun stored ->
-                            committed <- true
-                            stored)
-                    with
-                    | :? IOException
-                    | :? UnauthorizedAccessException as error -> Error error.Message
-                finally
-                    if not committed then
-                        rollbackFailure <- rollback ()
+                    | None ->
+                        let owned = ResizeArray<string>()
+                        let mutable committed = false
 
-            let! stored =
-                sent
-                |> Result.mapError (fun reason ->
-                    match rollbackFailure with
-                    | None -> reason
-                    | Some error -> reason + " Attachment cleanup failed: " + error.Message)
+                        try
+                            let files = BackendFiles.save (service.Store.SessionDirectory id) owned plans
 
-            match newRoot with
-            | Some id -> service.CommitNewRootSession id
-            | None -> service.PublishSession session.id
+                            BackendContent.messageParts request.text files
+                            |> Result.bind (fun parts ->
+                                service.SendInput(
+                                    id,
+                                    parts,
+                                    client,
+                                    request.context_only,
+                                    requireIdle,
+                                    binding,
+                                    overrides |> Option.bind _.max_budget
+                                ))
+                            |> Result.map (fun stored ->
+                                committed <- true
+                                stored)
+                        finally
+                            if not committed then
+                                BackendFiles.discard owned |> Option.iter raise
+                with
+                | :? IOException
+                | :? UnauthorizedAccessException as error -> Error error.Message
+
+            service.PublishSession id
 
             return
                 accepted
                     AdmissionKind.Message
                     request.id
-                    session.id
+                    id
                     (BackendProjection.messageText stored.message.id)
                     stored.sequence
         }
 
     /// Redelivery is decided before any state check, so an accepted request keeps its receipt
     /// after the Session closes or its selection settles.
-    let private message (service: AgentService) (request: Galatea.Protocol.Message) =
+    let private message (service: AgentService) (request: Galatea.Protocol.Message) cancellation =
         let request =
-            { request with
-                idle_overrides =
-                    request.idle_overrides
-                    |> Option.map (fun overrides ->
-                        { overrides with
-                            binding = overrides.binding |> Option.filter ((<>) BindingRequest.empty)
-                        })
-            }
+            match request.admission with
+            | MessageAdmission.RequireIdle(Some overrides) ->
+                let normalized =
+                    { overrides with
+                        binding = overrides.binding |> Option.filter ((<>) BindingRequest.empty)
+                    }
+
+                { request with
+                    admission = MessageAdmission.RequireIdle(Some normalized)
+                }
+            | _ -> request
 
         let digest = requestDigest request
 
@@ -509,6 +513,7 @@ module internal AgentRequests =
             (fun () ->
                 replay ()
                 |> Option.defaultWith (fun () -> admit service request { id = request.id; digest = digest })),
+            cancellation = cancellation,
             duringCheckout = (fun refusal -> replay () |> Option.defaultValue (Error refusal))
         )
 
@@ -518,42 +523,37 @@ module internal AgentRequests =
             let id = Selectors.session selector
             do! check (service.Store.Session id).IsNone "The fork selector already names a Session."
 
-            let create, publish =
-                service.PrepareRootSession(
-                    (match source.settings.workspace with
-                     | Workspace.Worktree(wt, _) ->
-                         { source.settings with
-                             workspace =
-                                 service.Store.GetWorktree wt.id
-                                 |> Workspace.reviewMount "Worktree unavailable."
-                                 |> Result.defaultValue Workspace.None
-                         }
-                     | _ -> source.settings),
-                    id,
-                    selector,
-                    source.title,
-                    (fun _ -> Error "The fork selector already names a Session."),
-                    activatedTools = source.activatedTools,
-                    publishImmediately = false
-                )
+            let settings =
+                match source.settings.workspace with
+                | Workspace.Worktree(wt, _) ->
+                    { source.settings with
+                        workspace =
+                            service.Store.GetWorktree wt.id
+                            |> Workspace.reviewMount "Worktree unavailable."
+                            |> Result.defaultValue Workspace.None
+                    }
+                | _ -> source.settings
 
-            let! created = create ()
+            let length = service.RootInstructionLength(settings, source.activatedTools)
 
-            let mutable copied = false
+            let! created =
+                try
+                    service.Host.CreateRootFork(
+                        settings,
+                        id,
+                        selector,
+                        source.title,
+                        source.activatedTools,
+                        source.id,
+                        kept,
+                        length
+                    )
+                with
+                | :? InvalidDataException
+                | :? IOException
+                | :? UnauthorizedAccessException as error -> Error error.Message
 
-            try
-                BackendFiles.copyFolders
-                    (service.Store.SessionDirectory source.id)
-                    (service.Store.SessionDirectory created.id)
-                    ToolPaths.sessionFolders
-
-                service.Store.AppendBatch(created.id, kept)
-                copied <- true
-            finally
-                if not copied then
-                    service.DiscardNewRootSession created.id
-
-            publish ()
+            service.PublishSession id
             return created
         }
 
@@ -756,7 +756,7 @@ module internal AgentRequests =
         task {
             (cancellation: CancellationToken).ThrowIfCancellationRequested()
 
-            match! service.DeleteSession(target, force) with
+            match! service.DeleteSession(target, force, cancellation) with
             | Ok(session, count) -> return Ok(ServerFrame.Reply(HostReply.Deleted(id, text session, count)))
             | Error refusal ->
                 let code, detail =
@@ -807,12 +807,13 @@ module internal AgentRequests =
                 })
 
         match request with
-        | Request.Message request -> runSync (fun () -> message service request)
+        | Request.Message request -> runAsync (fun () -> message service request cancellation)
         | Request.Answer(id, session, question, reply) -> runSync (fun () -> answer service id session question reply)
         | Request.Control(id, request) ->
-            runSync (fun () ->
-                Controls.decide request
-                |> Result.bind (fun (source, action) ->
+            runAsync (fun () ->
+                match Controls.decide request with
+                | Error reason -> Task.FromResult(Error reason)
+                | Ok(source, action) ->
                     let keys =
                         [
                             yield SessionId source
@@ -824,11 +825,21 @@ module internal AgentRequests =
                     let run () = control service id source action
 
                     match action with
-                    | ControlAction.Stop _ -> service.ChangeSessions(keys, run, duringCheckout = fun _ -> run ())
-                    | _ -> service.ChangeSessions(keys, run)))
+                    | ControlAction.Stop _ ->
+                        service.ChangeSessions(
+                            keys,
+                            run,
+                            cancellation = cancellation,
+                            duringCheckout = fun _ -> run ()
+                        )
+                    | _ -> service.ChangeSessions(keys, run, cancellation = cancellation))
         | Request.Rename(id, request) ->
-            runSync (fun () ->
-                service.ChangeSessions([ SessionId request.session_id ], fun () -> rename service id request))
+            runAsync (fun () ->
+                service.ChangeSessions(
+                    [ SessionId request.session_id ],
+                    (fun () -> rename service id request),
+                    cancellation = cancellation
+                ))
         | Request.GetSession(id, target) ->
             runSync (fun () ->
                 match service.ReadDetail(SessionId target) with
@@ -872,9 +883,9 @@ module internal AgentRequests =
                         reply
                         |> Result.map (fun result -> ServerFrame.Reply(HostReply.Group(id, result)))
                 })
-        | Request.HostStatus id ->
+        | Request.HostStatus(id, cursor, size) ->
             runSync (fun () ->
-                service.HostStatus cancellation
+                service.HostStatus(cursor, size, cancellation)
                 |> Result.map (fun status -> ServerFrame.Reply(HostReply.HostStatus(id, status))))
         | Request.ReadHistory(id, request) -> runSync (fun () -> history service id request)
         | Request.Settings(id, SettingsRequest.Capabilities query) ->
@@ -897,7 +908,22 @@ module internal AgentRequests =
                 service.Configuration.Get workdir
                 |> Result.map (fun output -> ServerFrame.Reply(HostReply.Settings(id, output))))
         | Request.Settings(id, SettingsRequest.Update(expected, edits)) ->
-            settings id (fun () -> service.UpdateSettings(expected, edits, cancellation))
+            runAsync (fun () ->
+                task {
+                    match! service.UpdateSettings(expected, edits, cancellation) with
+                    | Ok output -> return Ok(ServerFrame.Reply(HostReply.Settings(id, output)))
+                    | Error SettingsWriteError.Conflict ->
+                        return
+                            Ok(
+                                ServerFrame.Problem
+                                    {
+                                        owner = ProblemOwner.Request id
+                                        code = ProblemCode.Conflict
+                                        text = SettingsWriteError.Conflict.text
+                                    }
+                            )
+                    | Error(SettingsWriteError.Refused reason) -> return Error reason
+                })
         | Request.Settings(id, SettingsRequest.Reload) -> settings id (fun () -> service.ReloadSettings cancellation)
         | Request.Settings(id, SettingsRequest.AvailableModels provider) ->
             runAsync (fun () ->
@@ -1029,6 +1055,7 @@ module internal AgentBackend =
                                 }
 
                             use store = Store.Open(Config.storeDirectory directory)
+                            store.RecoverRootDirectories()
                             use transport: ClientTransport = create config
                             use shutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
 

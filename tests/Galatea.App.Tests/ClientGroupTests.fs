@@ -232,8 +232,7 @@ let private withPrivateRecovery (state: ClientSnapshot) =
                                 target = MessageTarget.Session "private"
                                 text = "Private unconfirmed text"
                                 attachments = []
-                                require_idle = None
-                                idle_overrides = None
+                                admission = MessageAdmission.Default
                                 context_only = false
                             }
                     unconfirmed = false
@@ -339,7 +338,7 @@ let private unitTests =
                 let id = groupRequest (GroupRequest.List None) effects
                 let back = drawer.panel.Value.keyScope.key "scroll"
 
-                let list = PanelKeys.list PanelKind.Hub ""
+                let list = PanelList.Hub.terminalKey
 
                 let focus key (state: ClientSnapshot) =
                     { state with
@@ -2083,7 +2082,11 @@ let private unitTests =
 
                 let verify state =
                     Expect.isFalse (state.pending.ContainsKey answer) "the group's answer submission is retired"
-                    Expect.isEmpty state.groupAnswerOptions "the group's option is cleared"
+
+                    Expect.isTrue
+                        (state.groupView "group"
+                         |> Option.forall (fun view -> view.answerOptions.IsEmpty))
+                        "the group's option is cleared"
 
                     Expect.isFalse
                         (state.interaction.editors.ContainsKey(EditorKey.GroupAnswer("group", worker.session_id, "q")))
@@ -2851,9 +2854,7 @@ let private interactions =
 
                                     do!
                                         view.WaitForFocusedMetric(
-                                            PanelKeys.list
-                                                PanelKind.Question
-                                                (("answer:" + reviewer.session_id + ":" + "review")),
+                                            (PanelList.GroupQuestionOptions(reviewer.session_id, "review")).terminalKey,
                                             token
                                         )
 
@@ -2883,9 +2884,7 @@ let private interactions =
 
                                     do!
                                         view.WaitForFocusedMetric(
-                                            PanelKeys.list
-                                                PanelKind.Question
-                                                (("answer:" + reviewer.session_id + ":" + "review")),
+                                            (PanelList.GroupQuestionOptions(reviewer.session_id, "review")).terminalKey,
                                             token
                                         )
 
@@ -2904,9 +2903,7 @@ let private interactions =
 
                                     do!
                                         view.WaitForFocusedMetric(
-                                            PanelKeys.list
-                                                PanelKind.Question
-                                                (("answer:" + beta.session_id + ":" + "review")),
+                                            (PanelList.GroupQuestionOptions(beta.session_id, "review")).terminalKey,
                                             token
                                         )
 
@@ -3622,7 +3619,7 @@ let private workspaceAndCockpit =
                 Expect.stringContains screen "Create from preset…" "presets available"
                 Expect.stringContains screen "+ New group…" "custom template visible"
 
-                let key = PanelKeys.list PanelKind.Hub ""
+                let key = PanelList.Hub.terminalKey
 
                 match (ClientPanelTestFixture.find key tree).Element.Node with
                 | ListBox spec ->
@@ -3741,7 +3738,7 @@ let private workspaceAndCockpit =
 
                 let removed = note (ServerFrame.Event(HostEvent.GroupDeleted "group")) onGroup
                 let _, tree = render 110 40 removed
-                let key = PanelKeys.list PanelKind.Hub ""
+                let key = PanelList.Hub.terminalKey
 
                 match (ClientPanelTestFixture.find key tree).Element.Node with
                 | ListBox spec -> Expect.stringContains spec.Items[spec.Selected] "session-a" "Session A is highlighted"
@@ -3986,7 +3983,7 @@ let private workspaceAndCockpit =
                 let a, _ = ClientPanelTestFixture.routeFocused "Down" a
 
                 Expect.isSome
-                    (a.groupAnswerOptions.TryFind("group", alpha.session_id, "shared"))
+                    (a.activeGroup.Value.answerOptions.TryFind(alpha.session_id, "shared"))
                     "Alpha's selected choice is saved"
 
                 let a =
@@ -4043,7 +4040,7 @@ let private workspaceAndCockpit =
                 Expect.equal text "Bravo text" "remote settlement only removes Alpha"
 
                 Expect.isFalse
-                    (remote.groupAnswerOptions.ContainsKey("group", alpha.session_id, "shared"))
+                    (remote.activeGroup.Value.answerOptions.ContainsKey(alpha.session_id, "shared"))
                     "Alpha choice is settled"
 
                 let closed, effects = act ClientAction.Escape remote

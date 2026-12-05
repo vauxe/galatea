@@ -120,7 +120,7 @@ module internal ClientActions =
                     if state.activeGroup.IsSome then
                         QuestionModel.Group state.groupQuestion
                     else
-                        QuestionModel.Private(selectedSession state |> Option.bind _.question)
+                        QuestionModel.Private(selectedSession state |> Option.bind _.question, None)
                 )
 
             elif name = PanelKind.Rewind then
@@ -140,8 +140,14 @@ module internal ClientActions =
         let next =
             match state.panel with
             | Some panel when panel.name = name && panel.owner = state.selected ->
-                match page with
-                | PanelPage.Question _ -> PanelRouter.update (fun panel -> { panel with state = page }) state
+                match panel.state, page with
+                | PanelPage.Question current, PanelPage.Question incoming ->
+                    PanelRouter.update
+                        (fun panel ->
+                            { panel with
+                                state = PanelPage.Question(QuestionModel.refresh current incoming)
+                            })
+                        state
                 | _ -> state
             | _ -> openPage page state
 
@@ -220,15 +226,9 @@ module internal ClientActions =
     let actOpenAvatarSettings field state =
         let next, effects = actOpenPanel PanelKind.Settings state
 
-        let key =
-            {
-                panel = PanelKind.Settings
-                slot = "settings-fields"
-            }
-
         next
         |> ClientPanelUpdate.update (PanelAction.SetFieldText(FormField.SettingsFilter, ""))
-        |> PanelRouter.update (PanelInteraction.update (PanelAction.SelectList(key, (FormField.Avatar field).key))),
+        |> PanelRouter.update (PanelRouter.selectRow PanelMsg.Config (FormField.Avatar field).key),
         effects
 
     let actBrowseTools state =
@@ -898,21 +898,20 @@ module internal ClientActions =
             actStopAgent state
 
     let private panelDismissFilter (state: ClientSnapshot) (panel: ClientPanel) =
-        let filter, clearOnFocus =
+        let filter =
             match panel.name with
-            | PanelKind.ModelPicker -> Some FormField.ModelFilter, true
-            | PanelKind.Settings -> Some FormField.SettingsFilter, true
-            | PanelKind.Tools -> Some FormField.CapabilityQuery, true
-            | PanelKind.Hub -> Some FormField.HubQuery, true
-            | PanelKind.PathPicker -> Some FormField.PathFilter, true
-            | PanelKind.Profiles -> Some FormField.ProfileFilter, true
-            | _ -> None, false
+            | PanelKind.ModelPicker -> Some(FormField.ModelFilter, PanelList.Models)
+            | PanelKind.Settings -> Some(FormField.SettingsFilter, PanelList.SettingsFields)
+            | PanelKind.Tools -> Some(FormField.CapabilityQuery, PanelList.Capabilities)
+            | PanelKind.Hub -> Some(FormField.HubQuery, PanelList.Hub)
+            | PanelKind.PathPicker -> Some(FormField.PathFilter, PanelList.Paths)
+            | PanelKind.Profiles -> Some(FormField.ProfileFilter, PanelList.Profiles)
+            | _ -> None
 
         filter
-        |> Option.filter (fun field ->
+        |> Option.filter (fun (field, _) ->
             ClientEditors.pageText panel field "" <> ""
-            || (clearOnFocus
-                && state.focusOrigin.key = Some(panel.keyScope.key (PanelKeys.entry panel.name field))))
+            || state.focusOrigin.key = Some(panel.keyScope.key (PanelKeys.entry panel.name field)))
 
     let panelEscapeLabel (state: ClientSnapshot) (panel: ClientPanel) =
         match panel.state with
@@ -965,17 +964,9 @@ module internal ClientActions =
                 ClientPanelUpdate.update (PanelAction.SetFieldText(field, "")) state
 
             match panelDismissFilter state currentPanel with
-            | Some field ->
+            | Some(field, list) ->
                 let cleared =
-                    clearFilter field
-                    |> PanelRouter.requestFocus (fun panel ->
-                        let slot =
-                            match panel.state with
-                            | PanelPage.Settings _ -> "settings-fields"
-                            | PanelPage.Tools _ -> "capabilities"
-                            | _ -> ""
-
-                        PanelKeys.list panel.name slot)
+                    clearFilter field |> PanelRouter.requestFocus (fun _ -> list.terminalKey)
 
                 Some(
                     match currentPanel.name with

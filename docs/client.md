@@ -43,7 +43,7 @@ Each connection can follow one Session and one Group independently. Use `canonic
 
 ### Host status and deletion
 
-`host.status` returns host metrics, open Sessions and unfinished tasks. Bound reads, edits, controls and deletion address Sessions by exact ID. Root creation and forks appear in listings and status after publication. `session.delete` accepts `session_id` and `force`. Deleting an active subtree requires force. The result includes its canonical ID and the number of deleted Sessions.
+`host.status` returns host metrics and a bounded page of open Sessions and unfinished tasks. Pass optional `cursor` and `page_size` to continue across open Sessions or across a single Session's unfinished tasks while keeping every reply within the wire frame budget. Bound reads, edits, controls and deletion address Sessions by exact ID. Root creation and forks appear in listings and status after atomic commit and publication. `session.delete` accepts `session_id` and `force`. Deleting an active subtree requires force; once destructive cleanup begins, finalization runs under host lifetime so client disconnection cannot orphan reclaimed checkouts. The result includes its canonical ID and the number of deleted Sessions.
 
 ### Messages
 
@@ -109,7 +109,7 @@ On reconnect, clients compare the detail head with retained history and page for
 
 ## Settings
 
-`settings` supports get, update, reload, capabilities and available models. A read returns the validated configuration, its version, resolved model settings, provider readiness, tool restart state and notices. Credential information contains references and readiness facts. Updates use an expected version and typed section changes. The host validates the candidate configuration and atomically replaces the file. See [configuration](configuration.md#backend-configuration).
+`settings` supports get, update, reload, capabilities and available models. A read returns the validated configuration, its version, resolved model settings, provider readiness, tool restart state and notices. Credential information contains references and readiness facts. Updates use an expected version and typed section changes. The host serializes cooperating writers through `config.lock`, rechecks the expected version inside the lock, validates the candidate configuration and atomically replaces the file, returning error code `conflict` if the version changed. See [configuration](configuration.md#backend-configuration).
 
 ## Local access
 

@@ -2098,8 +2098,7 @@ let private httpTests =
                                                 id = selector
                                                 target = Galatea.Protocol.MessageTarget.Selector(selector, setup)
                                                 text = "save"
-                                                require_idle = None
-                                                idle_overrides = None
+                                                admission = Galatea.Protocol.MessageAdmission.Default
                                                 context_only = true
                                                 attachments = []
                                             }

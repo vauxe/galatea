@@ -8,6 +8,16 @@ open Galatea.App.Common
 open Galatea.App.Providers
 open ResultWorkflow
 
+[<RequireQualifiedAccess>]
+type internal SettingsWriteError =
+    | Conflict
+    | Refused of string
+
+    member this.text =
+        match this with
+        | SettingsWriteError.Conflict -> "Configuration changed; refresh settings before applying."
+        | SettingsWriteError.Refused reason -> reason
+
 module internal ClientSettings =
     let private modelView lookup (model: ProviderConfiguration) : ProviderSettings =
         {
@@ -206,7 +216,18 @@ module internal ClientSettings =
         | ConfigurationSection.Mcp mounts -> { config with mcp = mounts }
         | ConfigurationSection.Hooks hooks -> { config with hooks = hooks }
 
-    let conflict = "Configuration changed; refresh settings before applying."
+
+    let private claimConfig directory =
+        let path = Path.Combine(directory, "config.lock")
+
+        try
+            Ok(Galatea.UnixFileStatus.openLock path Galatea.UnixFileStatus.StoreLockMode.Exclusive false)
+        with :? IOException as failure when
+            (match failure.InnerException with
+             | :? System.ComponentModel.Win32Exception as error ->
+                 error.NativeErrorCode = 11 || error.NativeErrorCode = 35
+             | _ -> false) ->
+            Error(SettingsWriteError.Refused "Another configuration writer holds config.lock. Retry the update.")
 
     let initial directory =
         use source = AgentDirectory.openDefaultConfig ()
@@ -306,12 +327,15 @@ module internal ClientSettings =
 
         let replace (saved: HostConfiguration, previous, expected, mounts) edit =
             result {
-                let! next = Config.validate edit
+                let! next = Config.validate edit |> Result.mapError SettingsWriteError.Refused
 
                 let bytes =
                     JsonCodec.writeBytes JsonCodec.indented (fun w -> JsonCodec.encode Config.documentFile w edit)
 
-                do! check (bytes.Length <= ClientLimits.maxObjectUtf8Bytes) "Configuration exceeds 1 MiB."
+                do!
+                    check
+                        (bytes.Length <= ClientLimits.maxObjectUtf8Bytes)
+                        (SettingsWriteError.Refused "Configuration exceeds 1 MiB.")
 
                 let preview =
                     if edit.providers = saved.document.providers then
@@ -320,56 +344,43 @@ module internal ClientSettings =
                         Config.offlineWindow
 
                 let version = Config.version bytes
-                let! view = snapshot preview directory mounts next version None |> checkReply
 
-                let temporary =
-                    Path.Combine(directory, ".config-" + Guid.NewGuid().ToString("N") + ".tmp")
+                let! view =
+                    snapshot preview directory mounts next version None
+                    |> checkReply
+                    |> Result.mapError SettingsWriteError.Refused
 
-                try
-                    do
-                        use output =
-                            new FileStream(
-                                temporary,
-                                FileStreamOptions(
-                                    Mode = FileMode.CreateNew,
-                                    Access = FileAccess.Write,
-                                    UnixCreateMode = (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
-                                )
-                            )
+                let commit publishFile =
+                    result {
+                        use! _claim = claimConfig directory
 
-                        output.Write bytes
-                        output.Flush(true)
+                        let latest =
+                            BoundedIO.readDirectFile ClientLimits.maxObjectUtf8Bytes "configuration" path
 
-                    File.SetUnixFileMode(temporary, File.GetUnixFileMode path)
+                        let versionMatches = Config.version latest = previous
 
-                    let latest =
-                        BoundedIO.readDirectFile ClientLimits.maxObjectUtf8Bytes "configuration" path
+                        return!
+                            lock gate (fun () ->
+                                if not versionMatches || revision <> expected then
+                                    readEpoch <- readEpoch + 1L
+                                    Error SettingsWriteError.Conflict
+                                else
+                                    publishFile ()
+                                    publish version next
+                                    Ok())
+                    }
 
-                    let matches = Config.version latest = previous
-
-                    do!
-                        lock gate (fun () ->
-                            if not matches || revision <> expected then
-                                readEpoch <- readEpoch + 1L
-                                Error conflict
-                            else
-                                File.Move(temporary, path, true)
-                                publish version next
-                                Ok())
-                finally
-                    if File.Exists temporary then
-                        File.Delete temporary
-
+                do! SafeFs.replaceFile path bytes (File.GetUnixFileMode path) commit
                 return view
             }
 
         let write change =
             try
-                read () |> Result.bind change
+                read () |> Result.mapError SettingsWriteError.Refused |> Result.bind change
             with
             | :? IOException
             | :? InvalidDataException
-            | :? UnauthorizedAccessException as failure -> Error failure.Message
+            | :? UnauthorizedAccessException as failure -> Error(SettingsWriteError.Refused failure.Message)
 
         new(directory, startup) = State(directory, startup, Config.read)
 
@@ -427,10 +438,15 @@ module internal ClientSettings =
                 let saved = configuration.document
 
                 result {
-                    do! check (expectedVersion = previous) conflict
+                    do! check (expectedVersion = previous) SettingsWriteError.Conflict
                     let keys = List.map ConfigurationSection.key sections
-                    do! check (not keys.IsEmpty) "No settings sections were supplied."
-                    do! check ((Set.ofList keys).Count = keys.Length) "Duplicate settings section."
+                    do! check (not keys.IsEmpty) (SettingsWriteError.Refused "No settings sections were supplied.")
+
+                    do!
+                        check
+                            ((Set.ofList keys).Count = keys.Length)
+                            (SettingsWriteError.Refused "Duplicate settings section.")
+
                     return! List.fold apply saved sections |> replace observed
                 })
 

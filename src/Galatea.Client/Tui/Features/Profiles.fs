@@ -9,13 +9,14 @@ open PanelWidgets
 open FormWidgets
 
 module internal Profiles =
-    let private action frame value = send frame (PanelMsg.Profiles value)
+    let private action frame value =
+        send frame (PanelMsg.Profiles(ListInput.Invoke value))
 
     let private command frame key label value =
         renderButton frame key label (fun () -> action frame value)
 
-    let profiles frame (names: string list) =
-        let names = ClientState.filteredProfiles frame.panel names
+    let profiles frame (local: ProfilesModel) =
+        let names = ClientState.filteredProfiles frame.panel local.names
 
         let empty =
             if frame.panel.request.IsSome then
@@ -34,7 +35,9 @@ module internal Profiles =
             yield
                 renderList
                     frame
-                    ""
+                    PanelList.Profiles
+                    local.selected
+                    (ListInput.Select >> PanelMsg.Profiles >> send frame)
                     (standardListHeight frame)
                     (Some empty)
                     [
@@ -52,15 +55,20 @@ module internal Profiles =
 
                     bindings.Bind(
                         "S",
-                        selected (fun name -> PanelMsg.Profiles(DetailAction.StartProfileNamed(name, false)))
+                        selected (fun name ->
+                            PanelMsg.Profiles(ListInput.Invoke(DetailAction.StartProfileNamed(name, false))))
                     )
 
                     bindings.Bind(
                         "W",
-                        selected (fun name -> PanelMsg.Profiles(DetailAction.StartProfileNamed(name, true)))
+                        selected (fun name ->
+                            PanelMsg.Profiles(ListInput.Invoke(DetailAction.StartProfileNamed(name, true))))
                     )
 
-                    bindings.Bind("D", selected (DetailAction.ConfirmProfileDeleteNamed >> PanelMsg.Profiles)))
+                    bindings.Bind(
+                        "D",
+                        selected (DetailAction.ConfirmProfileDeleteNamed >> ListInput.Invoke >> PanelMsg.Profiles)
+                    ))
 
             yield buttons [ command frame "detail:new" "New profile" DetailAction.NewProfile ]
             yield renderMenuHint frame "↑↓ · Enter edit · n new · s start · w folder · d del · / filter · Esc close"
@@ -105,7 +113,8 @@ module internal Profiles =
                 (DetailForms.profileFields isNew)
                 actions
 
-    let listPresentation (frame: PanelRenderFrame) width names =
+    let listPresentation (frame: PanelRenderFrame) width (local: ProfilesModel) =
+        let names = local.names
         let shown = ClientState.filteredProfiles frame.panel names |> List.length
 
         let header =
@@ -119,10 +128,10 @@ module internal Profiles =
                 (Some(shown, names.Length))
                 FormField.ProfileFilter
                 "/ filter"
-                (fun () -> renderDispatch frame (ClientAction.FocusPanelList ""))
-                ""
+                (fun () -> renderDispatch frame (ClientAction.FocusPanelList PanelList.Profiles))
+                PanelList.Profiles
 
-        profiles frame names
+        profiles frame local
         |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.FilterBar header) "↑↓ select · Enter open" ignore
 
     let detailPresentation frame detail =

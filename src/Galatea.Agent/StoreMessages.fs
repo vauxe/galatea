@@ -21,14 +21,18 @@ type ConversationPosition =
     {
         tip: MessageId option
         watermark: int64
+        afterOnTip: bool
         before: ConversationAnchor
+        checkpoint: ConversationAnchor option
     }
 
 type ConversationWindow =
     {
         tip: MessageId option
         watermark: int64
+        afterOnTip: bool
         newestFirst: StoredMessage list
+        checkpoints: Map<MessageId, ConversationAnchor>
     }
 
 module internal StoreMessages =
@@ -261,7 +265,7 @@ module internal StoreMessages =
             | _ -> [])
         |> List.distinct
 
-    let copyForkFiles source destination files =
+    let copyForkFiles copy source destination files =
         for FileRef relative, optionalOutput in files do
             let segments = relative.Split([| '/'; '\\' |])
 
@@ -283,7 +287,7 @@ module internal StoreMessages =
 
             if not (File.Exists target) && (not optionalOutput || File.Exists fromPath) then
                 Directory.CreateDirectory(Path.GetDirectoryName target |> nonNull) |> ignore
-                File.Copy(fromPath, target)
+                copy (fromPath, target)
 
     let forkBodies (messages: Message list) =
         let copy (message: Message) (answered: Set<string>, bodies) =
@@ -443,16 +447,18 @@ module internal StoreMessages =
         |> List.isEmpty
         |> not
 
-    let visibleAt transaction (SessionId session as id) (sequence: int64) =
+    let visibleAfter transaction (SessionId session as id) (sequence: int64) frozenTip currentHead =
         query
             transaction
             "SELECT id, queued FROM messages WHERE session_id = @session AND seq = @sequence;"
             [ "@session", box session; "@sequence", box sequence ]
             (fun reader -> MessageId(reader.GetString 0), reader.GetInt64 1)
-        |> List.exists (function
-            | _, 1L -> true
-            | message, 0L -> isOnBranch transaction id None true message
-            | _ -> false)
+        |> List.tryPick (function
+            | _, 1L -> Some false
+            | message, 0L when isOnBranch transaction id frozenTip false message -> Some true
+            | message, 0L when currentHead <> frozenTip && isOnBranch transaction id currentHead false message ->
+                Some false
+            | _ -> None)
 
     let private visibleWatermark transaction (session: Session) =
         let (SessionId id) = session.id
@@ -504,18 +510,23 @@ module internal StoreMessages =
             (fun reader -> text reader 0 |> Option.map MessageId, reader.GetInt64 1, reader.GetInt64 2)
         |> List.tryHead
 
-    let validPosition transaction (session: Session) after (position: ConversationPosition) =
+    let validPosition transaction (session: Session) after issued (position: ConversationPosition) =
         let onFrozenBranch = isOnBranch transaction session.id position.tip false
 
         let withinBounds seq =
             seq > after && seq <= position.watermark
 
-        (position.tip |> Option.forall (isOnBranch transaction session.id None true))
-        && match position.before.segment, anchorRow transaction session.id position.before.message with
-           | ConversationSegment.Queued, Some(_, seq, 1L) -> session.head = position.tip && withinBounds seq
-           | ConversationSegment.Attached, Some(_, seq, 0L) ->
-               withinBounds seq && onFrozenBranch position.before.message
-           | _ -> false
+        let validAnchor anchor =
+            match anchor.segment, anchorRow transaction session.id anchor.message with
+            | ConversationSegment.Queued, Some(_, seq, 1L) -> session.head = position.tip && withinBounds seq
+            | ConversationSegment.Attached, Some(_, seq, 0L) ->
+                withinBounds seq && (issued || onFrozenBranch anchor.message)
+            | _ -> false
+
+        (position.tip = session.head
+         || position.tip |> Option.forall (isOnBranch transaction session.id None true))
+        && validAnchor position.before
+        && Option.forall validAnchor position.checkpoint
 
     let private pageBounds (SessionId session) after watermark =
         [ "@session", box session; "@after", box after; "@watermark", box watermark ]
@@ -592,10 +603,10 @@ module internal StoreMessages =
             |> List.tryHead
         | _ -> None
 
-    let private centeredSearch pageSize target (selected: StoredMessage seq) =
+    let private centeredSearch pageSize target (selected: (StoredMessage * ConversationAnchor option) seq) =
         use iterator = selected.GetEnumerator()
-        let first = ResizeArray<StoredMessage>()
-        let newer = Queue<StoredMessage>()
+        let first = ResizeArray<StoredMessage * ConversationAnchor option>()
+        let newer = Queue<StoredMessage * ConversationAnchor option>()
         let mutable center = None
 
         while center.IsNone && iterator.MoveNext() do
@@ -604,7 +615,7 @@ module internal StoreMessages =
             if first.Count < pageSize + 1 then
                 first.Add stored
 
-            if stored.message.id = target then
+            if (fst stored).message.id = target then
                 center <- Some stored
             else
                 newer.Enqueue stored
@@ -615,7 +626,7 @@ module internal StoreMessages =
         match center with
         | None -> List.ofSeq first
         | Some stored ->
-            let window = ResizeArray<StoredMessage>(newer)
+            let window = ResizeArray<StoredMessage * ConversationAnchor option>(newer)
             window.Add stored
 
             while window.Count < pageSize + 1 && iterator.MoveNext() do
@@ -628,6 +639,7 @@ module internal StoreMessages =
         (session: Session)
         after
         (position: ConversationPosition option)
+        afterOnTip
         around
         pageSize
         select
@@ -675,61 +687,84 @@ module internal StoreMessages =
             | None ->
                 let take = pageSize + 1
 
-                match before, around with
-                | None, Some target ->
-                    let center =
-                        centeredAnchor transaction session.id tip after watermark target (pageSize / 2)
+                let rows =
+                    match before, around with
+                    | None, Some target ->
+                        let center =
+                            centeredAnchor transaction session.id tip after watermark target (pageSize / 2)
 
-                    read center true take
-                | _ -> read before false take
+                        read center true take
+                    | _ -> read before false take
+
+                rows |> List.map (fun row -> row, None)
             | Some filter ->
-                let batches =
+                let checkpoint = position |> Option.bind _.checkpoint
+
+                let selected =
                     seq {
-                        let mutable start = None
+                        let pending =
+                            Dictionary<string, LinkedListNode<ConversationAnchor>>(StringComparer.Ordinal)
+
+                        let outstanding = LinkedList<ConversationAnchor>()
+                        let mutable replaying = checkpoint.IsSome
+                        let mutable start = Option.orElse before checkpoint
+                        let mutable inclusive = replaying
                         let mutable finished = false
 
                         while not finished do
-                            let batch = read start false 32
-                            yield! batch
+                            let batch = read start inclusive 32
+
+                            for stored in batch do
+                                let anchor = pageAnchor stored
+                                let matched = filter stored
+                                let mutable issuing = false
+
+                                match stored.message.body with
+                                | MessageBody.Result(call, _) when matched ->
+                                    match pending.TryGetValue call with
+                                    | true, node -> outstanding.Remove node
+                                    | _ -> ()
+
+                                    pending[call] <- outstanding.AddLast anchor
+                                | MessageBody.Assistant turn ->
+                                    for call in turn.calls do
+                                        match pending.TryGetValue call.id with
+                                        | true, node ->
+                                            pending.Remove call.id |> ignore
+                                            outstanding.Remove node
+                                            issuing <- true
+                                        | _ -> ()
+                                | _ -> ()
+
+                                if replaying then
+                                    if Some anchor = before then
+                                        replaying <- false
+                                elif matched || issuing then
+                                    yield
+                                        stored,
+                                        (if outstanding.Count = 0 then
+                                             None
+                                         else
+                                             Some (nonNull outstanding.First).Value)
+
                             finished <- batch.Length < 32
                             start <- batch |> List.tryLast |> Option.map pageAnchor
+                            inclusive <- false
                     }
 
-                let pending = HashSet<string>(StringComparer.Ordinal)
-
-                let selected =
-                    batches
-                    |> Seq.filter (fun stored ->
-                        let matched = filter stored
-
-                        let issuing =
-                            match stored.message.body with
-                            | MessageBody.Result(callId, _) when matched ->
-                                pending.Add callId |> ignore
-                                false
-                            | MessageBody.Assistant turn ->
-                                turn.calls
-                                |> List.map (fun call -> pending.Remove call.id)
-                                |> List.contains true
-                            | _ -> false
-
-                        matched || issuing)
-
                 match before, around with
-                | Some anchor, _ ->
-                    selected
-                    |> Seq.skipWhile (fun message -> pageAnchor message <> anchor)
-                    |> Seq.pairwise
-                    |> Seq.map snd
-                    |> Seq.truncate (pageSize + 1)
-                    |> Seq.toList
                 | None, Some target -> centeredSearch pageSize target selected
-                | None, None -> selected |> Seq.truncate (pageSize + 1) |> Seq.toList
+                | _ -> selected |> Seq.truncate (pageSize + 1) |> Seq.toList
 
         {
             tip = tip
             watermark = watermark
-            newestFirst = newestFirst
+            afterOnTip = afterOnTip
+            newestFirst = List.map fst newestFirst
+            checkpoints =
+                newestFirst
+                |> List.choose (fun (row, cp) -> cp |> Option.map (fun anchor -> row.message.id, anchor))
+                |> Map.ofList
         }
 
     let attachQueued transaction (SessionId id as session) =

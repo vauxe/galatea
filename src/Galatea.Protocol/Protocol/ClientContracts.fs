@@ -199,8 +199,29 @@ type HostStatusSnapshot =
         leaf_tasks_running: int
         leaf_tasks_pending: int
         leaf_tasks_limit: int
+        cursor: string option
         sessions: HostSessionStatus list
     }
+
+module HostStatusSnapshot =
+    /// Preserve wire order and coalesce task chunks under their canonical Session.
+    let merge (pages: HostStatusSnapshot seq) =
+        let pages = Seq.toList pages
+        let latest = List.last pages
+
+        let sessions =
+            pages
+            |> Seq.collect _.sessions
+            |> Seq.groupBy _.session
+            |> Seq.map (fun (_, chunks) ->
+                let latest = Seq.last chunks
+
+                { latest with
+                    tasks = chunks |> Seq.collect _.tasks |> Seq.distinctBy _.task_id |> Seq.toList
+                })
+            |> Seq.toList
+
+        { latest with sessions = sessions }
 
 /// Stable filters for an authorized, paged Session listing.
 type SessionsQuery =

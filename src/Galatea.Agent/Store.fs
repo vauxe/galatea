@@ -23,18 +23,6 @@ type internal ReviewMount =
         ownerParent: SessionId option
     }
 
-type internal SessionListingIndex =
-    {
-        id: SessionId
-        selector: string option
-        title: string option
-        directory: string option
-        firstUser: Part list option
-        lastActivity: int64
-        closed: bool
-        taskStates: (TaskId * TaskState) list
-    }
-
 type internal AttachedObservation =
     {
         head: MessageId option
@@ -62,6 +50,84 @@ type internal SessionObservationMessages =
         queued: Message list
     }
 
+type internal RootStaging(sessions: string) =
+    static let marker = ".galatea-root-transaction"
+    static let stagingParent sessions = Path.Combine(sessions, ".staging")
+    let parent = stagingParent sessions
+    let path = Path.Combine(parent, newId ())
+    let mutable owned = Some path
+
+    do
+        Directory.CreateDirectory(parent, enum<UnixFileMode> 0o700) |> ignore
+
+        if not (isNull (DirectoryInfo(parent).LinkTarget)) then
+            raise (IOException "Root staging directory is a symbolic link.")
+
+        createPrivateDirectory path
+        use ownership = File.Create(Path.Combine(path, marker))
+        ownership.Flush true
+
+    member _.Path = path
+
+    member _.CopyForkFiles(source, messages) =
+        let copy (origin, target) =
+            File.Copy(origin, target)
+            use copied = File.OpenHandle(target)
+            RandomAccess.FlushToDisk copied
+
+        copyForkFiles copy source path (forkFiles messages)
+
+    member _.Move(target) =
+        let rec syncTree folder =
+            for child in Directory.EnumerateDirectories folder do
+                syncTree child
+
+            syncDirectory folder
+
+        syncTree path
+        Directory.Move(path, target)
+        owned <- Some target
+        syncDirectory sessions
+
+    member _.Committed() =
+        let target = owned.Value
+        owned <- None
+        // The row and receipt are durable. Startup can retry marker removal without delaying the wake.
+        try
+            File.Delete(Path.Combine(target, marker))
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException as failure ->
+            System.Diagnostics.Trace.TraceWarning(
+                $"Could not clear root ownership marker in '{target}': {failure.Message}"
+            )
+
+    static member Recover(sessions, exists) =
+        let parent = stagingParent sessions
+
+        if Directory.Exists parent && isNull (DirectoryInfo(parent).LinkTarget) then
+            for abandoned in Directory.EnumerateDirectories parent do
+                Directory.Delete(abandoned, true)
+
+        for folder in Directory.EnumerateDirectories sessions do
+            let name = Path.GetFileName folder
+            let ownership = Path.Combine(folder, marker)
+
+            if
+                folder <> parent
+                && isNull (DirectoryInfo(folder).LinkTarget)
+                && File.Exists ownership
+                && isNull (FileInfo(ownership).LinkTarget)
+            then
+                if exists (SessionId name) then
+                    File.Delete ownership
+                else
+                    Directory.Delete(folder, true)
+
+    interface IDisposable with
+        member _.Dispose() =
+            owned |> Option.iter (fun folder -> Directory.Delete(folder, true))
+
 /// Shared persistent storage for Sessions, messages, and tasks.
 type Store
     private
@@ -72,6 +138,7 @@ type Store
         observationConnection: SqliteConnection,
         held: Microsoft.Win32.SafeHandles.SafeFileHandle
     ) =
+    let historyCursorKey = Security.Cryptography.RandomNumberGenerator.GetBytes 32
     let writeGate = obj ()
     let readGate = obj ()
     let observationGate = obj ()
@@ -182,7 +249,7 @@ type Store
              use tx = reference.BeginTransaction()
              execute tx schema [] |> ignore
              let baseline = schemaObjects tx
-             execute tx foreignKeyIndexes [] |> ignore
+             execute tx auxiliaryIndexes [] |> ignore
 
              let indexes =
                  schemaObjects tx
@@ -218,15 +285,36 @@ type Store
         if not (query transaction "SELECT 1 FROM pragma_foreign_key_check LIMIT 1" [] ignore).IsEmpty then
             raise (InvalidDataException "The store contains an invalid foreign key.")
 
-        // Earlier version 1 stores could persist nested children and child Group members.
+        let scan sql decode =
+            use command = new SqliteCommand(sql, transaction.Connection, transaction)
+            use rows = command.ExecuteReader()
+
+            while rows.Read() do
+                decode rows
+
+        scan $"SELECT {sessionColumns}, last_activity_at, needs_recovery FROM sessions" (fun rows ->
+            let session = readSession rows
+            ofUnix (rows.GetInt64 14) |> ignore
+
+            if rows.GetBoolean 15 then
+                recoveryPlan transaction session (fun _ _ -> ())
+
+            if session.parent.IsSome && (not session.closed || session.autoClose) then
+                if not session.closed then
+                    queuedIn transaction session.id |> ignore
+
+                unreportedHead transaction session.id |> ignore)
+
+        scan $"SELECT {taskColumns} FROM tasks WHERE done=0" (readTask >> ignore)
+        scan "SELECT id FROM groups" (fun row -> GroupRows.get transaction (GroupId(row.GetString 0)) |> ignore)
+        GroupRows.wakes transaction "1" [] |> ignore
+        scan StoreWorktrees.select (StoreWorktrees.read >> ignore)
+
         let incompatible =
             query
                 transaction
-                """SELECT 1 FROM sessions WHERE parent_id IS NULL AND (root_id <> id OR origin_turn_id IS NOT NULL)
-                   UNION ALL
-                   SELECT 1 FROM sessions c WHERE c.parent_id IS NOT NULL
-                   AND (c.root_id <> c.parent_id
-                        OR NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id=c.parent_id AND p.parent_id IS NULL))
+                """SELECT 1 FROM sessions c WHERE c.parent_id IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id=c.parent_id AND p.parent_id IS NULL)
                    UNION ALL
                    SELECT 1 FROM group_members m WHERE NOT EXISTS
                        (SELECT 1 FROM sessions s WHERE s.id=m.session_id AND s.parent_id IS NULL)
@@ -450,9 +538,6 @@ type Store
             group,
             Workspace.worktreeRef row.session.settings.workspace
             |> Option.bind (fun wt -> trees.TryFind wt.id))
-
-    let dataVersion tx =
-        query tx "PRAGMA data_version" [] (fun row -> row.GetInt64 0) |> List.exactlyOne
 
     member internal _.ReviewMount(reader, id) =
         read (fun tx -> sessionIn tx reader |> Option.bind (fun session -> reviewMount tx session id))
@@ -738,7 +823,7 @@ type Store
 
         let lockPath = Path.Combine(Path.GetFullPath directory, "store.lock")
 
-        let held = openStoreLock lockPath StoreLockMode.Shared false
+        let held = openLock lockPath StoreLockMode.Shared false
 
         let writeConnection = connect directory SqliteOpenMode.ReadWriteCreate
 
@@ -754,7 +839,7 @@ type Store
                     execute transaction (schema + $"PRAGMA user_version = %d{schemaVersion};") []
                     |> ignore
 
-                execute transaction foreignKeyIndexes [] |> ignore
+                execute transaction auxiliaryIndexes [] |> ignore
 
                 if not empty then
                     validateExisting transaction
@@ -813,6 +898,57 @@ type Store
 
             createSession transaction settings parent title now id selector origin budget false inherited)
 
+    member internal _.StageRoot() =
+        new RootStaging(Path.Combine(directory, "sessions"))
+
+    member internal this.RecoverRootDirectories() =
+        RootStaging.Recover(Path.Combine(directory, "sessions"), fun id -> read (fun tx -> (sessionIn tx id).IsSome))
+
+    member internal this.CreateRootInput
+        (settings, id, selector, title, budget, now, stage: RootStaging, body, client, attached)
+        =
+        writeResult (fun tx ->
+            createSession tx settings None title now (Some id) (Some selector) None budget false Set.empty
+            |> Result.map (fun session ->
+                let stored =
+                    if attached then
+                        let stored = insertMessage tx id None 0L (Some client) None body now
+                        setHead tx id stored.message (needsRecovery body)
+                        stored
+                    else
+                        queueMessage tx id 1L (Some client) None body now
+
+                stage.Move(this.SessionDirectory id)
+                session, stored))
+        |> Result.map (fun result ->
+            stage.Committed()
+            result)
+
+    member internal this.CreateRootFork
+        (settings: Settings, id, selector, title, activated, now, stage: RootStaging, messages)
+        =
+
+        writeResult (fun tx ->
+            createSession
+                tx
+                settings
+                None
+                title
+                now
+                (Some id)
+                (Some selector)
+                None
+                None
+                false
+                (Set.intersect settings.tools activated)
+            |> Result.map (fun session ->
+                appendAfter tx id None (forkBodies messages) |> ignore
+                stage.Move(this.SessionDirectory id)
+                session))
+        |> Result.map (fun session ->
+            stage.Committed()
+            session)
+
     member this.ActivateTools(id: SessionId, names: string list) =
         this.WriteTransaction(fun tx ->
             match sessionIn tx id with
@@ -850,7 +986,7 @@ type Store
 
                                 Directory.CreateDirectory destination |> ignore
                                 createdDirectory <- true
-                                copyForkFiles (this.SessionDirectory parent) destination files
+                                copyForkFiles File.Copy (this.SessionDirectory parent) destination files
 
                             appendChildFork tx target path
 
@@ -1089,15 +1225,6 @@ type Store
 
             appendAfter transaction session current.head bodies)
 
-    /// Appends a fork's message prefix and advances its head in one transaction.
-    member _.AppendBatch(session, messages: Message list) =
-        write (fun transaction ->
-            let current =
-                sessionIn transaction session
-                |> Option.defaultWith (fun () -> invalidArg (nameof session) "The Session does not exist.")
-
-            appendAfter transaction session current.head (forkBodies messages) |> ignore)
-
     member internal _.AppendSummary(session, parent, summary, trailing: Message list, now) =
         write (fun transaction ->
             let copies =
@@ -1322,20 +1449,40 @@ type Store
             sessionIn transaction id
             |> Option.map (fun session -> session, logIn transaction id, tasksIn transaction id))
 
-    member _.ReadConversation(id, after, position, around, pageSize, select, project) =
+    member internal _.HistoryCursorTag(payload: byte array) =
+        Security.Cryptography.HMACSHA256.HashData(historyCursorKey, payload)
+
+    member internal _.ReadConversation(id, after, position, around, pageSize, select, project, ?issuedCursor) =
         read (fun transaction ->
+            let issued = defaultArg issuedCursor false
+
+            let changed =
+                Error "Conversation path changed; refresh the Session before reading history."
+
             match sessionIn transaction id with
             | None -> Error "Session is unavailable."
             | Some session when
-                (position |> Option.exists (validPosition transaction session after >> not))
-                || (after > 0L && not (visibleAt transaction id after))
+                position
+                |> Option.exists (validPosition transaction session after issued >> not)
                 ->
-                Error "Conversation path changed; refresh the Session before reading history."
+                changed
             | Some session ->
-                let window =
-                    conversationWindow transaction session after position around pageSize select
+                let afterOnTip =
+                    if after = 0L then
+                        Some false
+                    elif issued && position |> Option.exists _.afterOnTip then
+                        Some true
+                    else
+                        let tip = position |> Option.map _.tip |> Option.defaultValue session.head
+                        visibleAfter transaction id after tip session.head
 
-                Ok(project window (pageTasks transaction id)))
+                match afterOnTip with
+                | None -> changed
+                | Some attached ->
+                    let window =
+                        conversationWindow transaction session after position attached around pageSize select
+
+                    Ok(project window (pageTasks transaction id)))
 
     member internal _.RewindInputs(SessionId id as session, head) =
         read (fun transaction ->
@@ -1481,6 +1628,56 @@ type Store
                         queued = queued
                     }))
 
+    /// A root precedes its children. The inclusive cursor names the first row still to emit.
+    member internal _.StatusSessions(root: string, firstSession: string, firstTask: string option, size: int) =
+        read (fun tx ->
+            let sessions =
+                query
+                    tx
+                    ($"SELECT {sessionColumns},last_activity_at,"
+                     + """EXISTS(SELECT 1 FROM tasks WHERE session_id=sessions.id AND done=0),
+                          EXISTS(SELECT 1 FROM tasks WHERE session_id=sessions.id AND done=0
+                              AND (state=@answer OR json_type(state,'$.WaitingForPermission') IS NOT NULL))
+                          FROM sessions WHERE closed=0 AND (root_id, CASE WHEN parent_id IS NULL THEN '' ELSE id END) >= (@root,@child)
+                          ORDER BY root_id, CASE WHEN parent_id IS NULL THEN '' ELSE id END LIMIT @limit""")
+                    [
+                        "@root", box root
+                        "@child", box (if root = firstSession then "" else firstSession)
+                        // One lookahead plus room for a resumed Session whose remaining tasks have settled.
+                        "@limit", box (size + 2)
+                        "@answer", box (StoreJson.encodeTaskState TaskState.WaitingForAnswer)
+                    ]
+                    (fun r -> readSession r, r.GetInt64 14, r.GetBoolean 15, r.GetBoolean 16)
+
+            let rec collect remaining kept rows =
+                match rows with
+                | ((session: Session, _, active, _) as row) :: rest when remaining > 0 ->
+                    let (SessionId id) = session.id
+                    let resume = if id = firstSession then firstTask else None
+
+                    let tasks =
+                        if active then
+                            query
+                                tx
+                                """SELECT id,name,state,started_at FROM tasks
+                                   WHERE session_id=@id AND done=0 AND id>=@task ORDER BY id LIMIT @limit"""
+                                [ "@id", box id; "@task", box (defaultArg resume ""); "@limit", box remaining ]
+                                (fun r ->
+                                    r.GetString 0,
+                                    r.GetString 1,
+                                    StoreJson.decodeTaskState (r.GetString 2),
+                                    integer r 3 |> Option.map ofUnix)
+                        else
+                            []
+
+                    if tasks.IsEmpty && resume.IsSome then
+                        collect remaining kept rest
+                    else
+                        collect (remaining - max 1 tasks.Length) ((row, tasks) :: kept) rest
+                | _ -> List.rev kept
+
+            collect (size + 1) [] sessions)
+
     member _.ObserveSummaries(?includeClosed: bool) =
         read (fun tx ->
             let select = "SELECT " + summaryColumns + " FROM sessions WHERE closed="
@@ -1496,89 +1693,209 @@ type Store
             |> readSummaries tx
             |> List.map fst)
 
-    member internal _.ListingSummaries(includeClosed, ?sessionId: SessionId) =
+    member internal _.OpenListingSummaries() =
+        read (fun tx -> listDetails tx "WHERE closed=0" [])
+
+    member internal _.ListingPage
+        (
+            stepping: Set<SessionId>,
+            includeClosed,
+            accepts,
+            sessionId: string option,
+            directoryFilter: string option,
+            search: string option,
+            matchesText,
+            cursor,
+            size
+        ) =
         read (fun tx ->
-            match sessionId with
-            | Some(SessionId id) ->
-                let predicate =
-                    if includeClosed then
-                        "WHERE id=@id"
-                    else
-                        "WHERE id=@id AND closed=0"
-
-                listDetails tx predicate [ "@id", box id ]
-            | None -> listDetails tx (if includeClosed then "" else "WHERE closed=0") [])
-
-    member internal _.ListingIndex(includeClosed, search, directoryFilter, ?sessionId: string) =
-        read (fun tx ->
-            let version = dataVersion tx
-            let labels = if search then "selector,title" else "NULL,NULL"
-            let workspace = if search || directoryFilter then "settings" else "NULL"
-            let preview = if search then previewColumn else "NULL"
-
-            let filters =
-                [
-                    if not includeClosed then
-                        "closed=0"
-                    if sessionId.IsSome then
-                        "sessions.id=@id"
-                ]
-
-            let predicate =
-                if filters.IsEmpty then
-                    ""
-                else
-                    " WHERE " + String.concat " AND " filters
-
-            let taskFilter = if sessionId.IsSome then " AND session_id=@id" else ""
-
-            let rows =
+            let tasks =
                 query
                     tx
-                    ("WITH unfinished AS (SELECT session_id,json_group_array(json_array(id,json(state))) AS states FROM tasks WHERE done=0"
-                     + taskFilter
-                     + " GROUP BY session_id) "
-                     + $"SELECT sessions.id,%s{labels},last_activity_at,closed,%s{workspace},%s{preview},coalesce(states,'[]') "
-                     + "FROM sessions LEFT JOIN unfinished ON unfinished.session_id=sessions.id"
-                     + predicate)
+                    ("SELECT session_id,id,state FROM tasks WHERE done=0"
+                     + (if sessionId.IsSome then " AND session_id=@id" else ""))
                     [
-                        if search then
-                            "@parts", box inputPartsPath
                         match sessionId with
                         | Some id -> "@id", box id
                         | None -> ()
                     ]
                     (fun r ->
-                        {
-                            id = SessionId(r.GetString 0)
-                            selector = text r 1
-                            title = text r 2
-                            lastActivity = r.GetInt64 3
-                            closed = r.GetBoolean 4
-                            directory =
-                                text r 5 |> Option.bind (fun json -> (StoreJson.decodeSettings json).directory)
-                            firstUser = text r 6 |> Option.map StoreJson.readParts
-                            taskStates = StoreJson.readTaskStates (r.GetString 7)
-                        })
-
-            version, rows)
-
-    member internal _.ListingPage(version, ids: SessionId list) =
-        read (fun tx ->
-            if dataVersion tx <> version then
-                None
-            elif ids.IsEmpty then
-                Some []
-            else
-                let keys = ids |> List.map (fun (SessionId id) -> id)
-
-                listDetails
-                    tx
-                    "WHERE id IN (SELECT value FROM json_each(@ids))"
-                    [ "@ids", box (StoreJson.strings keys) ]
-                |> List.map (fun ((row, _, _) as details) -> row.session.id, details)
+                        SessionId(r.GetString 0), (TaskId(r.GetString 1), StoreJson.decodeTaskState (r.GetString 2)))
+                |> List.groupBy fst
+                |> List.map (fun (id, rows) -> id, List.map snd rows)
                 |> Map.ofList
-                |> fun rows -> Some(ids |> List.map (fun id -> rows[id])))
+
+            let active =
+                Set.union stepping (Set.ofSeq tasks.Keys)
+                |> Seq.choose (fun (SessionId key as id) ->
+                    if sessionId |> Option.exists ((<>) key) then
+                        None
+                    else
+                        match
+                            SessionState.fromTasks false (stepping.Contains id) (defaultArg (tasks.TryFind id) [])
+                        with
+                        | SessionState.WaitingForUser _ -> Some(0L, key)
+                        | SessionState.Running -> Some(1L, key)
+                        | _ -> None)
+                |> Seq.toList
+
+            // SQLite orders supplementary characters after the BMP. Only stores containing such IDs need the ordinal collation.
+            let ordinal =
+                (cursor
+                 |> Option.exists (fun (_, _, key: string) -> key |> Seq.exists Char.IsSurrogate))
+                || not (query tx "SELECT 1 FROM sessions WHERE id GLOB '*[𐀀-􏿿]*' LIMIT 1" [] ignore).IsEmpty
+
+            let order = if ordinal then "id COLLATE listing_ordinal" else "id"
+
+            if ordinal then
+                readConnection.CreateCollation(
+                    "listing_ordinal",
+                    Comparison<string>(fun left right -> String.CompareOrdinal(left, right))
+                )
+
+            if directoryFilter.IsSome then
+                readConnection.CreateFunction(
+                    "listing_directory",
+                    Func<string, string, bool>(fun path settings ->
+                        (StoreJson.decodeSettings settings).directory
+                        |> Option.exists (Galatea.HostPaths.samePath path))
+                )
+
+            if search.IsSome then
+                readConnection.CreateFunction(
+                    "listing_search",
+                    Func<string, string, string, string, string, string, bool>
+                        (fun needle id title selector settings preview ->
+                            matchesText
+                                needle
+                                id
+                                title
+                                selector
+                                (StoreJson.decodeSettings settings).directory
+                                (if String.IsNullOrEmpty preview then
+                                     None
+                                 else
+                                     Some(StoreJson.readParts preview)))
+                )
+
+            let selected = ResizeArray<string>()
+
+            for priority, state in
+                [
+                    0L, SessionState.WaitingForUser []
+                    1L, SessionState.Running
+                    2L, SessionState.Idle
+                ] do
+                let closedValues =
+                    [
+                        if accepts state then
+                            0
+                        if priority = 2L && includeClosed && accepts SessionState.Closed then
+                            1
+                    ]
+
+                let ids =
+                    active
+                    |> List.choose (fun (p, id) -> if p = priority || priority = 2L then Some id else None)
+
+                if
+                    selected.Count <= size
+                    && not closedValues.IsEmpty
+                    && (priority = 2L || not ids.IsEmpty)
+                    && (cursor |> Option.forall (fun (p, _, _) -> priority >= p))
+                then
+                    let boundary = cursor |> Option.filter (fun (p, _, _) -> p = priority)
+
+                    let seek =
+                        match boundary with
+                        | None -> [ "" ]
+                        | Some _ ->
+                            [
+                                " AND last_activity_at=@at AND sessions." + order + ">@last"
+                                " AND last_activity_at<@at"
+                            ]
+
+                    let streams =
+                        [
+                            for closed in closedValues do
+                                for suffix in seek do
+                                    let conditions =
+                                        [
+                                            $"closed={closed}"
+                                            if sessionId.IsSome then
+                                                "sessions.id=@id"
+                                            if closed = 0 && not ids.IsEmpty then
+                                                if priority = 2L then
+                                                    "id NOT IN (SELECT value FROM json_each(@active))"
+                                                else
+                                                    "sessions.id=candidate.value"
+                                            if directoryFilter.IsSome then
+                                                "listing_directory(@directory,settings)"
+                                            if search.IsSome then
+                                                "listing_search(@search,sessions.id,coalesce(title,''),coalesce(selector,sessions.id),settings,coalesce("
+                                                + previewColumn
+                                                + ",''))"
+                                        ]
+
+                                    let source =
+                                        if priority = 2L then
+                                            "sessions"
+                                        else
+                                            "json_each(@active) candidate CROSS JOIN sessions"
+
+                                    yield
+                                        "SELECT sessions.id AS id,last_activity_at FROM "
+                                        + source
+                                        + " WHERE "
+                                        + String.concat " AND " conditions
+                                        + suffix
+                        ]
+
+                    let sql =
+                        String.concat " UNION ALL " streams
+                        + " ORDER BY last_activity_at DESC,"
+                        + order
+                        + " LIMIT @limit"
+
+                    let parameters =
+                        [
+                            "@limit", box (size + 1 - selected.Count)
+                            if closedValues |> List.contains 0 && not ids.IsEmpty then
+                                "@active", box (StoreJson.strings ids)
+                            match boundary with
+                            | Some(_, at, key) ->
+                                "@at", box at
+                                "@last", box key
+                            | None -> ()
+                            match sessionId with
+                            | Some id -> "@id", box id
+                            | None -> ()
+                            match directoryFilter with
+                            | Some path -> "@directory", box path
+                            | None -> ()
+                            match search with
+                            | Some text ->
+                                "@search", box text
+                                "@parts", box inputPartsPath
+                            | None -> ()
+                        ]
+
+                    selected.AddRange(query tx sql parameters (fun r -> r.GetString 0))
+
+            let keys = List.ofSeq selected |> List.truncate size
+
+            let details =
+                if keys.IsEmpty then
+                    Map.empty
+                else
+                    listDetails
+                        tx
+                        "WHERE id IN (SELECT value FROM json_each(@ids))"
+                        [ "@ids", box (StoreJson.strings keys) ]
+                    |> List.map (fun ((row, _, _) as detail) -> row.session.id, detail)
+                    |> Map.ofList
+
+            keys |> List.map (fun id -> details[SessionId id]), selected.Count)
 
     member _.HasUnfinishedTasks() : bool =
         read (fun transaction ->

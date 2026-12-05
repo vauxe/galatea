@@ -257,26 +257,5 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
 
     /// The display state of a Session: closed, waiting while a permission prompt is open,
     /// running while its loop or any task is active, otherwise idle.
-    let internal stateFromTasks closed stepping (tasks: (TaskId * TaskState) list) =
-        let waiting =
-            tasks
-            |> List.choose (fun (id, state) -> if TaskState.isWaiting state then Some id else None)
-
-        let active =
-            tasks
-            |> List.exists (fun (_, state) ->
-                state = TaskState.Running
-                || state = TaskState.Pending
-                || state = TaskState.Approved)
-
-        if closed then
-            SessionState.Closed
-        elif not waiting.IsEmpty then
-            SessionState.WaitingForUser waiting
-        elif active || stepping then
-            SessionState.Running
-        else
-            SessionState.Idle
-
     let sessionState (session: Session) (tasks: TaskRecord list) stepping =
-        stateFromTasks session.closed stepping (tasks |> List.map (fun task -> task.id, task.state))
+        SessionState.fromTasks session.closed stepping (tasks |> List.map (fun task -> task.id, task.state))

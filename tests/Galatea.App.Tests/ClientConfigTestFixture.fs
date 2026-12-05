@@ -24,11 +24,11 @@ let field id = FormField.Detail id
 let set key text =
     apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(key, text)))
 
-let listKey = PanelKeys.list PanelKind.Settings "settings-fields"
+let listKey = PanelList.SettingsFields.terminalKey
 
 let filterKey = PanelKeys.entry PanelKind.Settings FormField.SettingsFilter
 
-let pickerKey = PanelKeys.list PanelKind.ModelPicker ""
+let pickerKey = PanelList.Models.terminalKey
 
 let settings =
     { SettingsFixtures.defaults with
@@ -209,12 +209,13 @@ let configure (node: Arranged) =
 let rec actionsOnly action =
     match action with
     | ClientAction.PanelGesture(_, actions) -> List.collect actionsOnly actions
-    | ClientAction.PanelMessage(_, PanelMsg.Config message) -> [ PanelCommands.config message ]
-    | ClientAction.PanelMessage(_, PanelMsg.ConfigDetail message)
-    | ClientAction.PanelMessage(_, PanelMsg.Profiles message) -> [ ClientAction.Detail message ]
+    | ClientAction.PanelMessage(_, PanelMsg.Config(ListInput.Invoke message)) -> [ PanelCommands.config message ]
+    | ClientAction.PanelMessage(_, PanelMsg.ConfigDetail(ListInput.Invoke message))
+    | ClientAction.PanelMessage(_, PanelMsg.Profiles(ListInput.Invoke message)) -> [ ClientAction.Detail message ]
     | ClientAction.PanelMessage(_, PanelMsg.BackdropDim message) -> [ PanelCommands.backdropDim message ]
-    | ClientAction.PanelMessage(_, PanelMsg.ModelPicker message) -> [ PanelCommands.modelPicker message ]
-    | ClientAction.PanelMessage(_, PanelMsg.Tools message) -> [ PanelCommands.tools message ]
+    | ClientAction.PanelMessage(_, PanelMsg.ModelPicker(ListInput.Invoke message)) ->
+        [ PanelCommands.modelPicker message ]
+    | ClientAction.PanelMessage(_, PanelMsg.Tools(ListInput.Invoke message)) -> [ PanelCommands.tools message ]
     | action -> [ action ]
 
 let press key node =
@@ -239,18 +240,23 @@ let tryPressFocused key focusedKey tree =
         true
     | None -> false
 
-let select key state =
-    apply
-        (ClientAction.UpdatePanel(
-            PanelAction.SelectList(
-                {
-                    panel = PanelKind.Settings
-                    slot = "settings-fields"
-                },
-                key
-            )
-        ))
-        state
+let select key (state: ClientSnapshot) =
+    apply (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Config(ListInput.Select key))) state
+
+let settingsSelection (panel: ClientPanel) =
+    match panel.state with
+    | PanelPage.Settings local -> local.selected
+    | _ -> failtest "Expected Settings panel"
+
+let choiceSelection (panel: ClientPanel) =
+    match panel.state with
+    | PanelPage.ChoicePicker local -> local.selected
+    | _ -> failtest "Expected ChoicePicker panel"
+
+let detailSelection (panel: ClientPanel) =
+    match panel.state with
+    | PanelPage.SettingsDetail local -> local.selected
+    | _ -> failtest "Expected SettingsDetail panel"
 
 let list state =
     let _, tree = frame 110 40 ignore state

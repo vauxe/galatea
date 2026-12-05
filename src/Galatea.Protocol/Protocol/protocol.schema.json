@@ -824,7 +824,32 @@
             },
             "args": {
               "type": "object",
-              "properties": {},
+              "properties": {
+                "cursor": {
+                  "allOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "maxLength": 4096,
+                      "x-maxUtf8Bytes": 4096
+                    }
+                  ]
+                },
+                "page_size": {
+                  "allOf": [
+                    {
+                      "type": "integer",
+                      "minimum": -2147483648,
+                      "maximum": 2147483647
+                    },
+                    {
+                      "minimum": 1,
+                      "maximum": 1024
+                    }
+                  ]
+                }
+              },
               "required": [],
               "additionalProperties": false
             }
@@ -2807,6 +2832,7 @@
                   "enum": [
                     "invalid_request",
                     "refused",
+                    "conflict",
                     "not_found",
                     "active_subtree",
                     "too_large",
@@ -2852,6 +2878,7 @@
                   "enum": [
                     "invalid_request",
                     "refused",
+                    "conflict",
                     "not_found",
                     "active_subtree",
                     "too_large",
@@ -2915,6 +2942,7 @@
                   "enum": [
                     "invalid_request",
                     "refused",
+                    "conflict",
                     "not_found",
                     "active_subtree",
                     "too_large",
@@ -8714,6 +8742,17 @@
           "minimum": -2147483648,
           "maximum": 2147483647
         },
+        "cursor": {
+          "allOf": [
+            {
+              "type": "string"
+            },
+            {
+              "maxLength": 4096,
+              "x-maxUtf8Bytes": 4096
+            }
+          ]
+        },
         "sessions": {
           "type": "array",
           "items": {
@@ -8760,10 +8799,26 @@
           ]
         },
         "workdir": {
-          "type": "string"
+          "allOf": [
+            {
+              "type": "string"
+            },
+            {
+              "maxLength": 512,
+              "x-maxUtf8Bytes": 512
+            }
+          ]
         },
         "model": {
-          "type": "string"
+          "allOf": [
+            {
+              "type": "string"
+            },
+            {
+              "maxLength": 512,
+              "x-maxUtf8Bytes": 512
+            }
+          ]
         },
         "state": {
           "enum": [
@@ -8830,7 +8885,15 @@
           "type": "string"
         },
         "name": {
-          "type": "string"
+          "allOf": [
+            {
+              "type": "string"
+            },
+            {
+              "maxLength": 512,
+              "x-maxUtf8Bytes": 512
+            }
+          ]
         },
         "state": {
           "enum": [

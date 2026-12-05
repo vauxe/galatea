@@ -10,7 +10,10 @@ module internal StoreSql =
     let toUnix (time: DateTimeOffset) = time.ToUnixTimeMilliseconds()
 
     let ofUnix (value: int64) =
-        DateTimeOffset.FromUnixTimeMilliseconds value
+        try
+            DateTimeOffset.FromUnixTimeMilliseconds value
+        with :? ArgumentOutOfRangeException as error ->
+            raise (InvalidDataException("Invalid stored timestamp.", error))
 
     let parameter (command: SqliteCommand) (name: string) (value: objnull) =
         command.Parameters.AddWithValue(name, value) |> ignore

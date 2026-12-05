@@ -460,6 +460,10 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
     member _.StepPublicationCount() =
         owner.ReadOrChange(fun () -> stepPublications.Count)
 
+    member _.GroupActivity() =
+        owner.ReadOrChange(fun () ->
+            state.stepping, groupTurns.Values |> Seq.map (fun turn -> turn.wake.inputId) |> Set.ofSeq)
+
     member _.FindGroupTurn(key) =
         owner.ReadOrChange(fun () -> groupTurns.TryGetValue key)
 

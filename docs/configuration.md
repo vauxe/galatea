@@ -122,7 +122,7 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 | `galatea restore <source>` | Restores a backup into a data directory that has no store. |
 | `galatea auth <action> [auth-file]` | Manages a ChatGPT registration: `login`, `consent`, `status`, `models`, `logout`. |
 
-`galatea status --watch` refreshes every second on one connection until `Ctrl+C` or `SIGTERM` (clearing an interactive terminal each tick). `--json` emits one compact [status object](client.md#host-status-and-deletion) per line. The client count includes the status connection, and the Session byte total sums regular files under `agent/sessions` while skipping symlinks (erroring past 1,000,000 entries or 64 levels).
+`galatea status --watch` refreshes every second on one connection until `Ctrl+C` or `SIGTERM` (clearing an interactive terminal each tick). Both text and `--json` modes follow `host.status` continuation pages so large hosts stay within the 1 MiB socket line limit; `--json` emits one merged compact [status object](client.md#host-status-and-deletion) per refresh. The client count includes the status connection, and the Session byte total sums regular files under `agent/sessions` while skipping symlinks (erroring past 1,000,000 entries or 64 levels).
 
 `galatea delete` removes Session directories (attachments and task outputs) before committing removal of stored messages and tasks while leaving workspace files and other Session trees untouched, printing the count of deleted Sessions. If directory cleanup fails (for example, due to a permission error), closed database records stay addressable so retrying `galatea delete` completes cleanup.
 
@@ -259,7 +259,7 @@ The host publishes provider, model, classifier, permission, shell, and hook chan
 
 `permissions.allow_unsandboxed` accepts a JSON boolean and defaults to `true`. When `true`, the root `shell` schema outside Plan offers `unsandboxed: true` for host execution. Setting it to `false` removes `unsandboxed` from the root `shell` schema on settings update or `/reload` and refuses unsandboxed commands at admission and right before launch. The Allow rules form edits this setting. See [Shell](execution.md#shell) for execution behavior.
 
-Shell allow rules, including bare `shell` and `shell(*)`, apply only to sandboxed commands. Choosing **Always allow** on a permission prompt atomically appends suggested rules to `permissions.allow` (refusing if `config.json` changed concurrently) and applies them immediately without restarting the host.
+Shell allow rules, including bare `shell` and `shell(*)`, apply only to sandboxed commands. Choosing **Always allow** on a permission prompt atomically appends suggested rules to `permissions.allow` under `config.lock` (serializing cooperating Galatea writers and returning a version conflict if `config.json` changed before the locked check; independent external editors that do not take `config.lock` can still race between that check and rename) and applies them immediately without restarting the host.
 
 ### Shell environment
 

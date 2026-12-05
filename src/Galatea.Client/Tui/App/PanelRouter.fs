@@ -48,7 +48,7 @@ module internal PanelRouter =
         | PanelKind.ModelPicker -> Some(PanelPage.ModelPicker(ModelPickerModel.Create None))
         | PanelKind.Tools -> Some(PanelPage.Tools ToolsModel.Empty)
         | PanelKind.Hub -> Some(PanelPage.Hub HubModel.Empty)
-        | PanelKind.Question -> Some(PanelPage.Question(QuestionModel.Private None))
+        | PanelKind.Question -> Some(PanelPage.Question(QuestionModel.Private(None, None)))
         | _ -> None
 
     let focusCandidates (panel: ClientPanel) =
@@ -441,15 +441,32 @@ module internal PanelRouter =
 
         active |> Option.fold (fun state (_, outcome) -> applyFocus outcome state) next
 
+    let private reduceList page command local select =
+        function
+        | ListInput.Select row -> page (select row), PanelOutcome.Stay
+        | ListInput.Invoke action -> page local, command action
+
     let private updatePage message page =
         match page, message with
-        | PanelPage.Settings _, PanelMsg.Config message -> page, PanelOutcome.Config message
-        | PanelPage.SettingsDetail _, PanelMsg.ConfigDetail message -> page, PanelOutcome.ConfigDetail message
+        | PanelPage.Settings local, PanelMsg.Config input ->
+            reduceList PanelPage.Settings PanelOutcome.Config local (local.Select) input
+        | PanelPage.SettingsDetail local, PanelMsg.ConfigDetail input ->
+            reduceList PanelPage.SettingsDetail PanelOutcome.ConfigDetail local (local.Select) input
+        | PanelPage.Profiles local, PanelMsg.Profiles input ->
+            reduceList PanelPage.Profiles PanelOutcome.Profiles local (local.Select) input
+        | PanelPage.ModelPicker local, PanelMsg.ModelPicker input ->
+            reduceList
+                PanelPage.ModelPicker
+                PanelOutcome.ModelPicker
+                local
+                (fun value -> ModelPickerModel.select value local)
+                input
+        | PanelPage.Tools local, PanelMsg.Tools input ->
+            reduceList PanelPage.Tools PanelOutcome.Tools local (local.Select) input
+        | PanelPage.ProfileDetail _, PanelMsg.Profiles(ListInput.Invoke action) -> page, PanelOutcome.Profiles action
+        | PanelPage.Question local, PanelMsg.SelectQuestionOption value ->
+            PanelPage.Question(QuestionModel.select value local), PanelOutcome.Stay
         | PanelPage.BackdropDim _, PanelMsg.BackdropDim message -> page, PanelOutcome.BackdropDim message
-        | PanelPage.ModelPicker _, PanelMsg.ModelPicker message -> page, PanelOutcome.ModelPicker message
-        | (PanelPage.Profiles _ | PanelPage.ProfileDetail _), PanelMsg.Profiles message ->
-            page, PanelOutcome.Profiles message
-        | PanelPage.Tools _, PanelMsg.Tools message -> page, PanelOutcome.Tools message
         | PanelPage.PathPicker picker, PanelMsg.PathPicker action ->
             let next, command = PathPicker.update action picker
             PanelPage.PathPicker next, PanelOutcome.PathPicker command
@@ -484,6 +501,13 @@ module internal PanelRouter =
         | (PanelPage.Call _ | PanelPage.Item _ | PanelPage.Alerts | PanelPage.Question _), PanelMsg.Read(slot, action) ->
             page, PanelOutcome.Route(HostIntent.ReadPanel(slot, action))
         | _ -> page, PanelOutcome.Stay
+
+    let selectRow route row (panel: ClientPanel) =
+        let message = route (ListInput.Select row)
+
+        { panel with
+            state = updatePage message panel.state |> fst
+        }
 
     let updateMessage scope message (state: ClientSnapshot) =
         match state.panel with
@@ -523,23 +547,18 @@ module internal PanelRouter =
                 request = None
             })
 
-    let acceptHostStatus pending id status (state: ClientSnapshot) =
+    let acceptHostStatus pending id append status (state: ClientSnapshot) =
         let accept focused (panel: ClientPanel) =
             match panel.state with
             | PanelPage.Status local when matchesRequest pending id panel ->
-                let next, outcome = StatusPanelState.accept panel.keyScope focused status local
+                let next, outcome =
+                    StatusPanelState.accept panel.keyScope focused append status local
 
                 { panel with
                     state = PanelPage.Status next
                 },
                 outcome
             | _ -> panel, PanelOutcome.Stay
-
-        let sessions =
-            if exists (matchesRequest pending id) state then
-                state.sessions.recordParents status.sessions
-            else
-                state.sessions
 
         let active = state.panel |> Option.map (accept state.focusOrigin.key)
 
@@ -560,7 +579,7 @@ module internal PanelRouter =
 
         let next =
             { state with
-                sessions = sessions
+                sessions = state.sessions.recordParents status.sessions
                 panel = active |> Option.map fst
                 coveredPanels = covered
             }

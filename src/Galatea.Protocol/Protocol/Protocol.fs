@@ -57,14 +57,19 @@ type MessageTarget =
     | Selector of selector: string * setup: SessionSetup
     | Session of id: string
 
+[<RequireQualifiedAccess>]
+type MessageAdmission =
+    | Default
+    | Queue
+    | RequireIdle of IdleOverrides option
+
 type Message =
     {
         id: string
         text: string
         attachments: string list
         context_only: bool
-        require_idle: bool option
-        idle_overrides: IdleOverrides option
+        admission: MessageAdmission
         target: MessageTarget
     }
 
@@ -108,7 +113,7 @@ type Request =
     | Group of id: string * request: GroupRequest
     | SubscribeSession of id: string * session: string
     | Subscribe of id: string * session: string option
-    | HostStatus of id: string
+    | HostStatus of id: string * cursor: string option * page_size: int option
     | DeleteSession of id: string * session: string * force: bool
     | Btw of id: string * session: string * question: string
 
@@ -141,7 +146,7 @@ module Request =
         | Request.SubscribeSession(id, _)
         | Request.Subscribe(id, _)
         | Request.Btw(id, _, _)
-        | Request.HostStatus id
+        | Request.HostStatus(id, _, _)
         | Request.DeleteSession(id, _, _)
         | Request.QuitAgent id -> id
 
@@ -152,6 +157,7 @@ type ProblemCode =
     | InvalidRequest
     /// The host declined the request because of current state, ownership, or a rule.
     | Refused
+    | Conflict
     /// The requested Session does not exist.
     | NotFound
     /// Deleting an open or active Session subtree requires force.
@@ -167,6 +173,7 @@ type ProblemCode =
         match this with
         | ProblemCode.InvalidRequest -> "invalid_request"
         | ProblemCode.Refused -> "refused"
+        | ProblemCode.Conflict -> "conflict"
         | ProblemCode.NotFound -> "not_found"
         | ProblemCode.ActiveSubtree -> "active_subtree"
         | ProblemCode.TooLarge -> "too_large"

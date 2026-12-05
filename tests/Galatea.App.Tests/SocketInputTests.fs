@@ -1475,7 +1475,7 @@ let private integration =
                                                                 Galatea.App.CliRequest.send
                                                                     last
                                                                     stop.Token
-                                                                    (Request.HostStatus "attached")
+                                                                    (Request.HostStatus("attached", None, None))
 
                                                             Expect.isOk
                                                                 answered

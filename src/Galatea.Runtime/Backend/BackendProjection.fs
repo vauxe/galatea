@@ -480,9 +480,11 @@ module internal BackendProjection =
         | SessionState.WaitingForUser _ -> SessionRunState.Waiting
         | SessionState.Closed -> SessionRunState.Closed
 
+    let previewText parts = (textOf parts).ReplaceLineEndings " "
+
     let preview firstUserParts =
         firstUserParts
-        |> Option.map (fun parts -> fst (capped 256L ((textOf parts).ReplaceLineEndings " ")))
+        |> Option.map (fun parts -> fst (capped 256L (previewText parts)))
         |> Option.defaultValue ""
 
     let binding (settings: Settings) : BindingSnapshot =
@@ -621,7 +623,7 @@ module internal BackendProjection =
 
     let private cursorFields = JsonCodec.array JsonCodec.string
 
-    let private encodeCursor (cursor: PageCursor) =
+    let private encodeCursor tag (cursor: PageCursor) =
         let segment =
             match cursor.position.before.segment with
             | ConversationSegment.Attached -> "attached"
@@ -634,25 +636,50 @@ module internal BackendProjection =
                 string<int64> cursor.position.watermark
                 messageText cursor.position.before.message
                 segment
+                match cursor.position.checkpoint with
+                | Some anchor ->
+                    (if anchor.segment = ConversationSegment.Queued then
+                         "q"
+                     else
+                         "a")
+                    + messageText anchor.message
+                | None -> ""
                 string<int64> cursor.after
+                if cursor.position.afterOnTip then "attached" else ""
                 cursor.query |> Option.map (fun text -> "1" + text) |> Option.defaultValue "0"
             |]
 
-        Base64Url.EncodeToString((JsonCodec.encodeToBytes cursorFields fields).AsSpan())
+        let payload = JsonCodec.encodeToBytes cursorFields fields
 
-    let decodeCursor (text: string) =
+        Base64Url.EncodeToString(payload.AsSpan())
+        + "."
+        + Base64Url.EncodeToString((tag payload: byte array).AsSpan())
+
+    let decodeCursor tag (text: string) =
         let invalid = Error(ProblemCode.InvalidRequest, "Conversation cursor is invalid.")
 
         try
             if text.Length > 4096 then
                 invalid
             else
-                let raw = Base64Url.DecodeFromChars(text.AsSpan())
+                let separator = text.IndexOf('.')
+                let payload = if separator < 0 then text else text.Substring(0, separator)
+                let raw = Base64Url.DecodeFromChars(payload.AsSpan())
+                // An issued anchor already belonged to the frozen tip. After a restart SQLite proves membership again.
+                let issued =
+                    separator >= 0
+                    && Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+                        (tag raw: byte array).AsSpan(),
+                        Base64Url.DecodeFromChars(text.AsSpan(separator + 1)).AsSpan()
+                    )
 
                 match JsonCodec.decodeBytes 4096 cursorFields (ReadOnlyMemory raw) with
-                | Ok [| session; tip; watermark; before; segment; after; filter |] when
+                | Ok [| session; tip; watermark; before; segment; checkpoint; after; afterOnTip; filter |] when
                     not (String.IsNullOrWhiteSpace session)
                     && not (String.IsNullOrWhiteSpace before)
+                    && (checkpoint = ""
+                        || (checkpoint.Length > 1 && (checkpoint[0] = 'q' || checkpoint[0] = 'a')))
+                    && (afterOnTip = "" || afterOnTip = "attached")
                     && not (String.IsNullOrEmpty filter)
                     ->
                     let segment =
@@ -665,13 +692,27 @@ module internal BackendProjection =
                     | (true, watermark), (true, after), Some segment when
                         after >= 0L && watermark > after && (filter = "0" || filter[0] = '1')
                         ->
-                        Ok
+                        Ok(
                             {
                                 session = SessionId session
                                 position =
                                     {
                                         tip = if tip = "" then None else Some(MessageId tip)
                                         watermark = watermark
+                                        afterOnTip = afterOnTip = "attached"
+                                        checkpoint =
+                                            if checkpoint = "" then
+                                                None
+                                            else
+                                                Some
+                                                    {
+                                                        message = MessageId(checkpoint.Substring 1)
+                                                        segment =
+                                                            if checkpoint[0] = 'q' then
+                                                                ConversationSegment.Queued
+                                                            else
+                                                                ConversationSegment.Attached
+                                                    }
                                         before =
                                             {
                                                 message = MessageId before
@@ -680,7 +721,9 @@ module internal BackendProjection =
                                     }
                                 after = after
                                 query = if filter = "0" then None else Some(filter.Substring 1)
-                            }
+                            },
+                            issued
+                        )
                     | _ -> invalid
                 | _ -> invalid
         with :? FormatException ->
@@ -705,7 +748,7 @@ module internal BackendProjection =
         searchable stored
         |> List.exists (fun value -> value.Contains(text, StringComparison.OrdinalIgnoreCase))
 
-    let projectPage context fileLength session (query: ConversationQuery) (window: ConversationWindow) fetchTasks =
+    let projectPage tag context fileLength session (query: ConversationQuery) (window: ConversationWindow) fetchTasks =
         let after = defaultArg query.after 0L
 
         let rec build size =
@@ -717,11 +760,14 @@ module internal BackendProjection =
 
                     Some(
                         encodeCursor
+                            tag
                             {
                                 session = session
                                 position =
                                     {
                                         tip = window.tip
+                                        checkpoint = window.checkpoints.TryFind oldest.message.id
+                                        afterOnTip = window.afterOnTip
                                         watermark = window.watermark
                                         before =
                                             {
@@ -759,7 +805,8 @@ module internal BackendProjection =
 
     let readPage (store: Store) context fileLength session (query: ConversationQuery) =
         result {
-            let! cursor = query.cursor |> traverseOption decodeCursor
+            let! decoded = query.cursor |> traverseOption (decodeCursor store.HistoryCursorTag)
+            let cursor = decoded |> Option.map fst
             let after = defaultArg query.after 0L
 
             let validScope cursor =
@@ -788,7 +835,8 @@ module internal BackendProjection =
                     query.around |> Option.map (fun record -> MessageId record.value),
                     query.pageSize,
                     query.query |> Option.map matchesSearch,
-                    projectPage context fileLength session query
+                    projectPage store.HistoryCursorTag context fileLength session query,
+                    issuedCursor = (decoded |> Option.exists snd)
                 )
                 |> Result.mapError (fun reason -> ProblemCode.Refused, reason)
                 |> Result.bind id

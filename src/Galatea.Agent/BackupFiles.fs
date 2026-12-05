@@ -146,8 +146,7 @@ module internal BackupFiles =
         if Galatea.UnixFileStatus.descriptorType fd <> 0x4000 then
             raise (unsupported ".")
 
-        use sourceLock =
-            tryStoreLock fd "store.lock" StoreLockMode.Exclusive |> Option.toObj
+        use sourceLock = tryLock fd "store.lock" StoreLockMode.Exclusive |> Option.toObj
 
         let copyTo snapshot =
             copy fd snapshot

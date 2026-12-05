@@ -1931,7 +1931,7 @@ let tests =
                 for buffer, tint in
                     [
                         inactive, p.InactiveSelectionTint
-                        render (panel.listViewKey "") ValueNone, p.SelectionTint
+                        render (panel.listViewKey PanelList.Hub) ValueNone, p.SelectionTint
                         render "" (ValueSome(struct (x, y))), p.Hover
                     ] do
                     Expect.equal buffer[x + 3, y].Style.Background tint "child label has the row background"

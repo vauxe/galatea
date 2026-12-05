@@ -4,7 +4,6 @@ open Galatea.Terminal
 
 module internal PanelFocus =
     let private localKeys (state: ClientSnapshot) (panel: ClientPanel) =
-        let list slot = PanelKeys.list panel.name slot
 
         let entry field = PanelKeys.entry panel.name field
 
@@ -12,7 +11,7 @@ module internal PanelFocus =
 
         match panel.state with
         | PanelPage.Hub { confirmation = Some _ } -> [ HubModel.cancelKey ]
-        | PanelPage.Hub _ -> [ list "" ]
+        | PanelPage.Hub _ -> [ PanelList.Hub.terminalKey ]
         | PanelPage.GroupEditor(GroupDetail.Edit _) ->
             [ entry (FormField.Group(GroupField.Group GroupHeaderField.Title)) ]
         | PanelPage.GroupEditor(GroupDetail.ConfirmDelete _) -> [ button "detail:cancel-delete" ]
@@ -21,18 +20,18 @@ module internal PanelFocus =
                 match question with
                 | QuestionModel.Group _ ->
                     QuestionActions.currentQuestion state
-                    |> Option.map (fun (sid, _, q) -> ("answer:" + sid + ":" + q.id), q)
-                | QuestionModel.Private question -> question |> Option.map (fun q -> "", q)
+                    |> Option.map (fun (sid, _, q) -> PanelList.GroupQuestionOptions(sid, q.id), q)
+                | QuestionModel.Private(question, _) -> question |> Option.map (fun q -> PanelList.QuestionOptions, q)
 
             match target with
             | Some(_, q) when q.options.IsEmpty -> [ QuestionModel.answerKey q.id ]
-            | Some(slot, q) -> [ list slot; QuestionModel.answerKey q.id ]
+            | Some(slot, q) -> [ slot.terminalKey; QuestionModel.answerKey q.id ]
             | _ -> [ "scroll" ]
-        | PanelPage.Settings _ -> [ list "settings-fields" ]
+        | PanelPage.Settings _ -> [ PanelList.SettingsFields.terminalKey ]
         | PanelPage.SettingsDetail local ->
             match local.detail with
             | SettingsDetail.SessionProfile _
-            | SettingsDetail.Collection _ -> [ list "" ]
+            | SettingsDetail.Collection _ -> [ PanelList.ConfigCollection.terminalKey ]
             | detail ->
                 ConfigForms.fieldsFor local.settings (DetailForms.read panel) detail
                 |> List.tryHead
@@ -42,18 +41,19 @@ module internal PanelFocus =
                     | _ -> entry (FormField.Detail field.id))
                 |> Option.toList
         | PanelPage.BackdropDim _ -> [ entry FormField.BackdropDim ]
-        | PanelPage.ModelPicker { customModel = Some _ } -> [ entry FormField.CustomModel; list "" ]
-        | PanelPage.ModelPicker _
-        | PanelPage.ChoicePicker _ -> [ list "" ]
+        | PanelPage.ModelPicker { customModel = Some _ } ->
+            [ entry FormField.CustomModel; PanelList.Models.terminalKey ]
+        | PanelPage.ModelPicker _ -> [ PanelList.Models.terminalKey ]
+        | PanelPage.ChoicePicker _ -> [ PanelList.Choices.terminalKey ]
         | PanelPage.PathPicker _ -> [ PathPicker.listKey.terminalKey; PathPicker.filterKey ]
-        | PanelPage.Profiles _ -> [ list ""; button "detail:new" ]
+        | PanelPage.Profiles _ -> [ PanelList.Profiles.terminalKey; button "detail:new" ]
         | PanelPage.ProfileDetail local ->
             match local.mode with
             | ProfileDetail.New -> [ entry (FormField.Detail(ConfigFieldId.Profile ProfileField.Name)) ]
             | ProfileDetail.Edit _ -> [ entry (FormField.Detail(ConfigFieldId.Profile ProfileField.DisplayName)) ]
             | ProfileDetail.ConfirmDelete _ -> [ button "detail:cancel-delete" ]
             | ProfileDetail.Loading _ -> []
-        | PanelPage.Tools _ -> [ list "capabilities"; entry FormField.CapabilityQuery ]
+        | PanelPage.Tools _ -> [ PanelList.Capabilities.terminalKey; entry FormField.CapabilityQuery ]
         | _ -> PanelRouter.focusCandidates panel |> List.map _.local
 
     let private candidates state (panel: ClientPanel) =

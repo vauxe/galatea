@@ -148,7 +148,7 @@ module internal AuthCommands =
                             let expected = baseline |> Option.map snd |> Option.defaultValue version
                             let! expected, sections = changes config expected
                             let state = ClientSettings.State(directory, config)
-                            let! _ = state.Update(expected, sections)
+                            let! _ = state.Update(expected, sections) |> Result.mapError _.text
                             return ()
                         }
             | Error detail when detail = BackendDiscovery.supervisorBusy ->

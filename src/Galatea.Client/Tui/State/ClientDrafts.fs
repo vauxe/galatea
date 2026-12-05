@@ -317,8 +317,7 @@ module internal ClientDrafts =
                             []
                         else
                             (view.attachments |> List.map _.path)
-                    require_idle = None
-                    idle_overrides = None
+                    admission = MessageAdmission.Default
                     context_only = contextOnly
                 }
 

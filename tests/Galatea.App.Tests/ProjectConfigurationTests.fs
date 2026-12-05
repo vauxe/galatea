@@ -45,8 +45,7 @@ let private message id selector workdir (model: string option) =
                 text = "saved context"
                 attachments = []
                 context_only = true
-                require_idle = None
-                idle_overrides = None
+                admission = MessageAdmission.Default
             }
     )
 

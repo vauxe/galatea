@@ -80,7 +80,7 @@ module internal SettingsPanel =
         let current = ClientState.selectedSession state
         let config = settings |> Option.map _.config
         let dispatch = renderDispatch frame
-        let choose = send frame << PanelMsg.Config
+        let choose = send frame << PanelMsg.Config << ListInput.Invoke
         let sf = FormField.SettingsRow
         let session = FormField.Session
 
@@ -416,7 +416,7 @@ module internal SettingsPanel =
         let field = FormField.SettingsFilter
         let editor = ClientEditors.pageEditor frame.panel field ""
 
-        let slot = "settings-fields"
+        let slot = PanelList.SettingsFields
         let title = "◇ Config"
 
         let editing = frame.state.focusOrigin.key = Some(entryKey frame.panel field)
@@ -513,8 +513,10 @@ module internal SettingsPanel =
                 ]
             |> Ui.fixedHeight 1
 
-    let view (frame: PanelRenderFrame) settings =
-        let slot = "settings-fields"
+    let view (frame: PanelRenderFrame) (local: SettingsModel) =
+        let settings = local.settings
+        let select = ListInput.Select >> PanelMsg.Config >> send frame
+        let slot = PanelList.SettingsFields
         let rows = filtered frame settings |> flattenMenuGroups
 
         let tryRow =
@@ -523,24 +525,13 @@ module internal SettingsPanel =
             | _ -> None
 
         let activate row =
-            let select () =
-                renderChangePage
-                    frame
-                    (PanelAction.SelectList(
-                        {
-                            panel = frame.panel.name
-                            slot = slot
-                        },
-                        row.field.key
-                    ))
-
             match row.mode with
             | RowMode.Choice _ ->
-                select ()
-                send frame (PanelMsg.Config(SettingsMsg.Choose row.field))
+                select row.field.key
+                send frame (PanelMsg.Config(ListInput.Invoke(SettingsMsg.Choose row.field)))
             | RowMode.Subpage openView
             | RowMode.Unavailable openView ->
-                select ()
+                select row.field.key
                 openView ()
             | RowMode.ReadOnly -> ()
 
@@ -561,7 +552,7 @@ module internal SettingsPanel =
         PanelContent.build {
             yield
                 rows
-                |> renderGroupedMenuList frame slot frame.height describe
+                |> renderGroupedMenuList frame slot local.selected select frame.height describe
                 |> (fun element ->
                     if rows.IsEmpty then
                         element |> Ui.focusable |> Ui.key (frame.panel.listViewKey slot)
@@ -581,11 +572,15 @@ module internal SettingsPanel =
                                         let right = 1 + TextWidth.measure item
 
                                         if args.LocalColumn = left then
-                                            send frame (PanelMsg.Config(SettingsMsg.Step(row.field, -1)))
+                                            send
+                                                frame
+                                                (PanelMsg.Config(ListInput.Invoke(SettingsMsg.Step(row.field, -1))))
                                         elif
                                             args.LocalColumn = right && item.EndsWith("›", StringComparison.Ordinal)
                                         then
-                                            send frame (PanelMsg.Config(SettingsMsg.Step(row.field, 1)))
+                                            send
+                                                frame
+                                                (PanelMsg.Config(ListInput.Invoke(SettingsMsg.Step(row.field, 1))))
                                         elif args.LocalColumn > left && args.LocalColumn < right then
                                             activate row
 
@@ -602,7 +597,8 @@ module internal SettingsPanel =
                         selected ()
                         |> Option.iter (fun row ->
                             match row.mode with
-                            | RowMode.Choice _ -> send frame (PanelMsg.Config(SettingsMsg.Step(row.field, delta)))
+                            | RowMode.Choice _ ->
+                                send frame (PanelMsg.Config(ListInput.Invoke(SettingsMsg.Step(row.field, delta))))
                             | _ -> ())
 
                     bindings.Bind(KeyPress.Of Key.Left, step -1)
@@ -628,15 +624,9 @@ module internal SettingsPanel =
                     ))
 
             let selected =
-                let key =
-                    {
-                        panel = PanelKind.Settings
-                        slot = slot
-                    }
-
                 rows
                 |> List.choose tryRow
-                |> List.tryFind (fun row -> Some row.field.key = frame.panel.selectedList key)
+                |> List.tryFind (fun row -> Some row.field.key = local.selected)
                 |> Option.orElseWith (fun () -> rows |> List.tryPick tryRow)
 
             let hint =
@@ -670,8 +660,9 @@ module internal SettingsPanel =
             yield renderMenuHint frame hint
         }
 
-    let presentation (frame: PanelRenderFrame) width settings =
+    let presentation (frame: PanelRenderFrame) width (local: SettingsModel) =
+        let settings = local.settings
         let header = PanelHeader.FilterBar(heading { frame with width = width } settings)
 
-        view frame settings
+        view frame local
         |> PanelWidgets.present PanelSurface.Sheet header "↑↓ select · Enter open" ignore

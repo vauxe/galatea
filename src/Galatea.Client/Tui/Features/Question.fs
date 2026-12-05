@@ -15,7 +15,7 @@ module internal Question =
 
         visible |> Option.exists QuestionSnapshot.isApproval
 
-    let private view (frame: PanelRenderFrame) (question: QuestionSnapshot option) =
+    let private view (frame: PanelRenderFrame) (question: QuestionSnapshot option) selectedOption =
         let state = frame.state
         let dispatch = renderDispatch frame
         let button = renderButton frame
@@ -146,9 +146,9 @@ module internal Question =
                     if not question.options.IsEmpty then
                         let slot =
                             if group then
-                                ("answer:" + session + ":" + question.id)
+                                PanelList.GroupQuestionOptions(session, question.id)
                             else
-                                ""
+                                PanelList.QuestionOptions
 
                         let rows =
                             choices
@@ -159,17 +159,11 @@ module internal Question =
 
                         let selected, select =
                             if group then
-                                state.groupAnswerOptions.TryFind(state.active.target, session, question.id),
+                                state.activeGroup
+                                |> Option.bind (fun view -> view.answerOptions.TryFind(session, question.id)),
                                 (fun value -> dispatch (ClientAction.SelectGroupAnswer(session, question.id, value)))
                             else
-                                let key: ListSelection =
-                                    {
-                                        panel = PanelKind.Question
-                                        slot = slot
-                                    }
-
-                                frame.panel.selectedList key,
-                                (fun value -> renderChangePage frame (PanelAction.SelectList(key, value)))
+                                selectedOption, (PanelMsg.SelectQuestionOption >> send frame)
 
                         let listElement =
                             PanelWidgets.listWithKey
@@ -270,10 +264,10 @@ module internal Question =
         }
 
     let presentation (frame: PanelRenderFrame) width model =
-        let question =
+        let question, selected =
             match model with
-            | QuestionModel.Private value -> value
-            | QuestionModel.Group _ -> None
+            | QuestionModel.Private(question, selected) -> question, selected
+            | QuestionModel.Group _ -> None, None
 
         let state = frame.state
 
@@ -314,5 +308,5 @@ module internal Question =
         let glyph = if approval then "✦ " else "◇ "
         let header = PanelHeader.FilterBar(rule palette width (glyph + title) "")
 
-        view frame question
+        view frame question selected
         |> PanelWidgets.present (PanelSurface.Dock None) header "" ignore

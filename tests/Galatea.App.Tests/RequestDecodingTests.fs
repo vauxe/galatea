@@ -17,8 +17,7 @@ let private message target extra : Request =
             target = target
             text = "hello"
             attachments = [ "a.txt" ]
-            require_idle = None
-            idle_overrides = None
+            admission = MessageAdmission.Default
             context_only = false
         }
         |> extra
@@ -67,6 +66,17 @@ let private requests: (string * Request) list =
             }
         )
         "sessions", Request.Sessions("s", SessionsQuery.empty)
+        "host status continuation", Request.HostStatus("s", Some "opaque", Some 2)
+        "explicit message queue",
+        message (MessageTarget.Session "s") (fun m ->
+            { m with
+                admission = MessageAdmission.Queue
+            })
+        "require idle without overrides",
+        message (MessageTarget.Session "s") (fun m ->
+            { m with
+                admission = MessageAdmission.RequireIdle None
+            })
         "sessions filtered",
         Request.Sessions(
             "s",
@@ -108,18 +118,19 @@ let private requests: (string * Request) list =
         "idle message with overrides",
         message (MessageTarget.Session "s") (fun message ->
             { message with
-                require_idle = Some true
-                idle_overrides =
-                    Some
-                        {
-                            binding =
-                                Some
-                                    { BindingRequest.empty with
-                                        model = Some "new-model"
-                                        reasoning_effort = Galatea.Protocol.Change.Set "low"
-                                    }
-                            max_budget = Some 70L
-                        }
+                admission =
+                    MessageAdmission.RequireIdle(
+                        Some
+                            {
+                                binding =
+                                    Some
+                                        { BindingRequest.empty with
+                                            model = Some "new-model"
+                                            reasoning_effort = Galatea.Protocol.Change.Set "low"
+                                        }
+                                max_budget = Some 70L
+                            }
+                    )
             })
         "context-only message",
         message (MessageTarget.Session "s") (fun message -> { message with context_only = true })
@@ -440,17 +451,18 @@ let tests =
                 let idle =
                     message (MessageTarget.Session "s") (fun message ->
                         { message with
-                            require_idle = Some true
-                            idle_overrides =
-                                Some
-                                    {
-                                        binding =
-                                            Some
-                                                { BindingRequest.empty with
-                                                    reasoning_effort = Galatea.Protocol.Change.Clear
-                                                }
-                                        max_budget = None
-                                    }
+                            admission =
+                                MessageAdmission.RequireIdle(
+                                    Some
+                                        {
+                                            binding =
+                                                Some
+                                                    { BindingRequest.empty with
+                                                        reasoning_effort = Galatea.Protocol.Change.Clear
+                                                    }
+                                            max_budget = None
+                                        }
+                                )
                         })
 
                 let encoded = ClientProtocol.encode idle

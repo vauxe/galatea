@@ -154,8 +154,9 @@ let private project context fileLength (view: SessionView) (query: ConversationQ
     let position =
         query.cursor
         |> Option.map (
-            BackendProjection.decodeCursor
+            BackendProjection.decodeCursor System.Security.Cryptography.SHA256.HashData
             >> Result.defaultWith (snd >> failtest)
+            >> fst
             >> _.position
         )
 
@@ -188,6 +189,7 @@ let private project context fileLength (view: SessionView) (query: ConversationQ
                 | _ -> false))
 
     BackendProjection.projectPage
+        System.Security.Cryptography.SHA256.HashData
         context
         fileLength
         view.session.id
@@ -195,6 +197,8 @@ let private project context fileLength (view: SessionView) (query: ConversationQ
         {
             tip = position |> Option.map _.tip |> Option.defaultValue view.session.head
             watermark = watermark
+            afterOnTip = false
+            checkpoints = Map.empty
             newestFirst = newestFirst
         }
         tasks
@@ -1296,6 +1300,66 @@ let private projectionTests =
                             "original tip has left the branch"
                     })
 
+            testCase "filtered byte-limited pages resume at the checkpoint of the last returned record"
+            <| fun () ->
+                Fixtures.withDirectorySync "checkpoint-bytes" (fun directory ->
+                    use store = Store.Open directory
+
+                    let root =
+                        store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+
+                    let append body = store.Append(root.id, body, at)
+
+                    let call =
+                        {
+                            id = "same"
+                            name = "probe"
+                            arguments = "{}"
+                        }
+
+                    let issuer = append (turn "issuer" [ call ])
+                    let large = Part.Text(String.replicate 4096 "X")
+                    let parts = List.replicate 20 large
+
+                    let inputs = [ for _ in 1..24 -> append (MessageBody.Input(Source.User, parts)) ]
+
+                    let result =
+                        append (MessageBody.Result(call.id, TaskReply.Finished(Outcome.Returned [ Part.Text "X" ])))
+
+                    let expected =
+                        issuer :: inputs @ [ result ]
+                        |> List.map (_.message.id >> BackendProjection.messageText)
+
+                    let query =
+                        { conversation 32 with
+                            query = Some "X"
+                        }
+
+                    let read cursor =
+                        BackendProjection.readPage store context (fun _ -> None) root.id { query with cursor = cursor }
+                        |> Result.defaultWith (snd >> failtest)
+
+                    let first = read None
+                    Expect.isSome first.cursor "byte budget shortened the page"
+
+                    let decoded, _ =
+                        BackendProjection.decodeCursor store.HistoryCursorTag first.cursor.Value
+                        |> Result.defaultWith (snd >> failtest)
+
+                    Expect.equal
+                        (decoded.position.checkpoint |> Option.map _.message)
+                        (Some result.message.id)
+                        "lookahead already passed the issuer, but the returned page still owes the call"
+
+                    let rec collect (page: ConversationPage) acc =
+                        let items = (page.messages |> List.map _.id) @ acc
+
+                        match page.cursor with
+                        | Some cursor -> collect (read (Some cursor)) items
+                        | None -> items
+
+                    Expect.equal (collect first []) expected "every match and its issuer appears once")
+
             testCaseTask "conversation snapshots deliver isolated input after attachment"
             <| fun () ->
                 Fixtures.withDirectory "history-isolated" (fun directory ->
@@ -1360,6 +1424,66 @@ let private projectionTests =
                             "after 1 delivers newly attached arrival 2"
                     })
 
+            testCase "later filtered history pages visit bounded rows without outstanding calls"
+            <| fun () ->
+                Fixtures.withDirectorySync "checkpoint-work" (fun directory ->
+                    use store = Store.Open directory
+
+                    let root =
+                        store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+
+                    let after = store.Append(root.id, user "anchor", at).sequence
+
+                    for _ in 1..420 do
+                        store.Append(root.id, user "match", at) |> ignore
+
+                    let read cursor =
+                        let db = store.ConnectionHandles[1]
+                        let mutable work = 0
+
+                        SQLitePCL.raw.sqlite3_progress_handler (
+                            db,
+                            20,
+                            SQLitePCL.delegate_progress (fun _ ->
+                                work <- work + 1
+                                0),
+                            null
+                        )
+
+                        try
+                            let page =
+                                BackendProjection.readPage
+                                    store
+                                    context
+                                    (fun _ -> None)
+                                    root.id
+                                    { conversation 8 with
+                                        query = Some "match"
+                                        after = Some after
+                                        cursor = cursor
+                                    }
+                                |> Result.defaultWith (snd >> failtest)
+
+                            page, work
+                        finally
+                            SQLitePCL.raw.sqlite3_progress_handler (
+                                db,
+                                0,
+                                Unchecked.defaultof<SQLitePCL.delegate_progress>,
+                                null
+                            )
+
+                    let first, _ = read None
+                    let second, early = read first.cursor
+                    let mutable cursor = second.cursor
+
+                    for _ in 1..39 do
+                        cursor <- (read cursor |> fst).cursor
+
+                    let later, cost = read cursor
+                    Expect.hasLength later.messages 8 "deep page is full"
+                    Expect.isLessThanOrEqual cost (early + 5) "SQLite work stays flat after 320 more returned records")
+
             testCaseTask "conversation search batches preserve substring matches, issuers, and page bounds"
             <| fun () ->
                 Fixtures.withDirectory "history-search-batches" (fun directory ->
@@ -1395,6 +1519,7 @@ let private projectionTests =
                         let unrelated = append (turn "unmatched reused call" [ call ])
                         result "unrelated output" |> ignore
                         let secondIssuer = append (turn "second issuer" [ call ])
+                        append (MessageBody.Summary "checkpoint between call and result") |> ignore
                         let secondResult = result "prefix MIXEDneedle suffix"
 
                         let notification =
@@ -1745,8 +1870,7 @@ let private message id selector workdir text =
                 )
             text = text
             attachments = []
-            require_idle = None
-            idle_overrides = None
+            admission = MessageAdmission.Default
             context_only = false
         }
 
@@ -1757,8 +1881,7 @@ let private toSession id session text =
             target = MessageTarget.Session session
             text = text
             attachments = []
-            require_idle = None
-            idle_overrides = None
+            admission = MessageAdmission.Default
             context_only = false
         }
 
@@ -3067,8 +3190,7 @@ let private e2eTests =
                                                         )
                                                     text = "create with another provider"
                                                     attachments = []
-                                                    require_idle = None
-                                                    idle_overrides = None
+                                                    admission = MessageAdmission.Default
                                                     context_only = false
                                                 }
                                         )
@@ -3118,8 +3240,7 @@ let private e2eTests =
                                                     }
                                                 )
                                             text = "check history"
-                                            require_idle = None
-                                            idle_overrides = None
+                                            admission = MessageAdmission.Default
                                             context_only = true
                                             attachments = []
                                         }
@@ -3429,8 +3550,7 @@ let private e2eTests =
                                     )
                                 text = "命令"
                                 attachments = []
-                                require_idle = None
-                                idle_overrides = None
+                                admission = MessageAdmission.Default
                                 context_only = true
                             }
 
@@ -4127,7 +4247,7 @@ let private e2eTests =
                             | Request.Message request ->
                                 Request.Message
                                     { request with
-                                        require_idle = Some true
+                                        admission = MessageAdmission.RequireIdle None
                                     }
                             | _ -> failtest "expected a message"
 
@@ -4965,7 +5085,10 @@ let private summaryTests =
                     let changeDuringIndex (sql: string) =
                         if
                             not invalidated
-                            && sql.StartsWith("WITH unfinished AS", StringComparison.OrdinalIgnoreCase)
+                            && sql.StartsWith(
+                                "SELECT 1 FROM sessions WHERE id GLOB",
+                                StringComparison.OrdinalIgnoreCase
+                            )
                         then
                             invalidated <- true
 
@@ -4986,61 +5109,15 @@ let private summaryTests =
                                 service.SessionPage query |> Result.defaultWith failtest)
 
                         Expect.isTrue invalidated "a committed write invalidated the captured index"
-                        let selected = page.entries |> List.exactlyOne
+                        Expect.isEmpty page.entries "the page uses its captured stepping snapshot"
+                        let next = service.SessionPage query |> Result.defaultWith failtest
 
                         Expect.equal
-                            selected.snapshot.state
+                            (List.exactlyOne next.entries).snapshot.state
                             SessionRunState.Running
-                            "fallback uses the new scheduling snapshot to filter and project"
+                            "the next page observes the new state"
                     finally
                         runtime.Transition(HostState.loopEnded running.id) |> ignore
-
-                    let provisional = Selectors.session "pending-root"
-
-                    let create, _ =
-                        service.PrepareRootSession(
-                            settings,
-                            provisional,
-                            "pending-root",
-                            None,
-                            (fun _ -> failtest "unexpected row"),
-                            publishImmediately = false
-                        )
-
-                    create () |> Result.defaultWith failtest |> ignore
-
-                    try
-                        let mutable changed = false
-
-                        let invalidate (sql: string) =
-                            if
-                                not changed
-                                && sql.StartsWith("WITH unfinished AS", StringComparison.OrdinalIgnoreCase)
-                            then
-                                changed <- true
-
-                                store.UpdateSession(
-                                    running.id,
-                                    fun row ->
-                                        { row with
-                                            title = Some "Changed during listing"
-                                        }
-                                )
-                                |> ignore
-
-                        let page, _ =
-                            traceStoreQueries invalidate store (fun () ->
-                                service.SessionPage
-                                    { SessionsQuery.empty with
-                                        session_id = Some(BackendProjection.sessionText provisional)
-                                    }
-                                |> Result.defaultWith failtest)
-
-                        Expect.isTrue changed "another commit invalidated the index"
-                        Expect.isEmpty page.entries "the fallback snapshot also hides provisional roots"
-                        Expect.isNone page.cursor "hidden rows do not count"
-                    finally
-                        service.DiscardNewRootSession provisional
 
                     let askArguments =
                         """{"question":"Authorize this suggestion?","options":["Deny","Approve once"]}"""
@@ -5086,8 +5163,6 @@ let private summaryTests =
                                     |> _.id
                             ]
 
-                        let version, _ = store.ListingIndex(false, false, false)
-                        Expect.isSome (store.ListingPage(version, [ worker.id ])) "matching keys can be materialized"
                         let groupName = $"batch-group-{count}"
                         let group = GroupId groupName
 
@@ -5101,10 +5176,6 @@ let private summaryTests =
                         )
                         |> Result.defaultWith failtest
                         |> ignore
-
-                        Expect.isNone
-                            (store.ListingPage(version, [ worker.id ]))
-                            "membership change invalidates the ranking snapshot"
 
                         addTask worker "run" "make" (TaskState.WaitingForPermission(Some tree.path))
 
@@ -5182,10 +5253,116 @@ let private summaryTests =
                     let threeHundred = checkPage 300
                     Expect.equal threeHundred thirty "listing query count is independent of the Session count"
 
+                    Expect.equal threeHundred (8, 0) "bounded candidate reads and page details in a single snapshot"
+
+                    let tied = DateTimeOffset.FromUnixTimeMilliseconds 5000L
+                    let keys = [ for i in 0..399 -> $"tie-{i:D3}" ]
+
+                    for key in keys do
+                        let row =
+                            store.CreateSession(settings, None, None, tied, id = SessionId key)
+                            |> Result.defaultWith failtest
+
+                        if int (key.Substring 4) % 2 = 0 then
+                            store.UpdateSession(row.id, fun s -> { s with closed = true }) |> ignore
+
+                    let readTie cursor =
+                        let db = store.ConnectionHandles[1]
+                        let mutable steps = 0
+                        let mutable statement = ""
+
+                        let trace (sql: string) =
+                            if sql.StartsWith("SELECT sessions.id AS id", StringComparison.Ordinal) then
+                                statement <- sql
+
+                        SQLitePCL.raw.sqlite3_progress_handler (
+                            db,
+                            20,
+                            SQLitePCL.delegate_progress (fun _ ->
+                                steps <- steps + 1
+                                0),
+                            null
+                        )
+
+                        try
+                            let page, _ =
+                                traceStoreQueries trace store (fun () ->
+                                    service.SessionPage
+                                        { SessionsQuery.empty with
+                                            state = None
+                                            include_ended = true
+                                            page_size = Some 3
+                                            cursor = Some cursor
+                                        }
+                                    |> Result.defaultWith failtest)
+
+                            page, steps, statement
+                        finally
+                            SQLitePCL.raw.sqlite3_progress_handler (
+                                db,
+                                0,
+                                Unchecked.defaultof<SQLitePCL.delegate_progress>,
+                                null
+                            )
+
+                    let early, earlyCost, _ = readTie "2:5000:tie-020"
+                    let late, lateCost, sql = readTie "2:5000:tie-350"
+
                     Expect.equal
-                        threeHundred
-                        (4, 2)
-                        "one key batch and three detail queries for sessions, tasks and worktrees"
+                        (early.entries |> List.map _.snapshot.session)
+                        keys[21..23]
+                        "open and closed streams merge"
+
+                    Expect.equal
+                        (late.entries |> List.map _.snapshot.session)
+                        keys[351..353]
+                        "deep continuation seeks across equal times"
+
+                    Expect.isLessThanOrEqual lateCost (earlyCost + 20) "deep cursor does not walk the earlier 330 ties"
+
+                    let plan =
+                        store.ReadTransaction(fun tx ->
+                            StoreSql.query tx ("EXPLAIN QUERY PLAN " + sql) [] (fun r -> r.GetString 3))
+
+                    Expect.isTrue
+                        (plan
+                         |> List.exists (fun row -> row.Contains("sessions_listing", StringComparison.Ordinal)))
+                        (String.concat "\n" plan)
+
+                    Expect.isFalse
+                        (plan
+                         |> List.exists (fun row -> row.Contains("TEMP B-TREE", StringComparison.Ordinal)))
+                        "idle streams retain index order"
+
+                    for key in keys do
+                        store.DeleteRows(SessionId key) |> ignore
+
+                    let unicode = [ "tie-𐀀"; "tie-"; "tie-z" ]
+
+                    for key in unicode do
+                        store.CreateSession(settings, None, None, tied, id = SessionId key)
+                        |> Result.defaultWith failtest
+                        |> ignore
+
+                    let sorted = List.sort unicode
+
+                    let rec unicodePages cursor =
+                        let page =
+                            service.SessionPage
+                                { SessionsQuery.empty with
+                                    query = Some "tie-"
+                                    page_size = Some 1
+                                    cursor = cursor
+                                }
+                            |> Result.defaultWith failtest
+
+                        page.entries.Head.snapshot.session
+                        :: (page.cursor |> Option.map (Some >> unicodePages) |> Option.defaultValue [])
+
+                    Expect.equal (unicodePages None) sorted "seek follows UTF-16 ordinal order"
+
+                    for key in unicode do
+                        store.DeleteRows(SessionId key) |> ignore
 
                     let observed =
                         store.CreateSession(settings, None, Some "observation", at)
@@ -5296,7 +5473,12 @@ let private summaryTests =
                         let page, _ =
                             traceStoreQueries
                                 (fun sql ->
-                                    if sql.StartsWith("WITH unfinished AS", StringComparison.Ordinal) then
+                                    if
+                                        sql.StartsWith(
+                                            "SELECT sessions.id AS id,last_activity_at",
+                                            StringComparison.Ordinal
+                                        )
+                                    then
                                         indexSql <- sql)
                                 store
                                 (fun () -> list q)
@@ -5310,9 +5492,8 @@ let private summaryTests =
                                 query = Some ""
                             }
 
-                    Expect.stringContains
-                        sql
-                        "closed,NULL,NULL,"
+                    Expect.isFalse
+                        (sql.Contains("listing_search", StringComparison.Ordinal))
                         "empty search skips settings and message preview columns"
 
                     for needle in [ "wanted"; "needle"; "buried preview" ] do
@@ -5323,7 +5504,7 @@ let private summaryTests =
                                     page_size = Some 1
                                 }
 
-                        Expect.stringContains sql "closed,settings," "text search loads search facts"
+                        Expect.stringContains sql "listing_search" "text search loads search facts"
 
                         Expect.equal
                             (page.entries |> List.map _.snapshot.session)
@@ -6294,7 +6475,7 @@ let private hostStatusTests =
 
                                     let readStatus id =
                                         task {
-                                            match! client.Ask(Request.HostStatus id) with
+                                            match! client.Ask(Request.HostStatus(id, None, None)) with
                                             | ServerFrame.Reply(HostReply.HostStatus(_, status)) -> return status
                                             | reply -> return failtestf "Expected status, got %O" reply
                                         }
@@ -6587,17 +6768,16 @@ let private asyncDeletionTests =
                                 "the closed Session rejects sends"
 
                             let! admitted =
-                                Task
-                                    .Run(fun () ->
-                                        service.ChangeSessions(
-                                            [ unrelated.id ],
-                                            fun () ->
-                                                service.Host.SendContext(
-                                                    unrelated.id,
-                                                    Source.System "user-shell",
-                                                    [ Part.Text "unrelated input" ]
-                                                )
-                                        ))
+                                service
+                                    .ChangeSessions(
+                                        [ unrelated.id ],
+                                        fun () ->
+                                            service.Host.SendContext(
+                                                unrelated.id,
+                                                Source.System "user-shell",
+                                                [ Part.Text "unrelated input" ]
+                                            )
+                                    )
                                     .WaitAsync(TimeSpan.FromSeconds 2.)
 
                             Expect.isOk admitted "another Session can take the shared lock and accept input"
@@ -6836,7 +7016,7 @@ let private sideQuestionTransportTests =
             let waiting = send (Request.Btw("stop-side", session, "slow question"))
 
             do! wait entered "first side question reaches the provider"
-            let! status = send (Request.HostStatus "while-held")
+            let! status = send (Request.HostStatus("while-held", None, None))
 
             match status with
             | ServerFrame.Reply(HostReply.HostStatus _) -> ()
@@ -7221,7 +7401,7 @@ let private subscriptionTests =
                                                             ))
                                                             "socket reply belongs to caller"
 
-                                                        let! _ = b.Ask(Request.HostStatus "barrier")
+                                                        let! _ = b.Ask(Request.HostStatus("barrier", None, None))
 
                                                         Expect.isFalse
                                                             (b.Received |> List.contains side)
@@ -7311,7 +7491,14 @@ let private subscriptionTests =
                                                                 observed
                                                             )
 
-                                                        let! _ = a.Ask(Request.HostStatus "unsubscribed-barrier")
+                                                        let! _ =
+                                                            a.Ask(
+                                                                Request.HostStatus(
+                                                                    "unsubscribed-barrier",
+                                                                    None,
+                                                                    None
+                                                                )
+                                                            )
 
                                                         Expect.isGreaterThan
                                                             nextSequence
@@ -7904,8 +8091,7 @@ let private planModeTests =
                                                     target = MessageTarget.Selector("planning", setup)
                                                     text = "plan"
                                                     attachments = []
-                                                    require_idle = None
-                                                    idle_overrides = None
+                                                    admission = MessageAdmission.Default
                                                     context_only = false
                                                 }
                                         )
@@ -8179,17 +8365,18 @@ let private batchStorageTests =
                             match toSession "headless" id "next prompt" with
                             | Request.Message request ->
                                 { request with
-                                    require_idle = Some true
-                                    idle_overrides =
-                                        Some
-                                            {
-                                                binding =
-                                                    Some
-                                                        { BindingRequest.empty with
-                                                            model = Some "new-model"
-                                                        }
-                                                max_budget = Some 25L
-                                            }
+                                    admission =
+                                        MessageAdmission.RequireIdle(
+                                            Some
+                                                {
+                                                    binding =
+                                                        Some
+                                                            { BindingRequest.empty with
+                                                                model = Some "new-model"
+                                                            }
+                                                    max_budget = Some 25L
+                                                }
+                                        )
                                 }
                             | _ -> failtest "expected message"
 
@@ -8320,7 +8507,7 @@ let private batchStorageTests =
                             | Request.Message request ->
                                 { request with
                                     context_only = true
-                                    require_idle = Some true
+                                    admission = MessageAdmission.RequireIdle None
                                 }
                             | _ -> failtest "expected a message"
 
@@ -8331,12 +8518,14 @@ let private batchStorageTests =
                             send (
                                 Request.Message
                                     { request with
-                                        idle_overrides =
-                                            Some
-                                                {
-                                                    binding = Some BindingRequest.empty
-                                                    max_budget = None
-                                                }
+                                        admission =
+                                            MessageAdmission.RequireIdle(
+                                                Some
+                                                    {
+                                                        binding = Some BindingRequest.empty
+                                                        max_budget = None
+                                                    }
+                                            )
                                     }
                             )
 
@@ -8378,7 +8567,7 @@ let private batchStorageTests =
                             send (
                                 Request.Message
                                     { original with
-                                        require_idle = Some false
+                                        admission = MessageAdmission.Queue
                                     }
                             )
 
@@ -8388,7 +8577,7 @@ let private batchStorageTests =
                             send (
                                 Request.Message
                                     { original with
-                                        require_idle = Some true
+                                        admission = MessageAdmission.RequireIdle None
                                     }
                             )
 
@@ -8606,8 +8795,7 @@ let private batchStorageTests =
                                         target = MessageTarget.Selector(selector, setup)
                                         text = ""
                                         attachments = attachments
-                                        require_idle = None
-                                        idle_overrides = None
+                                        admission = MessageAdmission.Default
                                         context_only = true
                                     }
 
@@ -8653,8 +8841,7 @@ let private batchStorageTests =
                                         )
                                     text = ""
                                     attachments = [ attachment ]
-                                    require_idle = None
-                                    idle_overrides = None
+                                    admission = MessageAdmission.Default
                                     context_only = false
                                 }
 
@@ -8718,8 +8905,7 @@ let private batchStorageTests =
                                         target = MessageTarget.Session(BackendProjection.sessionText existing.id)
                                         text = ""
                                         attachments = [ attachment ]
-                                        require_idle = None
-                                        idle_overrides = None
+                                        admission = MessageAdmission.Default
                                         context_only = false
                                     }
                             )

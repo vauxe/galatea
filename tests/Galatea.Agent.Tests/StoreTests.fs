@@ -97,6 +97,25 @@ let private created (store: Store) (settings, parent, title, now, id) =
     | Ok session -> session
     | Error message -> failtest message
 
+let private forkRoot (store: Store) (session: Session) =
+    let id = Guid.NewGuid().ToString("N")
+
+    let messages = store.ActiveBranch session.id
+    use stage = store.StageRoot()
+    stage.CopyForkFiles(store.SessionDirectory session.id, messages)
+
+    store.CreateRootFork(
+        session.settings,
+        SessionId id,
+        id,
+        session.title,
+        session.activatedTools,
+        now,
+        stage,
+        messages
+    )
+    |> Result.defaultWith failtest
+
 let runHotWalWriter directory =
     use store = Store.Open directory
     let session = SessionId "hot-wal"
@@ -1023,10 +1042,14 @@ let private storageRegressions =
                         "messages_session_time"
                         "one_coordinator_per_group"
                         "sessions_activity"
+                        "sessions_listing"
                         "sessions_open_roots"
                         "sessions_parent"
                         "sessions_recovery"
+                        "sessions_status"
+                        "sessions_supplementary"
                         "tasks_session"
+                        "tasks_status"
                         "tasks_turn"
                         "tasks_unfinished"
                         "worktrees_live_path"
@@ -1255,6 +1278,8 @@ let private admissionAndPagingTests =
                     {
                         tip = page.tip
                         watermark = page.watermark
+                        afterOnTip = false
+                        checkpoint = None
                         before =
                             {
                                 message = current.message.id
@@ -1385,8 +1410,7 @@ let private todoTests =
                         expected
                         "rewind follows the selected branch"
 
-                    let copy = created store (settings, None, None, now, None)
-                    store.AppendBatch(copy.id, store.ActiveBranch session.id)
+                    let copy = forkRoot store session
 
                     let copyRow =
                         store.ObserveSummaries() |> List.find (fun row -> row.session.id = copy.id)
@@ -1546,6 +1570,14 @@ let private unifiedStoreTests =
                 post [ "@B"; "a"; "b" ] |> Result.defaultWith failtest |> ignore
                 Expect.equal (store.ReadyGroupSessions()) [ SessionId "b" ] "caller order and distinct targets"
                 let first, _ = (claimWake store (SessionId "b")).Value
+
+                let pending = issueTask store (SessionId "a") (call "pending") TaskState.Approved
+                let observed, facts, wakes = (store.ObserveGroup id).Value
+                Expect.equal (observed.members |> List.map _.handle) [ "a"; "b" ] "membership order"
+                let workspace, closed, tasks = facts[SessionId "a"]
+                Expect.equal (workspace, closed) (settings.workspace, false) "member facts"
+                Expect.equal (tasks |> List.map _.id) [ pending.id ] "unfinished member task"
+                Expect.equal wakes (store.GroupPendingWakes id) "both attached and pending wakes"
 
                 let reply =
                     store.SettleGroupWake(first.inputId, true, None, Some(MessageId "reply", "answer"), now).Value
@@ -3562,7 +3594,6 @@ let tests =
                             use store = Store.Open directory
                             let root = created store (settings, None, None, now, None)
                             let child = created store (settings, Some root.id, None, now, None)
-                            let fork = created store (settings, None, None, now, None)
                             let before = store.Append(root.id, MessageBody.Notice "before input", now)
 
                             let preview (session: Session) expected =
@@ -3586,7 +3617,7 @@ let tests =
 
                             preview root first
 
-                            store.AppendBatch(fork.id, store.ActiveBranch root.id)
+                            let fork = forkRoot store root
                             preview fork first
 
                             store.MoveHead(root.id, Some before.message.id)

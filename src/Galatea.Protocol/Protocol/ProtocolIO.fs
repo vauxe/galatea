@@ -22,10 +22,8 @@ module Protocol =
                     let! _ = RequestChecks.identity "$.session_id" session
                     ()
 
-                match message.idle_overrides with
-                | Some overrides ->
-                    do! check (message.require_idle = Some true) "$.idle_overrides requires $.require_idle to be true."
-
+                match message.admission with
+                | MessageAdmission.RequireIdle(Some overrides) ->
                     do!
                         check
                             (overrides.max_budget |> Option.forall (fun limit -> limit > 0L))
@@ -33,7 +31,7 @@ module Protocol =
 
                     let! _ = traverseOption BindingRequest.validate overrides.binding
                     ()
-                | None -> ()
+                | _ -> ()
 
                 return request
             | Request.Answer(_, session, question, text) ->

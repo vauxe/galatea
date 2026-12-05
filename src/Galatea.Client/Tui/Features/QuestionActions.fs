@@ -62,10 +62,7 @@ module internal QuestionActions =
             currentQuestion state
             |> Option.exists (fun row -> questionKey row = (sid, question))
         then
-            { state with
-                groupAnswerOptions = state.groupAnswerOptions.Add((state.active.target, sid, question), value)
-            },
-            []
+            ClientGroups.selectAnswer state.active.target sid question value state, []
         else
             state, []
 

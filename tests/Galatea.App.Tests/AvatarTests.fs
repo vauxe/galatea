@@ -8,6 +8,7 @@ open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
 open System.Numerics
+open System.Runtime.InteropServices
 open System.Runtime.CompilerServices
 open System.Text
 open System.Text.Json
@@ -1955,6 +1956,36 @@ let tests =
 
                         for name, path in expected do
                             Expect.sequenceEqual (AvatarAssets.read name) (File.ReadAllBytes path) name
+
+                    testCase "frame descriptor has the native 80-byte inline layout"
+                    <| fun () ->
+                        Expect.equal (sizeof<GpuRaster.AvatarFrameDescriptor>) 80 "managed stride"
+
+                        Expect.isFalse
+                            (RuntimeHelpers.IsReferenceOrContainsReferences<GpuRaster.AvatarFrameDescriptor>())
+                            "no managed references"
+
+                        let mutable desc =
+                            GpuRaster.AvatarFrameDescriptor(
+                                Target = Vector3(1.f, 2.f, 3.f),
+                                Distance = 4.f,
+                                Yaw = 5.f,
+                                Pitch = 6.f,
+                                PixelAspect = 7.f,
+                                FloorAnchor = Vector2(8.f, 9.f),
+                                Zoom = 10.f,
+                                FarPlane = 11.f,
+                                ModelHeight = 12.f,
+                                ShadowScale = 13.f,
+                                HeadPosition = Vector3(14.f, 15.f, 16.f),
+                                HeadRadius = 17.f,
+                                HeadForward = Vector3(18.f, 19.f, 20.f)
+                            )
+
+                        let bytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(&desc, 1))
+
+                        for i in 0..19 do
+                            Expect.equal (BitConverter.ToSingle(bytes.Slice(i * 4, 4))) (float32 (i + 1)) $"float {i}"
 
                     testCase "material descriptor has the native 264-byte inline layout"
                     <| fun () ->
@@ -6164,7 +6195,7 @@ let tests =
                                         let tree = PathPicker.listKey.terminalKey
                                         let pathEntry = PanelKeys.entry PanelKind.PathPicker FormField.PathFilter
 
-                                        let avatarList = PanelKeys.list PanelKind.Settings "settings-fields"
+                                        let avatarList = PanelList.SettingsFields.terminalKey
 
                                         let enterSettingsList () =
                                             presentation.WaitForFocusedMetric(avatarList, cancellation.Token)

@@ -208,7 +208,7 @@ let private existingTests =
                     Expect.equal (ClientState.composerEditor accepted).Text "" "acceptance clears the slash"
 
                     match effects with
-                    | [ ClientEffect.Send(Request.HostStatus id) ] ->
+                    | [ ClientEffect.Send(Request.HostStatus(id, None, None)) ] ->
                         Expect.equal (accepted.panel |> Option.bind _.requestId) (Some id) "Status owns its host query"
                     | other -> failtestf "Expected a host status query, got %O" other
 

@@ -13,6 +13,11 @@ open Galatea.App.Tools
 open Galatea.App.Providers
 open Galatea.App.Common.ResultWorkflow
 
+type private ReservationAttempt =
+    | Acquired of IDisposable
+    | Wait of Task
+    | Refused of string
+
 /// Owns the core host and presentation state for one transport. The service gate orders observations.
 /// The publication owner pairs each prepared presentation with its notifications.
 type internal AgentService
@@ -30,12 +35,12 @@ type internal AgentService
 
     let model = services.model ModelThinking.Configured
     let instance = transport.Instance
+    let groupPublish = obj ()
+    let sessionPublish = obj ()
     let gate = obj ()
     let profileGate = obj ()
 
     let mutable presentation = Presentation.empty
-    // Creation and fork can still roll back after inserting their root row.
-    let provisionalRoots = System.Collections.Generic.HashSet<SessionId>()
 
     let catalog adapters =
         [
@@ -426,26 +431,40 @@ type internal AgentService
                 |> Option.bind (fun tree -> store.GetWorktree tree.id)
         }
 
-    let groupSnapshot (row: GroupRecord) =
+    let groupSnapshot id =
+        let stepping, active = agent.GroupActivity()
         let presented = (Volatile.Read(&presentation)).presented
 
-        let facts =
-            row.members
-            |> List.map (fun member_ ->
-                let sid = member_.sessionId
+        store.ObserveGroup id
+        |> Option.map (fun (row, sessions, wakes) ->
+            let activeMembers =
+                wakes
+                |> List.choose (fun wake ->
+                    if wake.attachedSeq.IsSome && active.Contains wake.inputId then
+                        Some wake.sessionId
+                    else
+                        None)
+                |> Set.ofList
 
-                let workspace =
-                    store.Session sid
-                    |> Option.map _.settings.workspace
-                    |> Option.defaultValue Workspace.None
+            let facts =
+                row.members
+                |> List.map (fun member_ ->
+                    let sid = member_.sessionId
+                    let workspace, closed, tasks = sessions[sid]
 
-                member_,
-                workspace,
-                agent.State sid,
-                agent.IsGroupTurnActive sid,
-                presented.TryFind sid |> Option.bind (fst >> _.question))
+                    let state =
+                        SessionState.fromTasks
+                            closed
+                            (stepping.Contains sid)
+                            (tasks |> List.map (fun t -> t.id, t.state))
 
-        GroupProjection.snapshot row (agent.GroupPendingWakes row.id) facts
+                    member_,
+                    workspace,
+                    Some state,
+                    activeMembers.Contains sid,
+                    presented.TryFind sid |> Option.bind (fst >> _.question))
+
+            GroupProjection.snapshot row wakes facts)
 
     let primaryHandle (session: Session) =
         CollaborationChecks.sessionHandle
@@ -504,11 +523,8 @@ type internal AgentService
 
         Listing.row snapshot state summary
 
-    let publishedRows read idOf =
-        lock gate (fun () -> read () |> List.filter (fun row -> not (provisionalRoots.Contains(idOf row))))
-
     let snapshotRows () =
-        publishedRows (fun () -> store.ListingSummaries(false)) (fun (s, _, _) -> s.session.id)
+        store.OpenListingSummaries()
         |> listingFacts agent.SteppingSessions
         |> List.map (fun ((summary, _, _, _, _, _) as facts) -> summary.session.id, listingRow facts)
 
@@ -539,67 +555,76 @@ type internal AgentService
     let reservations =
         Collections.Generic.Dictionary<Choice<SessionId, GroupId>, bool * TaskCompletionSource<unit>>()
 
-    let reserve keys group waitForWrites =
-        let rec enter () =
-            let admission =
-                lock reservations (fun () ->
-                    let conflicts =
-                        keys
-                        |> List.choose (fun key ->
-                            match reservations.TryGetValue key with
-                            | true, value -> Some value
-                            | _ -> None)
+    let stopping = new CancellationTokenSource()
 
-                    match conflicts with
-                    | [] ->
-                        let released =
-                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let attempt keys group waitForWrites =
+        lock reservations (fun () ->
+            let conflicts =
+                keys
+                |> List.choose (fun key ->
+                    match reservations.TryGetValue key with
+                    | true, value -> Some value
+                    | _ -> None)
 
-                        for key in keys do
-                            reservations.Add(key, (group, released))
+            match conflicts with
+            | [] ->
+                let released =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                        let lease =
-                            { new IDisposable with
-                                member _.Dispose() =
-                                    lock reservations (fun () ->
-                                        for key in keys do
-                                            reservations.Remove key |> ignore
+                for key in keys do
+                    reservations.Add(key, (group, released))
 
-                                        released.SetResult())
-                            }
+                let lease =
+                    { new IDisposable with
+                        member _.Dispose() =
+                            lock reservations (fun () ->
+                                for key in keys do
+                                    reservations.Remove key |> ignore
 
-                        Ok(Choice1Of2 lease)
-                    | _ when group || not waitForWrites || List.exists fst conflicts ->
-                        Error "A conflicting Session or Group edit is in progress."
-                    | (_, released) :: _ -> Ok(Choice2Of2 released.Task))
+                                released.SetResult())
+                    }
 
-            match admission with
-            | Error reason -> Error reason
-            | Ok(Choice1Of2 lease) -> Ok lease
-            | Ok(Choice2Of2 wait) ->
-                wait.GetAwaiter().GetResult()
-                enter ()
+                Acquired lease
+            | _ when group || not waitForWrites || List.exists fst conflicts ->
+                Refused "A conflicting Session or Group edit is in progress."
+            | (_, released) :: _ -> Wait released.Task)
 
-        enter ()
+    let reserve keys group waitForWrites (cancellation: CancellationToken) =
+        task {
+            let mutable lease = None
+
+            while lease.IsNone do
+                cancellation.ThrowIfCancellationRequested()
+
+                match attempt keys group waitForWrites with
+                | Acquired acquired -> lease <- Some(Ok acquired)
+                | Refused reason -> lease <- Some(Error reason)
+                | Wait release ->
+                    use linked =
+                        CancellationTokenSource.CreateLinkedTokenSource(cancellation, stopping.Token)
+
+                    do! release.WaitAsync(linked.Token)
+                    linked.Token.ThrowIfCancellationRequested()
+
+            return lease.Value
+        }
 
     let roots ids =
         ids
         |> List.map (fun id -> store.Session id |> Option.map _.root |> Option.defaultValue id |> Choice1Of2)
         |> List.distinct
 
-    let stopping = new CancellationTokenSource()
     let requests = AsyncResourceGate(stopping.Token)
     let settingsChanges = AsyncResourceGate(stopping.Token)
 
     let publishSession id =
-        lock gate (fun () ->
-            (if provisionalRoots.Contains id then
-                 None
-             else
-                 observeSession agent false id)
+        lock sessionPublish (fun () ->
+            observeSession agent false id
             |> Option.iter (fun observed ->
-                Presentation.session (observationContext observed) observed presentation
-                |> publishPresentation))
+                let prepared =
+                    Presentation.session (observationContext observed) observed presentation
+
+                lock gate (fun () -> publishPresentation prepared)))
 
     let close =
         // Host disposal join background work that can need the shared pool.
@@ -622,61 +647,56 @@ type internal AgentService
             )
 
     member private _.OnEvent event =
-        lock gate (fun () ->
-            let updateMembers group current =
-                let prior =
-                    presentation.presented
-                    |> Map.toList
-                    |> List.choose (fun (sid, (snap, _)) -> if snap.group_id = Some group then Some sid else None)
-                    |> Set.ofList
+        let updateMembers group current =
+            let prior =
+                (Volatile.Read(&presentation)).presented
+                |> Map.toList
+                |> List.choose (fun (sid, (snap, _)) -> if snap.group_id = Some group then Some sid else None)
+                |> Set.ofList
 
-                let current = Set.ofList current
+            let current = Set.ofList current
 
-                Set.union (Set.difference prior current) (Set.difference current prior)
-                |> Set.iter publishSession
+            Set.union (Set.difference prior current) (Set.difference current prior)
+            |> Set.iter publishSession
 
-            let publishGroup id =
-                agent.GetGroup id
-                |> Option.iter (fun row ->
-                    transport.Publish(ServerFrame.Event(HostEvent.GroupUpdated(groupSnapshot row))))
+        let publish event =
+            transport.Publish(ServerFrame.Event event)
 
-            match event with
-            | Event.GroupUpdated id ->
-                match agent.GetGroup id with
-                | Some row ->
-                    updateMembers
-                        (GroupProjection.groupKey id)
-                        (List.map (fun (m: GroupMemberRecord) -> m.sessionId) row.members)
-
-                    transport.Publish(ServerFrame.Event(HostEvent.GroupUpdated(groupSnapshot row)))
-                | None -> ()
-            | Event.GroupDeleted(GroupId id) ->
+        match event with
+        | Event.GroupUpdated id ->
+            lock groupPublish (fun () ->
+                groupSnapshot id
+                |> Option.iter (fun snapshot ->
+                    updateMembers snapshot.group_id (snapshot.members |> List.map (_.session_id >> SessionId))
+                    publish (HostEvent.GroupUpdated snapshot)))
+        | Event.GroupDeleted(GroupId id) ->
+            lock groupPublish (fun () ->
                 updateMembers id []
-                transport.Publish(ServerFrame.Event(HostEvent.GroupDeleted id))
-            | Event.GroupMessage row ->
-                let m = GroupProjection.wireMessage row
-                transport.Publish(ServerFrame.Event(HostEvent.GroupMessage(m.group_id, m.session_id, m.handle, m)))
-            | Event.GroupDelta(GroupId id, SessionId sid, handle, text) ->
-                transport.Publish(ServerFrame.Event(HostEvent.GroupDelta(id, sid, handle, text)))
-            | _ ->
-                let id = Presentation.sessionOf event
+                publish (HostEvent.GroupDeleted id))
+        | Event.GroupMessage row ->
+            let m = GroupProjection.wireMessage row
+            lock groupPublish (fun () -> publish (HostEvent.GroupMessage(m.group_id, m.session_id, m.handle, m)))
+        | Event.GroupDelta(GroupId id, SessionId sid, handle, text) ->
+            lock groupPublish (fun () -> publish (HostEvent.GroupDelta(id, sid, handle, text)))
+        | _ ->
+            let id = Presentation.sessionOf event
 
-                let observed =
-                    if Presentation.observes event && not (provisionalRoots.Contains id) then
-                        observeSession agent false id
-                    else
-                        None
+            let group =
+                lock sessionPublish (fun () ->
+                    let observed =
+                        if Presentation.observes event then
+                            observeSession agent false id
+                        else
+                            None
 
-                Presentation.event
-                    (observed |> Option.map observationContext |> Option.defaultValue context)
-                    (fileLength id)
-                    event
-                    observed
-                    presentation
-                |> publishPresentation
+                    let facts = observed |> Option.map observationContext |> Option.defaultValue context
+                    let prepared = Presentation.event facts (fileLength id) event observed presentation
+                    lock gate (fun () -> publishPresentation prepared)
+                    facts.group)
 
-                if observed.IsSome then
-                    agent.GroupOf id |> Option.iter publishGroup)
+            group
+            |> Option.iter (fun id ->
+                lock groupPublish (fun () -> groupSnapshot id |> Option.iter (HostEvent.GroupUpdated >> publish)))
 
     member _.Compact(id, focus) =
         result {
@@ -874,7 +894,12 @@ type internal AgentService
     member _.Answer(task, approval) =
         match approval with
         | Approval.Reply text -> agent.Respond(task, text)
-        | Approval.Always rules -> agent.Answer(task, true, beforeApprove = (fun () -> configuration.AllowAlways rules))
+        | Approval.Always rules ->
+            agent.Answer(
+                task,
+                true,
+                beforeApprove = (fun () -> configuration.AllowAlways rules |> Result.mapError _.text)
+            )
         | Approval.Once -> agent.Answer(task, true)
         | Approval.Deny -> agent.Answer(task, false)
 
@@ -912,12 +937,14 @@ type internal AgentService
 
     member _.CloseSession id = agent.Close id
 
-    member _.ChangeSessions(ids, write, ?duringCheckout) =
-        match reserve (roots ids) false true with
-        | Error reason -> defaultArg duringCheckout Error reason
-        | Ok lease ->
-            use _lease = lease
-            write ()
+    member _.ChangeSessions(ids, write, ?duringCheckout, ?cancellation) =
+        task {
+            match! reserve (roots ids) false true (defaultArg cancellation CancellationToken.None) with
+            | Error reason -> return defaultArg duringCheckout Error reason
+            | Ok lease ->
+                use _lease = lease
+                return write ()
+        }
 
     member _.GroupRequest(id, command, prepareMember, cancellation: CancellationToken) =
         task {
@@ -930,17 +957,15 @@ type internal AgentService
             | Error reason -> return Error reason
             | Ok(GroupRequest.Subscribe target) ->
                 return
-                    lock gate (fun () ->
+                    lock groupPublish (fun () ->
                         let snapshot =
                             target
-                            |> traverseOption (fun id ->
-                                agent.GetGroup(GroupId id)
-                                |> ofOption "Group is unavailable."
-                                |> Result.map groupSnapshot)
+                            |> traverseOption (GroupId >> groupSnapshot >> ofOption "Group is unavailable.")
 
-                        match transport with
-                        | :? GroupSnapshotBoundary as boundary -> boundary.Captured command
-                        | _ -> ()
+                        lock gate (fun () ->
+                            match transport with
+                            | :? GroupSnapshotBoundary as boundary -> boundary.Captured command
+                            | _ -> ())
 
                         snapshot |> Result.map GroupReply.Subscribed)
             | Ok request ->
@@ -975,7 +1000,7 @@ type internal AgentService
                         | GroupMemberSpec.InlineAgent spec -> spec.workspace = GroupWorkspace.Worktree
                         | _ -> false)
 
-                match reserve (List.distinct keys) acquires true with
+                match! reserve (List.distinct keys) acquires true cancellation with
                 | Error reason -> return Error reason
                 | Ok lease ->
                     use _lease = lease
@@ -986,7 +1011,7 @@ type internal AgentService
                     return!
                         GroupCommands.request
                             agent
-                            groupSnapshot
+                            (fun (row: GroupRecord) -> groupSnapshot row.id |> ofOption "Group is unavailable.")
                             agent.AcquireWorktree
                             (WorktreeHost.discardUnclaimedAsync directory store)
                             prepareMember
@@ -998,24 +1023,18 @@ type internal AgentService
     member _.SideQuestion(id, question, cancellation) =
         let session = SessionId id
 
-        let prepared =
-            result {
-                let! question =
-                    RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes question
-
-                return!
-                    reserve (roots [ session ]) false false
-                    |> Result.map (fun lease -> lease, question)
-            }
-
-        match prepared with
-        | Ok(lease, value) ->
-            use _lease = lease
-
-            match store.Session session with
-            | None -> Task.FromResult(Error "Session is unavailable.")
-            | Some _ -> agent.SideQuestion(session, value, cancellation)
+        match RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes question with
         | Error reason -> Task.FromResult(Error reason)
+        | Ok value ->
+            match attempt (roots [ session ]) false false with
+            | Acquired lease ->
+                use _lease = lease
+
+                match store.Session session with
+                | None -> Task.FromResult(Error "Session is unavailable.")
+                | Some _ -> agent.SideQuestion(session, value, cancellation)
+            | Refused reason -> Task.FromResult(Error reason)
+            | Wait _ -> invalidOp "Immediate reservations cannot wait."
 
     member private this.PublishTools mounts retired snapshot replace =
         let next = buildCatalog snapshot
@@ -1077,17 +1096,18 @@ type internal AgentService
             return outcome
         }
 
-    member private _.ChangeSettings(cancellation, action) =
+    member private _.ChangeSettings(cancellation, refuse, action) =
         task {
             try
                 return! settingsChanges.Run(cancellation, action)
             with :? OperationCanceledException when stopping.IsCancellationRequested ->
-                return Error "The host is stopping."
+                return Error(refuse "The host is stopping.")
         }
 
     member this.UpdateSettings(expected, edits, cancellation) =
         this.ChangeSettings(
             cancellation,
+            SettingsWriteError.Refused,
             fun token ->
                 task {
                     match configuration.Update(expected, edits), services.liveTools with
@@ -1107,6 +1127,7 @@ type internal AgentService
                         return
                             configuration.Get None
                             |> Result.bind (fun latest -> configuration.WithReloadNotices(latest, notices))
+                            |> Result.mapError SettingsWriteError.Refused
                     | Ok view, Some tools ->
                         do! this.RefreshShell(tools, CancellationToken.None)
                         return Ok view
@@ -1117,6 +1138,7 @@ type internal AgentService
     member this.ReloadSettings(cancellation) =
         this.ChangeSettings(
             cancellation,
+            id,
             fun token ->
                 task {
                     match configuration.Reload(), services.liveTools with
@@ -1132,7 +1154,9 @@ type internal AgentService
                 }
         )
 
-    member this.DeleteSession(target, force) =
+    member this.DeleteSession(target, force, ?cancellation) =
+        let cancellation = defaultArg cancellation CancellationToken.None
+
         let finalize ids remove =
             let finish () =
                 let groups = ids |> List.choose agent.GroupOf |> List.distinct
@@ -1142,39 +1166,39 @@ type internal AgentService
                     for group in groups do
                         this.OnEvent(Event.GroupUpdated group)
 
-                    lock gate (fun () ->
-                        publishPresentation (
-                            deleted
-                            |> List.map (
-                                BackendProjection.sessionText >> HostEvent.SessionRemoved >> ServerFrame.Event
-                            ),
-                            Presentation.removeSessions deleted presentation
-                        ))
+                    lock sessionPublish (fun () ->
+                        lock gate (fun () ->
+                            publishPresentation (
+                                deleted
+                                |> List.map (
+                                    BackendProjection.sessionText >> HostEvent.SessionRemoved >> ServerFrame.Event
+                                ),
+                                Presentation.removeSessions deleted presentation
+                            )))
 
                     deleted)
 
-            match reserve (roots ids) false true with
-            | Error _ -> Error DeleteSessionError.Stopping
-            | Ok lease ->
-                use _lease = lease
-                finish ()
-
-        let started =
-            this.Resolve target
-            |> Result.mapError (fun _ -> DeleteSessionError.NotFound)
-            |> Result.bind (fun session ->
-                reserve (roots [ session.id ]) false true
-                |> Result.mapError (fun _ -> DeleteSessionError.Stopping)
-                |> Result.map (fun lease ->
+            task {
+                match! reserve (roots ids) false true CancellationToken.None with
+                | Error _ -> return Error DeleteSessionError.Stopping
+                | Ok lease ->
                     use _lease = lease
-                    session.id, agent.Delete(session.id, force, finalizeDeletion = finalize)))
+                    return finish ()
+            }
 
         task {
-            match started with
-            | Error refusal -> return Error refusal
-            | Ok(id, deleting) ->
-                let! result = deleting
-                return result |> Result.map (fun ids -> id, ids.Length)
+            match this.Resolve target with
+            | Error _ -> return Error DeleteSessionError.NotFound
+            | Ok session ->
+                match! reserve (roots [ session.id ]) false true cancellation with
+                | Error _ -> return Error DeleteSessionError.Stopping
+                | Ok lease ->
+                    let deleting =
+                        use _lease = lease
+                        agent.Delete(session.id, force, finalizeDeletion = finalize)
+
+                    let! result = deleting
+                    return result |> Result.map (fun ids -> session.id, ids.Length)
         }
 
     member _.Observe(id) =
@@ -1201,26 +1225,20 @@ type internal AgentService
         agent.ContextBreakdown id |> ofOption "Session is unavailable."
 
     member _.SendInput(id, parts, client, contextOnly, requireIdle, binding, budget) =
-        lock gate (fun () ->
-            if requireIdle then
-                let source =
-                    if contextOnly then
-                        Source.System "user-shell"
-                    else
-                        Source.User
+        if requireIdle then
+            let source =
+                if contextOnly then
+                    Source.System "user-shell"
+                else
+                    Source.User
 
-                agent.SendWhenIdle(id, source, parts, client, binding, budget)
-            elif contextOnly then
-                agent.SendContext(id, Source.System "user-shell", parts, client)
-            else
-                agent.Send(id, parts, client))
+            agent.SendWhenIdle(id, source, parts, client, binding, budget)
+        elif contextOnly then
+            agent.SendContext(id, Source.System "user-shell", parts, client)
+        else
+            agent.Send(id, parts, client)
 
     member _.PublishSession id = publishSession id
-
-    member _.CommitNewRootSession id =
-        lock gate (fun () ->
-            provisionalRoots.Remove id |> ignore
-            publishSession id)
 
     member _.ObserveSession id =
         observeSession agent true id
@@ -1228,11 +1246,9 @@ type internal AgentService
             Listing.row (observed.Snapshot(observationContext observed)) observed.state observed.summary)
 
     member this.ReadDetail id =
-        lock gate (fun () ->
-            if provisionalRoots.Contains id then
-                None
-            else
-                this.ObserveSession id |> Option.map (fun row -> stamp row.snapshot))
+        lock sessionPublish (fun () ->
+            this.ObserveSession id
+            |> Option.map (fun row -> lock gate (fun () -> stamp row.snapshot)))
 
     /// The publication owner hands this immutable view to new connections.
     member _.PublishedDetail id =
@@ -1245,95 +1261,58 @@ type internal AgentService
         let query = SessionsQuery.normalize query
         let stepping = agent.SteppingSessions
 
-        let version, index =
-            lock gate (fun () ->
-                let version, rows =
-                    store.ListingIndex(
-                        query.include_ended,
-                        query.query.IsSome,
-                        query.directory.IsSome,
-                        ?sessionId = query.session_id
-                    )
+        let accepts state =
+            let state = BackendProjection.runState state
 
-                version, rows |> List.filter (fun row -> not (provisionalRoots.Contains row.id)))
-
-        let priority =
-            function
-            | SessionRunState.Waiting -> 0L
-            | SessionRunState.Running -> 1L
-            | _ -> 2L
-
-        let key ((row: SessionListingIndex), state) =
-            priority state, -row.lastActivity, BackendProjection.sessionText row.id
-
-        let matches ((row: SessionListingIndex), state) =
-            query.session_id |> Option.forall ((=) (BackendProjection.sessionText row.id))
-            && (query.directory
-                |> Option.forall (fun path -> row.directory |> Option.exists (HostFilePath.samePath path)))
-            && (query.state |> Option.forall ((=) state))
+            (query.state |> Option.forall ((=) state))
             && (not query.attention_only || state = SessionRunState.Waiting)
-            && (query.query
-                |> Option.forall (fun search ->
-                    let id = BackendProjection.sessionText row.id
 
-                    [
-                        defaultArg row.title ""
-                        row.firstUser
-                        |> Option.map (BackendProjection.textOf >> fun s -> s.ReplaceLineEndings " ")
-                        |> Option.defaultValue ""
-                        id
-                        defaultArg row.selector id
-                        yield! Option.toList row.directory
-                    ]
-                    |> List.exists (fun text -> text.Contains(search, StringComparison.OrdinalIgnoreCase))))
-
-        let select (stepping: Set<SessionId>) indexOf rows =
-            rows
-            |> List.map (fun value ->
-                let (row: SessionListingIndex) = indexOf value
-                let state = Loop.stateFromTasks row.closed (stepping.Contains row.id) row.taskStates
-                (row, BackendProjection.runState state), value)
-            |> Listing.select query (fst >> key) (fst >> matches)
-            |> Result.map (fun (page, count) -> List.map snd page, count)
+        let matchesText (needle: string) id title selector directory preview =
+            [
+                yield title
+                yield id
+                yield selector
+                yield! Option.toList directory
+                match preview with
+                | Some parts -> yield BackendProjection.previewText parts
+                | None -> ()
+            ]
+            |> List.exists (fun (text: string) -> text.Contains(needle, StringComparison.OrdinalIgnoreCase))
 
         result {
-            let! page, count = select stepping id index
-            let details = store.ListingPage(version, page |> List.map _.id)
+            let! cursor = traverseOption Listing.parseCursor query.cursor
 
-            match details with
-            | Some rows -> return Listing.finish (rows |> listingFacts stepping |> List.map listingRow, count)
-            | None ->
-                // A concurrent commit invalidated the keys. Finish from one snapshot even under sustained writes.
-                let indexOf ((summary: SessionSummaryRecord), _, _) =
-                    let session = summary.session
+            let rows, count =
+                store.ListingPage(
+                    stepping,
+                    query.include_ended,
+                    accepts,
+                    query.session_id,
+                    query.directory,
+                    query.query,
+                    matchesText,
+                    cursor,
+                    defaultArg query.page_size 30
+                )
 
-                    {
-                        id = session.id
-                        title = session.title
-                        selector = session.selector
-                        closed = session.closed
-                        directory = session.settings.directory
-                        lastActivity = summary.lastActivityAt.ToUnixTimeMilliseconds()
-                        firstUser = summary.firstUserParts
-                        taskStates = summary.unfinishedTasks |> List.map (fun task -> task.id, task.state)
-                    }
-
-                let summaries =
-                    publishedRows
-                        (fun () ->
-                            store.ListingSummaries(
-                                query.include_ended,
-                                ?sessionId = Option.map SessionId query.session_id
-                            ))
-                        (fun (s, _, _) -> s.session.id)
-
-                let stepping = agent.SteppingSessions
-                let! rows, count = select stepping indexOf summaries
-                return Listing.finish (rows |> listingFacts stepping |> List.map listingRow, count)
+            return Listing.finish (rows |> listingFacts stepping |> List.map listingRow, count)
         }
 
-    member _.HostStatus(cancellation) =
+    member _.HostStatus(cursor, pageSize, cancellation) =
         result {
+            let keys = JsonCodec.list JsonCodec.string
+
+            let! root, firstSession, firstTask =
+                match cursor with
+                | None -> Ok("", "", None)
+                | Some token ->
+                    match JsonCodec.decodeText keys token with
+                    | Ok [ root; session ] -> Ok(root, session, None)
+                    | Ok [ root; session; task ] -> Ok(root, session, Some task)
+                    | _ -> Error "Host status cursor is invalid."
+
+            let size = defaultArg pageSize 1024
+            do! check (size >= 1 && size <= 1024) "Host status page size is outside the allowed range."
             let now = DateTimeOffset.UtcNow
             let started, running, pending, limit = agent.RuntimeMetrics()
 
@@ -1346,57 +1325,58 @@ type internal AgentService
             let! sessionsBytes =
                 BackendFiles.treeLength (Path.Combine(store.Directory, "sessions")) cancellation
 
-            let sessions =
-                [
-                    for summary in
-                        publishedRows (fun () -> store.ObserveSummaries(includeClosed = false)) (fun s -> s.session.id) do
-                        let session = summary.session
-                        let id = BackendProjection.sessionText session.id
-                        let stepping = agent.IsStepping session.id
-                        let steps, failures = agent.SessionMetrics session.id
+            let display = UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes)
 
-                        let tasks =
-                            summary.unfinishedTasks
-                            |> List.map (fun task ->
-                                let state =
-                                    match task.state with
-                                    | (TaskState.Pending | TaskState.Approved) -> HostTaskState.Pending
-                                    | TaskState.Running -> HostTaskState.Running
-                                    | TaskState.WaitingForPermission _ -> HostTaskState.WaitingForPermission
-                                    | TaskState.WaitingForAnswer -> HostTaskState.WaitingForAnswer
-                                    | TaskState.Done _ -> invalidOp "Expected an unfinished task."
+            let chunks =
+                store.StatusSessions(root, firstSession, firstTask, size)
+                |> List.collect (fun ((session, activity, active, waiting), tasks) ->
+                    let sessionId = session.id
+                    let id = BackendProjection.sessionText sessionId
+                    let stepping = agent.IsStepping sessionId
+                    let steps, failures = agent.SessionMetrics sessionId
 
-                                {
-                                    task_id = BackendProjection.taskText task.id
-                                    name = task.name
-                                    state = state
-                                    elapsed_ms = task.startedAt |> Option.map elapsed
-                                })
+                    let header =
+                        {
+                            session = id
+                            selector = defaultArg session.selector id
+                            parent = session.parent |> Option.map BackendProjection.sessionText
+                            title = session.title |> Option.map display
+                            workdir = display (defaultArg session.settings.directory "")
+                            model = display session.settings.model
+                            state =
+                                if waiting then SessionRunState.Waiting
+                                elif stepping || active then SessionRunState.Running
+                                else SessionRunState.Idle
+                            stepping = stepping
+                            turn_steps = steps
+                            consecutive_tool_failures = failures
+                            tokens_charged = Usage.spent session.spent
+                            budget_limit = session.budget
+                            last_activity = activity
+                            tasks = []
+                        }
 
-                        yield
-                            {
-                                session = id
-                                selector = defaultArg session.selector id
-                                parent = session.parent |> Option.map BackendProjection.sessionText
-                                title =
-                                    session.title
-                                    |> Option.map (UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes))
-                                workdir = defaultArg session.settings.directory ""
-                                model = session.settings.model
-                                state =
-                                    Loop.sessionState session summary.unfinishedTasks stepping
-                                    |> BackendProjection.runState
-                                stepping = stepping
-                                turn_steps = steps
-                                consecutive_tool_failures = failures
-                                tokens_charged = Usage.spent session.spent
-                                budget_limit = session.budget
-                                last_activity = summary.lastActivityAt.ToUnixTimeMilliseconds()
-                                tasks = tasks
-                            }
-                ]
+                    let project (taskId, name, state, startedAt) =
+                        {
+                            task_id = taskId
+                            name = display name
+                            state =
+                                match state with
+                                | TaskState.Pending
+                                | TaskState.Approved -> HostTaskState.Pending
+                                | TaskState.Running -> HostTaskState.Running
+                                | TaskState.WaitingForPermission _ -> HostTaskState.WaitingForPermission
+                                | TaskState.WaitingForAnswer -> HostTaskState.WaitingForAnswer
+                                | TaskState.Done _ -> invalidOp "Expected an unfinished task."
+                            elapsed_ms = startedAt |> Option.map elapsed
+                        }
 
-            return
+                    match tasks with
+                    | [] -> [ header, None ]
+                    | tasks -> tasks |> List.map (fun task -> header, Some(project task)))
+                |> List.toArray
+
+            let counters =
                 {
                     instance = transport.Instance
                     pid = Environment.ProcessId
@@ -1408,67 +1388,81 @@ type internal AgentService
                     leaf_tasks_running = running
                     leaf_tasks_pending = pending
                     leaf_tasks_limit = limit
-                    sessions = sessions
+                    sessions = []
+                    cursor = None
                 }
+
+            let page count =
+                let cursor =
+                    if count = chunks.Length then
+                        None
+                    else
+                        let session, task = chunks[count]
+
+                        let remainingTask =
+                            if count > 0 && (fst chunks[count - 1]).session = session.session then
+                                task |> Option.map _.task_id |> Option.toList
+                            else
+                                []
+
+                        Some(
+                            JsonCodec.encodeToString
+                                keys
+                                (defaultArg session.parent session.session :: session.session :: remainingTask)
+                        )
+
+                let sessions =
+                    chunks
+                    |> Seq.take count
+                    |> Seq.groupBy (fun (session, _) -> session.session)
+                    |> Seq.map (fun (_, rows) ->
+                        let header, _ = Seq.head rows
+
+                        { header with
+                            tasks = rows |> Seq.choose snd |> Seq.toList
+                        })
+                    |> Seq.toList
+
+                { counters with
+                    sessions = sessions
+                    cursor = cursor
+                }
+
+            let fits status =
+                (JsonCodec.encodeToMemory ProtocolCodecs.hostStatusSnapshot status).Length
+                <= ClientLimits.maxReplyUtf8Bytes
+
+            let count = min size chunks.Length
+            let full = page count
+
+            if fits full then
+                return full
+            else
+                let rec fit low high best =
+                    if low > high then
+                        best
+                    else
+                        let mid = low + (high - low) / 2
+                        let candidate = page mid
+
+                        if fits candidate then
+                            fit (mid + 1) high (Some candidate)
+                        else
+                            fit low (mid - 1) best
+
+                return! fit 1 (count - 1) None |> ofOption "Host status row exceeds the reply limit."
         }
 
     member _.FileLength id = fileLength id
 
     member _.State id = stateOf agent id
 
-    /// Reads the instructions before creating the Session so publication can use the cached context estimate.
-    member _.PrepareRootSession
-        (
-            settings: Settings,
-            id,
-            selector,
-            title,
-            existing: Session -> Result<Session, string>,
-            ?publishImmediately: bool,
-            ?activatedTools: Set<string>,
-            ?budget: int64
-        ) =
-        let length =
-            agent.NewRootTools(settings, defaultArg activatedTools Set.empty)
-            |> List.map _.name
-            |> Set.ofList
-            |> instructions settings
-            |> String.length
-
-        let publish () = this.CommitNewRootSession id
-
-        let create () =
-            lock gate (fun () ->
-                match store.Session id with
-                | Some session -> existing session
-                | None ->
-                    let created =
-                        agent.CreateSession(
-                            settings,
-                            id = id,
-                            selector = selector,
-                            ?title = title,
-                            ?budget = budget,
-                            ?activatedTools = activatedTools,
-                            preparedInstructionLength = length
-                        )
-
-                    match created with
-                    | Ok session ->
-                        if defaultArg publishImmediately true then
-                            publish ()
-                        else
-                            provisionalRoots.Add id |> ignore
-
-                        Ok session
-                    | Error detail -> Error detail)
-
-        create, publish
-
-    member _.DiscardNewRootSession id =
-        lock gate (fun () ->
-            agent.DiscardNewSession id
-            provisionalRoots.Remove id |> ignore)
+    member _.RootInstructionLength(settings, activated) =
+        agent.NewRootTools(settings, activated)
+        |> List.map _.name
+        |> Set.ofList
+        |> instructions settings
+        |> String.length
 
     member _.SubscriptionTarget(text: string) =
         match store.Session(SessionId text) with

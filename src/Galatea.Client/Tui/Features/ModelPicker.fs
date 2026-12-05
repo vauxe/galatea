@@ -185,7 +185,7 @@ module internal ModelPicker =
         let editing = panel.settingField = Some FormField.CustomModel
 
         let act action =
-            send frame (PanelMsg.ModelPicker(ModelPickerMsg.Edit action))
+            send frame (PanelMsg.ModelPicker(ListInput.Invoke(ModelPickerMsg.Edit action)))
 
         let noProviders =
             settings
@@ -195,26 +195,17 @@ module internal ModelPicker =
         let filtering = local.filter.Text.Trim() <> ""
         let customKey = ModelPickerModel.customKey
         let modelKey = ModelPickerModel.modelKey
-        let listKey = ModelPickerModel.listKey
+        let select = ListInput.Select >> PanelMsg.ModelPicker >> send frame
 
-        let frame =
-            if (panel.selectedList listKey).IsSome then
-                frame
-            else
-                let selected =
-                    activeModel
-                    |> Option.map (fun model ->
-                        if SettingFields.modelChoicesFor activeProvider settings |> List.contains model then
-                            modelKey activeProvider model
-                        else
-                            customKey activeProvider)
-
-                { frame with
-                    panel =
-                        selected
-                        |> Option.map (fun key -> PanelInteraction.update (PanelAction.SelectList(listKey, key)) panel)
-                        |> Option.defaultValue panel
-                }
+        let selected =
+            local.selected
+            |> Option.orElseWith (fun () ->
+                activeModel
+                |> Option.map (fun model ->
+                    if SettingFields.modelChoicesFor activeProvider settings |> List.contains model then
+                        modelKey activeProvider model
+                    else
+                        customKey activeProvider))
 
         let groups =
             [
@@ -239,7 +230,7 @@ module internal ModelPicker =
                     [
                         "advanced",
                         "Model limits & advanced…",
-                        fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Advanced)
+                        fun () -> send frame (PanelMsg.ModelPicker(ListInput.Invoke ModelPickerMsg.Advanced))
                     ]
             ]
 
@@ -259,7 +250,7 @@ module internal ModelPicker =
         let modelList =
             groups
             |> flattenMenuGroups
-            |> renderGroupedList frame "" listHeight None
+            |> renderGroupedList frame PanelList.Models selected select listHeight None
             |> Ui.bind (fun bindings ->
                 TerminalKeys.bindPress bindings (KeyPress.Of Key.Left) (fun () ->
                     act (ModelPickerAction.StepEffort -1))
@@ -275,8 +266,7 @@ module internal ModelPicker =
 
             let provider, model = pickerHighlight panel local frame.state
 
-            let opensCustom =
-                not editing && frame.panel.selectedList listKey = Some(customKey provider)
+            let opensCustom = not editing && selected = Some(customKey provider)
 
             let support = pickerEffort panel local provider model frame.state
 
@@ -350,14 +340,18 @@ module internal ModelPicker =
                 yield
                     renderList
                         frame
-                        ""
+                        PanelList.Models
+                        selected
+                        select
                         listHeight
                         None
                         [
-                            "setup", "Setup…", fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Setup)
+                            "setup",
+                            "Setup…",
+                            fun () -> send frame (PanelMsg.ModelPicker(ListInput.Invoke ModelPickerMsg.Setup))
                             "advanced",
                             "Model limits & advanced…",
-                            fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Advanced)
+                            fun () -> send frame (PanelMsg.ModelPicker(ListInput.Invoke ModelPickerMsg.Advanced))
                         ]
             else
                 yield modelList
@@ -428,8 +422,8 @@ module internal ModelPicker =
                     None
                     FormField.ModelFilter
                     "/ filter"
-                    (fun () -> renderDispatch frame (ClientAction.FocusPanelList ""))
-                    ""
+                    (fun () -> renderDispatch frame (ClientAction.FocusPanelList PanelList.Models))
+                    PanelList.Models
                 |> PanelHeader.FilterBar
             else
                 PanelHeader.Title("Select model · " + current, "")
@@ -450,7 +444,11 @@ module internal ModelPicker =
                 | Some provider ->
                     match local.availableModels.TryFind provider with
                     | Some(AvailableModelState.Loading _) -> ()
-                    | _ -> bindings.Bind("R", fun () -> send frame (PanelMsg.ModelPicker ModelPickerMsg.Refresh))
+                    | _ ->
+                        bindings.Bind(
+                            "R",
+                            fun () -> send frame (PanelMsg.ModelPicker(ListInput.Invoke ModelPickerMsg.Refresh))
+                        )
                 | _ -> ()
 
         view frame local

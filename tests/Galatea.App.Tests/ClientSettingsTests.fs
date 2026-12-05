@@ -305,8 +305,8 @@ let private integrationTests =
                                         ServerFrame.Problem
                                             {
                                                 owner = ProblemOwner.Request retryId
-                                                code = ProblemCode.Refused
-                                                text = reason
+                                                code = ProblemCode.Conflict
+                                                text = reason.text
                                             }
                                     ))
                                     retry
@@ -357,7 +357,7 @@ let private integrationTests =
                         | Ok(Request.Settings(_, SettingsRequest.Update(expected, sections))) ->
                             state.Update(expected, sections)
                         | Ok _ -> failtest "expected settings update"
-                        | Error problem -> Error problem.text
+                        | Error problem -> Error(SettingsWriteError.Refused problem.text)
 
                     let live =
                         """{"providers":{"a":{"kind":"openai","key_env":"KEY_A"},"b":{"kind":"anthropic","key_env":"KEY_B"}},
@@ -377,7 +377,11 @@ let private integrationTests =
                     Expect.equal state.Current.hooks.stop.Head.command "true" "hook snapshot"
 
                     let original = File.ReadAllText path
-                    Expect.isError (update before.version live) "stale version is refused"
+
+                    Expect.equal
+                        (update before.version live)
+                        (Error SettingsWriteError.Conflict)
+                        "stale version is a typed conflict"
 
                     for invalid in
                         [
@@ -443,6 +447,81 @@ let private integrationTests =
                     finally
                         directory.Delete true
                 }
+
+            testCase "separate config writers serialize Update and AllowAlways against the same bytes"
+            <| fun () ->
+                temporary (fun directory ->
+                    let path = Config.configurationPath directory
+                    File.WriteAllText(path, "{}")
+                    let config = Config.load directory |> ok
+                    let first = ClientSettings.State(directory, config)
+                    let second = ClientSettings.State(directory, config)
+                    let version = (first.Get None |> ok).version
+
+                    let update () =
+                        first.Update(version, [ ConfigurationSection.Shell(Some { pass_env = Some [ "KEPT" ] }) ])
+                        |> Result.map ignore
+
+                    let allow () = second.AllowAlways [ "read" ]
+
+                    let lockPath = Path.Combine(directory, "config.lock")
+                    let missing = Path.Combine(directory, "missing")
+                    File.CreateSymbolicLink(lockPath, missing) |> ignore
+                    Expect.isError (update ()) "dangling lock symlink is refused"
+                    Expect.isFalse (File.Exists missing) "lock target was never created"
+                    File.Delete lockPath
+
+                    do
+                        use held =
+                            Galatea.UnixFileStatus.openLock
+                                lockPath
+                                Galatea.UnixFileStatus.StoreLockMode.Exclusive
+                                false
+
+                        for attempt in [ update; allow ] do
+                            match attempt () with
+                            | Error(SettingsWriteError.Refused reason) ->
+                                Expect.stringContains reason "Retry" "explicit contention"
+                            | other -> failtestf "Expected lock contention, got %O" other
+
+                        Expect.equal (File.ReadAllText path) "{}" "neither writer published"
+
+                    use barrier = new Barrier(2)
+
+                    let race (attempt: unit -> Result<unit, SettingsWriteError>) =
+                        System.Threading.Tasks.Task.Run(fun () ->
+                            barrier.SignalAndWait() |> ignore
+                            attempt ())
+
+                    let a, b = race update, race allow
+                    let results = System.Threading.Tasks.Task.WhenAll(a, b).GetAwaiter().GetResult()
+                    Expect.isTrue (results |> Array.exists Result.isOk) "a writer committed"
+                    let disk = Config.load directory |> ok
+
+                    Expect.equal
+                        (disk.passEnvironment.Contains "KEPT")
+                        (Result.isOk results[0])
+                        "acknowledged update persists"
+
+                    Expect.equal
+                        (disk.document.permissions
+                         |> Option.bind _.allow
+                         |> Option.exists (List.contains "read"))
+                        (Result.isOk results[1])
+                        "acknowledged rule persists"
+
+                    let stale =
+                        SetupCommand.saveOfflineOrHost
+                            directory
+                            version
+                            [ ConfigurationSection.Model None ]
+                            CancellationToken.None
+                        |> fun t -> t.GetAwaiter().GetResult()
+
+                    match stale with
+                    | Error(SetupWizard.SaveFailure.Conflict(Ok refreshed)) ->
+                        Expect.equal refreshed.config disk.document "offline setup refreshes after typed conflict"
+                    | other -> failtestf "Expected offline conflict with fresh snapshot, got %O" other)
 
             testCase "update refuses a malformed file and preserves its bytes"
             <| fun () ->
@@ -551,9 +630,9 @@ let private tryRenderedList (state: ClientSnapshot) dispatch =
 
     let key =
         if state.panel.Value.name = PanelKind.Settings then
-            PanelKeys.list PanelKind.Settings "settings-fields"
+            PanelList.SettingsFields.terminalKey
         else
-            PanelKeys.list PanelKind.SettingsDetail ""
+            PanelList.ConfigCollection.terminalKey
 
     match UiLayout.tryFind (fun node -> node.Element.Key = state.panel.Value.keyScope.key key) layout with
     | Some { Element = { Node = ListBox spec } } -> Some spec
@@ -658,7 +737,7 @@ let private unitTests =
 
                 Expect.equal
                     config.focusOrigin.key
-                    (Some(config.panel.Value.keyScope.key (PanelKeys.list PanelKind.Settings "settings-fields")))
+                    (Some(config.panel.Value.keyScope.key (PanelList.SettingsFields.terminalKey)))
                     "Config opens on its list"
 
                 let context, _ = act (ClientAction.OpenPanel PanelKind.Context) initial
@@ -673,7 +752,7 @@ let private unitTests =
 
                 Expect.equal
                     model.focusOrigin.key
-                    (Some(model.panel.Value.keyScope.key (PanelKeys.list PanelKind.ModelPicker "")))
+                    (Some(model.panel.Value.keyScope.key (PanelList.Models.terminalKey)))
                     "Model focuses the list"
 
             testCase "Config filters across groups and matches descriptions"
@@ -917,13 +996,10 @@ let private unitTests =
                 let selected =
                     events |> Seq.fold (fun current action -> act action current |> fst) filtered
 
-                let key =
-                    {
-                        panel = PanelKind.Settings
-                        slot = "settings-fields"
-                    }
-
-                Expect.equal (selected.panel.Value.selectedList key) (Some character.key) "Companion row key"
+                Expect.equal
+                    (ClientConfigTestFixture.settingsSelection selected.panel.Value)
+                    (Some character.key)
+                    "Companion row key"
 
                 Expect.stringContains
                     (settingsFooter None selected)
@@ -1275,13 +1351,10 @@ let private unitTests =
                 Expect.isEmpty effects "opening makes no writes"
                 Expect.equal picker.panel.Value.name PanelKind.ChoicePicker "Enter opens the dock"
 
-                let key =
-                    {
-                        panel = PanelKind.ChoicePicker
-                        slot = ""
-                    }
-
-                Expect.equal (picker.panel.Value.selectedList key) (Some "auto") "current value selected"
+                Expect.equal
+                    (ClientConfigTestFixture.choiceSelection picker.panel.Value)
+                    (Some "auto")
+                    "current value selected"
 
                 let cancelled, effects = act ClientAction.Escape picker
                 Expect.isEmpty effects "Escape makes no writes"
@@ -1291,7 +1364,7 @@ let private unitTests =
 
                 Expect.equal
                     cancelled.focusOrigin.key
-                    (Some(cancelled.panel.Value.keyScope.key (PanelKeys.list PanelKind.Settings "settings-fields")))
+                    (Some(cancelled.panel.Value.keyScope.key (PanelList.SettingsFields.terminalKey)))
                     "original list focused"
 
                 let confirmed, effects =
@@ -1483,12 +1556,6 @@ let private unitTests =
                 let providers, effects = activateRow "Providers" config
                 Expect.isEmpty effects "opening the collection is local"
 
-                let listKey =
-                    {
-                        panel = PanelKind.SettingsDetail
-                        slot = ""
-                    }
-
                 for preset in ProviderPresets.all do
                     let opened, effects = activateRow preset.label providers
                     Expect.isEmpty effects "opening a form is local"
@@ -1528,17 +1595,13 @@ let private unitTests =
                     Expect.equal closed.panel.Value.scope providers.panel.Value.scope "back to Providers"
 
                     Expect.equal
-                        (closed.panel.Value.selectedList listKey)
+                        (ClientConfigTestFixture.detailSelection closed.panel.Value)
                         (Some("preset:" + preset.name))
                         "back to the originating preset row"
 
                     let returned, _ = act ClientAction.Escape closed
 
-                    let settingsList =
-                        {
-                            panel = PanelKind.Settings
-                            slot = "settings-fields"
-                        }
+                    let settingsList = PanelList.SettingsFields
 
                     Expect.equal returned.panel.Value.scope config.panel.Value.scope "back to Config"
 
@@ -1548,7 +1611,7 @@ let private unitTests =
                         "focus returns to the settings list"
 
                     Expect.equal
-                        (returned.panel.Value.selectedList settingsList)
+                        (ClientConfigTestFixture.settingsSelection returned.panel.Value)
                         (Some((FormField.SettingsRow SettingsRowId.Providers).key))
                         "Providers stays selected"
 
@@ -1653,7 +1716,7 @@ let private unitTests =
 
                 Expect.equal
                     opened.focusOrigin.key
-                    (Some(opened.panel.Value.keyScope.key (PanelKeys.list PanelKind.Settings "settings-fields")))
+                    (Some(opened.panel.Value.keyScope.key (PanelList.SettingsFields.terminalKey)))
                     "Avatar focuses Model in Config"
 
                 let reconnected, effects = ClientTransition.update 0L ClientEvent.Reconnected opened
@@ -2115,7 +2178,7 @@ let private unitTests =
 
                 Expect.equal
                     opened.focusOrigin.key
-                    (Some(opened.panel.Value.keyScope.key (PanelKeys.list PanelKind.Settings "settings-fields")))
+                    (Some(opened.panel.Value.keyScope.key (PanelList.SettingsFields.terminalKey)))
                     "Avatar focuses its setting in Config"
 
                 let pick field value =
@@ -2399,20 +2462,13 @@ module private PanelInteraction =
 
                     Expect.equal
                         returned.focusOrigin.key
-                        (Some(returned.panel.Value.keyScope.key (PanelKeys.list PanelKind.Settings "settings-fields")))
+                        (Some(returned.panel.Value.keyScope.key (PanelList.SettingsFields.terminalKey)))
                         "the subpage returns to the current tab's list"
                 testCase "scrolled Config clicks resolve the exact visible row and action"
                 <| fun () ->
-                    let key =
-                        {
-                            panel = PanelKind.Settings
-                            slot = "settings-fields"
-                        }
+                    let key = PanelList.SettingsFields
 
                     let field = FormField.Session SettingField.ReasoningEffort
-
-                    let select field =
-                        ClientAction.UpdatePanel(PanelAction.SelectList(key, field))
 
                     let state =
                         initial ()
@@ -2422,7 +2478,11 @@ module private PanelInteraction =
                             view
                             |> ConversationState.providerChoice (BindingChoice.Explicit "openai")
                             |> ConversationState.modelChoice (BindingChoice.Explicit "gpt-5.4"))
-                        |> apply (select field.key)
+
+                    let select field =
+                        ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.Config(ListInput.Select field))
+
+                    let state = apply (select field.key) state
 
                     let terminal = state.interaction.terminal
 
@@ -2432,7 +2492,7 @@ module private PanelInteraction =
                                 { state.interaction with
                                     terminal =
                                         { terminal with
-                                            View = terminal.View.WithScroll(state.panel.Value.listViewKey key.slot, 1)
+                                            View = terminal.View.WithScroll(state.panel.Value.listViewKey key, 1)
                                         }
                                 }
                         }

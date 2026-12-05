@@ -344,7 +344,7 @@ module internal StatusPanel =
         |> Ui.bind TerminalKeys.configureControl
         |> Ui.fixedHeight (max 1 (min 10 (min actions.Length (context.height - 6))))
 
-    let private host (context: PanelRenderContext<StatusMsg>) local (status: HostStatusSnapshot) =
+    let private host (context: PanelRenderContext<StatusMsg>) (local: StatusPanelState) (status: HostStatusSnapshot) =
         let rows =
             [
                 for session in status.sessions do
@@ -385,6 +385,13 @@ module internal StatusPanel =
                         )
                     ]
             yield sectionHeader context.palette context.width "Active sessions and unfinished tasks"
+            if status.cursor.IsSome && local.request.IsSome then
+                yield
+                    Ui.spans
+                        Wrap
+                        [
+                            [ TerminalTheme.secondary context.palette "Loading more sessions and tasks…" ]
+                        ]
             if rows.IsEmpty then
                 yield Ui.spans Wrap [ [ TerminalTheme.secondary context.palette "No active sessions." ] ]
             else

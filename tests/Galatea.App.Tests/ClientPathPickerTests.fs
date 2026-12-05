@@ -357,11 +357,7 @@ let private existingTests =
                     Expect.equal selected.panel.Value.name PanelKind.Settings "confirmation returns to Config"
 
                     Expect.equal
-                        (selected.panel.Value.selectedList
-                            {
-                                panel = PanelKind.Settings
-                                slot = "settings-fields"
-                            })
+                        (ClientConfigTestFixture.settingsSelection selected.panel.Value)
                         (Some workdir.key)
                         "confirmation returns to the same row"
 
@@ -701,7 +697,7 @@ let private existingTests =
                         let shown value =
                             presentation.WaitFor(value, lifetime.Token)
 
-                        let key kind = PanelKeys.list kind "settings-fields"
+                        let key = PanelList.SettingsFields.terminalKey
 
                         let running =
                             TerminalClient.runWith
@@ -764,12 +760,12 @@ let private existingTests =
                                         do! shown "openai / echo"
                                         do! shown "◇ Config"
                                         let filter = PanelKeys.entry PanelKind.Settings FormField.SettingsFilter
-                                        do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
+                                        do! presentation.WaitForFocusedMetric(key, lifetime.Token)
                                         presentation.Push "/"
                                         do! presentation.WaitForFocusedMetric(filter, lifetime.Token)
                                         presentation.Push "\u001b[B"
-                                        do! presentation.WaitForFocusedMetric(key PanelKind.Settings, lifetime.Token)
-                                        let settingsList = key PanelKind.Settings
+                                        do! presentation.WaitForFocusedMetric(key, lifetime.Token)
+                                        let settingsList = key
                                         presentation.Push "/workdir\u001b[B"
                                         do! presentation.WaitForFocusedMetric(settingsList, lifetime.Token)
                                         do! shown "Working directory"
@@ -787,7 +783,7 @@ let private existingTests =
                                         do! presentation.WaitForAbsent("[Esc Clear filter]", lifetime.Token)
                                         presentation.Push "/Providers\u001b[B\r"
 
-                                        let providers = PanelKeys.list PanelKind.SettingsDetail ""
+                                        let providers = PanelList.ConfigCollection.terminalKey
 
                                         do! presentation.WaitForFocusedMetric(providers, lifetime.Token)
                                         do! shown "+ Add provider"

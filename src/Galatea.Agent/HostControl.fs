@@ -15,7 +15,6 @@ type internal HostControlPorts =
         publishTask: TaskId -> unit
         cacheInstructions: Session -> InstructionSnapshot -> unit
         forgetInstructions: SessionId -> unit
-        forgetSession: SessionId -> unit
         requireOpen: SessionId -> Result<Session, string>
         wake: SessionId -> unit
         startInput: StoredMessage -> unit
@@ -57,6 +56,18 @@ type internal HostControl(ports: HostControlPorts) =
         then
             ports.forgetInstructions id
 
+    let startClientTurn id (stored: StoredMessage) =
+        ports.runtime.AddClientTurn(
+            id,
+            {
+                receipt = stored.message.id
+                interrupt = None
+            }
+        )
+
+        ports.runtime.Update(HostState.resetStopBlocks id)
+        ports.startInput stored
+
     member _.CreateSession
         (
             settings: Settings,
@@ -84,16 +95,43 @@ type internal HostControl(ports: HostControlPorts) =
 
                 current))
 
-    /// Rolls back creation while the caller still holds exclusive access to the new Session.
-    member _.DiscardNewSession(id: SessionId) =
-        let deleted =
-            ports.runtime.RequireAdmission(fun () ->
-                ports.forgetSession id
-                ports.store.DeleteRows id)
+    member _.CreateRootInput
+        (settings, id, selector, title, budget, stage: RootStaging, source, parts, client, requireIdle, length)
+        =
+        ports.runtime.Admit(fun () ->
+            let attached = requireIdle && source = Source.User
 
-        match ports.store.DeleteDirectories(if List.isEmpty deleted then [ id ] else deleted) with
-        | Ok() -> ()
-        | Error failure -> raise failure
+            ports.store.CreateRootInput(
+                settings,
+                id,
+                selector,
+                title,
+                budget,
+                now (),
+                stage,
+                MessageBody.Input(source, parts),
+                client,
+                attached
+            )
+            |> Result.map (fun (session, stored) ->
+                ports.cacheInstructions session (InstructionSnapshot.PreparedLength length)
+
+                if attached then
+                    startClientTurn id stored
+                elif source = Source.User then
+                    ports.wake id
+
+                stored))
+
+    member _.CreateRootFork(settings, id, selector, title, activated, source, messages, length) =
+        use stage = ports.store.StageRoot()
+        stage.CopyForkFiles(ports.store.SessionDirectory source, messages)
+
+        ports.runtime.Admit(fun () ->
+            ports.store.CreateRootFork(settings, id, selector, title, activated, now (), stage, messages)
+            |> Result.map (fun session ->
+                ports.cacheInstructions session (InstructionSnapshot.PreparedLength length)
+                session))
 
     member private _.PrivateSession(id) =
         if (ports.store.GroupOf id).IsSome then
@@ -138,17 +176,7 @@ type internal HostControl(ports: HostControlPorts) =
 
                     match source with
                     | Source.System _ -> ()
-                    | Source.User ->
-                        ports.runtime.AddClientTurn(
-                            id,
-                            {
-                                receipt = stored.message.id
-                                interrupt = None
-                            }
-                        )
-
-                        ports.runtime.Update(HostState.resetStopBlocks id)
-                        ports.startInput stored
+                    | Source.User -> startClientTurn id stored
                     | _ ->
                         ports.runtime.Update(HostState.resetStopBlocks id)
                         ports.wake id)
@@ -372,7 +400,7 @@ type internal HostControl(ports: HostControlPorts) =
             ?finalizeDeletion:
                 SessionId list
                     -> (unit -> Result<SessionId list, DeleteSessionError>)
-                    -> Result<SessionId list, DeleteSessionError>
+                    -> Task<Result<SessionId list, DeleteSessionError>>
         ) : Task<Result<SessionId list, DeleteSessionError>> =
         let stopping =
             ports.runtime.AdmitLifecycle(
@@ -461,7 +489,8 @@ type internal HostControl(ports: HostControlPorts) =
                                             ports.clearClosed deleted
                                             deleted))
 
-                                return defaultArg finalizeDeletion (fun _ remove -> remove ()) ids remove
+                                return!
+                                    defaultArg finalizeDeletion (fun _ remove -> Task.FromResult(remove ())) ids remove
                 finally
                     ports.runtime.Close(fun () ->
                         for session in ids do

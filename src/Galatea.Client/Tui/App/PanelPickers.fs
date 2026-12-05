@@ -157,7 +157,7 @@ module internal PanelPickers =
             state.preferencesPending.IsSome
             ->
             ClientState.savingPreferences state
-        | Some({ state = PanelPage.Settings _ } as origin), Some target, _ ->
+        | Some { state = PanelPage.Settings _ }, Some target, _ ->
             let setting =
                 match field with
                 | FormField.Session SettingField.Workdir -> Some workdir
@@ -167,14 +167,8 @@ module internal PanelPickers =
 
             match setting with
             | Some current ->
-                let originKey =
-                    {
-                        panel = origin.name
-                        slot = "settings-fields"
-                    }
-
                 state
-                |> ClientPanelUpdate.update (PanelAction.SelectList(originKey, field.key))
+                |> PanelRouter.update (PanelRouter.selectRow PanelMsg.Config field.key)
                 |> openPicker target current
             | None -> state, []
         | _ -> state, []

@@ -129,11 +129,7 @@ type PathPickerCommand =
 module internal PathPicker =
     let maximumEntries = 512
 
-    let listKey =
-        {
-            panel = PanelKind.PathPicker
-            slot = ""
-        }
+    let listKey = PanelList.Paths
 
     let matchesFile kind path =
         match kind with

@@ -232,7 +232,7 @@ let private formTests =
                         "horizon preserves weight"
 
                     let buffer, tree = drawFrame palette 120 48 ignore picker
-                    let node = find (PanelKeys.list PanelKind.ChoicePicker "") tree
+                    let node = find (PanelList.Choices.terminalKey) tree
 
                     match node.Element.Node with
                     | ListBox spec ->

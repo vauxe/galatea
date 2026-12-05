@@ -60,7 +60,7 @@ jobs:
         run: dotnet run --project tools/Build -- --target unit
       - name: Build and run unit and terminal device suites on macOS
         if: runner.os == 'macOS'
-        run: dotnet run --project tools/Build -- --target unit terminal-device
+        run: dotnet run --project tools/Build -- --target avatar-native avatar-abi unit terminal-device
       - name: Upload unit test logs on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -117,7 +117,7 @@ jobs:
           dotnet run --project tools/Build -- --target avatar-glyphs
           git diff --exit-code -- src/Galatea.App/Avatar/Assets/shaders/glyphs.bin
       - name: Build pinned native renderer
-        run: dotnet run --project tools/Build -- --target avatar-native
+        run: dotnet run --project tools/Build -- --target avatar-native avatar-abi
 
   aot:
     name: NativeAOT artifact (Linux x64)
@@ -138,7 +138,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p artifacts
-          dotnet run --project tools/Build -- --target avatar-native sqlite-native publish-aot aot-smoke 2>&1 | tee artifacts/nativeaot-linux-x64.log
+          dotnet run --project tools/Build -- --target avatar-native avatar-abi sqlite-native publish-aot aot-smoke 2>&1 | tee artifacts/nativeaot-linux-x64.log
       - name: Archive the executable with its Unix mode
         run: tar -C artifacts/publish-aot/linux-x64 -czf artifacts/galatea-linux-x64.tar.gz galatea
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -999,7 +999,7 @@ let private journeys =
 
                             do!
                                 presentation.WaitForFocusedMetric(
-                                    PanelKeys.list PanelKind.Settings "settings-fields",
+                                    PanelList.SettingsFields.terminalKey,
                                     cancellation.Token
                                 )
 
@@ -1014,7 +1014,7 @@ let private journeys =
 
                             do!
                                 presentation.WaitForFocusedMetric(
-                                    PanelKeys.list PanelKind.Settings "settings-fields",
+                                    PanelList.SettingsFields.terminalKey,
                                     cancellation.Token
                                 )
 
@@ -1148,7 +1148,7 @@ let private journeys =
 
                                     do!
                                         restarted.WaitForFocusedMetric(
-                                            PanelKeys.list PanelKind.Settings "settings-fields",
+                                            PanelList.SettingsFields.terminalKey,
                                             restartedLifetime.Token
                                         )
 

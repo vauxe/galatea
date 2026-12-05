@@ -82,10 +82,10 @@ module internal ToolsView =
                             dispatch ClientAction.RefreshSelectedSessionMetadata))
         ]
 
-    let view (frame: PanelRenderFrame) =
+    let view (frame: PanelRenderFrame) (local: ToolsModel) =
         let state = frame.state
         let panel = frame.panel
-        let dispatch = send frame << PanelMsg.Tools
+        let dispatch = send frame << PanelMsg.Tools << ListInput.Invoke
         let conversation = ClientState.conversation state
         let session = conversation.session |> Option.bind state.sessions.detail
         let capabilities = conversation.capabilities
@@ -101,14 +101,10 @@ module internal ToolsView =
                     |> List.filter (fun item -> CapabilityEntry.matches query item.name item.description item.source))
             |> Option.defaultValue []
 
-        let key =
-            {
-                panel = panel.name
-                slot = "capabilities"
-            }
+        let key = PanelList.Capabilities
 
         let selected =
-            panel.selectedList key
+            local.selected
             |> Option.bind (fun name -> entries |> List.tryFind (fun item -> item.name = name))
             |> Option.orElseWith (fun () -> List.tryHead entries)
 
@@ -227,7 +223,13 @@ module internal ToolsView =
                         fun () ->
                             if readOnly.IsNone then
                                 dispatch (ToolsMsg.Toggle item.name))
-                    |> renderList listFrame "capabilities" (listFrame.height - 2) (Some "No matching items.")
+                    |> renderList
+                        listFrame
+                        key
+                        local.selected
+                        (ListInput.Select >> PanelMsg.Tools >> send frame)
+                        (listFrame.height - 2)
+                        (Some "No matching items.")
                     |> Ui.bind (fun bindings ->
                         configureList bindings
 
@@ -262,7 +264,7 @@ module internal ToolsView =
                      + " · / filter · r refresh · Esc close")
         }
 
-    let presentation (frame: PanelRenderFrame) width =
+    let presentation (frame: PanelRenderFrame) width local =
         let header =
             renderFilterHeading
                 { frame with width = width }
@@ -275,10 +277,13 @@ module internal ToolsView =
                     renderDispatchMany
                         frame
                         [
-                            ClientAction.PanelMessage(frame.panel.scope, PanelMsg.Tools ToolsMsg.Search)
-                            ClientAction.FocusPanelList "capabilities"
+                            ClientAction.PanelMessage(
+                                frame.panel.scope,
+                                PanelMsg.Tools(ListInput.Invoke ToolsMsg.Search)
+                            )
+                            ClientAction.FocusPanelList PanelList.Capabilities
                         ])
-                "capabilities"
+                PanelList.Capabilities
 
-        view frame
+        view frame local
         |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.FilterBar header) "↑↓ select · Enter open" ignore

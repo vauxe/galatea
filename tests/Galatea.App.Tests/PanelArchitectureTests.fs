@@ -13,7 +13,7 @@ let private receive notification state =
 let private statusRequest effects =
     effects
     |> List.pick (function
-        | ClientEffect.Send(Request.HostStatus id) -> Some id
+        | ClientEffect.Send(Request.HostStatus(id, None, None)) -> Some id
         | _ -> None)
 
 let private statusWithSession =
@@ -508,7 +508,7 @@ let tests =
                     "available with a default"
 
                 let opened, _ =
-                    invoke "Enter" (panelKey (PanelKeys.list PanelKind.Settings "settings-fields") filtered) filtered
+                    invoke "Enter" (panelKey (PanelList.SettingsFields.terminalKey) filtered) filtered
 
                 Expect.equal opened.setup.Value.mode SetupWizard.Onboarding "full wizard"
                 Expect.equal opened.panel.Value.scope config.panel.Value.scope "Config stays underneath"
@@ -523,7 +523,8 @@ let tests =
                 let model = config |> apply ClientAction.OpenModelSettings
 
                 let setup =
-                    model |> apply (panelMessage (PanelMsg.ModelPicker ModelPickerMsg.Setup) model)
+                    model
+                    |> apply (panelMessage (PanelMsg.ModelPicker(ListInput.Invoke ModelPickerMsg.Setup)) model)
 
                 Expect.isSome setup.setup "Setup opens"
                 Expect.equal setup.panel.Value.scope config.panel.Value.scope "Config remains underneath the wizard"
@@ -549,7 +550,8 @@ let tests =
                     |> set (FormField.Detail(ConfigFieldId.Profile ProfileField.Name)) "second"
 
                 let pending, effects =
-                    editor |> act (panelMessage (PanelMsg.Profiles DetailAction.Save) editor)
+                    editor
+                    |> act (panelMessage (PanelMsg.Profiles(ListInput.Invoke DetailAction.Save)) editor)
 
                 let id, profile =
                     effects
@@ -601,7 +603,7 @@ let tests =
                 let opened, effects = initial () |> act (ClientAction.OpenPanel PanelKind.Tools)
                 Expect.hasLength (capabilities effects) 1 "activation loads one tool page"
 
-                let _, effects = opened |> act (ClientAction.FocusPanelList "capabilities")
+                let _, effects = opened |> act (ClientAction.FocusPanelList PanelList.Capabilities)
 
                 Expect.isEmpty (capabilities effects) "unrelated transitions do not initiate another read"
 
@@ -803,6 +805,78 @@ let tests =
 
                 Expect.isNone (statusState active.panel.Value).snapshot "active host data also expires"
                 Expect.notEqual (statusRequest effects) freshId "active Status fetches as soon as it reconnects"
+
+            testCase "Status merges task pages by ID and drops a superseded continuation"
+            <| fun () ->
+                let opened, effects = initial () |> act (ClientAction.OpenPanel PanelKind.Status)
+
+                let page task cursor =
+                    let row =
+                        { statusWithSession.sessions.Head with
+                            tasks =
+                                [
+                                    {
+                                        task_id = task
+                                        name = task
+                                        state = HostTaskState.Running
+                                        elapsed_ms = None
+                                    }
+                                ]
+                        }
+
+                    { statusWithSession with
+                        sessions = [ row ]
+                        cursor = cursor
+                    }
+
+                let deliver id page =
+                    ClientTransition.update 0L (ClientEvent.Received(ServerFrame.Reply(HostReply.HostStatus(id, page))))
+
+                let partial, effects =
+                    opened |> deliver (statusRequest effects) (page "a" (Some "next"))
+
+                let nextId =
+                    effects
+                    |> List.pick (function
+                        | ClientEffect.Send(Request.HostStatus(id, Some "next", _)) -> Some id
+                        | _ -> None)
+
+                let select =
+                    panelMessage (PanelMsg.Status(StatusMsg.Select(StatusList.Sessions, "worker:a"))) partial
+
+                let selected = apply select partial
+                let scroll = selected.panel.Value.keyScope.key "scroll"
+
+                let scrolling =
+                    selected
+                    |> ClientTransition.commitTerminal
+                        { selected.interaction.terminal with
+                            FocusedKey = scroll
+                        }
+
+                let accepted, effects = scrolling |> deliver nextId (page "b" None)
+                Expect.equal accepted.focusOrigin.key (Some scroll) "continuation preserves scroll focus"
+                Expect.isEmpty effects "final page completes"
+                let local = statusState accepted.panel.Value
+
+                Expect.equal
+                    (local.snapshot.Value.sessions.Head.tasks |> List.map _.task_id)
+                    [ "a"; "b" ]
+                    "chunks coalesce"
+
+                Expect.equal local.selected[StatusList.Sessions] "worker:a" "selection retained"
+                let refreshed, effects = ClientState.initializePanel selected.panel.Value selected
+                let fresh = statusRequest effects
+                let stale, effects = refreshed |> deliver nextId (page "stale" (Some "bad"))
+                Expect.isEmpty effects "obsolete page cannot schedule another request"
+                Expect.equal stale.panel.Value.requestId (Some fresh) "refresh owns panel"
+                let final, _ = stale |> deliver fresh (page "fresh" None)
+
+                Expect.equal
+                    ((statusState final.panel.Value).snapshot.Value.sessions.Head.tasks
+                     |> List.map _.task_id)
+                    [ "fresh" ]
+                    "refresh replaces old pages"
 
             testCase "reopened Status refuses the first instance's actual in-flight reply"
             <| fun () ->

@@ -54,15 +54,32 @@ type PanelKind =
         | PanelKind.Leave -> "leave"
         | PanelKind.Rewind -> "rewind"
 
-type ListSelection =
-    {
-        panel: PanelKind
-        slot: string
-    }
+[<RequireQualifiedAccess>]
+type PanelList =
+    | SettingsFields
+    | Capabilities
+    | Profiles
+    | ConfigCollection
+    | Models
+    | Paths
+    | Choices
+    | Hub
+    | QuestionOptions
+    | GroupQuestionOptions of session: string * question: string
 
     member this.terminalKey =
-        let prefix = this.panel.key + ":list"
-        if this.slot = "" then prefix else prefix + ":" + this.slot
+        match this with
+        | PanelList.SettingsFields -> PanelKind.Settings.key + ":list:settings-fields"
+        | PanelList.Capabilities -> PanelKind.Tools.key + ":list:capabilities"
+        | PanelList.Profiles -> PanelKind.Profiles.key + ":list"
+        | PanelList.ConfigCollection -> PanelKind.SettingsDetail.key + ":list"
+        | PanelList.Models -> PanelKind.ModelPicker.key + ":list"
+        | PanelList.Paths -> PanelKind.PathPicker.key + ":list"
+        | PanelList.Choices -> PanelKind.ChoicePicker.key + ":list"
+        | PanelList.Hub -> PanelKind.Hub.key + ":list"
+        | PanelList.QuestionOptions -> PanelKind.Question.key + ":list"
+        | PanelList.GroupQuestionOptions(session, question) ->
+            PanelKind.Question.key + ":list:answer:" + session + ":" + question
 
 [<RequireQualifiedAccess>]
 type ReaderSlot =

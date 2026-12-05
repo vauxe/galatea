@@ -163,6 +163,7 @@ module internal BackendFiles =
             use stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write)
             owned.Add path
             stream.Write(content.bytes.AsSpan())
+            stream.Flush true
             BackendContent.part (FileRef relative) plan)
 
     let discard (owned: ResizeArray<string>) =
@@ -261,14 +262,3 @@ module internal BackendFiles =
             Ok bytes
         else
             Error "The sessions directory exceeds the status scan limit."
-
-    let copyFolders (source: string) (target: string) (folders: string list) =
-        for folder in folders do
-            let from = Path.Combine(source, folder)
-
-            if Directory.Exists from then
-                let into = Path.Combine(target, folder)
-                Directory.CreateDirectory into |> ignore
-
-                for file in Directory.EnumerateFiles from do
-                    File.Copy(file, Path.Combine(into, Path.GetFileName file), true)

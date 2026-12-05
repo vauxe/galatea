@@ -35,7 +35,7 @@ let tests =
 
             testCase "all three frame families have explicit versions and discriminators"
             <| fun () ->
-                let request = Request.HostStatus "id"
+                let request = Request.HostStatus("id", None, None)
                 Expect.equal (ClientProtocol.encode request |> decode) (Ok request) "request"
 
                 for frame in
@@ -162,7 +162,7 @@ let tests =
 
             testCase "frame and identity limits count UTF-8 bytes"
             <| fun () ->
-                let raw = ClientProtocol.encode (Request.HostStatus "id")
+                let raw = ClientProtocol.encode (Request.HostStatus("id", None, None))
                 let padded = raw.PadRight(ClientLimits.maxObjectUtf8Bytes)
                 Expect.isOk (decode padded) "exact frame limit"
                 Expect.isError (decode (padded + " ")) "one byte over"

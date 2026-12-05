@@ -201,7 +201,7 @@ module internal GroupCommands =
                     | [] ->
                         let result = commit (fun () -> List.rev edits |> List.map (fun edit -> edit ()))
                         committed <- Result.isOk result
-                        return result |> Result.map (snapshot >> GroupReply.Saved)
+                        return result |> Result.bind snapshot |> Result.map GroupReply.Saved
                     | m :: rest ->
                         let add binding () =
                             let binding =

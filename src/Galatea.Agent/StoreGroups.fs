@@ -393,6 +393,29 @@ module internal GroupStore =
                         ]
                         message)
 
+        member store.ObserveGroup(id) =
+            store.ReadTransaction(fun tx ->
+                get tx id
+                |> Option.map (fun row ->
+                    let tasks =
+                        StoreTasks.unfinishedTasksBySession tx (row.members |> List.map _.sessionId)
+
+                    let sessions =
+                        query
+                            tx
+                            "SELECT id,settings,closed FROM sessions WHERE id IN (SELECT session_id FROM group_members WHERE group_id=@group)"
+                            [ group id ]
+                            (fun r ->
+                                let sid = SessionId(r.GetString 0)
+
+                                sid,
+                                ((StoreJson.decodeSettings (r.GetString 1)).workspace,
+                                 r.GetBoolean 2,
+                                 defaultArg (tasks.TryFind sid) []))
+                        |> Map.ofList
+
+                    row, sessions, wakes tx "group_id=@group" [ group id ]))
+
         member store.GroupPendingWakes(id) =
             store.ReadTransaction(fun tx -> wakes tx "group_id=@group" [ group id ])
 

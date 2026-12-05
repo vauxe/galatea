@@ -598,3 +598,25 @@ type SessionState =
     | Running
     | WaitingForUser of TaskId list
     | Closed
+
+module SessionState =
+    let internal fromTasks closed stepping (tasks: (TaskId * TaskState) list) =
+        let waiting =
+            tasks
+            |> List.choose (fun (id, state) -> if TaskState.isWaiting state then Some id else None)
+
+        let active =
+            tasks
+            |> List.exists (fun (_, state) ->
+                state = TaskState.Running
+                || state = TaskState.Pending
+                || state = TaskState.Approved)
+
+        if closed then
+            SessionState.Closed
+        elif not waiting.IsEmpty then
+            SessionState.WaitingForUser waiting
+        elif active || stepping then
+            SessionState.Running
+        else
+            SessionState.Idle

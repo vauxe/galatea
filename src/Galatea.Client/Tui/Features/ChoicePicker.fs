@@ -41,7 +41,7 @@ module internal ChoicePickerView =
                                 value.key, value.label, fun () -> act (ChoicePickerAction.Confirm value.key)
                         ]
                         |> PanelWidgets.listWithColumns
-                            (context.scope.key (PanelKeys.list PanelKind.ChoicePicker ""))
+                            (context.scope.key PanelList.Choices.terminalKey)
                             (max 1 (min 8 (context.height - 3)))
                             picker.selected
                             (ChoicePickerAction.Select >> act)

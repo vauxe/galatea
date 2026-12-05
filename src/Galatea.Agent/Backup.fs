@@ -39,6 +39,7 @@ module Backup =
             BackupFiles.withLockedSource source action
         with
         | :? InvalidDataException
+        | :? System.Text.Json.JsonException
         | :? SqliteException
         | :? UnauthorizedAccessException
         | :? IOException as failure -> Error failure.Message
@@ -91,7 +92,7 @@ module Backup =
                 let lockPath = Path.Combine(storeDirectory, "store.lock")
 
                 // The destination was empty. Only this exclusive creator may remove the lock on failure.
-                use held = openStoreLock lockPath StoreLockMode.Exclusive true
+                use held = openLock lockPath StoreLockMode.Exclusive true
 
                 let mutable restored = false
 

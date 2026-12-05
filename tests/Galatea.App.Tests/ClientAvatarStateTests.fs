@@ -424,6 +424,7 @@ let private bridgeTests =
                         note = false
                         snapshot = group
                         messages = Map.empty
+                        answerOptions = Map.empty
                         streams = Map.empty
                         syncedThrough = 0L
                         historyRequest = None
@@ -688,6 +689,7 @@ let private outcomeTests =
                                 members = [ member_ ]
                             }
                         messages = Map.empty
+                        answerOptions = Map.empty
                         streams = Map.empty
                         syncedThrough = 0L
                         historyRequest = None

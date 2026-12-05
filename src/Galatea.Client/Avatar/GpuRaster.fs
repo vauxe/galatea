@@ -95,6 +95,22 @@ module GpuRaster =
         }
 
     [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type internal AvatarFrameDescriptor =
+        val mutable Target: Vector3
+        val mutable Distance: float32
+        val mutable Yaw: float32
+        val mutable Pitch: float32
+        val mutable PixelAspect: float32
+        val mutable FloorAnchor: Vector2
+        val mutable Zoom: float32
+        val mutable FarPlane: float32
+        val mutable ModelHeight: float32
+        val mutable ShadowScale: float32
+        val mutable HeadPosition: Vector3
+        val mutable HeadRadius: float32
+        val mutable HeadForward: Vector3
+
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
     type private AvatarAsset =
         {
             Name: nativeint
@@ -182,7 +198,7 @@ module GpuRaster =
             nativeint vertices,
             int columns,
             int rows,
-            float32[] parameters
+            [<In>] AvatarFrameDescriptor& parameters
         )
 
         [<DllImport(Library)>]
@@ -192,7 +208,12 @@ module GpuRaster =
         extern int avatar_gpu_collect_cells(Handle renderer, [<Out>] uint32[] cells, unativeint bytes)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_submit_capture(Handle renderer, int columns, int rows, float32[] parameters)
+        extern int avatar_gpu_submit_capture(
+            Handle renderer,
+            int columns,
+            int rows,
+            [<In>] AvatarFrameDescriptor& parameters
+        )
 
         [<DllImport(Library)>]
         extern int avatar_gpu_submit_graphics(
@@ -201,11 +222,16 @@ module GpuRaster =
             int rows,
             int width,
             int height,
-            float32[] parameters
+            [<In>] AvatarFrameDescriptor& parameters
         )
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_submit_pixels(Handle renderer, int width, int height, float32[] parameters)
+        extern int avatar_gpu_submit_pixels(
+            Handle renderer,
+            int width,
+            int height,
+            [<In>] AvatarFrameDescriptor& parameters
+        )
 
         [<DllImport(Library)>]
         extern int avatar_gpu_collect_pixels(Handle renderer, [<Out>] uint32[] samples, unativeint bytes)
@@ -846,28 +872,21 @@ module GpuRaster =
                 else
                     headLandmark, 0.f, -Vector3.UnitZ
 
-            [|
-                target.X
-                target.Y
-                target.Z
-                distance
-                state.Yaw
-                state.Pitch
-                pixelAspect
-                floorPoint.X
-                floorPoint.Y
-                state.Zoom
-                modelHeight * 100.f
-                modelHeight
-                shadowScale
-                headPos.X
-                headPos.Y
-                headPos.Z
-                headRadius
-                headFwd.X
-                headFwd.Y
-                headFwd.Z
-            |]
+            AvatarFrameDescriptor(
+                Target = target,
+                Distance = distance,
+                Yaw = state.Yaw,
+                Pitch = state.Pitch,
+                PixelAspect = pixelAspect,
+                FloorAnchor = Vector2(floorPoint.X, floorPoint.Y),
+                Zoom = state.Zoom,
+                FarPlane = modelHeight * 100.f,
+                ModelHeight = modelHeight,
+                ShadowScale = shadowScale,
+                HeadPosition = headPos,
+                HeadRadius = headRadius,
+                HeadForward = headFwd
+            )
 
         member _.Description = description
         member _.IsSoftware = isSoftware
@@ -900,14 +919,14 @@ module GpuRaster =
                 invalidArg "columns" "Terminal grids require positive dimensions and at most 262144 cells."
 
             token.ThrowIfCancellationRequested()
-            let parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
+            let mutable parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
             let frame = new CellFrame(columns, rows)
 
             try
                 if capture then
-                    Native.avatar_gpu_submit_capture (handle, columns, rows, parameters) |> check
+                    Native.avatar_gpu_submit_capture (handle, columns, rows, &parameters) |> check
                 else
-                    Native.avatar_gpu_submit_cells (handle, 0n, columns, rows, parameters) |> check
+                    Native.avatar_gpu_submit_cells (handle, 0n, columns, rows, &parameters) |> check
 
                 let samples =
                     if capture then
@@ -976,10 +995,10 @@ module GpuRaster =
                 try
                     ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
                     token.ThrowIfCancellationRequested()
-                    let parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
+                    let mutable parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
 
                     try
-                        Native.avatar_gpu_submit_graphics (handle, columns, rows, width, height, parameters)
+                        Native.avatar_gpu_submit_graphics (handle, columns, rows, width, height, &parameters)
                         |> check
 
                         GpuCompletion.wait
@@ -1034,11 +1053,11 @@ module GpuRaster =
                 invalidArg "width" "Pixel viewports require multiples of 8 by 16, up to 8192 per dimension."
 
             token.ThrowIfCancellationRequested()
-            let parameters = prepare state (pose ()) width height 1.f
+            let mutable parameters = prepare state (pose ()) width height 1.f
             let mutable frame: PixelFrame option = None
 
             try
-                Native.avatar_gpu_submit_pixels (handle, width, height, parameters) |> check
+                Native.avatar_gpu_submit_pixels (handle, width, height, &parameters) |> check
 
                 let owned = new PixelFrame(width, height)
                 frame <- Some owned

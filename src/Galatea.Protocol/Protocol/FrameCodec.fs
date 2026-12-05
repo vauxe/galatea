@@ -93,8 +93,11 @@ let request: J.Codec<Request> =
                         text = text
                         attachments = attachments
                         context_only = context_only
-                        require_idle = require_idle
-                        idle_overrides = idle_overrides
+                        admission =
+                            match require_idle with
+                            | None -> MessageAdmission.Default
+                            | Some false -> MessageAdmission.Queue
+                            | Some true -> MessageAdmission.RequireIdle idle_overrides
                         target = target
                     })
 
@@ -141,10 +144,14 @@ let request: J.Codec<Request> =
             | Some session -> Request.SubscribeSession(id, session)
             | None -> Request.Subscribe(id, target))
 
-    let hostStatusFields = J.record ()
+    let hostStatusFields =
+        J.record (fun cursor size -> cursor, size)
+        |> J.opt "cursor" statusCursor fst
+        |> J.opt "page_size" (sizedPage 1024) snd
 
     let hostStatusCase, writeHostStatus =
-        requestCase "host.status" (hostStatusFields |> J.objectCodec) (fun (id, ()) -> Request.HostStatus id)
+        requestCase "host.status" (hostStatusFields |> J.objectCodec) (fun (id, (cursor, size)) ->
+            Request.HostStatus(id, cursor, size))
 
     let deleteSessionFields =
         J.record (fun session_id force -> (session_id, force))
@@ -190,7 +197,13 @@ let request: J.Codec<Request> =
          | Request.Answer(id, session, question, text) -> writeAnswer (id, (session, question, text))
          | Request.QuitAgent id -> writeQuitAgent (id, ())
          | Request.Message m ->
-             writeMessage (m.id, (m.text, m.attachments, m.context_only, m.require_idle, m.idle_overrides, m.target))
+             let idle, overrides =
+                 match m.admission with
+                 | MessageAdmission.Default -> None, None
+                 | MessageAdmission.Queue -> Some false, None
+                 | MessageAdmission.RequireIdle overrides -> Some true, overrides
+
+             writeMessage (m.id, (m.text, m.attachments, m.context_only, idle, overrides, m.target))
          | Request.GetSession(id, target) -> writeGetSession (id, target)
          | Request.Sessions(id, query) -> writeSessions (id, query)
          | Request.Control(id, request) -> writeControl (id, request)
@@ -203,7 +216,7 @@ let request: J.Codec<Request> =
          | Request.Group(id, request) -> writeGroup (id, request)
          | Request.Subscribe(id, session_id) -> writeSubscribe (id, (session_id, None))
          | Request.SubscribeSession(id, session) -> writeSubscribe (id, (None, Some session))
-         | Request.HostStatus id -> writeHostStatus (id, ())
+         | Request.HostStatus(id, cursor, size) -> writeHostStatus (id, (cursor, size))
          | Request.DeleteSession(id, session_id, force) -> writeDeleteSession (id, (session_id, force))
          | Request.Btw(id, session_id, question) -> writeBtw (id, (session_id, question)))
 

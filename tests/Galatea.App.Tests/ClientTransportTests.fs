@@ -690,7 +690,7 @@ let tests =
                             [
                                 Request.Subscribe("s", Some "new-root")
                                 Request.Subscribe("u", None)
-                                Request.HostStatus "h"
+                                Request.HostStatus("h", None, None)
                                 Request.DeleteSession("d", SessionTarget.ofSelector "root", false)
                                 Request.DeleteSession("f", SessionTarget.ofSelector "root", true)
                             ]
@@ -739,6 +739,7 @@ let tests =
                                 leaf_tasks_running = 1
                                 leaf_tasks_pending = 2
                                 leaf_tasks_limit = 3
+                                cursor = None
                                 sessions =
                                     [
                                         {
@@ -1876,8 +1877,7 @@ let tests =
                                                                         text = body
                                                                         attachments = []
                                                                         context_only = true
-                                                                        require_idle = None
-                                                                        idle_overrides = None
+                                                                        admission = MessageAdmission.Default
                                                                     }
                                                             )
 

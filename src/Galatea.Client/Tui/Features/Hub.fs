@@ -451,7 +451,7 @@ module internal Hub =
                         Dividers = Set.empty
                         ActivateOnClick = canAct
                         ActiveWhenUnfocused = false
-                        ViewKey = Some(panel.listViewKey "")
+                        ViewKey = Some(panel.listViewKey PanelList.Hub)
                         Selected = selected
                         OnFocus = fun index -> renderChangePage frame (PanelAction.SetHubRow(rowAt index))
                         OnActivate =
@@ -460,7 +460,7 @@ module internal Hub =
                                     rowAt index |> Option.iter (activate >> dispatch)
                     }
                 |> Ui.pointerRows (rows |> List.map (fst >> Option.map rowKey))
-                |> Ui.key (panel.listViewKey "")
+                |> Ui.key (panel.listViewKey PanelList.Hub)
                 |> Ui.fixedHeight listHeight
                 |> Ui.bind (fun bindings ->
                     TerminalKeys.configureControl bindings
@@ -587,8 +587,10 @@ module internal Hub =
                 FormField.HubQuery
                 "/ search"
                 (fun () ->
-                    renderDispatchMany frame [ ClientAction.SearchSessions None; ClientAction.FocusPanelList "" ])
-                ""
+                    renderDispatchMany
+                        frame
+                        [ ClientAction.SearchSessions None; ClientAction.FocusPanelList PanelList.Hub ])
+                PanelList.Hub
 
         view frame browser
         |> PanelWidgets.present PanelSurface.Sheet (PanelHeader.FilterBar header) "" ignore

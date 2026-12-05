@@ -97,6 +97,7 @@ type GroupView =
         note: bool
         snapshot: GroupSnapshot
         messages: Map<int64, GroupMessage>
+        answerOptions: Map<string * string, string>
         streams: Map<string, GroupStream>
         syncedThrough: int64
         historyRequest: string option
@@ -266,7 +267,13 @@ type PanelPage =
         | _ -> PanelMeta.standard
 
 [<RequireQualifiedAccess>]
+type ListInput<'command> =
+    | Select of string
+    | Invoke of 'command
+
+[<RequireQualifiedAccess>]
 type PanelMsg =
+    | SelectQuestionOption of string
     | Status of StatusMsg
     | Rename of RenameMsg
     | Close of CloseMsg
@@ -277,12 +284,12 @@ type PanelMsg =
     | Alerts of AlertsMsg
     | Rewind of RewindMsg
     | Search of SearchMsg
-    | Config of SettingsMsg
-    | ConfigDetail of DetailAction
+    | Config of ListInput<SettingsMsg>
+    | ConfigDetail of ListInput<DetailAction>
     | BackdropDim of BackdropDimMsg
-    | ModelPicker of ModelPickerMsg
-    | Profiles of DetailAction
-    | Tools of ToolsMsg
+    | ModelPicker of ListInput<ModelPickerMsg>
+    | Profiles of ListInput<DetailAction>
+    | Tools of ListInput<ToolsMsg>
     | PathPicker of PathPickerAction
     | ChoicePicker of ChoicePickerAction
     | Read of ReaderSlot * ReaderAction
@@ -301,7 +308,6 @@ type PanelNotice =
 type ClientPanel =
     {
         scope: PanelId
-        listSelections: Map<ListSelection, string>
         view: UiViewState
         owner: string
         state: PanelPage
@@ -317,8 +323,7 @@ type ClientPanel =
         | PanelPage.Status status -> status.request
         | _ -> this.request
 
-    member this.listViewKey(slot: string) =
-        this.keyScope.key (PanelKeys.list this.name slot)
+    member this.listViewKey(list: PanelList) = this.keyScope.key list.terminalKey
 
 
     member this.settings =
@@ -358,16 +363,6 @@ type ClientPanel =
         | PanelPage.ModelPicker { customModel = Some _ } -> Some FormField.CustomModel
         | _ -> None
 
-    member this.selectedList key =
-        match this.state, key.slot with
-        | PanelPage.Settings local, "settings-fields" -> local.selected
-        | PanelPage.Tools local, "capabilities" -> local.selected
-        | PanelPage.Profiles local, "" -> local.selected
-        | PanelPage.ModelPicker local, "" -> local.selected
-        | PanelPage.PathPicker local, "" -> local.selectedPath
-        | PanelPage.ChoicePicker local, "" -> local.selected
-        | _ -> this.listSelections.TryFind key
-
     member this.sessions =
         match this.state with
         | PanelPage.Hub browser -> Some browser
@@ -379,7 +374,6 @@ module ClientPanel =
     let create scope owner state =
         {
             scope = scope
-            listSelections = Map.empty
             view = UiViewState.Empty
             owner = owner
             state = state
@@ -525,7 +519,6 @@ type PanelAction =
     | SetField of FormField * TextEditor
     | SetFieldText of FormField * string
     | ClearSelectedField
-    | SelectList of ListSelection * string
     | SetHubRow of HubRowId option
     | ToggleExpandedSession of string
 
@@ -533,45 +526,6 @@ type PanelAction =
 module internal PanelInteraction =
     let update action (panel: ClientPanel) =
         match action with
-        | PanelAction.SelectList(key, value) when key.panel = panel.name ->
-            match panel.state, key.slot with
-            | PanelPage.Settings local, "settings-fields" ->
-                { panel with
-                    state = PanelPage.Settings { local with selected = Some value }
-                }
-            | PanelPage.Tools local, "capabilities" ->
-                { panel with
-                    state = PanelPage.Tools { local with selected = Some value }
-                }
-            | PanelPage.Profiles local, "" ->
-                { panel with
-                    state = PanelPage.Profiles { local with selected = Some value }
-                }
-            | PanelPage.ModelPicker local, "" ->
-                { panel with
-                    state =
-                        PanelPage.ModelPicker
-                            { local with
-                                selected = Some value
-                                customModel =
-                                    local.customModel
-                                    |> Option.filter (fun (provider, _) -> value = ModelPickerModel.customKey provider)
-                            }
-                }
-            | PanelPage.PathPicker local, "" ->
-                { panel with
-                    state = PanelPage.PathPicker { local with selectedPath = Some value }
-                }
-            | PanelPage.ChoicePicker local, "" ->
-                let next, _ = ChoicePicker.update (ChoicePickerAction.Select value) local
-
-                { panel with
-                    state = PanelPage.ChoicePicker next
-                }
-            | _ ->
-                { panel with
-                    listSelections = panel.listSelections.Add(key, value)
-                }
         | PanelAction.SetHubRow(Some row) ->
             panel
             |> ClientPanel.updateSessions (fun browser -> { browser with focusedRow = Some row })
@@ -1098,7 +1052,7 @@ type ClientAction =
     | OpenModelSettings
     | OpenThemePicker of string option
     | FocusPanelFilter of FormField
-    | FocusPanelList of string
+    | FocusPanelList of PanelList
     | OpenSetup
     | RefreshAvailableModels
     | ReloadSettings
@@ -1401,7 +1355,6 @@ type ClientSnapshot =
         groupListError: string option
         subscribedGroup: string option
         groupOpenVersion: int64
-        groupAnswerOptions: Map<string * string * string, string>
         requestPrefix: string
         requestSequence: int64
         panelSequence: int64

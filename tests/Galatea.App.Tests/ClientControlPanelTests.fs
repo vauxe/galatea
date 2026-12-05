@@ -209,11 +209,7 @@ let private existingTests =
                     let config, _ =
                         ClientTransition.update 0L (ClientEvent.Act matchDisplay.action) state
 
-                    let key =
-                        {
-                            panel = PanelKind.Settings
-                            slot = "settings-fields"
-                        }
+                    let key = PanelList.SettingsFields
 
                     Expect.equal
                         config.focusOrigin.key
@@ -221,7 +217,7 @@ let private existingTests =
                         "Config opens on its settings list"
 
                     Expect.equal
-                        (config.panel.Value.selectedList key)
+                        (ClientConfigTestFixture.settingsSelection config.panel.Value)
                         (Some((FormField.Avatar AvatarSettingField.Display).key))
                         "Display is selected"
 
@@ -247,7 +243,7 @@ let private existingTests =
                             withAsyncCleanup
                                 (fun () ->
                                     task {
-                                        let list = PanelKeys.list PanelKind.Settings "settings-fields"
+                                        let list = PanelList.SettingsFields.terminalKey
                                         do! presentation.WaitForFocusedRegion("composer", token)
                                         presentation.Push "/config\r"
                                         do! presentation.WaitForFocusedMetric(list, token)
@@ -319,7 +315,7 @@ let private existingTests =
                                     PanelAction.SetFieldText(FormField.SettingsFilter, "Token budget")
                                 )
                             )
-                            |> act (ClientAction.FocusPanelList "settings-fields")
+                            |> act (ClientAction.FocusPanelList PanelList.SettingsFields)
 
                         let childConfig =
                             initial |> act (ClientAction.OpenPanel PanelKind.Settings) |> filter
@@ -357,9 +353,7 @@ let private existingTests =
 
                         Expect.equal
                             restored.focusOrigin.key
-                            (Some(
-                                restored.panel.Value.keyScope.key (PanelKeys.list PanelKind.Settings "settings-fields")
-                            ))
+                            (Some(restored.panel.Value.keyScope.key (PanelList.SettingsFields.terminalKey)))
                             "the restored Config list receives focus"
 
                         let clearedChild = restored |> act ClientAction.Escape
@@ -412,7 +406,7 @@ let private existingTests =
                                     do! shown presentation token "Token budget"
                                     do! shown presentation token "1000"
 
-                                    let key = PanelKeys.list PanelKind.Settings "settings-fields"
+                                    let key = PanelList.SettingsFields.terminalKey
 
                                     do! presentation.TabToMetric(key, token)
                                     presentation.Push(String.replicate 5 "\u001b[B")
@@ -565,13 +559,7 @@ let private existingTests =
                                 do! shown presentation token description
                                 do! shown presentation token "Read only"
 
-                                let key =
-                                    ({
-                                        panel = PanelKind.Settings
-                                        slot = "settings-fields"
-                                    }
-                                    : ListSelection)
-                                        .terminalKey
+                                let key = PanelList.SettingsFields.terminalKey
 
                                 do! presentation.TabToMetric(key, token)
                                 presentation.Push "\r\t"
@@ -749,7 +737,7 @@ let private existingTests =
                     let id =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.HostStatus id) -> Some id
+                            | ClientEffect.Send(Request.HostStatus(id, None, None)) -> Some id
                             | _ -> None)
 
                     let status =
@@ -764,6 +752,7 @@ let private existingTests =
                             leaf_tasks_running = 1
                             leaf_tasks_pending = 2
                             leaf_tasks_limit = 4
+                            cursor = None
                             sessions =
                                 [
                                     {
@@ -900,7 +889,7 @@ let private existingTests =
 
                     inspect state (fun presentation token _ _ snapshot ->
                         task {
-                            let key = PanelKeys.list PanelKind.ModelPicker ""
+                            let key = PanelList.Models.terminalKey
                             do! shown presentation token "remote"
                             do! presentation.TabToMetric(key, token)
                             presentation.Push "\u001b[B\u001b[B\u001b[C\r"
@@ -947,7 +936,7 @@ let private existingTests =
 
                     inspect state (fun presentation token _ _ snapshot ->
                         task {
-                            let key = PanelKeys.list PanelKind.ModelPicker ""
+                            let key = PanelList.Models.terminalKey
                             do! presentation.TabToMetric(key, token)
                             presentation.Push "\u001b[B\r"
 
@@ -1039,15 +1028,7 @@ let private existingTests =
                     let state =
                         initial PanelKind.Settings
                         |> PanelRouter.update (
-                            PanelInteraction.update (
-                                PanelAction.SelectList(
-                                    {
-                                        panel = PanelKind.Settings
-                                        slot = "settings-fields"
-                                    },
-                                    (FormField.Session SettingField.Tools).key
-                                )
-                            )
+                            PanelRouter.selectRow PanelMsg.Config (FormField.Session SettingField.Tools).key
                         )
                         |> ClientConversations.change "draft" (fun view ->
                             { view with
@@ -1066,9 +1047,9 @@ let private existingTests =
 
                     inspect state (fun presentation token _ _ snapshot ->
                         task {
-                            let settingsKey = PanelKeys.list PanelKind.Settings "settings-fields"
+                            let settingsKey = PanelList.SettingsFields.terminalKey
 
-                            let toolsKey = PanelKeys.list PanelKind.Tools "capabilities"
+                            let toolsKey = PanelList.Capabilities.terminalKey
                             do! presentation.TabToMetric(settingsKey, token)
                             presentation.Push "\r"
                             do! shown presentation token "◇ Allowed tools"
@@ -1101,14 +1082,8 @@ let private existingTests =
                                 (Some(returned.panel.Value.keyScope.key (settingsKey)))
                                 "focus returns to the settings list"
 
-                            let key =
-                                {
-                                    panel = PanelKind.Settings
-                                    slot = "settings-fields"
-                                }
-
                             Expect.equal
-                                (returned.panel.Value.selectedList key)
+                                (ClientConfigTestFixture.settingsSelection returned.panel.Value)
                                 (Some (FormField.Session SettingField.Tools).key)
                                 "the Allowed tools row stays selected"
                         })
@@ -1120,7 +1095,7 @@ let private existingTests =
 
                     let state = initial PanelKind.Tools |> PanelRouter.showConversation
                     let opened, effects = act (ClientAction.OpenPanel PanelKind.Tools) state
-                    let tools = PanelKeys.list PanelKind.Tools "capabilities"
+                    let tools = PanelList.Capabilities.terminalKey
 
                     Expect.equal
                         opened.focusOrigin.key
@@ -1221,7 +1196,7 @@ let private existingTests =
                                     task {
                                         do! shown presentation token "1. fixture · ✓"
                                         do! shown presentation token "1. local-plan"
-                                        let key = PanelKeys.list PanelKind.ModelPicker ""
+                                        let key = PanelList.Models.terminalKey
                                         do! presentation.TabToMetric(key, token)
                                         presentation.Push "\u001b[B\u001b[B"
                                         do! shown presentation token "Loading models from z-plan…"
@@ -1316,7 +1291,7 @@ let private existingTests =
                             do!
                                 inspect state (fun presentation token _ _ snapshot ->
                                     task {
-                                        let key = PanelKeys.list PanelKind.ModelPicker ""
+                                        let key = PanelList.Models.terminalKey
                                         do! shown presentation token "[x] Also save as default for new chats"
                                         do! shown presentation token "1. gpt-5.4 · ✓"
                                         do! presentation.TabToMetric(key, token)
@@ -1902,12 +1877,12 @@ module private PanelInteraction =
                     <| fun () ->
                         expectAction
                             key
-                            (PanelKeys.list PanelKind.Tools "capabilities")
+                            (PanelList.Capabilities.terminalKey)
                             (ClientAction.ToggleTool "read")
                             (tools ())
                 testCase "Tools r refreshes and m loads more"
                 <| fun () ->
-                    let key = PanelKeys.list PanelKind.Tools "capabilities"
+                    let key = PanelList.Capabilities.terminalKey
                     expectAction "r" key ClientAction.SearchCapabilities (tools ())
                     expectAction "m" key (ClientAction.RefreshCapabilities("", Some "more")) (tools ())
                 for key, expected in

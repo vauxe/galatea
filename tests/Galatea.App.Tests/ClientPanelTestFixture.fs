@@ -31,7 +31,7 @@ let openPanel kind = apply (ClientAction.OpenPanel kind)
 let ready state =
     PanelRouter.update (fun panel -> { panel with request = None }) state
 
-let main kind = PanelKeys.list kind ""
+let main (kind: PanelKind) = kind.key + ":list"
 
 let panelKey local (state: ClientSnapshot) = state.panel.Value.keyScope.key local
 

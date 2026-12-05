@@ -135,6 +135,12 @@ let private targets =
             Action = fun () -> AvatarNative.build repo
         }
         {
+            Name = "avatar-abi"
+            Description = "Run the native asset-table ABI case and require execution"
+            Dependencies = [ "avatar-native"; "build" ]
+            Action = fun () -> TestSuites.avatarAbi repo
+        }
+        {
             Name = "publish-aot"
             Description = "Publish and inspect the host RID single executable"
             Dependencies = [ "avatar-native"; "sqlite-native" ]

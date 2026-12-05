@@ -327,16 +327,8 @@ let tests =
                             "query retained"
 
                         Expect.equal
-                            (returned.panel.Value.selectedList
-                                {
-                                    panel = PanelKind.Settings
-                                    slot = "settings-fields"
-                                })
-                            (state.panel.Value.selectedList
-                                {
-                                    panel = PanelKind.Settings
-                                    slot = "settings-fields"
-                                })
+                            (ClientConfigTestFixture.settingsSelection returned.panel.Value)
+                            (ClientConfigTestFixture.settingsSelection state.panel.Value)
                             "selection retained"
 
                         Expect.equal
@@ -663,8 +655,13 @@ let tests =
                                 state
                             |> fst
 
-                        let select key =
-                            act (ClientAction.UpdatePanel(PanelAction.SelectList(ModelPickerModel.listKey, key)))
+                        let select key (state: ClientSnapshot) =
+                            act
+                                (ClientAction.PanelMessage(
+                                    state.panel.Value.scope,
+                                    PanelMsg.ModelPicker(ListInput.Select key)
+                                ))
+                                state
 
                         let otherPending, routerRequests =
                             select (ModelPickerModel.customKey (Some "router")) picker
@@ -1163,14 +1160,8 @@ let tests =
                         | PanelPage.ChoicePicker { saveDefault = Some false } -> ()
                         | actual -> failtestf "Expected unchecked save-default, got %O" actual
 
-                        let key =
-                            {
-                                panel = PanelKind.ChoicePicker
-                                slot = ""
-                            }
-
                         Expect.equal
-                            (picker.panel.Value.selectedList key)
+                            (ClientConfigTestFixture.choiceSelection picker.panel.Value)
                             (Some "auto")
                             "global Auto is the displayed choice"
 

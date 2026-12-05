@@ -75,8 +75,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
             runtime.Update(HostState.clearSession id)
             config.onSessionCleared id
 
-    let isStepping id =
-        runtime.Run(fun () -> runtime.State.stepping.Contains id)
+    let isStepping id = runtime.State.stepping.Contains id
 
     let publishTask id =
         store.Task id |> Option.iter (Event.TaskChanged >> publish)
@@ -879,7 +878,6 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
                 publishTask = publishTask
                 cacheInstructions = context.CacheInstructions
                 forgetInstructions = context.ForgetInstructions
-                forgetSession = context.ForgetSession
                 requireOpen = requireOpen
                 wake = wake
                 startInput = startInput
@@ -1060,6 +1058,8 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
 
     member _.GroupOf(id) = store.GroupOf id
 
+    member internal _.GroupActivity() = runtime.GroupActivity()
+
     member _.IsGroupTurnActive(id) =
         runtime.Run(fun () ->
             match runtime.FindGroupTurn id with
@@ -1095,9 +1095,8 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
         startedAt, running, pending, config.maxTasks
 
     member _.SessionMetrics(id: SessionId) : int * int =
-        runtime.Run(fun () ->
-            defaultArg (runtime.State.turnSteps.TryFind id) 0,
-            defaultArg (runtime.State.consecutiveToolFailures.TryFind id) 0)
+        let snapshot = runtime.State
+        defaultArg (snapshot.turnSteps.TryFind id) 0, defaultArg (snapshot.consecutiveToolFailures.TryFind id) 0
 
     member _.InstructionLength(current: Session) = context.InstructionLength current
 
@@ -1162,7 +1161,25 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
             ?budget = budget
         )
 
-    member _.DiscardNewSession(id) = control.DiscardNewSession(id)
+    member internal _.CreateRootInput
+        (settings, id, selector, title, budget, stage, source, parts, client, requireIdle, length)
+        =
+        control.CreateRootInput(
+            settings,
+            id,
+            selector,
+            title,
+            budget,
+            stage,
+            source,
+            parts,
+            client,
+            requireIdle,
+            length
+        )
+
+    member internal _.CreateRootFork(settings, id, selector, title, activated, source, messages, length) =
+        control.CreateRootFork(settings, id, selector, title, activated, source, messages, length)
 
     member _.Send(id, parts, ?client) =
         control.Send(id, parts, ?client = client)

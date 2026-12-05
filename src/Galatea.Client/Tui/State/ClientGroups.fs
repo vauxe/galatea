@@ -16,6 +16,7 @@ module internal ClientGroups =
             order = GroupOrder.Parallel
             note = false
             snapshot = snapshot
+            answerOptions = Map.empty
             messages = Map.empty
             streams = Map.empty
             syncedThrough = 0L
@@ -28,6 +29,12 @@ module internal ClientGroups =
                 state.groupDirectory
                 |> Map.change cid (Option.map (fun entry -> entry.mapView transform))
         }
+
+    let selectAnswer cid sid question row =
+        change cid (fun view ->
+            { view with
+                answerOptions = view.answerOptions.Add((sid, question), row)
+            })
 
     let private deleted id (state: ClientSnapshot) =
         match state.groupDirectory.TryFind id with
@@ -69,10 +76,16 @@ module internal ClientGroups =
         let keep group sid question =
             group <> cid || not (settled (sid, question))
 
+        let state =
+            change
+                cid
+                (fun view ->
+                    { view with
+                        answerOptions = view.answerOptions |> Map.filter (fun key _ -> not (settled key))
+                    })
+                state
+
         { state with
-            groupAnswerOptions =
-                state.groupAnswerOptions
-                |> Map.filter (fun (group, sid, question) _ -> keep group sid question)
             pending =
                 state.pending
                 |> Map.filter (fun _ pending ->
@@ -120,7 +133,7 @@ module internal ClientGroups =
         let snapshot = { snapshot with members = members }
         let cid = snapshot.group_id
 
-        let view = state.groupView cid |> Option.defaultWith (fun () -> empty snapshot)
+        let previous = state.groupView cid
 
         let streamingMembers =
             snapshot.members |> List.filter canStream |> List.map _.session_id |> Set.ofList
@@ -132,7 +145,11 @@ module internal ClientGroups =
             |> Set.ofList
 
         let retained = questions snapshot.members
-        let settled = Set.difference (questions view.snapshot.members) retained
+
+        let settled =
+            previous
+            |> Option.map (fun view -> Set.difference (questions view.snapshot.members) retained)
+            |> Option.defaultValue Set.empty
 
         let state =
             if settled.IsEmpty then
@@ -141,6 +158,7 @@ module internal ClientGroups =
                 settleQuestions cid settled.Contains state
 
         let state = clearAnswerErrors cid retained state
+        let view = state.groupView cid |> Option.defaultWith (fun () -> empty snapshot)
 
         let view =
             { view with

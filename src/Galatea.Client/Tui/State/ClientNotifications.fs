@@ -117,7 +117,7 @@ module internal ClientNotifications =
             && view.attachments.IsEmpty
             && (editor |> Option.forall (fun value -> value.Length = 0))
         then
-            PanelRouter.openPanel (PanelPage.Question(QuestionModel.Private question)) next
+            PanelRouter.openPanel (PanelPage.Question(QuestionModel.Private(question, None))) next
         else
             next
 
@@ -549,7 +549,7 @@ module internal ClientNotifications =
                 next.activeGroup.IsNone
                 && panel.owner = pending.target
                 && (match panel.state with
-                    | PanelPage.Question(QuestionModel.Private(Some value)) -> value.id = question
+                    | PanelPage.Question(QuestionModel.Private(Some value, _)) -> value.id = question
                     | _ -> false)
                 ->
                 closePanel next
@@ -1010,13 +1010,7 @@ module internal ClientNotifications =
                         | Some row, PanelPage.SettingsDetail { detail = SettingsDetail.Collection _ } when
                             panel.owner = pending.target
                             ->
-                            let list =
-                                {
-                                    panel = PanelKind.SettingsDetail
-                                    slot = ""
-                                }
-
-                            PanelInteraction.update (PanelAction.SelectList(list, row)) panel
+                            PanelRouter.selectRow PanelMsg.ConfigDetail row panel
                         | _ -> panel
 
                     if state.panel |> Option.exists matches then

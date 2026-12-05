@@ -1,7 +1,6 @@
 namespace Galatea.App.Common
 
 open System
-open System.ComponentModel
 open System.IO
 open System.Runtime.InteropServices
 open Microsoft.Win32.SafeHandles
@@ -32,21 +31,11 @@ module internal SafeFs =
     [<DllImport("libc", SetLastError = true)>]
     extern int private unlinkat(int parent, string name, int flags)
 
-    [<DllImport("libc", SetLastError = true)>]
-    extern int private fsync(int fd)
-
     // Uses F_GETFL/F_SETFL and preserves the other descriptor status flags.
     [<DllImport("System.Native", SetLastError = true)>]
     extern int private SystemNative_FcntlSetIsNonBlocking(nativeint fd, int value)
 
-    let private fail operation (code: int) =
-        let error = Win32Exception code
-        let message = $"Cannot {operation}: {error.Message}"
-
-        if code = 13 || code = 1 then
-            raise (UnauthorizedAccessException(message, error))
-
-        raise (IOException(message, error))
+    let private fail = Galatea.UnixFileStatus.failIo
 
     let private loopError () =
         if OperatingSystem.IsMacOS() then 62 else 40
@@ -133,22 +122,12 @@ module internal SafeFs =
 
         withParent "/" (path.Substring(1).Split('/')) create action
 
-    let private sync fd =
-        if fsync fd <> 0 then
-            fail "sync directory" (Marshal.GetLastPInvokeError())
+    let private sync = Galatea.UnixFileStatus.sync
 
     let private withSyncDirectory directory action =
+        Galatea.UnixFileStatus.withSyncDirectory directory action
 
-        let fd =
-            NativeFile.openFile (directory, (Galatea.UnixFileStatus.openFlags ()).openDirectory)
-            |> checkDescriptor
-
-        try
-            action fd
-        finally
-            NativeFile.close fd |> ignore
-
-    let syncDirectory directory = withSyncDirectory directory sync
+    let syncDirectory = Galatea.UnixFileStatus.syncDirectory
 
     let rec ensurePrivateDirectory syncParent (directory: string) =
         if not (Directory.Exists directory) then
@@ -250,6 +229,10 @@ module internal SafeFs =
                 |> fst)
 
         replace parent name bytes finalMode commit syncParent
+
+    let replaceFile (path: string) bytes mode commit =
+        withSyncDirectory (Path.GetDirectoryName path |> nonNull) (fun parent ->
+            replaceAt sync parent (Path.GetFileName path) bytes (Some mode) commit)
 
     let writePrivate (path: string) bytes =
         withSyncDirectory (Path.GetDirectoryName path |> nonNull) (fun parent ->

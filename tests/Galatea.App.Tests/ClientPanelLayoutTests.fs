@@ -368,17 +368,17 @@ let private existingTests =
                         Expect.equal (clickActions 110 (inPanel kind button) state) [ action ] "panel shortcut action"
                 for kind, create, slot, field in
                     [
-                        PanelKind.Hub, sessions, "", FormField.HubQuery
-                        PanelKind.Tools, tools, "capabilities", FormField.CapabilityQuery
-                        PanelKind.PathPicker, picker, "", FormField.PathFilter
-                        PanelKind.Profiles, profiles, "", FormField.ProfileFilter
+                        PanelKind.Hub, sessions, PanelList.Hub, FormField.HubQuery
+                        PanelKind.Tools, tools, PanelList.Capabilities, FormField.CapabilityQuery
+                        PanelKind.PathPicker, picker, PanelList.Paths, FormField.PathFilter
+                        PanelKind.Profiles, profiles, PanelList.Profiles, FormField.ProfileFilter
                     ] do
                     testCase (
                         sprintf "%O opens on list and inline filter keeps rows stable through clear and close" kind
                     )
                     <| fun () ->
                         let state = create ()
-                        let listKey = PanelKeys.list kind slot
+                        let listKey = slot.terminalKey
 
                         Expect.equal
                             state.focusOrigin.key
@@ -445,7 +445,11 @@ let private existingTests =
                             next.focusOrigin.key
                             (Some(
                                 next.panel.Value.keyScope.key (
-                                    PanelKeys.list kind (if kind = PanelKind.Tools then "capabilities" else "")
+                                    (if kind = PanelKind.Tools then
+                                         PanelList.Capabilities
+                                     else
+                                         PanelList.Hub)
+                                        .terminalKey
                                 )
                             ))
                             "submit returns focus"
@@ -575,7 +579,7 @@ module private SheetGeometry =
                         let _, tree = frame width height ignore state
 
                         Expect.equal
-                            (find (PanelKeys.list PanelKind.Settings "settings-fields") tree).Bounds.Width
+                            (find (PanelList.SettingsFields.terminalKey) tree).Bounds.Width
                             (min 96 (width - 4))
                             "body measure is bounded in the actual layout"
 

@@ -1,0 +1,603 @@
+module internal Galatea.Agent.HostUnitTests
+
+open System
+open System.IO
+open System.Threading
+open System.Threading.Tasks
+open Expecto
+open Galatea.Agent
+open Galatea.TestSupport
+open HostTestSupport
+
+let tests =
+    testList
+        "unit"
+        [
+            testCaseTask "settlement I/O failure reaches waiters and host diagnostics after release"
+            <| fun () ->
+                task {
+                    use f = fixture id
+                    let session = createdIn f (settings PermissionMode.Ask)
+                    let call = call "c" "probe" "{}"
+                    let time = DateTimeOffset.UtcNow
+
+                    let origin =
+                        f.store.Append(session.id, MessageBody.Assistant(turn "" [ call ]), time)
+
+                    let row = f.store.CreateTask(session.id, call, TaskState.Running, origin.message.id)
+                    use runner = new HostTaskRunner(f.store, f.config, CancellationToken.None)
+
+                    let diagnosed =
+                        TaskCompletionSource<SessionId * exn>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let runtime = HostRuntime(fun id error -> diagnosed.SetResult(id, error))
+                    let failure = IOException "injected settlement failure"
+                    let mutable reported = false
+
+                    let completion, worker =
+                        runner.Start(
+                            row,
+                            CancellationToken.None,
+                            (fun _ -> true),
+                            (fun _ _ -> Task.FromResult(ToolResult.ofOutcome (Outcome.Returned []))),
+                            (fun _ -> raise failure),
+                            (fun outcome release ->
+                                release ()
+                                Expect.isNone outcome "uncommitted outcome withheld"
+                                Report.None),
+                            (fun _ -> reported <- true)
+                        )
+
+                    runtime.Track(session.id, worker)
+                    let! owner, error = diagnosed.Task.WaitAsync within
+                    Expect.equal owner session.id "correct Session"
+                    Expect.isTrue (obj.ReferenceEquals(error, failure)) "original exception"
+
+                    Expect.throwsT<IOException> (fun () -> completion.GetAwaiter().GetResult()) "faulted completion"
+
+                    Expect.equal runner.Counts (0, 0) "leaf slot released"
+                    Expect.isFalse (runner.IsActive row.id) "token removed"
+                    Expect.isFalse reported "no success notification"
+
+                    Expect.equal
+                        (f.store.Task row.id).Value.state
+                        TaskState.Running
+                        "durable state available for recovery"
+                }
+
+            testCaseTask "suspended settlement faults drain the turn and wait for throwing fault subscribers"
+            <| fun () ->
+                task {
+                    let entered =
+                        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let finish =
+                        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let announced =
+                        TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    use releaseSubscriber = new ManualResetEventSlim()
+                    let mutable executions = 0
+
+                    let adapter =
+                        tool "run" ToolKind.External Timeout.InfiniteTimeSpan (fun _ cancellation ->
+                            task {
+                                Interlocked.Increment(&executions) |> ignore
+                                entered.SetResult()
+                                do! finish.Task.WaitAsync cancellation
+                                return Outcome.Returned []
+                            })
+
+                    use f =
+                        fixture (fun config ->
+                            { config with
+                                toolSnapshot = fun () -> ToolSnapshot.defaults [ adapter ]
+                                publish =
+                                    fun event ->
+                                        config.publish event
+
+                                        match event with
+                                        | Event.SessionFault(_, message) ->
+                                            announced.SetResult message
+
+                                            if not (releaseSubscriber.Wait within) then
+                                                failtest "subscriber was never released"
+
+                                            invalidOp "injected subscriber fault"
+                                        | _ -> ()
+                            })
+
+                    let session = createdIn f (settings PermissionMode.Ask)
+                    f.model.Reply(fun _ -> turn "" [ call "c" "run" "{}" ])
+                    let receipt = sendWhenIdle f session.id "approve tool"
+                    do! settle f
+                    let record = f.store.Tasks session.id |> List.exactlyOne
+                    f.host.Answer(record.id, true) |> Result.defaultWith failtest
+                    do! entered.Task.WaitAsync within
+                    do! eventually (fun () -> not (f.host.IsStepping session.id)) "approved worker is parked"
+
+                    let execute sql =
+                        f.store.WriteTransaction(fun tx ->
+                            StoreSql.execute tx sql [] |> ignore
+                            Ok())
+                        |> Result.defaultWith failtest
+
+                    execute
+                        "CREATE TRIGGER refuse_settle BEFORE UPDATE OF done ON tasks WHEN NEW.done=1 BEGIN SELECT RAISE(ABORT,'suspended settle fault'); END"
+
+                    let steps = f.host.WhenStepsIdle within
+                    finish.SetResult()
+
+                    try
+                        let! message = announced.Task.WaitAsync within
+                        Expect.stringContains message "suspended settle fault" "fault reached the subscriber"
+                        let! idle = steps
+                        Expect.isTrue idle "suspended turn released its waiters"
+                        let! idle = f.host.WhenIdle TimeSpan.Zero
+                        Expect.isFalse idle "fault publication still owns work"
+                    finally
+                        releaseSubscriber.Set()
+
+                    do! settle f
+                    Expect.equal (f.store.Task record.id).Value.state TaskState.Running "no fabricated outcome"
+                    Expect.hasLength f.model.Requests 1 "failed settlement stops the turn"
+
+                    Expect.contains
+                        f.events
+                        (Event.TurnFinished(session.id, receipt.message.id))
+                        "client receipt released"
+
+                    (f.host :> IDisposable).Dispose()
+                    execute "DROP TRIGGER refuse_settle"
+                    use _restarted = new Host(f.store, f.config)
+                    let unknown = Outcome.Unknown Recovery.interrupted
+
+                    Expect.equal
+                        (f.store.Task record.id).Value.state
+                        (TaskState.Done unknown)
+                        "restart reconciles the row"
+
+                    Expect.contains
+                        (f.Bodies session.id)
+                        (MessageBody.Result("c", TaskReply.Finished unknown))
+                        "restart pairs the tool call"
+
+                    Expect.equal executions 1 "the approved effect was never replayed"
+                }
+
+            testCaseTask "host publishes settlement persistence failures without reporting a cancelled tool"
+            <| fun () ->
+                task {
+                    use f = fixture id
+                    let session = createdIn f (settings PermissionMode.Bypass)
+
+                    f.store.WriteTransaction(fun tx ->
+                        StoreSql.execute
+                            tx
+                            "CREATE TRIGGER refuse_settle BEFORE UPDATE OF done ON tasks WHEN NEW.done=1 BEGIN SELECT RAISE(ABORT,'injected settle fault'); END"
+                            []
+                        |> ignore
+
+                        Ok())
+                    |> Result.defaultWith failtest
+
+                    f.model.Reply(fun _ -> turn "" [ call "c" "probe" "{}" ])
+                    send f session.id "run tool"
+
+                    do!
+                        eventually
+                            (fun () ->
+                                f.events
+                                |> Seq.exists (function
+                                    | Event.SessionFault(id, reason) when id = session.id ->
+                                        reason.Contains("injected settle fault")
+                                    | _ -> false))
+                            "live fault publication"
+
+                    do! eventually (fun () -> not (f.host.IsStepping session.id)) "step released"
+                    let record = f.store.Tasks session.id |> List.exactlyOne
+                    Expect.equal record.state TaskState.Running "startup recovery owns the unfinished task"
+
+                    Expect.contains
+                        (f.Bodies session.id)
+                        (MessageBody.Result("c", TaskReply.Started(record.id, record.output)))
+                        "durable handle is preserved"
+
+                    Expect.equal f.model.Requests.Length 1 "failed inline settlement stops the current turn"
+                }
+
+            testCaseTask "server cooldown above the budget stops after one request and surfaces the wait"
+            <| fun () ->
+                task {
+                    use f = fixture id
+                    let session = createdIn f (settings PermissionMode.Ask)
+
+                    f.model.Fail
+                        {
+                            kind = ProviderErrorKind.RateLimit
+                            started = false
+                            message = "busy"
+                            retryAfter = Some(TimeSpan.FromSeconds 61.)
+                        }
+
+                    send f session.id "try"
+
+                    do!
+                        eventually
+                            (fun () ->
+                                f.Bodies session.id
+                                |> List.exists (function
+                                    | MessageBody.Notice reason -> reason.Contains("00:01:01")
+                                    | _ -> false))
+                            "cooldown notice"
+
+                    Expect.equal f.model.Requests.Length 1 "one provider request"
+
+                    Expect.isFalse
+                        (f.events
+                         |> Seq.exists (function
+                             | Event.Retry _ -> true
+                             | _ -> false))
+                        "no early retry scheduled"
+                }
+
+            testCaseTask "turn settlement can publish and query scheduling state with all 128 admission slots occupied"
+            <| fun () ->
+                task {
+                    let mutable inspect = ignore
+                    let checkedPublication = signal ()
+
+                    use f =
+                        fixture (fun c ->
+                            let publish event =
+                                c.publish event
+
+                                match event with
+                                | Event.SessionChanged _ -> inspect ()
+                                | _ -> ()
+
+                            { c with publish = publish })
+
+                    let session = createdIn f (settings PermissionMode.Ask)
+                    let runtime = f.host.Runtime
+                    let admission = runtime.Owner.AdmissionWriter
+
+                    inspect <-
+                        fun () ->
+                            if not checkedPublication.Task.IsCompleted then
+                                for _ in 1..128 do
+                                    Expect.isTrue
+                                        (admission.TryWrite ignore)
+                                        "fill ordinary admission without waking its reader"
+
+                                Expect.isFalse (admission.TryWrite ignore) "ordinary lane is full"
+
+                                Expect.isFalse (f.host.IsStepping session.id) "publication observes the released step"
+
+                                checkedPublication.SetResult()
+
+                    f.model.Reply(fun _ -> turn "side reply" [])
+                    let result = f.host.SideQuestion(session.id, "question", CancellationToken.None)
+
+                    try
+                        do! checkedPublication.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+                    finally
+                        runtime.Owner.Settle ignore
+
+                    let! answer = result.WaitAsync within
+                    Expect.isOk answer "the entire step and its tracked worker settle"
+                    do! settle f
+                }
+
+            testCaseTask "shutdown seals admission before a blocked cancellation callback and after disposal"
+            <| fun () ->
+                task {
+                    use f = fixture id
+                    let s = createdIn f (settings PermissionMode.Ask)
+                    let g = GroupId "sealed"
+                    f.host.CreateGroup(g, "before", []) |> Result.defaultWith failtest |> ignore
+                    let ready, canceling = signal (), signal ()
+                    use release = new ManualResetEventSlim()
+
+                    f.model.ReplyAsync(fun _ ct ->
+                        task {
+                            use _registration =
+                                ct.Register(fun () ->
+                                    canceling.TrySetResult() |> ignore
+                                    release.Wait(within) |> ignore)
+
+                            ready.SetResult()
+
+                            do! canceling.Task
+                            ct.ThrowIfCancellationRequested()
+
+                            return turn "unreachable" []
+                        })
+
+                    send f s.id "start"
+                    do! ready.Task.WaitAsync within
+                    let shutdown = Task.Run(fun () -> (f.host :> IDisposable).Dispose())
+
+                    let rejected () =
+                        let receipt = { id = "late"; digest = "digest" }
+                        Expect.isError (f.host.Send(s.id, [ Part.Text "late" ], receipt)) "no queue admission"
+
+                        Expect.isError
+                            (f.host.SendContext(s.id, Source.System "test", [ Part.Text "late" ]))
+                            "no context write"
+
+                        Expect.isError (f.host.CreateSession(settings PermissionMode.Ask)) "no new roots"
+                        Expect.isError (f.host.PostGroupMessage(g, "late", GroupDispatch.NoteOnly)) "no post"
+
+                        Expect.throwsT<ObjectDisposedException>
+                            (fun () -> f.host.SetBudget(s.id, Some 1L))
+                            "late budget change is rejected"
+
+                        Expect.isNone (f.store.Session s.id).Value.budget "no budget write"
+                        Expect.isNone (f.store.Received(s.id, receipt.id)) "no orphan client receipt"
+                        Expect.isFalse (f.store.HasQueued s.id) "no orphan queued input"
+
+                    try
+                        do! canceling.Task.WaitAsync within
+                        rejected ()
+                    finally
+                        release.Set()
+
+                    do! shutdown.WaitAsync within
+                    rejected ()
+                }
+
+            testCase "host disposal is idempotent"
+            <| fun () ->
+                use f = fixture id
+                (f.host :> IDisposable).Dispose()
+                (f.host :> IDisposable).Dispose()
+
+            testCaseTask "permission persistence leaves other Sessions responsive and fences closure"
+            <| fun () ->
+                task {
+                    for interrupt in [ false; true ] do
+                        use f = fixture id
+                        let session = createdIn f (settings PermissionMode.Ask)
+                        f.model.Reply(fun _ -> turn "permission" [ call "permission" "run" "make" ])
+                        send f session.id "run"
+                        do! settle f
+                        let prompt = f.store.Tasks session.id |> List.exactlyOne
+
+                        let entered =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        use release = new ManualResetEventSlim()
+
+                        let answering =
+                            Task.Run(fun () ->
+                                f.host.Answer(
+                                    prompt.id,
+                                    true,
+                                    beforeApprove =
+                                        (fun () ->
+                                            entered.SetResult()
+
+                                            if not (release.Wait within) then
+                                                failtest "persistence was not released"
+
+                                            Error "save failed")
+                                ))
+
+                        let mutable closing: Task option = None
+
+                        try
+                            do! entered.Task.WaitAsync within
+                            let other = Task.Run(fun () -> f.host.CreateSession(settings PermissionMode.Ask))
+                            let! created = other.WaitAsync(TimeSpan.FromSeconds 2.)
+                            Expect.isOk created "another Session does not wait for disk I/O"
+
+                            let started =
+                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let close =
+                                Task.Run(fun () ->
+                                    started.SetResult()
+
+                                    if interrupt then
+                                        f.host.Interrupt session.id
+                                    else
+                                        f.host.Close session.id)
+
+                            closing <- Some close
+                            do! started.Task.WaitAsync within
+                            do! Task.Delay 50
+
+                            Expect.isFalse close.IsCompleted "closure cannot invalidate the permission during save"
+
+                            Expect.equal
+                                (f.store.Task prompt.id).Value.state
+                                prompt.state
+                                "failed persistence has not approved the task"
+                        finally
+                            release.Set()
+
+                        let! answered = answering.WaitAsync within
+                        Expect.equal answered (Error "save failed") "the failure stays an expected refusal"
+
+                        for close in Option.toList closing do
+                            do! close.WaitAsync within
+                }
+
+            testCaseTask "admission failure cannot invalidate a permission while its rules are saving"
+            <| fun () ->
+                task {
+                    let targetEntered =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let saving =
+                        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    use failTarget = new ManualResetEventSlim()
+                    use finishSave = new ManualResetEventSlim()
+
+                    let broken =
+                        { tool "broken" ToolKind.Read TimeSpan.Zero (fun _ _ -> failtest "broken tool cannot run") with
+                            target =
+                                fun _ _ ->
+                                    targetEntered.SetResult()
+
+                                    if not (failTarget.Wait within) then
+                                        failtest "target was not released"
+
+                                    invalidOp "broken target"
+                        }
+
+                    use f =
+                        fixture (fun config ->
+                            { config with
+                                toolSnapshot =
+                                    fun () ->
+                                        { config.toolSnapshot () with
+                                            adapters = (config.toolSnapshot ()).adapters @ [ broken ]
+                                        }
+                            })
+
+                    let selected = settings PermissionMode.Ask
+
+                    let session =
+                        createdIn
+                            f
+                            { selected with
+                                tools = selected.tools.Add "broken"
+                            }
+
+                    f.model.Reply(fun _ -> turn "admit" [ call "permission" "run" "make"; call "broken" "broken" "{}" ])
+
+                    send f session.id "start"
+                    do! targetEntered.Task.WaitAsync within
+                    let prompt = f.store.Tasks session.id |> List.exactlyOne
+
+                    let answering =
+                        Task.Run(fun () ->
+                            f.host.Answer(
+                                prompt.id,
+                                true,
+                                beforeApprove =
+                                    (fun () ->
+                                        saving.SetResult()
+
+                                        if not (finishSave.Wait within) then
+                                            failtest "save was not released"
+
+                                        Error "save failed")
+                            ))
+
+                    try
+                        do! saving.Task.WaitAsync within
+                        failTarget.Set()
+                        do! Task.Delay 50
+
+                        let! other =
+                            Task.Run(fun () -> f.host.CreateSession selected).WaitAsync(TimeSpan.FromSeconds 2.)
+
+                        Expect.isOk
+                            other
+                            "admission cleanup does not hold the scheduling gate while waiting for persistence"
+
+                        Expect.equal
+                            (f.store.Task prompt.id).Value.state
+                            prompt.state
+                            "the permission stays valid through persistence"
+                    finally
+                        failTarget.Set()
+                        finishSave.Set()
+
+                    let! answered = answering.WaitAsync within
+                    Expect.equal answered (Error "save failed") "persistence failure is returned"
+                    do! settle f
+
+                    Expect.equal
+                        (f.store.Task prompt.id).Value.state
+                        (TaskState.Done Outcome.Cancelled)
+                        "cleanup cancels the uncommitted prompt after persistence finishes"
+                }
+
+            testCaseTask "a background shell returns a handle before later batches and notifies on completion"
+            <| fun () ->
+                task {
+                    let entered =
+                        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let release =
+                        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let shell =
+                        { tool "shell" ToolKind.Shell within (fun _ cancellation ->
+                              task {
+                                  entered.SetResult()
+                                  do! release.Task.WaitAsync cancellation
+                                  return Outcome.Returned [ Part.Text "shell finished" ]
+                              }) with
+                            inlineWait =
+                                fun arguments ->
+                                    if arguments = """{"background":true}""" then
+                                        TimeSpan.Zero
+                                    else
+                                        within
+                        }
+
+                    let follow =
+                        tool "follow" ToolKind.Edit within (fun _ _ ->
+                            Task.FromResult(Outcome.Returned [ Part.Text "follow finished" ]))
+
+                    use f =
+                        fixture (fun config ->
+                            { config with
+                                toolSnapshot =
+                                    fun () ->
+                                        { config.toolSnapshot () with
+                                            adapters = [ shell; follow ]
+                                        }
+                            })
+
+                    let session =
+                        createdIn
+                            f
+                            { settings PermissionMode.Bypass with
+                                tools = Set.ofList [ "shell"; "follow" ]
+                            }
+
+                    f.model.Reply(fun _ ->
+                        turn "work" [ call "first" "shell" """{"background":true}"""; call "second" "follow" "{}" ])
+
+                    f.model.Reply(fun _ -> turn "waiting" [])
+                    send f session.id "go"
+
+                    let! idle = f.host.WhenStepsIdle within
+                    Expect.isTrue idle "both batches answer while the shell is still blocked"
+                    do! entered.Task.WaitAsync within
+
+                    let record =
+                        f.store.Tasks session.id |> List.find (fun task -> task.callId = "first")
+
+                    Expect.equal record.state TaskState.Running "the shell keeps running"
+                    let bodies = f.Bodies session.id
+
+                    Expect.isTrue
+                        (hasResult "first" ((=) (TaskReply.Started(record.id, record.output))) bodies)
+                        "first call returns a handle"
+
+                    Expect.isTrue
+                        (hasResult
+                            "second"
+                            ((=) (TaskReply.Finished(Outcome.Returned [ Part.Text "follow finished" ])))
+                            bodies)
+                        "the next batch finishes before the shell"
+
+                    f.model.Reply(fun _ -> turn "done" [])
+                    release.SetResult()
+                    do! settle f
+
+                    Expect.equal
+                        (notifications (f.Bodies session.id) |> List.map fst)
+                        [ record.id ]
+                        "one completion notification"
+                }
+        ]

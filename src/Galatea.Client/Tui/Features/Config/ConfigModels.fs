@@ -76,6 +76,8 @@ type SettingsModel =
         pendingPick: (PanelId * FormField) option
     }
 
+    member this.Select value = { this with selected = Some value }
+
     static member Empty =
         {
             fields = Map.empty
@@ -87,14 +89,18 @@ type SettingsModel =
 
 type ConfigDetailModel =
     {
+        selected: string option
         detail: SettingsDetail
         settings: SettingsSnapshot option
         fields: Map<FormField, TextEditor>
         pendingPathField: (PanelId * ConfigFieldId) option
     }
 
+    member this.Select value = { this with selected = Some value }
+
     static member Create(detail, settings) =
         {
+            selected = None
             detail = detail
             settings = settings
             fields = Map.empty
@@ -124,16 +130,18 @@ type ModelPickerModel =
         }
 
 module internal ModelPickerModel =
-    let listKey =
-        {
-            panel = PanelKind.ModelPicker
-            slot = ""
-        }
-
     let modelKey provider model =
         defaultArg provider "" + ":model:" + model
 
     let customKey provider = defaultArg provider "" + ":custom"
+
+    let select value model =
+        { model with
+            selected = Some value
+            customModel =
+                model.customModel
+                |> Option.filter (fun (provider, _) -> value = customKey provider)
+        }
 
     let highlighted (settings: SettingsSnapshot option) activeProvider activeModel (model: ModelPickerModel) =
         match model.customModel, model.selected with
@@ -205,6 +213,8 @@ type ProfilesModel =
         pendingPick: (PanelId * string) option
     }
 
+    member this.Select value = { this with selected = Some value }
+
     static member Create names =
         {
             names = names
@@ -232,6 +242,8 @@ type ToolsModel =
         filter: TextEditor
         selected: string option
     }
+
+    member this.Select value = { this with selected = Some value }
 
     static member Empty =
         {

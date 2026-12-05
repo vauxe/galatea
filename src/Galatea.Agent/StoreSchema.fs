@@ -3,9 +3,13 @@ namespace Galatea.Agent
 module internal StoreSchema =
     let schemaVersion = 1L
 
-    let foreignKeyIndexes =
+    let auxiliaryIndexes =
         """CREATE INDEX IF NOT EXISTS tasks_turn ON tasks(turn_id);
-           CREATE INDEX IF NOT EXISTS worktrees_owner ON worktrees(owner_session_id);"""
+           CREATE INDEX IF NOT EXISTS worktrees_owner ON worktrees(owner_session_id);
+           CREATE INDEX IF NOT EXISTS tasks_status ON tasks(session_id,id) WHERE done=0;
+           CREATE INDEX IF NOT EXISTS sessions_status ON sessions(root_id, CASE WHEN parent_id IS NULL THEN '' ELSE id END) WHERE closed=0;
+           CREATE INDEX IF NOT EXISTS sessions_listing ON sessions(closed,last_activity_at DESC,id);
+           CREATE INDEX IF NOT EXISTS sessions_supplementary ON sessions(id) WHERE id GLOB '*[𐀀-􏿿]*';"""
 
     let schema =
         """

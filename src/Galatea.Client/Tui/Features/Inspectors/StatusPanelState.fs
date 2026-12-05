@@ -54,15 +54,38 @@ module internal StatusPanelState =
             yield "scroll"
         ]
 
-    let accept (scope: PanelKeyScope) focused status (state: StatusPanelState) =
+    let accept (scope: PanelKeyScope) focused append (status: HostStatusSnapshot) (state: StatusPanelState) =
+        let snapshot =
+            match append, state.snapshot with
+            | true, Some previous ->
+                // Only the page boundary can split one Session's ordered tasks.
+                let prepend (prior: HostSessionStatus) (remaining: HostSessionStatus list) =
+                    match remaining with
+                    | first :: rest when prior.session = first.session ->
+                        { first with
+                            tasks = prior.tasks @ first.tasks
+                        }
+                        :: rest
+                    | _ -> prior :: remaining
+
+                { status with
+                    sessions = List.foldBack prepend previous.sessions status.sessions
+                }
+            | _ -> status
+
         let next =
             { state with
-                snapshot = Some status
+                snapshot = Some snapshot
                 request = None
             }
 
         let outcome =
-            if hasSessions next && focused = Some(scope.key "scroll") then
+            if
+                not append
+                && not (hasSessions state)
+                && hasSessions next
+                && focused = Some(scope.key "scroll")
+            then
                 PanelOutcome.Focus
                     {
                         scope = scope

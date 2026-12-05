@@ -71,7 +71,7 @@ type HubModel =
         }
 
 module HubModel =
-    let listKey = "hub:list"
+    let listKey = PanelList.Hub.terminalKey
     let cancelKey = "hub:button:detail:cancel-delete"
 
     let query (model: HubModel) =

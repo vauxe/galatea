@@ -20,14 +20,10 @@ let private apply action = act action >> fst
 let private openDetail target =
     detail (DetailAction.Open target) >> fst
 
-let private collectionList =
-    {
-        panel = PanelKind.SettingsDetail
-        slot = ""
-    }
+let private collectionList = PanelList.ConfigCollection
 
-let private selectRow row =
-    apply (ClientAction.UpdatePanel(PanelAction.SelectList(collectionList, row)))
+let private selectRow row (state: ClientSnapshot) =
+    apply (ClientAction.PanelMessage(state.panel.Value.scope, PanelMsg.ConfigDetail(ListInput.Select row))) state
 
 let private field key value =
     apply (ClientAction.UpdatePanel(PanelAction.SetFieldText(FormField.Detail key, value)))
@@ -161,15 +157,15 @@ let private existingTests =
                     Expect.equal
                         collection.state
                         (PanelPage.SettingsDetail(
-                            ConfigDetailModel.Create(
-                                SettingsDetail.Collection SettingsCollection.Providers,
-                                Some renamed
-                            )
+                            ConfigDetailModel
+                                .Create(SettingsDetail.Collection SettingsCollection.Providers, Some renamed)
+                                .Select
+                                "provider:primary"
                         ))
                         "the collection displays the saved version"
 
                     Expect.equal
-                        (collection.listSelections.TryFind collectionList)
+                        (ClientConfigTestFixture.detailSelection collection)
                         (Some "provider:primary")
                         "saved row selected"
 
@@ -355,10 +351,10 @@ let private existingTests =
                     Expect.equal
                         returned.panel.Value.state
                         (PanelPage.SettingsDetail(
-                            ConfigDetailModel.Create(
-                                SettingsDetail.Collection SettingsCollection.Providers,
-                                Some deleted
-                            )
+                            ConfigDetailModel
+                                .Create(SettingsDetail.Collection SettingsCollection.Providers, Some deleted)
+                                .Select
+                                "provider:primary"
                         ))
                         "delete returns to the refreshed provider list"
 
@@ -675,7 +671,10 @@ let private existingTests =
                     Expect.equal
                         returned.panel.Value.state
                         (PanelPage.SettingsDetail(
-                            ConfigDetailModel.Create(SettingsDetail.Collection SettingsCollection.Mcp, Some cleared)
+                            ConfigDetailModel
+                                .Create(SettingsDetail.Collection SettingsCollection.Mcp, Some cleared)
+                                .Select
+                                "add"
                         ))
                         "delete returns to the refreshed mount list"
 
@@ -710,7 +709,7 @@ let private existingTests =
                     let returned, _ = receive (ServerFrame.Reply(HostReply.Settings(id, saved))) saving
 
                     Expect.equal
-                        (returned.panel.Value.listSelections.TryFind collectionList)
+                        (ClientConfigTestFixture.detailSelection returned.panel.Value)
                         (Some "0")
                         "the surviving mount is selected"
 
@@ -741,7 +740,7 @@ let private existingTests =
                     let returned, _ = receive (ServerFrame.Reply(HostReply.Settings(id, saved))) saving
 
                     Expect.equal
-                        (returned.panel.Value.listSelections.TryFind collectionList)
+                        (ClientConfigTestFixture.detailSelection returned.panel.Value)
                         (Some(group.key + ":add"))
                         "selection stays in Stop"
 
@@ -831,18 +830,14 @@ let private existingTests =
                         Expect.equal
                             returned.panel.Value.state
                             (PanelPage.SettingsDetail(
-                                ConfigDetailModel.Create(SettingsDetail.Collection SettingsCollection.Hooks, Some moved)
+                                ConfigDetailModel
+                                    .Create(SettingsDetail.Collection SettingsCollection.Hooks, Some moved)
+                                    .Select(group.key + ":0")
                             ))
                             "move returns to the refreshed hook list"
 
-                        let list =
-                            {
-                                panel = PanelKind.SettingsDetail
-                                slot = ""
-                            }
-
                         Expect.equal
-                            (returned.panel.Value.listSelections.TryFind list)
+                            (ClientConfigTestFixture.detailSelection returned.panel.Value)
                             (Some(group.key + ":0"))
                             "focus follows the moved hook"
 
@@ -1834,7 +1829,7 @@ module private ReadOnlyPanels =
                     let id =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.HostStatus id) -> Some id
+                            | ClientEffect.Send(Request.HostStatus(id, None, None)) -> Some id
                             | _ -> None)
 
                     let status =

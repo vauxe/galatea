@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1327,11 +1328,11 @@ API int avatar_gpu_texture(Renderer *r, int index, int width, int height,
       float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f, sum3 = 0.f; int n = 0;
       for (int sy = y * height / nh; sy < (y + 1) * height / nh; sy++)
         for (int sx = x * width / nw; sx < (x + 1) * width / nw; sx++) {
-          const unsigned char *p = rgba + ((size_t)sy * width + sx) * 4;
-          float a = (float)p[3] * (1.f / 255.f);
-          sum0 += g_decode_lut[p[0]] * a;
-          sum1 += g_decode_lut[p[1]] * a;
-          sum2 += g_decode_lut[p[2]] * a;
+          const unsigned char *pixel = rgba + ((size_t)sy * width + sx) * 4;
+          float a = (float)pixel[3] * (1.f / 255.f);
+          sum0 += g_decode_lut[pixel[0]] * a;
+          sum1 += g_decode_lut[pixel[1]] * a;
+          sum2 += g_decode_lut[pixel[2]] * a;
           sum3 += a;
           n++;
         }
@@ -1941,13 +1942,43 @@ static int material_visible(Renderer *r, Material *m, float minimum, float maxim
   return hi >= minimum - 0.00001f && lo <= maximum + 0.00001f;
 }
 
+typedef struct AvatarFrameDescriptor {
+  float target[3];
+  float distance;
+  float yaw;
+  float pitch;
+  float pixel_aspect;
+  float floor_anchor[2];
+  float zoom;
+  float far_plane;
+  float model_height;
+  float shadow_scale;
+  float head_position[3];
+  float head_radius;
+  float head_forward[3];
+} AvatarFrameDescriptor;
+_Static_assert(sizeof(AvatarFrameDescriptor) == 80, "Avatar frame descriptor size");
+_Static_assert(offsetof(AvatarFrameDescriptor, target) == 0, "Target offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, distance) == 12, "Distance offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, yaw) == 16, "Yaw offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, pitch) == 20, "Pitch offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, pixel_aspect) == 24, "PixelAspect offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, floor_anchor) == 28, "FloorAnchor offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, zoom) == 36, "Zoom offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, far_plane) == 40, "FarPlane offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, model_height) == 44, "ModelHeight offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, shadow_scale) == 48, "ShadowScale offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, head_position) == 52, "HeadPosition offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, head_radius) == 64, "HeadRadius offset");
+_Static_assert(offsetof(AvatarFrameDescriptor, head_forward) == 68, "HeadForward offset");
+
 /* Compute texel-snapped adaptive shadow sphere for portrait/close-up framing. */
-static void compute_shadow_volume(const Renderer *r, const float *p, float out_volume[4]) {
+static void compute_shadow_volume(const Renderer *r, const AvatarFrameDescriptor *descriptor, float out_volume[4]) {
   float cx = r->lighting[8], cy = r->lighting[9], cz = r->lighting[10];
   float radius = r->lighting[11];
-  float scale = p[12];
+  float scale = descriptor->shadow_scale;
   if (scale > 0.f && scale < 0.99f) {
-    cx = p[0]; cy = p[1]; cz = p[2];
+    cx = descriptor->target[0]; cy = descriptor->target[1]; cz = descriptor->target[2];
     radius = fmaxf(0.01f, radius * scale);
   }
   float lx = r->lighting[0], ly = r->lighting[1], lz = r->lighting[2];
@@ -1976,35 +2007,36 @@ static void compute_shadow_volume(const Renderer *r, const float *p, float out_v
 }
 
 static int submit(Renderer *r, int grid_width, int grid_height, int requested_scale, int out_width,
-                  int out_height, const float *p, int output_mode) {
+                  int out_height, const AvatarFrameDescriptor *descriptor, int output_mode) {
   if (r->readback) return fail(r, "A readback is already pending.");
   if (r->software_adapter && output_mode <= 1) requested_scale = 1;
-  if (!p) return fail(r, "Missing frame parameters.");
+  if (!descriptor) return fail(r, "Missing frame parameters.");
   if (atomic_load(&r->lifecycle.failed) ||
       !resize(r, grid_width, grid_height, requested_scale, out_width, out_height, output_mode))
     return 0;
   /* Scene passes run on the supersampled target; downsampling restores the 8x16 grid. */
   int width = r->target_width, height = r->target_height;
   float frame[48] = {0};
-  frame[0] = p[0]; frame[1] = p[1]; frame[2] = p[2];
-  frame[4] = cosf(p[4]); frame[5] = sinf(p[4]);
-  frame[6] = cosf(p[5]); frame[7] = sinf(p[5]);
-  frame[8] = p[3];
-  frame[9] = 3.14f * (float)height / ((float)width * p[6]);
-  frame[10] = p[10];
-  frame[11] = p[11]; /* modelHeight */
+  memcpy(frame, descriptor->target, sizeof(descriptor->target));
+  frame[4] = cosf(descriptor->yaw); frame[5] = sinf(descriptor->yaw);
+  frame[6] = cosf(descriptor->pitch); frame[7] = sinf(descriptor->pitch);
+  frame[8] = descriptor->distance;
+  frame[9] = 3.14f * (float)height / ((float)width * descriptor->pixel_aspect);
+  frame[10] = descriptor->far_plane;
+  frame[11] = descriptor->model_height; /* modelHeight */
   frame[12] = (float)width; frame[13] = (float)height;
-  frame[14] = p[6]; frame[15] = p[9];
+  frame[14] = descriptor->pixel_aspect; frame[15] = descriptor->zoom;
   /* The floor-shadow anchor arrives in grid pixels; targets are supersampled. */
-  frame[16] = p[7] * (float)r->scale; frame[17] = p[8] * (float)r->scale; frame[18] = 0.f;
+  frame[16] = descriptor->floor_anchor[0] * (float)r->scale; frame[17] = descriptor->floor_anchor[1] * (float)r->scale; frame[18] = 0.f;
   memcpy(frame + 20, r->lighting, 8 * sizeof(float));
-  compute_shadow_volume(r, p, frame + 28);
+  compute_shadow_volume(r, descriptor, frame + 28);
   frame[32] = 1.f;
   frame[33] = r->lighting[12];
   frame[34] = r->lighting[13];
   frame[35] = 0.f;
-  memcpy(frame + 36, p + 13, 4 * sizeof(float)); /* headWorldPos + headRadius */
-  frame[40] = p[17]; frame[41] = p[18]; frame[42] = p[19]; /* headForward */
+  memcpy(frame + 36, descriptor->head_position, sizeof(descriptor->head_position));
+  frame[39] = descriptor->head_radius;
+  memcpy(frame + 40, descriptor->head_forward, sizeof(descriptor->head_forward));
   memcpy(frame + 44, r->post, 4 * sizeof(float));
   StageUniform options = {(uint32_t)grid_width / 8, (uint32_t)grid_height / 16,
                          (uint32_t)!r->history, r->mode, r->color_mode, r->backdrop_rgb,
@@ -2350,22 +2382,22 @@ API int avatar_gpu_collect_capture(Renderer *r, uint32_t *out, size_t bytes,
 }
 
 API int avatar_gpu_submit_cells(Renderer *r, const float *vertices, int columns,
-                                int rows, const float *p) {
+                                int rows, const AvatarFrameDescriptor *descriptor) {
   if (columns < 1 || rows < 1 || columns > 1024 || rows > 1024)
     return fail(r, "Invalid terminal grid dimensions.");
   if (vertices) return fail(r, "CPU vertex uploads are unsupported.");
-  return submit(r, columns * 8, rows * 16, 2, 0, 0, p, 0);
+  return submit(r, columns * 8, rows * 16, 2, 0, 0, descriptor, 0);
 }
 
-API int avatar_gpu_submit_capture(Renderer *r, int columns, int rows, const float *p) {
+API int avatar_gpu_submit_capture(Renderer *r, int columns, int rows, const AvatarFrameDescriptor *descriptor) {
   if (columns < 1 || rows < 1 || columns > 1024 || rows > 1024 ||
       (size_t)columns * rows > 262144)
     return fail(r, "Invalid diagnostic grid dimensions.");
-  return submit(r, columns * 8, rows * 16, 2, 0, 0, p, 1);
+  return submit(r, columns * 8, rows * 16, 2, 0, 0, descriptor, 1);
 }
 
 /* Graphics frames return fitted cells for hit-testing plus pixels area-filtered to width x height. */
-API int avatar_gpu_submit_graphics(Renderer *r, int columns, int rows, int width, int height, const float *p) {
+API int avatar_gpu_submit_graphics(Renderer *r, int columns, int rows, int width, int height, const AvatarFrameDescriptor *descriptor) {
   if (columns < 1 || rows < 1 || columns > 1024 || rows > 1024 ||
       (size_t)columns * rows > 262144)
     return fail(r, "Invalid graphics grid dimensions.");
@@ -2373,13 +2405,13 @@ API int avatar_gpu_submit_graphics(Renderer *r, int columns, int rows, int width
     return fail(r, "Invalid graphics output dimensions.");
   int scale_x = (width + columns * 8 - 1) / (columns * 8), scale_y = (height + rows * 16 - 1) / (rows * 16);
   int scale = scale_x > scale_y ? scale_x : scale_y;
-  return submit(r, columns * 8, rows * 16, scale < 2 ? 2 : scale, width, height, p, 3);
+  return submit(r, columns * 8, rows * 16, scale < 2 ? 2 : scale, width, height, descriptor, 3);
 }
 
-API int avatar_gpu_submit_pixels(Renderer *r, int width, int height, const float *p) {
+API int avatar_gpu_submit_pixels(Renderer *r, int width, int height, const AvatarFrameDescriptor *descriptor) {
   if (width < 8 || height < 16 || width > 8192 || height > 8192)
     return fail(r, "Invalid pixel viewport dimensions.");
-  return submit(r, width, height, 2, 0, 0, p, 2);
+  return submit(r, width, height, 2, 0, 0, descriptor, 2);
 }
 
 API int avatar_gpu_collect_pixels(Renderer *r, uint32_t *samples, size_t bytes) {

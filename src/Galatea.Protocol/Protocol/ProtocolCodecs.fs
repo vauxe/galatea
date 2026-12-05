@@ -102,6 +102,8 @@ let hostTaskState =
     |> List.map (fun value -> value, value.key)
     |> J.enumeration
 
+let statusCursor = J.utf8String 4096
+
 let hostTaskStatus: J.Codec<HostTaskStatus> =
     J.record (fun task_id name state elapsed_ms ->
         {
@@ -111,7 +113,7 @@ let hostTaskStatus: J.Codec<HostTaskStatus> =
             elapsed_ms = elapsed_ms
         })
     |> J.req "task_id" J.string (fun (x: HostTaskStatus) -> x.task_id)
-    |> J.req "name" J.string _.name
+    |> J.req "name" displayText _.name
     |> J.req "state" hostTaskState _.state
     |> J.opt "elapsed_ms" J.int64 _.elapsed_ms
     |> J.objectCodec
@@ -154,8 +156,8 @@ let hostSessionStatus: J.Codec<HostSessionStatus> =
     |> J.req "selector" J.string _.selector
     |> J.opt "parent" J.string _.parent
     |> J.opt "title" displayText _.title
-    |> J.req "workdir" J.string _.workdir
-    |> J.req "model" J.string _.model
+    |> J.req "workdir" displayText _.workdir
+    |> J.req "model" displayText _.model
     |> J.req "state" sessionRunState _.state
     |> J.req "stepping" J.bool _.stepping
     |> J.req "turn_steps" J.int _.turn_steps
@@ -180,6 +182,7 @@ let hostStatusSnapshot: J.Codec<HostStatusSnapshot> =
             leaf_tasks_running
             leaf_tasks_pending
             leaf_tasks_limit
+            cursor
             sessions ->
             {
                 instance = instance
@@ -191,6 +194,7 @@ let hostStatusSnapshot: J.Codec<HostStatusSnapshot> =
                 sessions_dir_bytes = sessions_dir_bytes
                 leaf_tasks_running = leaf_tasks_running
                 leaf_tasks_pending = leaf_tasks_pending
+                cursor = cursor
                 leaf_tasks_limit = leaf_tasks_limit
                 sessions = sessions
             })
@@ -204,6 +208,7 @@ let hostStatusSnapshot: J.Codec<HostStatusSnapshot> =
     |> J.req "leaf_tasks_running" J.int _.leaf_tasks_running
     |> J.req "leaf_tasks_pending" J.int _.leaf_tasks_pending
     |> J.req "leaf_tasks_limit" J.int _.leaf_tasks_limit
+    |> J.opt "cursor" statusCursor _.cursor
     |> J.req "sessions" (J.list hostSessionStatus) _.sessions
     |> J.objectCodec
     |> J.named "HostStatusSnapshot"
@@ -2439,6 +2444,7 @@ let problemCode =
     [
         ProblemCode.InvalidRequest
         ProblemCode.Refused
+        ProblemCode.Conflict
         ProblemCode.NotFound
         ProblemCode.ActiveSubtree
         ProblemCode.TooLarge

@@ -558,8 +558,7 @@ module internal PrintClient =
                         text = text
                         attachments = []
                         context_only = false
-                        require_idle = Some true
-                        idle_overrides = overrides
+                        admission = MessageAdmission.RequireIdle overrides
                     }
 
             let buffered = TurnBuffer(session)

@@ -603,8 +603,14 @@ let tests =
                         let list =
                             items
                             |> List.map PanelListRow.Item
-                            |> PanelWidgets.renderGroupedMenuList frame "settings-fields" frame.height id
-                            |> findList (PanelKeys.list PanelKind.Settings "settings-fields")
+                            |> PanelWidgets.renderGroupedMenuList
+                                frame
+                                PanelList.SettingsFields
+                                None
+                                ignore
+                                frame.height
+                                id
+                            |> findList (PanelList.SettingsFields.terminalKey)
                             |> Option.defaultWith (fun () -> failtest "missing settings list")
 
                         let firstSplit, firstTone = list.ValueColumns[0].Value
@@ -717,8 +723,24 @@ let tests =
                         let browser = initial |> act (ClientAction.OpenPanel PanelKind.Hub) |> fst
                         let opened = browser |> act (ClientAction.OpenPanel PanelKind.Question) |> fst
 
+                        let row = session.session + ":first:1"
+
+                        let selected =
+                            opened
+                            |> act (
+                                ClientAction.PanelMessage(opened.panel.Value.scope, PanelMsg.SelectQuestionOption row)
+                            )
+                            |> fst
+
+                        let reopened = selected |> act (ClientAction.OpenPanel PanelKind.Question) |> fst
+
+                        Expect.equal
+                            reopened.panel.Value.state
+                            (PanelPage.Question(QuestionModel.Private(Some(question "first"), Some row)))
+                            "refresh retains the same question's option"
+
                         let changed =
-                            { opened with
+                            { reopened with
                                 sessions =
                                     opened.sessions.observe
                                         DetailSource.Read
@@ -738,7 +760,7 @@ let tests =
 
                         Expect.equal
                             refreshed.panel.Value.state
-                            (PanelPage.Question(QuestionModel.Private(Some(question "next"))))
+                            (PanelPage.Question(QuestionModel.Private(Some(question "next"), None)))
                             "refresh shows the current question"
 
                         let returned = refreshed |> act ClientAction.ClosePanel |> fst
@@ -843,8 +865,6 @@ let tests =
                                     Some
                                         { original.panel.Value with
                                             state = PanelPage.Hub previousModel
-                                            listSelections =
-                                                Map.ofList [ { panel = PanelKind.Hub; slot = "" }, "session-a" ]
                                         }
                                 interaction =
                                     { original.interaction with
@@ -852,7 +872,7 @@ let tests =
                                             { original.interaction.terminal with
                                                 View =
                                                     original.interaction.terminal.View.WithScroll(
-                                                        original.panel.Value.listViewKey "",
+                                                        original.panel.Value.listViewKey PanelList.Hub,
                                                         7
                                                     )
                                             }
@@ -870,7 +890,7 @@ let tests =
                                             { attention.interaction.terminal with
                                                 View =
                                                     attention.interaction.terminal.View.WithScroll(
-                                                        attention.panel.Value.listViewKey "",
+                                                        attention.panel.Value.listViewKey PanelList.Hub,
                                                         2
                                                     )
                                             }
@@ -897,12 +917,7 @@ let tests =
                             "selected Session returns"
 
                         Expect.equal
-                            restored.panel.Value.listSelections[{ panel = PanelKind.Hub; slot = "" }]
-                            "session-a"
-                            "selection identity returns"
-
-                        Expect.equal
-                            restored.interaction.terminal.View.Scrolls[restored.panel.Value.listViewKey ""]
+                            restored.interaction.terminal.View.Scrolls[restored.panel.Value.listViewKey PanelList.Hub]
                             7
                             "browser scroll returns"
 

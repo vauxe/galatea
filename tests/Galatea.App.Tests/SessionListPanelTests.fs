@@ -826,7 +826,7 @@ let private existingTests =
                     let request =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.HostStatus id) -> Some id
+                            | ClientEffect.Send(Request.HostStatus(id, None, None)) -> Some id
                             | _ -> None)
 
                     let rows =

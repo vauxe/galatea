@@ -213,27 +213,55 @@ module internal UnixFileStatus =
             | 2 -> None
             | error -> raise (IOException($"Cannot open '{relative}': {(Win32Exception error).Message}"))
 
+    let failIo operation (code: int) =
+        let error = Win32Exception code
+        let message = $"Cannot {operation}: {error.Message}"
+
+        if code = 13 || code = 1 then
+            raise (UnauthorizedAccessException(message, error))
+
+        raise (IOException(message, error))
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int private fsync(int fd)
+
+    let sync fd =
+        if fsync fd <> 0 then
+            failIo "sync directory" (Marshal.GetLastPInvokeError())
+
+    let withSyncDirectory directory action =
+        let fd = openat (cwd (), directory, (openFlags ()).openDirectory)
+
+        if fd < 0 then
+            failIo "open directory" (Marshal.GetLastPInvokeError())
+
+        use handle = new SafeFileHandle(nativeint fd, true)
+        action (descriptor handle)
+
+    let syncDirectory directory = withSyncDirectory directory sync
+
     type StoreLockMode =
         | Shared = 1 // LOCK_SH
         | Exclusive = 2 // LOCK_EX
 
-    let private lockStoreHandle (mode: StoreLockMode) (handle: SafeFileHandle) =
+    let private lockHandle name (mode: StoreLockMode) (handle: SafeFileHandle) =
         try
             let fd = descriptor handle
 
             if descriptorType fd <> 0x8000 then
-                raise (IOException "Expected a regular store.lock file.")
+                raise (IOException $"Expected a regular {name} file.")
 
             if flock (fd, int mode ||| 4 (* LOCK_NB *) ) <> 0 then
-                raise (IOException("Cannot acquire store.lock.", Win32Exception(Marshal.GetLastPInvokeError())))
+                raise (IOException($"Cannot acquire {name}.", Win32Exception(Marshal.GetLastPInvokeError())))
 
             handle
         with _ ->
             handle.Dispose()
             reraise ()
 
-    let tryStoreLock parent path mode =
-        tryOpenAt parent path "store.lock" |> Option.map (lockStoreHandle mode)
+    let tryLock parent path mode =
+        tryOpenAt parent path path
+        |> Option.map (lockHandle (Path.GetFileName path) mode)
 
     // The runtime shim supplies open(2)'s variadic mode argument on both Darwin and Linux.
     [<DllImport("System.Native", SetLastError = true)>]
@@ -242,24 +270,25 @@ module internal UnixFileStatus =
     let matchesEntry handle path =
         inspect (descriptor handle) "" = entry path
 
-    let openStoreLock path mode createNew =
+    let openLock path mode createNew =
+        let name = Path.GetFileName(path: string)
         // PAL_O_RDONLY | PAL_O_CLOEXEC | PAL_O_CREAT | PAL_O_EXCL | PAL_O_NOFOLLOW
         let fd = SystemNative_Open(path, 0x10 ||| 0x20 ||| 0x40 ||| 0x200, 0o600)
 
         let handle =
             if fd <> -1n then
-                lockStoreHandle mode (new SafeFileHandle(fd, true))
+                lockHandle name mode (new SafeFileHandle(fd, true))
             else
                 match Marshal.GetLastPInvokeError() with
                 | 17 when not createNew ->
-                    tryStoreLock -1 path mode
+                    tryLock -1 path mode
                     |> Option.defaultWith (fun () ->
-                        raise (IOException "The store.lock file disappeared while opening the store."))
-                | error -> raise (IOException("Cannot open store.lock.", Win32Exception error))
+                        raise (IOException $"The {name} file disappeared while opening it."))
+                | error -> raise (IOException($"Cannot open {name}.", Win32Exception error))
 
         try
             if not (matchesEntry handle path) then
-                raise (IOException "The store.lock file changed while opening the store.")
+                raise (IOException $"The {name} file changed while opening it.")
 
             handle
         with _ ->

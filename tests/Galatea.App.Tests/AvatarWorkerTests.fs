@@ -99,7 +99,7 @@ let private fake mode marker (received: AvatarOptions) =
         File.WriteAllText(marker + ".tmp", string Environment.ProcessId + "\n" + name)
         File.Move(marker + ".tmp", marker, true)
 
-        if mode = name || (mode = "late-frame" && name = "shutdown") then
+        if mode = name then
             Thread.Sleep Timeout.Infinite
 
     phase "startup"
@@ -121,10 +121,6 @@ let private fake mode marker (received: AvatarOptions) =
 
         member _.Render(_, columns, rows, _, _, _) =
             phase "render"
-
-            if mode = "late-frame" then
-                while not (File.Exists(marker + ".release")) do
-                    Thread.Sleep 5
 
             if mode = "crash" then
                 Environment.Exit 7
@@ -264,41 +260,59 @@ let tests =
             testList
                 "unit"
                 [
-                    testCaseTask "a late frame and a stuck stop share the view shutdown deadline"
+                    testCaseTask "view closes the renderer with the expired coordinator grace"
                     <| fun () ->
                         temporary (fun root ->
                             task {
-                                let marker = Path.Combine(root, "worker")
-                                use renderer = new WorkerRenderer(options, launch = launch "late-frame" marker)
-                                use view = new AvatarView(options, renderer, ignore)
-                                view.Publish(60, 13, AvatarInteraction.create options, ClientState.create root "main")
-                                view.Start()
-                                let! pid = workerInPhase marker (Some "render")
-                                let grace = WorkerProcess.deadlines.Shutdown
+                                let entered =
+                                    TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                                let releaseFrame =
-                                    task {
-                                        do! Task.Delay(grace - TimeSpan.FromMilliseconds 500.)
-                                        File.WriteAllText(marker + ".release", "")
+                                let elapsed = Stopwatch()
+                                let mutable cancelledAtClose = None
+
+                                let renderer =
+                                    { new IAvatarRenderer with
+                                        member _.Description = "Controlled frame"
+                                        member _.IsSoftware = true
+                                        member _.ModelHeight = 2.f
+                                        member _.Pan(_, _, _, _, state) = state
+
+                                        member _.Render(request, token) =
+                                            task {
+                                                entered.TrySetResult() |> ignore
+                                                do! Task.Delay(Timeout.Infinite, token).WaitAsync(watchdog)
+                                                return new CellFrame(request.Columns, request.Rows)
+                                            }
+
+                                        member _.Close token =
+                                            cancelledAtClose <- Some token.IsCancellationRequested
                                     }
 
-                                let timer = Stopwatch.StartNew()
-                                (view :> IDisposable).Dispose()
-                                let elapsed = timer.Elapsed
-                                do! releaseFrame
-                                Expect.equal (File.ReadAllLines(marker).[1]) "shutdown" "the worker received stop"
-                                Expect.isTrue (exited pid) "the fixture hangs forever in shutdown until killed"
+                                let view = new AvatarView(options, renderer, ignore)
 
-                                if OperatingSystem.IsLinux() then
-                                    Expect.isFalse (Directory.Exists $"/proc/{pid}") "Dispose also reaped the PID"
+                                try
+                                    view.Publish(
+                                        60,
+                                        13,
+                                        AvatarInteraction.create options,
+                                        ClientState.create root "main"
+                                    )
 
-                                Expect.isGreaterThanOrEqual
-                                    elapsed
-                                    (grace - TimeSpan.FromMilliseconds 50.)
-                                    "stop got the remaining grace"
+                                    view.Start()
+                                    do! entered.Task.WaitAsync watchdog
+                                finally
+                                    elapsed.Start()
+                                    (view :> IDisposable).Dispose()
+                                    elapsed.Stop()
 
-                                Expect.isLessThan elapsed (grace + TimeSpan.FromMilliseconds 500.) "no second grace"
+                                Expect.isLessThan
+                                    elapsed.Elapsed
+                                    (WorkerProcess.deadlines.Shutdown * 1.5)
+                                    "disposal spends a single grace period"
+
+                                Expect.equal cancelledAtClose (Some true) "Close shares the coordinator deadline"
                             })
+
                     testCase "camera cursor rejects every truncated prefix and trailing data" (fun () ->
                         let camera: WorkerCamera =
                             {
@@ -845,30 +859,31 @@ let tests =
                                         })
 
                         }
-                    testCaseTask "hung GPU destruction cannot block client disposal"
+                    testCaseTask "cancelling a stuck worker shutdown kills and reaps the rendering process"
                     <| fun () ->
-                        task {
-                            do!
-                                temporary (fun root ->
-                                    task {
-                                        let marker = Path.Combine(root, "worker")
+                        temporary (fun root ->
+                            task {
+                                let marker = Path.Combine(root, "worker")
+                                use renderer = new WorkerRenderer(options, launch = launch "shutdown" marker)
+                                use! _frame = renderer.Render(request, CancellationToken.None).WaitAsync(watchdog)
+                                let! pid = workerInPhase marker (Some "render")
+                                use grace = new CancellationTokenSource()
+                                let closing = Task.Run(fun () -> (renderer :> IAvatarRenderer).Close grace.Token)
 
-                                        use renderer =
-                                            new WorkerRenderer(
-                                                options,
-                                                launch = launch "shutdown" marker,
-                                                deadlines = deadlines
-                                            )
+                                try
+                                    let! stopping = workerInPhase marker (Some "shutdown")
+                                    Expect.equal stopping pid "the rendering worker entered shutdown"
+                                    Expect.isFalse closing.IsCompleted "shutdown awaits cancellation"
+                                finally
+                                    grace.Cancel()
 
-                                        use! _frame = renderer.Render(request, CancellationToken.None)
-                                        let! pid = workerPid marker
-                                        let elapsed = Stopwatch.StartNew()
-                                        (renderer :> IDisposable).Dispose()
-                                        Expect.isLessThan elapsed.Elapsed watchdog "bounded cleanup"
-                                        return! waitFor "worker forced exit" (fun () -> exited pid)
-                                    })
+                                do! closing.WaitAsync watchdog
+                                Expect.isTrue (exited pid) "Close waited for the worker to exit"
 
-                        }
+                                if OperatingSystem.IsLinux() then
+                                    Expect.isFalse (Directory.Exists $"/proc/{pid}") "Close reaped the PID"
+                            })
+
                     testCaseTask "failed GPU destruction is reported after worker exit"
                     <| fun () ->
                         task {

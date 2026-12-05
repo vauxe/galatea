@@ -167,14 +167,13 @@ let internal checkReport requireExecuted (path: string) =
 
     executed, skipped, failures, errors
 
-let private filteredTerminal repo label filter environment timeout =
+let private filtered repo suite label arguments environment timeout verify =
     let directory = Path.Combine(repo, "artifacts", "test-results")
     Directory.CreateDirectory directory |> ignore
 
-    let project =
-        Path.Combine(repo, "tests", "Galatea.Terminal.Tests", "Galatea.Terminal.Tests.fsproj")
+    let project = Path.Combine(repo, "tests", suite, suite + ".fsproj")
 
-    let report = Path.Combine(directory, $"Galatea.Terminal.Tests-{label}.xml")
+    let report = Path.Combine(directory, $"{suite}-{label}.xml")
     let log = Path.ChangeExtension(report, ".log")
     File.Delete report
 
@@ -184,18 +183,40 @@ let private filteredTerminal repo label filter environment timeout =
                 environment
                 repo
                 (targetPath repo project log)
-                [ "--filter"; filter; "--junit-summary"; report ]
+                (arguments @ [ "--junit-summary"; report ])
                 timeout
                 log
 
         if code <> 0 then
-            failwithf "Terminal %s tests exited with %d." label code
+            failwithf "%s tests exited with %d." label code
 
-        let executed, _, failures, errors = checkReport true report
-        printfn "Terminal %s results: %d executed, %d failures, %d errors" label executed failures errors
+        let executed, skipped, _, _ = checkReport true report
+        verify executed skipped
+        printfn "%s: %d executed, %d skipped" label executed skipped
     with _ ->
         reportFailure log
         reraise ()
+
+let private filteredTerminal repo label filter environment timeout =
+    filtered repo "Galatea.Terminal.Tests" label [ "--filter"; filter ] environment timeout (fun _ _ -> ())
+
+let avatarAbi repo =
+    let name =
+        "Galatea.App.avatar.unit.native bridge rejects malformed asset tables before adapter selection"
+
+    filtered
+        repo
+        "Galatea.App.Tests"
+        "avatar-abi"
+        [ "--run"; name ]
+        []
+        (TimeSpan.FromSeconds 60.)
+        (fun executed skipped ->
+            if executed <> 1 || skipped <> 0 then
+                failwithf
+                    "Expected the native asset-table ABI case to execute once, got %d executed and %d skipped."
+                    executed
+                    skipped)
 
 let terminalDevice repo =
     filteredTerminal repo "device" "Galatea.Terminal.terminal device" [] (TimeSpan.FromSeconds 60.)

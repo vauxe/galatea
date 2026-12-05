@@ -103,7 +103,8 @@ let handle directory startup request =
 
     match request with
     | SettingsRequest.Get workdir -> state.Get workdir
-    | SettingsRequest.Update(expectedVersion, sections) -> state.Update(expectedVersion, sections)
+    | SettingsRequest.Update(expectedVersion, sections) ->
+        state.Update(expectedVersion, sections) |> Result.mapError _.text
     | SettingsRequest.Reload -> state.Get None
     | SettingsRequest.Capabilities _ -> Error "Capabilities use the catalog handler."
     | SettingsRequest.AvailableModels _ -> Error "Available models use the async handler."
