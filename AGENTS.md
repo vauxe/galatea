@@ -104,7 +104,7 @@ Read [Testing](docs/testing.md) when adding tests or changing the runner. It own
 
 ## Formatting and CI
 
-- `Directory.Build.props` treats compiler warnings as errors, enables `<Nullable>enable</Nullable>` and `<ReflectionFree>true</ReflectionFree>`, and opts into selected compiler warnings via `<WarnOn>`. Scope any required `#nowarn` with a matching `#warnon`.
+- `Directory.Build.props` treats compiler warnings as errors, enables `<Nullable>enable</Nullable>`, `<ReflectionFree>true</ReflectionFree>`, and `<RealSig>true</RealSig>`, and opts into selected compiler warnings via `<WarnOn>`. Scope any required `#nowarn` with a matching `#warnon`.
 - Keep project references aligned with the [dependency graph](ARCHITECTURE.md#responsibilities-and-dependencies). Use explicit `StringComparison` with `string.StartsWith` and `string.EndsWith` (single-`char` and span overloads are unaffected). Add catch-all handlers only to clean up before rethrowing, or at an owning operation or lifecycle boundary with a colocated `// boundary: <reason>` comment. Preserve original stack traces when rethrowing: use `reraise ()` in synchronous handlers, and `ExceptionDispatchInfo.Throw` in computation expressions or cross-scope rethrows.
 - Application and build dependencies use NuGet Central Package Management with committed `packages.lock.json` files. The Build project restores itself in locked mode.
 - `.config/dotnet-tools.json` pins Fantomas.
