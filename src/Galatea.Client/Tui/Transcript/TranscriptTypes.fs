@@ -200,7 +200,6 @@ module TranscriptPresentation =
         }
 
 
-
 type TextPosition = { entryId: string; offset: int }
 
 [<RequireQualifiedAccess>]

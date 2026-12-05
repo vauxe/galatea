@@ -1584,7 +1584,6 @@ let sessionDetail: J.Codec<SessionDetail> =
     |> J.named "SessionDetail"
 
 
-
 let sessionSummary: J.Codec<SessionSummary> =
     J.record (fun session group_id selector title preview parent state workspace ->
         {

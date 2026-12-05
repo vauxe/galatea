@@ -105,7 +105,6 @@ let renderWith dispatch width height avatar (state: ClientSnapshot) =
                 dispatch = dispatch
 
 
-
                 terminalLink = None
                 nextCompanionDisplay = fun display -> display.Next
                 nextCompanionCharacter = None

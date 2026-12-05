@@ -159,7 +159,6 @@ let private hiddenInputTests =
                                         dispatch = actions.Add
 
 
-
                                         terminalLink = None
                                         nextCompanionDisplay = fun display -> display.Next
                                         nextCompanionCharacter = None
@@ -316,7 +315,6 @@ let private hintTests =
                                 palette = palette
                                 pulse = 0
                                 dispatch = actions.Add
-
 
 
                                 terminalLink = None

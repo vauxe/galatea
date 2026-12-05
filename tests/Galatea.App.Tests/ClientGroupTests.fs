@@ -974,7 +974,6 @@ let private unitTests =
                             dispatch = actions.Enqueue
 
 
-
                             terminalLink = None
                             nextCompanionDisplay = fun display -> display.Next
                             nextCompanionCharacter = None
@@ -1073,7 +1072,6 @@ let private unitTests =
                             palette = TerminalTheme.createForBackground None
                             pulse = 0
                             dispatch = dispatch
-
 
 
                             terminalLink = None
@@ -3452,7 +3450,6 @@ let private permissionFocusJourney =
                                 dispatch = actions.Enqueue
 
 
-
                                 terminalLink = None
                                 nextCompanionDisplay = fun display -> display.Next
                                 nextCompanionCharacter = None
@@ -3517,7 +3514,6 @@ let private noticeJourney =
                             palette = TerminalTheme.createForBackground None
                             pulse = 0
                             dispatch = ignore
-
 
 
                             terminalLink = None

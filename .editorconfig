@@ -15,6 +15,7 @@ indent_size = 2
 [*.{fs,fsx,fsi}]
 indent_size = 4
 max_line_length = 120
+fsharp_keep_max_number_of_blank_lines = 2
 
 # Project, solution, and build files.
 [*.{fsproj,slnx,props,targets}]

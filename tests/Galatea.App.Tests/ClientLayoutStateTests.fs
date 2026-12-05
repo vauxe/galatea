@@ -153,7 +153,6 @@ let tests =
                                     dispatch = ignore
 
 
-
                                     terminalLink = None
                                     nextCompanionDisplay = fun display -> display.Next
                                     nextCompanionCharacter = None
@@ -280,7 +279,6 @@ let tests =
                                     palette = palette
                                     pulse = 0
                                     dispatch = ignore
-
 
 
                                     terminalLink = None

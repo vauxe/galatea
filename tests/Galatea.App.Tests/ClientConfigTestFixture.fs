@@ -124,7 +124,6 @@ let drawFrame palette width height dispatch state =
                 dispatch = dispatch
 
 
-
                 terminalLink = None
                 nextCompanionDisplay = fun display -> display.Next
                 nextCompanionCharacter = None

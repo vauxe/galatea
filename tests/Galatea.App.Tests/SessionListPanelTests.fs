@@ -1007,7 +1007,6 @@ let private existingTests =
                                         invalidate ()
 
 
-
                                 terminalLink = None
                                 nextCompanionDisplay = fun display -> display.Next
                                 nextCompanionCharacter = None
