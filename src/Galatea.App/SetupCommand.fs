@@ -263,7 +263,7 @@ module internal SetupCommand =
 
                     loginWith ChatGptLogin.loginInteractive show directory (registration path)
             models = discoverModels directory registration
-            companionPacks = fun () -> CompanionCatalog.discover companions
+            companionPacks = fun () -> CompanionCatalog.discover CancellationToken.None companions
             install = CompanionPackInstaller.installFromReleaseWithProgress companions
             save =
                 if attached then

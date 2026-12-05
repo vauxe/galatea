@@ -61,17 +61,12 @@ type ToolContext =
         save: string -> byte array -> FileRef
     }
 
-    member context.CommitIfActive(commit: unit -> unit) =
-        let mutable committed = false
+    member context.CommitIfActive(commit: unit -> 'T) =
+        let mutable result = Error "The calling turn is no longer active."
 
-        context.commitObservation (fun () ->
-            commit ()
-            committed <- true)
+        context.commitObservation (fun () -> result <- Ok(commit ()))
 
-        if committed then
-            Ok()
-        else
-            Error "The calling turn is no longer active."
+        result
 
 [<RequireQualifiedAccess>]
 type ToolSource =
@@ -142,10 +137,10 @@ type Event =
     | SessionChanged of SessionId
     | TurnFinished of SessionId * input: MessageId
 
-    | GroupUpdated of GroupId
+    | GroupUpdated of GroupId * membershipChanges: SessionId list
     | GroupMessage of GroupMessageRecord
     | GroupDelta of GroupId * SessionId * handle: string * text: string
-    | GroupDeleted of GroupId
+    | GroupDeleted of GroupId * SessionId list
 
 type SessionCapabilities =
     {

@@ -18,7 +18,7 @@ let private hello =
         HostEvent.Host
             {
                 instance = Guid.NewGuid().ToString("N")
-                mode = HostMode.Shared
+
             }
     )
 
@@ -56,19 +56,6 @@ let tests =
                     Expect.isError outcome "attachment requires a host socket"
                     Expect.isFalse (Directory.Exists directory) "the client does not create application data"
                 })
-            testCaseTask "v1 rejection preserves its reason at attachment" (fun () ->
-                withListener
-                    ("""{"kind":"problem","problem":{"code":"refused","text":"client limit reached"}}"""
-                     + "\n")
-                    (fun _ _ _ attaching _ ->
-                        task {
-                            match! attaching with
-                            | Error reason ->
-                                Expect.stringContains reason "v1" "incompatible host"
-                                Expect.stringContains reason "client limit reached" "v1 refusal reason"
-                            | Ok _ -> failtest "v1 host accepted"
-                        }))
-
             testCaseTask "a malformed admission reply preserves the original wire request for retry" (fun () ->
                 withListener (Protocol.encode hello + "\n") (fun _ _ (stream: NetworkStream) attaching token ->
                     task {
@@ -90,7 +77,8 @@ let tests =
                                 let! first = reader.ReadLineAsync token
 
                                 let broken =
-                                    """{"v":2,"type":"reply","id":"m","result":{"op":"session.message","session":"s","input":"","sequence":1}}"""
+                                    (TestJson.currentFrame
+                                        """{"type":"reply","id":"m","result":{"op":"session.message","session":"s","input":"","sequence":1}}""")
 
                                 do! stream.WriteAsync(Encoding.UTF8.GetBytes(broken + "\n").AsMemory(), token)
                                 let! packet = connection.Read token
@@ -325,7 +313,7 @@ let tests =
                         let server =
                             transport.Run(
                                 {
-                                    sessionDetail = fun _ -> None
+                                    withSessionDetail = fun (_, register) -> register None
                                     request = handling
                                     failed = ignore
                                     stop = stop.Cancel
@@ -336,7 +324,7 @@ let tests =
                                                     HostEvent.Host
                                                         {
                                                             instance = transport.Instance
-                                                            mode = HostMode.Shared
+
                                                         }
                                                 )
                                             ]
@@ -365,7 +353,7 @@ let tests =
                                                                         HostEvent.Host
                                                                             {
                                                                                 instance = transport.Instance
-                                                                                mode = HostMode.Shared
+
                                                                             }
                                                                     )
                                                                 )

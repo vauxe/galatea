@@ -170,7 +170,7 @@ let private existingTests =
                         ] do
                         Expect.stringContains text row "host data visible"
 
-                testCase "host mode stays out of Status and the horizon"
+                testCase "host identity preserves drafts and follows the connected instance"
                 <| fun () ->
                     let initial, _ =
                         state ()
@@ -180,67 +180,39 @@ let private existingTests =
                             )
                         )
 
-                    for mode in [ HostMode.Standalone; HostMode.Shared ] do
-                        let current, effects =
-                            initial
-                            |> (ClientTransition.update 0L) (
-                                ClientEvent.Received(
-                                    ServerFrame.Event(HostEvent.Host { instance = "fixture"; mode = mode })
-                                )
-                            )
+                    let current, effects =
+                        initial
+                        |> (ClientTransition.update 0L) (
+                            ClientEvent.Received(ServerFrame.Event(HostEvent.Host { instance = "fixture" }))
+                        )
 
-                        Expect.isEmpty effects "host metadata never submits work"
+                    Expect.isEmpty effects "host metadata never submits work"
 
-                        Expect.equal
-                            current.interaction.editors
-                            initial.interaction.editors
-                            "mode updates retain drafts"
+                    Expect.equal current.interaction.editors initial.interaction.editors "greetings retain drafts"
 
-                        for width in [ 32; 80; 120 ] do
-                            let horizon =
-                                BottomChrome.horizonSpans (TerminalTheme.createForBackground None) width 0 current
-                                |> List.map _.Text
-                                |> String.concat ""
+                    let stale, _ =
+                        current
+                        |> (ClientTransition.update 0L) (
+                            ClientEvent.Received(ServerFrame.Event(HostEvent.Host { instance = "old" }))
+                        )
 
-                            for hidden in [ "Standalone"; "Shared" ] do
-                                Expect.isFalse (horizon.Contains hidden) "launch mode stays out of the horizon"
+                    Expect.equal stale.host current.host "a stale host cannot replace current ownership"
 
-                        let quit =
-                            CommandRegistry.registry
-                            |> List.find (fun command -> command.action = ClientAction.Quit)
+                    let reconnecting, _ =
+                        current |> (ClientTransition.update 0L) ClientEvent.Reconnected
 
-                        Expect.equal quit.purpose "Exit Galatea" "Quit has one label across host modes"
+                    Expect.isNone reconnecting.host "reconnection waits for fresh host metadata"
 
-                        Expect.isFalse ((statusText current).Contains "Launch mode") "Status omits internal host mode"
-                        Expect.isFalse ((statusText current).Contains "Quit") "Status omits exit help"
+                    let refreshed, _ =
+                        reconnecting
+                        |> (ClientTransition.update 0L) (
+                            ClientEvent.Received(ServerFrame.Event(HostEvent.Host { instance = "new" }))
+                        )
 
-                        let stale, _ =
-                            current
-                            |> (ClientTransition.update 0L) (
-                                ClientEvent.Received(
-                                    ServerFrame.Event(HostEvent.Host { instance = "old"; mode = mode })
-                                )
-                            )
-
-                        Expect.equal stale.host current.host "a stale host cannot replace current ownership"
-
-                        let reconnecting, _ =
-                            current |> (ClientTransition.update 0L) ClientEvent.Reconnected
-
-                        Expect.isNone reconnecting.host "reconnection waits for fresh host metadata"
-
-                        let refreshed, _ =
-                            reconnecting
-                            |> (ClientTransition.update 0L) (
-                                ClientEvent.Received(
-                                    ServerFrame.Event(HostEvent.Host { instance = "new"; mode = mode })
-                                )
-                            )
-
-                        Expect.equal
-                            (refreshed.host |> Option.map _.instance)
-                            (Some "new")
-                            "new connection establishes its own instance"
+                    Expect.equal
+                        (refreshed.host |> Option.map _.instance)
+                        (Some "new")
+                        "new connection establishes its own instance"
 
                 testCase "horizon colors distinguish fields and keep disconnection local"
                 <| fun _ ->

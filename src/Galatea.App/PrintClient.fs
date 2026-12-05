@@ -122,58 +122,6 @@ module internal CliRequest =
         }
 
 module internal PrintClient =
-    let private continueSession send workdir =
-        let eligible (snapshot: SessionSummary) =
-            snapshot.parent.IsNone
-            && snapshot.group_id.IsNone
-            && snapshot.state <> SessionRunState.Closed
-            && (WorkspaceSnapshot.directory snapshot.workspace
-                |> Option.exists (fun path -> HostFilePath.resolveRealPath path = Ok workdir))
-
-        let newer (entry: SessionListEntry) current =
-            match current with
-            | Some(previous: SessionListEntry) when previous.last_activity >= entry.last_activity -> current
-            | _ -> Some entry
-
-        let rec scan cursor latest =
-            task {
-                let query =
-                    Request.Sessions(
-                        CliRequest.id (),
-                        { SessionsQuery.empty with
-                            cursor = cursor
-                            page_size = Some 100
-                        }
-                    )
-
-                match! send query with
-                | Ok(ServerFrame.Reply(HostReply.Sessions(_, page))) ->
-                    let latest =
-                        page.entries
-                        |> List.filter (_.snapshot >> eligible)
-                        |> List.fold (fun current entry -> newer entry current) latest
-
-                    match page.cursor, latest with
-                    | Some cursor, _ -> return! scan (Some cursor) latest
-                    | None, Some entry ->
-                        match! send (Request.GetSession(CliRequest.id (), entry.snapshot.session)) with
-                        | Ok(ServerFrame.Reply(HostReply.SessionDetail(_, detail))) when
-                            detail.session = entry.snapshot.session
-                            && detail.root = detail.session
-                            && eligible (SessionSummary.ofDetail detail)
-                            ->
-                            return Ok detail
-                        | Ok(ServerFrame.Reply(HostReply.SessionDetail _)) ->
-                            return Error("The selected Session is no longer open and eligible in " + workdir + ".")
-                        | Ok _ -> return Error "Expected Session detail."
-                        | Error detail -> return Error detail
-                    | None, None -> return Error("No open Session in " + workdir + " to continue.")
-                | Ok _ -> return Error "The host did not return a Session listing."
-                | Error reason -> return Error reason
-            }
-
-        scan None None
-
     let resolveWith observe connection cancellation selection =
         let send = CliRequest.exchange connection cancellation cancellation observe
 
@@ -181,8 +129,11 @@ module internal PrintClient =
             match selection with
             | SessionSelection.New -> return Ok None
             | SessionSelection.ContinueWorkdir workdir ->
-                let! latest = continueSession send workdir
-                return Result.map Some latest
+                match! send (Request.ContinueSession(CliRequest.id (), workdir)) with
+                | Ok(ServerFrame.Reply(HostReply.SessionDetail(_, detail))) ->
+                    return SessionDetail.verifyContinuation workdir (Some detail) |> Result.map Some
+                | Ok _ -> return Error "The host did not return the selected Session."
+                | Error reason -> return Error reason
             | SessionSelection.Resume selector ->
                 match! CliRequest.namedSession observe connection cancellation selector with
                 | Error reason -> return Error reason
@@ -371,7 +322,7 @@ module internal PrintClient =
                 let range =
                     {
                         offset = offset
-                        maximumBytes = 16_384
+                        maximumBytes = HistoryRange.maxBytes
                     }
 
                 let request =

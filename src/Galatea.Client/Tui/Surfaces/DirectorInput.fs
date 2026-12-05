@@ -11,7 +11,7 @@ type internal DirectorInput =
         signals: DirectorSignals
         transportConnected: bool
         calls: CallSnapshot list
-        items: ClientItem list
+        items: DirectorItems
         groupStreams: Map<string, int>
         historyRequest: string option
         shellRunning: bool
@@ -130,7 +130,7 @@ module internal DirectorInput =
                 sessionId
                 |> Option.map (fun id -> ClientState.activeCalls id snapshot)
                 |> Option.defaultValue []
-            items = ConversationItems.ordered conversation
+            items = DirectorItems.observe conversation.items snapshot.director.items
             groupStreams =
                 snapshot.activeGroup
                 |> Option.map (fun group ->

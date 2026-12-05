@@ -22,11 +22,12 @@ let private publish (version: string) staging =
     Directory.CreateDirectory assets |> ignore
     File.WriteAllText(Path.Combine(assets, "libe_sqlite3.so"), version + " library")
 
-let private expectClean root bin =
-    Expect.sequenceEqual
-        (Directory.GetDirectories root |> Array.map Path.GetFileName)
-        [| "app" |]
-        "only the installed directory remains"
+let private apphost (command: string) = FileInfo(command).LinkTarget |> nonNull
+
+let private expectClean root bin expectedVersions =
+    let versions = Directory.GetDirectories root |> Array.map Path.GetFileName
+    Expect.hasLength versions expectedVersions "only published versions remain"
+    Expect.all versions (fun name -> name.StartsWith("version-", StringComparison.Ordinal)) "immutable versions"
 
     Expect.sequenceEqual
         (Directory.GetFileSystemEntries bin |> Array.map Path.GetFileName)
@@ -73,16 +74,18 @@ let tests =
                             Expect.isEmpty
                                 (Directory.GetFileSystemEntries directory)
                                 "no directories or links created"))
-            testCase "installs the complete publish directory and command link" (fun () ->
+            testCase "installs the complete publish directory and normalizes the command link" (fun () ->
                 withDirectory (fun root bin ->
-                    let command = LocalInstall.install root bin (publish "first")
-                    let app = Path.Combine(root, "app")
+                    let command =
+                        LocalInstall.install (Path.Combine(root, ".")) (Path.Combine(bin, ".")) (publish "first")
+
+                    let app = Path.GetDirectoryName(apphost command) |> nonNull
                     Expect.equal command (Path.Combine(bin, "galatea")) "installed command path"
 
                     Expect.equal
-                        (FileInfo(command).LinkTarget)
-                        (Path.Combine(app, "Galatea.App"))
-                        "command points to the apphost"
+                        (apphost command)
+                        (Path.Combine(Path.GetFullPath app, "Galatea.App"))
+                        "command target is absolute and normalized"
 
                     Expect.equal (File.ReadAllText command) "first" "command resolves"
 
@@ -96,25 +99,21 @@ let tests =
                         "first library"
                         "nested runtime assets are preserved"
 
-                    expectClean root bin))
-            testCase "normalizes install paths and the absolute command link target" (fun () ->
+                    expectClean root bin 1))
+            testCase "reinstalling an earlier identical payload reuses its immutable directory" (fun () ->
                 withDirectory (fun root bin ->
-                    let command =
-                        LocalInstall.install (Path.Combine(root, ".")) (Path.Combine(bin, ".")) (publish "first")
-
-                    Expect.equal command (Path.Combine(bin, "galatea")) "command path is normalized"
-
-                    Expect.equal
-                        (FileInfo(command).LinkTarget)
-                        (Path.Combine(root, "app", "Galatea.App"))
-                        "link target is absolute and normalized"
-
-                    Expect.equal (File.ReadAllText command) "first" "normalized command resolves"
-                    expectClean root bin))
+                    let command = LocalInstall.install root bin (publish "first")
+                    let first = apphost command
+                    LocalInstall.install root bin (publish "second") |> ignore
+                    LocalInstall.install root bin (publish "first") |> ignore
+                    Expect.equal (apphost command) first "the command returns to the existing version"
+                    Expect.equal (File.ReadAllText command) "first" "the reused app is intact"
+                    expectClean root bin 2))
             testCase "replaces an existing install and symlink without rewriting old files" (fun () ->
                 withDirectory (fun root bin ->
                     let command = LocalInstall.install root bin (publish "old")
-                    let oldFile = Path.Combine(root, "app", "Galatea.App")
+                    let oldFile = apphost command
+                    let oldVersion = Path.GetDirectoryName oldFile |> nonNull
 
                     use old =
                         new FileStream(
@@ -124,14 +123,29 @@ let tests =
                             FileShare.ReadWrite ||| FileShare.Delete
                         )
 
-                    File.WriteAllText(Path.Combine(root, "app", "obsolete"), "old")
-                    LocalInstall.install root bin (publish "new") |> ignore
+                    File.WriteAllText(Path.Combine(oldVersion, "obsolete"), "old")
+
+                    LocalInstall.install root bin (fun staging ->
+                        publish "new" staging
+
+                        Expect.equal
+                            (File.ReadAllText command)
+                            "old"
+                            "a prepared version does not change the live command")
+                    |> ignore
+
                     use reader = new StreamReader(old)
                     Expect.equal (reader.ReadToEnd()) "old" "an existing reader retains the old inode"
                     Expect.equal (File.ReadAllText command) "new" "the existing command resolves to the replacement"
-                    Expect.equal (FileInfo(command).LinkTarget) oldFile "the replacement is a symlink"
-                    Expect.isFalse (File.Exists(Path.Combine(root, "app", "obsolete"))) "old-only files are removed"
-                    expectClean root bin))
+                    let newFile = apphost command
+                    Expect.notEqual newFile oldFile "the new command names a new version"
+                    Expect.equal (File.ReadAllText oldFile) "old" "existing processes can still start a helper"
+
+                    Expect.isFalse
+                        (File.Exists(Path.Combine(Path.GetDirectoryName newFile |> nonNull, "obsolete")))
+                        "old-only files are absent from the new version"
+
+                    expectClean root bin 2))
             testCase "replaces a dangling command symlink" (fun () ->
                 withDirectory (fun root bin ->
                     Directory.CreateDirectory bin |> ignore
@@ -139,7 +153,7 @@ let tests =
                     File.CreateSymbolicLink(command, Path.Combine(root, "missing")) |> ignore
                     LocalInstall.install root bin (publish "new") |> ignore
                     Expect.equal (File.ReadAllText command) "new" "dangling link is replaced"
-                    expectClean root bin))
+                    expectClean root bin 1))
             testCase "a publish failure leaves the installed app and command intact" (fun () ->
                 withDirectory (fun root bin ->
                     let command = LocalInstall.install root bin (publish "old")
@@ -153,7 +167,7 @@ let tests =
                         "publish error propagates"
 
                     Expect.equal (File.ReadAllText command) "old" "old installation remains available"
-                    expectClean root bin))
+                    expectClean root bin 1))
             testCase "a missing apphost leaves the installed app and command intact" (fun () ->
                 withDirectory (fun root bin ->
                     let command = LocalInstall.install root bin (publish "old")
@@ -163,10 +177,11 @@ let tests =
                         "incomplete publish is refused"
 
                     Expect.equal (File.ReadAllText command) "old" "old installation remains available"
-                    expectClean root bin))
-            testCase "a command replacement failure restores the previous install" (fun () ->
+                    expectClean root bin 1))
+            testCase "a command replacement failure keeps the previous install" (fun () ->
                 withDirectory (fun root bin ->
                     let command = LocalInstall.install root bin (publish "old")
+                    let oldFile = apphost command
                     File.Delete command
                     Directory.CreateDirectory command |> ignore
 
@@ -174,11 +189,8 @@ let tests =
                         (fun () -> LocalInstall.install root bin (publish "new") |> ignore)
                         "command directory cannot be replaced by a link"
 
-                    Expect.equal
-                        (File.ReadAllText(Path.Combine(root, "app", "Galatea.App")))
-                        "old"
-                        "backup is restored"
+                    Expect.equal (File.ReadAllText oldFile) "old" "the previous version is preserved"
 
                     Expect.isTrue (Directory.Exists command) "the conflicting directory is preserved"
-                    expectClean root bin))
+                    expectClean root bin 1))
         ]

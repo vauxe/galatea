@@ -227,6 +227,8 @@ module internal BackendFiles =
         | :? DirectoryNotFoundException -> 0L
 
     let treeLength (root: string) (cancellation: System.Threading.CancellationToken) =
+        let started = Diagnostics.Stopwatch.GetTimestamp()
+        let budget = TimeSpan.FromMilliseconds 50.
         let mutable bytes = 0L
         let mutable remaining = 1_000_000
         let mutable complete = true
@@ -246,7 +248,7 @@ module internal BackendFiles =
                                 cancellation.ThrowIfCancellationRequested()
                                 remaining <- remaining - 1
 
-                                if remaining < 0 then
+                                if remaining < 0 || Diagnostics.Stopwatch.GetElapsedTime started >= budget then
                                     complete <- false
                                 else
                                     walk entries.Current (depth + 1)

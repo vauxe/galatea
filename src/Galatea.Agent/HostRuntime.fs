@@ -45,11 +45,7 @@ type internal GroupTurnPost =
     | Settled
 
 type internal ActiveGroupTurn =
-    {
-        wake: GroupWake
-        post: GroupTurnPost
-        finalReply: (MessageId * string) option
-    }
+    { wake: GroupWake; post: GroupTurnPost }
 
 /// Compound Store and scheduling operations enter the lifecycle boundary before the operation gate.
 /// The channel reader only changes in-memory state and never acquires either gate.
@@ -282,13 +278,16 @@ type internal HostRuntime(onFault: SessionId -> exn -> unit) =
 
             groups |> Seq.collect id |> Seq.toArray)
 
-    static member WaitForIdle(timeout: TimeSpan, pending: unit -> Task array) =
+    static member WaitForIdle(timeout: TimeSpan option, pending: unit -> Task array) =
         task {
             let mutable active = pending ()
 
-            if active.Length > 0 && timeout > TimeSpan.Zero then
+            if active.Length > 0 && Option.forall (fun wait -> wait > TimeSpan.Zero) timeout then
                 use deadline = new CancellationTokenSource()
-                let expired = Task.Delay(timeout, deadline.Token)
+
+                let expired =
+                    Task.Delay(defaultArg timeout Timeout.InfiniteTimeSpan, deadline.Token)
+
                 let mutable waiting = true
 
                 while active.Length > 0 && waiting do

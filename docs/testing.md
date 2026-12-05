@@ -15,8 +15,9 @@ Test projects live under `tests/` and are discovered from `galatea.slnx`. Termin
 
 - **Concurrency**: Kinds run sequentially (`unit`, `integration`, `e2e`). Within a kind, up to `max(1, min(4, ProcessorCount / 2))` test projects run concurrently (with 4 Expecto workers per project; `--parallel-workers N` overrides, `--sequenced` serializes for debugging, and `DOTNET_PROCESSOR_COUNT=1` serializes projects). Keep independent tests parallel; use `testSequenced` for process-wide state (such as environment variables) and `testSequencedGroup` for named shared resources, restoring state in `finally`.
 - **Async bodies**: Use native `task` or `async` test bodies for task-returning code so thread-pool workers stay available (the runner does not isolate synchronous cases on dedicated threads, and CI checks terminal lifecycle under one shared worker). Only `tests/Galatea.App.Tests/Program.fs` and `tests/Galatea.Terminal.Tests/Program.fs` bridge async subprocess probes to their integer exit codes.
-- **Timeouts and logs**: Discovery times out at 30 seconds; each suite times out at 10 minutes. Results write to `artifacts/test-results/<project>-<kind>.xml` and streamed output to `<project>-<kind>.log`. The runner finishes the remaining suites in the target and lists every failed suite. On timeout or disposal, the runner kills the live process tree and preserves logs.
+- **Timeouts and logs**: Discovery times out at 30 seconds; each suite times out at 10 minutes. Each invocation writes XML reports and logs in a fresh directory under `artifacts/test-results/`. Each log streams its first 1,048,576 UTF-16 code units and retains up to 8,192 final code units of additional output. The console prints the last 32 KiB of a failed process log and its path. A requested kind must exist, and each selected suite must execute at least one case. The runner finishes the remaining suites in the target and lists every failed suite. On timeout or disposal, the runner kills the live process tree and preserves logs.
 - **Property tests**: Use bounded FsCheck properties via Expecto for core invariants, preserving shrinking and replay diagnostics. Keep concrete interruption and recovery scenarios as example tests.
+- **Wire tests**: Encode ordinary client requests through the production codec. Use raw frames to exercise wire syntax and decoder failures, deriving the version from the codec except when the test deliberately sends an unsupported version.
 - **Fixtures and prerequisites**: Use `tests/GitFixture.fs` to isolate Git environment and config without mutating the parent process. Shared virtual terminals and Unix PTY helpers live in `tests/TerminalSupport`. Linux shell integration tests require `bubblewrap` with PID and network namespace support. App and terminal integration tests use `curl`, live Unix listeners, loopback binding, and in-repo F# subprocess probes to exercise shell isolation and PTYs.
 
 ### Frozen compatibility fixtures
@@ -25,7 +26,7 @@ Agent integration tests read a compressed SQLite v1 store and compare newly writ
 
 ### Reproduce CI checks locally
 
-From the repository root, run the CI lint, unit, integration, and end-to-end checks with locked restore.
+From the repository root, run the CI lint, unit, integration, and end-to-end checks with locked restore. The `audit` target forces that shared restore to fetch current advisories for direct and transitive packages, including those of the Build project referenced by the Build tests.
 
 ```sh
 CI=true dotnet run --project tools/Build -- --target check
@@ -45,7 +46,7 @@ Client acceptance covers automated component/PTY regressions and human checks in
 
 ### Automated client journeys
 
-Exercise full journeys across compact and standard widths, combining interruptions, empty drafts, newer typing, disconnection, and Session switches (testing both in-process operations and the local Unix-socket transport):
+Exercise full journeys across compact and standard widths, combining interruptions, empty drafts, newer typing, disconnection, and Session switches over the local Unix-socket transport:
 
 | journey | required observations |
 |---|---|

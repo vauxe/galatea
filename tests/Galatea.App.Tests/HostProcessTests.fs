@@ -144,7 +144,7 @@ type private Client(data, work) =
             this.Send(
                 TestJson.objectValue
                     [
-                        "v", box (2)
+                        "v", box (FrameCodec.version)
                         "type", box ("request")
                         "id", box (id)
                         "op", box ("session.message")
@@ -189,7 +189,7 @@ type private Client(data, work) =
             this.Send(
                 TestJson.objectValue
                     [
-                        "v", box (2)
+                        "v", box (FrameCodec.version)
                         "type", box ("request")
                         "id", box (id)
                         "op", box ("session.list")
@@ -239,7 +239,7 @@ let rec private checkStatusPage (raw: Client) cursor count =
             ClientLimits.maxObjectUtf8Bytes
             "actual reply envelope"
 
-        match ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes wire with
+        match ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes wire with
         | Ok(ServerFrame.Reply(HostReply.HostStatus(_, page))) ->
             Expect.isLessThanOrEqual
                 (Encoding.UTF8.GetByteCount(Protocol.encodeStatus page))
@@ -781,7 +781,7 @@ let private printOptions (format: PrintFormat) =
         }
     | _ -> failtest "expected print options"
 
-let private scriptedPrintListing (listed: SessionDetail) (snapshot: SessionDetail) observe handle =
+let private scriptedPrintFor (snapshot: SessionDetail) observe handle =
     let incoming = Channel.CreateUnbounded<ServerFrame>()
     let sent = ConcurrentQueue<Request>()
 
@@ -814,38 +814,7 @@ let private scriptedPrintListing (listed: SessionDetail) (snapshot: SessionDetai
                 | Request.SessionSubscription(id, _) ->
                     emit (ServerFrame.Reply(HostReply.Subscribed(id, Some "session")))
                 | Request.GetSession(id, _) -> emit (ServerFrame.Reply(HostReply.SessionDetail(id, snapshot)))
-                | Request.Sessions(id, query) ->
-                    emit (
-                        ServerFrame.Reply(
-                            HostReply.Sessions(
-                                id,
-                                SessionPage.create
-                                    [
-                                        let entry =
-                                            {
-                                                snapshot = SessionSummary.ofDetail listed
-                                                activity = "idle"
-                                                priority = 2L
-                                                last_activity = 1L
-                                            }
-
-                                        yield entry
-
-                                        if query.session_id.IsNone then
-                                            yield
-                                                { entry with
-                                                    snapshot =
-                                                        { entry.snapshot with
-                                                            session = "newer"
-                                                            group_id = Some "group"
-                                                        }
-                                                    last_activity = 2L
-                                                }
-                                    ]
-                                    None
-                            )
-                        )
-                    )
+                | Request.ContinueSession(id, _) -> emit (ServerFrame.Reply(HostReply.SessionDetail(id, snapshot)))
                 | Request.Control(id, ControlRequest.Cancel _) ->
                     emit (ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Control, id, "session", "", 0L)))
                 | _ -> handle emit request
@@ -854,8 +823,6 @@ let private scriptedPrintListing (listed: SessionDetail) (snapshot: SessionDetai
         }
 
     connection, sent
-
-let private scriptedPrintFor snapshot = scriptedPrintListing snapshot snapshot
 
 let private scriptedPrint =
     scriptedPrintFor (QueryResponseFixtures.snapshot "session")
@@ -928,7 +895,7 @@ let private printOutputTests =
                              | _ -> false))
                         "no private request submitted"
                 }
-            testCaseTask "print continue selects the latest standalone root in its workdir"
+            testCaseTask "print continue requests one exact standalone root from the host"
             <| fun () ->
                 task {
                     let workdir =
@@ -940,7 +907,7 @@ let private printOutputTests =
                             workspace = WorkspaceSnapshot.Dir(workdir, SnapshotAccess.ReadWrite)
                         }
 
-                    let connection, _ =
+                    let connection, requests =
                         scriptedPrintFor root ignore (fun _ _ -> failtest "unexpected request")
 
                     let! result =
@@ -967,7 +934,7 @@ let private printOutputTests =
                             { root with group_id = Some "group" }
                         ] do
                         let changed, sent =
-                            scriptedPrintListing root detail ignore (fun _ _ -> failtest "unexpected request")
+                            scriptedPrintFor detail ignore (fun _ _ -> failtest "unexpected request")
 
                         let options =
                             { printOptions PrintFormat.Text with
@@ -984,7 +951,7 @@ let private printOutputTests =
                                 changed
                                 CancellationToken.None
 
-                        Expect.isError rebound "fresh detail disqualified the listed root"
+                        Expect.isError rebound "the reply disqualified the selected root"
 
                         Expect.isFalse
                             (sent
@@ -993,7 +960,12 @@ let private printOutputTests =
                                  | _ -> false))
                             "no prompt sent"
 
-                    Expect.equal result (Ok(Some root)) "skip a newer grouped root"
+                    Expect.equal result (Ok(Some root)) "one eligible Session"
+
+                    match List.ofSeq requests with
+                    | [ Request.ContinueSession(_, path) ] ->
+                        Expect.equal path workdir "one request for the canonical directory"
+                    | other -> failtestf "Expected one continuation request, got %O" other
                 }
             for stage in [ "complete"; "missing commit"; "invalid retained range" ] do
                 testCaseTask ("JSON uses only verified commits with " + stage)
@@ -1670,7 +1642,7 @@ let private printProcessTests =
                                         other.Send(
                                             TestJson.objectValue
                                                 [
-                                                    "v", box (2)
+                                                    "v", box (FrameCodec.version)
                                                     "type", box ("request")
                                                     "id", box ("subscribe")
                                                     "op", box ("session.subscribe")
@@ -1684,7 +1656,7 @@ let private printProcessTests =
                                         other.Send(
                                             TestJson.objectValue
                                                 [
-                                                    "v", box (2)
+                                                    "v", box (FrameCodec.version)
                                                     "type", box ("request")
                                                     "id", box ("ordinary")
                                                     "op", box ("session.message")
@@ -1866,17 +1838,26 @@ let private printProcessTests =
 
                                             use client = new Client(data, work)
 
-                                            let! settled =
-                                                client.Until(fun event ->
-                                                    TestJson.operation event = "session.updated"
-                                                    && text "state" ((TestJson.payload event).GetProperty "summary") =
-                                                        "idle")
+                                            client.SendRaw(
+                                                ClientProtocol.encode (
+                                                    Request.Sessions("settled-list", SessionsQuery.empty)
+                                                )
+                                            )
+
+                                            let! listed = client.Until(hasId "settled-list")
+
+                                            let entries =
+                                                (TestJson.payload listed).GetProperty("items").GetProperty("entries")
+
+                                            let settled = entries[0].GetProperty("summary")
+
+                                            Expect.equal
+                                                (text "state" settled)
+                                                "idle"
+                                                "the turn settles before disconnect"
 
                                             let! snapshot =
-                                                client.Detail
-                                                    "settled"
-                                                    (text "session" ((TestJson.payload settled).GetProperty "summary")
-                                                     |> nonNull)
+                                                client.Detail "settled" (text "session" settled |> nonNull)
 
                                             Expect.isFalse
                                                 (snapshot.TryGetProperty("question") |> fst)
@@ -1908,15 +1889,53 @@ let private printProcessTests =
                                 (fun () ->
                                     task {
                                         do! waitForHost host
-                                        use child = start data root [ "-p"; "hold-response" ]
+                                        use client = new Client(data, root)
+
+                                        use child =
+                                            start
+                                                data
+                                                root
+                                                [ "-p"; "--output-format"; "stream-json"; "hold-response" ]
+
                                         child.StandardInput.Close()
                                         let errors = child.StandardError.ReadToEndAsync()
+
+                                        let waitForState expected session =
+                                            client.Until(fun event ->
+                                                if TestJson.operation event = "session.updated" then
+                                                    let summary = (TestJson.payload event).GetProperty "summary"
+
+                                                    text "state" summary = expected
+                                                    && text "session" summary = session
+                                                else
+                                                    false)
 
                                         do!
                                             Galatea.TestSupport.withAsyncCleanup
                                                 (fun () ->
                                                     task {
                                                         do! provider.Entered.WaitAsync(TimeSpan.FromSeconds 10.)
+
+                                                        use deadline =
+                                                            new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                                                        let! line = child.StandardOutput.ReadLineAsync deadline.Token
+
+                                                        let session =
+                                                            match
+                                                                ClientProtocol.readFrame
+                                                                    ClientLimits.maxObjectUtf8Bytes
+                                                                    (nonNull line)
+                                                            with
+                                                            | Ok(ServerFrame.Reply(HostReply.Accepted(_,
+                                                                                                      _,
+                                                                                                      session,
+                                                                                                      _,
+                                                                                                      _))) -> session
+                                                            | other ->
+                                                                failtestf "Expected the print receipt, got %O" other
+
+                                                        let! _ = waitForState "running" session
 
                                                         Expect.equal
                                                             (kill (child.Id, 15))
@@ -1932,22 +1951,13 @@ let private printProcessTests =
                                                             "interrupted"
                                                             "signal diagnostic"
 
-                                                        provider.Release()
-
-                                                        use client = new Client(data, root)
-
-                                                        let! _ =
-                                                            client.Until(fun event ->
-                                                                TestJson.operation event = "session.updated"
-                                                                && text
-                                                                    "state"
-                                                                    ((TestJson.payload event).GetProperty "summary")
-                                                                    =
-                                                                    "idle")
+                                                        let! _ = waitForState "idle" session
 
                                                         Expect.isFalse host.HasExited "shared host stays up"
                                                     })
-                                                (fun () -> stopHost child)
+                                                (fun () ->
+                                                    provider.Release()
+                                                    stopHost child)
                                     })
                                 (fun () -> stopHost host)
                     })
@@ -2034,8 +2044,9 @@ let private suspendedRetirementTest =
                                 File.WriteAllText(configPath, saved.ToJsonString())
 
                                 client.Send(
-                                    JsonElement.Parse
-                                        """{"v":2,"type":"request","id":"retire","op":"settings","args":{"kind":"reload"}}"""
+                                    JsonElement.Parse(
+                                        ClientProtocol.encode (Request.Settings("retire", SettingsRequest.Reload))
+                                    )
                                 )
 
                                 let! reply = client.Until(hasId "retire")
@@ -2231,7 +2242,7 @@ let private reloadProcessTests =
                                                 client.Send(
                                                     TestJson.objectValue
                                                         [
-                                                            "v", box (2)
+                                                            "v", box (FrameCodec.version)
                                                             "type", box ("request")
                                                             "id", box (id)
                                                             "op", box ("settings")
@@ -2255,7 +2266,8 @@ let private reloadProcessTests =
 
                                                 client.SendRaw(
                                                     sprintf
-                                                        """{"v":2,"type":"request","op":"settings","id":%s,"args":{"kind":"update","expected_version":%s,"sections":[%s]}}"""
+                                                        """{"v":%d,"type":"request","op":"settings","id":%s,"args":{"kind":"update","expected_version":%s,"sections":[%s]}}"""
+                                                        FrameCodec.version
                                                         (TestJson.text id)
                                                         (TestJson.text version)
                                                         (section.GetRawText())
@@ -2271,7 +2283,7 @@ let private reloadProcessTests =
                                                     TestJson.node (
                                                         (TestJson.objectValue
                                                             [
-                                                                "v", box (2)
+                                                                "v", box (FrameCodec.version)
                                                                 "type", box ("request")
                                                                 "id", box (selector)
                                                                 "op", box ("session.message")
@@ -3846,8 +3858,11 @@ let tests =
                                                         use client = new Client(data, root)
 
                                                         client.Send(
-                                                            JsonElement.Parse
-                                                                """{"v":2,"type":"request","id":"sub-main","op":"session.subscribe","args":{"session_id":"main"}}"""
+                                                            JsonElement.Parse(
+                                                                ClientProtocol.encode (
+                                                                    Request.Subscribe("sub-main", Some "main")
+                                                                )
+                                                            )
                                                         )
 
                                                         let! ack = client.Until(hasId "sub-main")
@@ -4169,7 +4184,7 @@ let tests =
                                                         second.Send(
                                                             TestJson.objectValue
                                                                 [
-                                                                    "v", box (2)
+                                                                    "v", box (FrameCodec.version)
                                                                     "type", box ("request")
                                                                     "id", box ("rename")
                                                                     "op", box ("session.rename")
@@ -4319,17 +4334,7 @@ let tests =
 
                                                 use client = new Client(data, root)
 
-                                                let! existing =
-                                                    client.Until(fun item ->
-                                                        TestJson.operation item = "session.updated")
-
-                                                let! detail =
-                                                    client.Detail
-                                                        "profile"
-                                                        (text
-                                                            "session"
-                                                            ((TestJson.payload existing).GetProperty "summary")
-                                                         |> nonNull)
+                                                let! detail = client.Detail "profile" "existing"
 
                                                 Expect.equal
                                                     (text "profile" detail)
@@ -4338,7 +4343,7 @@ let tests =
 
                                                 client.SendRaw(
                                                     ClientProtocol.encode (
-                                                        Request.Group("groups", GroupRequest.List None)
+                                                        Request.Group("groups", GroupRequest.List(None, None))
                                                     )
                                                 )
 

@@ -1739,7 +1739,7 @@ let private runningHostSettings () =
             let config, version = Config.read directory |> valid
             use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
-            let exercise connection _ cancellation =
+            let exercise connection cancellation =
                 task {
                     let apply slug =
                         let sections = AuthCommands.modelSections path slug config |> valid
@@ -1780,11 +1780,7 @@ let private runningHostSettings () =
                 }
 
             let! result =
-                TestAgentBackend.standalone
-                    Composition.services
-                    directory
-                    (fun _ -> InProcessTransport.create exercise)
-                    deadline.Token
+                TestAgentBackend.withClient Composition.services directory exercise deadline.Token
 
             Expect.isOk result "running Host finished cleanly"
             let saved = Config.load directory |> valid

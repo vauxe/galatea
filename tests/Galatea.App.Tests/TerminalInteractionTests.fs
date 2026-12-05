@@ -577,7 +577,7 @@ let private expectRequest
                 | HistoryRequest(id, _) ->
                     do! sendQuery writer "history" id """{"entries":[]}""" cancellation
                     return! loop ()
-                | Request.Group(id, GroupRequest.List None) ->
+                | Request.Group(id, GroupRequest.List(None, None)) ->
                     do! writer.Notify(ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed([], None))), cancellation)
                     return! loop ()
                 | other -> return failtestf "Expected %s, got %O. Screen: %s" expected other presentation.Screen
@@ -851,7 +851,7 @@ let private editorSuspendTest =
                                             HostEvent.Host
                                                 {
                                                     instance = initial.instance
-                                                    mode = HostMode.Shared
+
                                                 }
                                         )
                                     )
@@ -984,7 +984,7 @@ let private editorSocketBurstTest =
                 use host =
                     new ClientOutput(stream, ClientTransports.outputBytes, socket.Dispose, token)
 
-                let notify = NotificationLine.encode >> host.Send
+                let notify = NotificationLine.encode >> host.Post
 
                 let initial = QueryResponseFixtures.snapshot "main"
 
@@ -999,7 +999,7 @@ let private editorSocketBurstTest =
                         HostEvent.Host
                             {
                                 instance = session.instance
-                                mode = HostMode.Shared
+
                             }
                     )
                 )
@@ -2757,133 +2757,129 @@ let tests =
                                                 return! running.WaitAsync(TimeSpan.FromSeconds 5.)
                                             }))
                         }
-                    testCaseTask "standalone quit and shared quit agent bypass pending TUI admission"
+                    testCaseTask "explicit host shutdown bypasses pending TUI admission"
                     <| fun () ->
                         task {
-                            for mode, command in
-                                [ HostMode.Standalone, "\u0010quit"; HostMode.Shared, "\u0010quit agent" ] do
-                                use peer = new ClientConnectionFixture()
-                                use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                            use peer = new ClientConnectionFixture()
+                            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
-                                let release =
-                                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+                            let release =
+                                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                                let connection =
-                                    { new IClientConnection with
-                                        member _.Read token = peer.Connection.Read token
-                                        member _.Reconnect token = peer.Connection.Reconnect token
-                                        member _.Close() = peer.Connection.Close()
+                            let connection =
+                                { new IClientConnection with
+                                    member _.Read token = peer.Connection.Read token
+                                    member _.Reconnect token = peer.Connection.Reconnect token
+                                    member _.Close() = peer.Connection.Close()
 
-                                        member _.Send(request, token) =
-                                            task {
-                                                let! result = peer.Connection.Send(request, token)
+                                    member _.Send(request, token) =
+                                        task {
+                                            let! result = peer.Connection.Send(request, token)
 
-                                                match request with
-                                                | Request.Message _ -> do! release.Task.WaitAsync token
-                                                | _ -> ()
+                                            match request with
+                                            | Request.Message _ -> do! release.Task.WaitAsync token
+                                            | _ -> ()
 
-                                                return result
-                                            }
-                                    }
+                                            return result
+                                        }
+                                }
 
-                                let presentation = TestPresentation()
+                            let presentation = TestPresentation()
 
-                                let running =
-                                    TerminalClient.runWith
-                                        presentation.Device
-                                        presentation.Attach
-                                        (fun _ -> Ok())
-                                        "/tmp"
-                                        "main"
-                                        connection
-                                        cancellation.Token
+                            let running =
+                                TerminalClient.runWith
+                                    presentation.Device
+                                    presentation.Attach
+                                    (fun _ -> Ok())
+                                    "/tmp"
+                                    "main"
+                                    connection
+                                    cancellation.Token
 
-                                do!
-                                    (Galatea.TestSupport.withAsyncCleanup
-                                        (fun () ->
-                                            task {
-                                                do!
-                                                    peer.Notify(
-                                                        ServerFrame.Event(
-                                                            HostEvent.Host { instance = "test-host"; mode = mode }
-                                                        ),
-                                                        cancellation.Token
-                                                    )
+                            do!
+                                (Galatea.TestSupport.withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            do!
+                                                peer.Notify(
+                                                    ServerFrame.Event(HostEvent.Host { instance = "test-host" }),
+                                                    cancellation.Token
+                                                )
 
 
-                                                presentation.Push "\u0010status\r"
-                                                do! presentation.WaitFor("◇ Status", cancellation.Token)
+                                            presentation.Push "\u0010status\r"
+                                            do! presentation.WaitFor("◇ Status", cancellation.Token)
 
-                                                let! statusRequest =
-                                                    expectRequest
-                                                        peer
-                                                        peer
-                                                        presentation
-                                                        cancellation.Token
-                                                        "host status"
-                                                        (function
-                                                         | Request.HostStatus _ -> true
-                                                         | _ -> false)
+                                            let! statusRequest =
+                                                expectRequest
+                                                    peer
+                                                    peer
+                                                    presentation
+                                                    cancellation.Token
+                                                    "host status"
+                                                    (function
+                                                     | Request.HostStatus _ -> true
+                                                     | _ -> false)
 
-                                                do!
-                                                    peer.Notify(
-                                                        ServerFrame.Reply(
-                                                            HostReply.HostStatus(
-                                                                Request.id statusRequest,
-                                                                QueryResponseFixtures.hostStatus
-                                                            )
-                                                        ),
-                                                        cancellation.Token
-                                                    )
+                                            do!
+                                                peer.Notify(
+                                                    ServerFrame.Reply(
+                                                        HostReply.HostStatus(
+                                                            Request.id statusRequest,
+                                                            QueryResponseFixtures.hostStatus
+                                                        )
+                                                    ),
+                                                    cancellation.Token
+                                                )
 
-                                                do! presentation.WaitFor("PID", cancellation.Token)
+                                            do! presentation.WaitFor("PID", cancellation.Token)
 
+                                            Expect.isFalse
+                                                (presentation.ScreenContains "Launch mode")
+                                                "Status omits host mode"
+
+                                            presentation.Push "\u001b"
+                                            do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
+                                            presentation.Push "pending message\r"
+
+                                            let! awaited62 =
+                                                expectRequest
+                                                    peer
+                                                    peer
+                                                    presentation
+                                                    cancellation.Token
+                                                    "held message"
+                                                    (function
+                                                     | Request.Message _ -> true
+                                                     | _ -> false)
+
+                                            awaited62 |> ignore
+                                            presentation.Push "\u0010quit agent\r"
+
+                                            let! awaited63 =
+                                                expectRequest
+                                                    peer
+                                                    peer
+                                                    presentation
+                                                    cancellation.Token
+                                                    "immediate host shutdown"
+                                                    (function
+                                                     | Request.QuitAgent _ -> true
+                                                     | _ -> false)
+
+                                            awaited63 |> ignore
+
+                                            return
                                                 Expect.isFalse
-                                                    (presentation.ScreenContains "Launch mode")
-                                                    "Status omits host mode"
-
-                                                presentation.Push "\u001b"
-                                                do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
-                                                presentation.Push "pending message\r"
-
-                                                let! awaited62 =
-                                                    expectRequest
-                                                        peer
-                                                        peer
-                                                        presentation
-                                                        cancellation.Token
-                                                        "held message"
-                                                        (function
-                                                         | Request.Message _ -> true
-                                                         | _ -> false)
-
-                                                awaited62 |> ignore
-                                                presentation.Push(command + "\r")
-
-                                                let! awaited63 =
-                                                    expectRequest
-                                                        peer
-                                                        peer
-                                                        presentation
-                                                        cancellation.Token
-                                                        "immediate host shutdown"
-                                                        (function
-                                                         | Request.QuitAgent _ -> true
-                                                         | _ -> false)
-
-                                                awaited63 |> ignore
-
-                                                return
-                                                    Expect.isFalse
-                                                        release.Task.IsCompleted
-                                                        "shutdown request bypassed the blocked message sender"
-                                            })
-                                        (fun () ->
-                                            task {
-                                                release.TrySetResult() |> ignore
-                                                cancellation.Cancel()
-                                                return! running.WaitAsync(TimeSpan.FromSeconds 5.)
-                                            }))
+                                                    release.Task.IsCompleted
+                                                    "shutdown request bypassed the blocked message sender"
+                                        })
+                                    (fun () ->
+                                        task {
+                                            release.TrySetResult() |> ignore
+                                            cancellation.Cancel()
+                                            return! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                        }))
                         }
                     testCaseTask "editing a draft model in Settings clears effort when switching to an unknown model"
                     <| fun () ->
@@ -3305,7 +3301,7 @@ let tests =
 
                                 let! groups =
                                     expectRequest reader writer presentation cancellation.Token "groups" (function
-                                        | Request.Group(_, GroupRequest.List None) -> true
+                                        | Request.Group(_, GroupRequest.List(None, None)) -> true
                                         | _ -> false)
 
                                 do!

@@ -21,7 +21,7 @@ module TerminalFrame =
         let graphicsPayload =
             match frame.TryGetGraphicsUtf8() with
             | ValueSome(struct (bytes, length)) -> Some(Ascii(bytes.AsSpan(0, length).ToArray()))
-            | ValueNone -> frame.GraphicsPayload |> Option.map GraphicsPayload.FromText
+            | ValueNone -> None
 
         let offset x y =
             if x < 0 || y < 0 || x >= columns || y >= rows then
@@ -36,7 +36,6 @@ module TerminalFrame =
         member _.Height = rows
         member _.GraphicsFormat = graphicsFormat
         member internal _.HasGraphics = graphicsPayload.IsSome
-        member _.GraphicsPayload = graphicsPayload |> Option.map string
         member internal _.CopyWordsTo(destination: Span<uint32>) = packed.AsSpan().CopyTo destination
 
         member _.Background(x, y) = color packed[offset x y + 2]

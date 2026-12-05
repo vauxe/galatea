@@ -204,7 +204,7 @@ let private withProfileServiceUsing configure body =
         let config = Config.parse "{}" |> ok
         File.WriteAllText(Path.Combine(root, "config.json"), "{}")
         use store = Store.Open(Config.storeDirectory root)
-        use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+        use transport = SocketInput.create root HostLimits.maxClients ignore
         let configuration = ClientSettings.State(root, config)
 
         let services =
@@ -427,7 +427,8 @@ let private profileServiceTests =
                         | other -> failtestf "Expected a refusal, got %O" other
 
                         Expect.equal
-                            (Protocol.encode frame |> ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes)
+                            (Protocol.encode frame
+                             |> ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes)
                             (Ok frame)
                             "complete refusal survives the wire")
 
@@ -677,7 +678,7 @@ let private profileServiceTests =
                     File.WriteAllText(foreign, "owned elsewhere")
 
                     let send () =
-                        use stage = service.Store.StageRoot()
+                        use stage = service.Store.StageSession()
 
                         service.Host.CreateRootInput(
                             settings service.Directory,
@@ -697,7 +698,7 @@ let private profileServiceTests =
                     Expect.isTrue (File.Exists foreign) "foreign file survives"
                     Expect.isNone (service.Store.Session id) "rolled back root"
                     Expect.isNone (service.Store.Received(id, "request")) "rolled back receipt"
-                    Expect.isNone (service.PublishedDetail key) "no published detail"
+                    service.WithSessionDetail(key, fun detail -> Expect.isNone detail "no subscription baseline")
                     Expect.isEmpty (service.SessionPage SessionsQuery.empty |> ok).entries "listing"
                     Expect.isEmpty (service.HostStatus(None, None, CancellationToken.None) |> ok).sessions "status"
                     Directory.Delete(path, true)
@@ -720,7 +721,7 @@ let private profileServiceTests =
                         ))
                         "retried first message"
 
-                    Expect.isSome (service.PublishedDetail key) "committed root publishes")
+                    service.WithSessionDetail(key, fun detail -> Expect.isSome detail "committed root is subscribable"))
 
             testCase "fork failures roll back copied files and history before publishing"
             <| fun () ->
@@ -840,7 +841,11 @@ let private profileServiceTests =
                                         (status.sessions |> List.exists (fun row -> row.session = id))
                                         "status hides the pending fork"
 
-                                    Expect.isNone (service.PublishedDetail id) "fork row cannot publish before commit"
+                                    service.WithSessionDetail(
+                                        id,
+                                        fun detail ->
+                                            Expect.isNone detail "fork row cannot supply a baseline before commit"
+                                    )
                                 finally
                                     resume.Set()
                             finally
@@ -858,13 +863,10 @@ let private profileServiceTests =
                         Expect.isNone (service.Store.Session target) "no orphan Session"
                         Expect.isFalse (Directory.Exists(service.Store.SessionDirectory target)) "no orphan files"
 
-                        Expect.isFalse
-                            (service.OpenSessionSnapshots()
-                             |> List.exists (function
-                                 | ServerFrame.Event(HostEvent.SummaryUpdated entry) ->
-                                     entry.snapshot.session = BackendProjection.sessionText target
-                                 | _ -> false))
-                            "no orphan publication"
+                        service.WithSessionDetail(
+                            BackendProjection.sessionText target,
+                            fun detail -> Expect.isNone detail "no orphan subscription baseline"
+                        )
 
                         if fault = "copy" then
                             File.Delete(Path.Combine(files, "kept"))
@@ -897,7 +899,7 @@ let private profileServiceTests =
                         let config = Config.parse "{}" |> ok
                         File.WriteAllText(Path.Combine(root, "config.json"), "{}")
                         use store = Store.Open(Config.storeDirectory root)
-                        use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+                        use transport = SocketInput.create root HostLimits.maxClients ignore
                         let configuration = ClientSettings.State(root, config)
 
                         let entered =
@@ -910,6 +912,7 @@ let private profileServiceTests =
                             TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
                         let mutable owner: AgentService option = None
+                        let mutable serviceClosing: Task option = None
                         let mutable checkedResources = false
 
                         let tool: ToolAdapter =
@@ -932,6 +935,11 @@ let private profileServiceTests =
 
                                             entered.SetResult()
                                             do! release.Task
+
+                                            Expect.isFalse
+                                                serviceClosing.Value.IsCompleted
+                                                "the worker is still part of service shutdown"
+
                                             let service = owner.Value
                                             service.Store.Session context.session |> ignore
                                             let! changed = service.ChangeSessions([ context.session ], fun () -> Ok())
@@ -976,14 +984,7 @@ let private profileServiceTests =
                         let! services = factory [ tool ] responder root configuration CancellationToken.None
 
                         let service =
-                            AgentService.Open(
-                                root,
-                                configuration,
-                                store,
-                                transport,
-                                services |> ok,
-                                shutdownDrainWait = TimeSpan.FromMilliseconds 100.
-                            )
+                            AgentService.Open(root, configuration, store, transport, services |> ok)
 
                         owner <- Some service
 
@@ -1004,60 +1005,18 @@ let private profileServiceTests =
                         service.Host.Send(session.id, [ Part.Text "start" ]) |> ok |> ignore
                         do! entered.Task.WaitAsync(TimeSpan.FromSeconds 5.)
                         let closing = (service :> IAsyncDisposable).DisposeAsync().AsTask()
+                        serviceClosing <- Some closing
 
-                        try
-                            do! canceled.Task.WaitAsync(TimeSpan.FromSeconds 5.)
-                            let! early = Task.WhenAny(closing, Task.Delay(TimeSpan.FromMilliseconds 200.))
+                        do!
+                            withAsyncCleanup
+                                (fun () -> task { do! canceled.Task.WaitAsync(TimeSpan.FromSeconds 5.) })
+                                (fun () ->
+                                    task {
+                                        release.SetResult()
+                                        do! closing.WaitAsync(TimeSpan.FromSeconds 5.)
+                                    })
 
-                            Expect.isFalse
-                                (obj.ReferenceEquals(early, closing))
-                                "the bounded Host wait cannot dispose worker dependencies"
-                        finally
-                            release.TrySetResult() |> ignore
-
-                        do! closing.WaitAsync(TimeSpan.FromSeconds 5.)
                         Expect.isTrue checkedResources "the late worker used live Group storage and session locks"
-                    })
-
-            testCaseTask "a newer unchanged configuration observation supersedes a paused read of another version"
-            <| fun () ->
-                withDirectory "settings-aba" (fun root ->
-                    task {
-                        let a = "{}"
-                        let b = """{"permissions":{"mode":"plan"}}"""
-                        let path = Config.configurationPath root
-
-                        let paused =
-                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                        use release = new ManualResetEventSlim()
-                        let mutable calls = 0
-
-                        let read directory =
-                            let value = Config.read directory
-
-                            if Interlocked.Increment(&calls) = 2 then
-                                paused.SetResult()
-                                Expect.isTrue (release.Wait(TimeSpan.FromSeconds 5.)) "reader resumed"
-
-                            value
-
-                        let state = ClientSettings.State(root, Config.parse a |> ok, read)
-                        File.WriteAllText(path, a)
-                        let before = state.Reload() |> ok
-                        File.WriteAllText(path, b)
-                        let reader = Task.Run(fun () -> state.Reload() |> ok)
-
-                        try
-                            do! paused.Task.WaitAsync(TimeSpan.FromSeconds 3.)
-                            File.WriteAllText(path, a)
-                            Expect.equal (state.Reload() |> ok).document before.document "disk returned to A"
-                        finally
-                            release.Set()
-
-                        let! result = reader
-                        Expect.equal result.document before.document "stale reader revalidated"
-                        Expect.equal state.Current.document before.document "current remains A"
                     })
 
             testCase "side questions refuse a reserved fork target before it receives its history"
@@ -1157,35 +1116,34 @@ let private profileServiceTests =
                 withProfileService (fun service transport ->
                     let role = profile "editor" "Review changes."
 
-                    let replies =
-                        transport.ReadPublication(fun () ->
-                            let request =
-                                Task.Run(fun () ->
-                                    [
-                                        ProfileRequest.Save role
-                                        ProfileRequest.List
-                                        ProfileRequest.Get role.name
-                                        ProfileRequest.Delete role.name
-                                        ProfileRequest.List
-                                    ]
-                                    |> List.map (service.ProfileRequest >> ok))
+                    transport.PublishPrepared(fun () ->
+                        let request =
+                            Task.Run(fun () ->
+                                [
+                                    ProfileRequest.Save role
+                                    ProfileRequest.List
+                                    ProfileRequest.Get role.name
+                                    ProfileRequest.Delete role.name
+                                    ProfileRequest.List
+                                ]
+                                |> List.map (service.ProfileRequest >> ok))
 
-                            Expect.isTrue
-                                (request.Wait(TimeSpan.FromSeconds 3.))
-                                "profile requests do not wait for publication"
+                        Expect.isTrue
+                            (request.Wait(TimeSpan.FromSeconds 3.))
+                            "profile requests do not wait for publication"
 
-                            request.Result)
+                        Expect.equal
+                            request.Result
+                            [
+                                ProfileReply.Saved role
+                                ProfileReply.Listed [ role.name ]
+                                ProfileReply.Found role
+                                ProfileReply.Deleted role.name
+                                ProfileReply.Listed []
+                            ]
+                            "profile CRUD preserves the existing replies"
 
-                    Expect.equal
-                        replies
-                        [
-                            ProfileReply.Saved role
-                            ProfileReply.Listed [ role.name ]
-                            ProfileReply.Found role
-                            ProfileReply.Deleted role.name
-                            ProfileReply.Listed []
-                        ]
-                        "profile CRUD preserves the existing replies")
+                        []))
         ]
 
 let private inlineSpec handle =
@@ -1218,15 +1176,21 @@ let private ask service operation =
         return ok reply
     }
 
-let private created =
+let private savedId =
     function
-    | GroupReply.Saved snapshot -> snapshot
+    | GroupReply.Saved id -> id
     | other -> failtestf "Expected Saved, got %O" other
 
 let private found =
     function
     | GroupReply.Subscribed(Some snapshot) -> snapshot
     | other -> failtestf "Expected Subscribed, got %O" other
+
+let private readSaved service reply =
+    task {
+        let! detail = ask service (GroupRequest.Subscribe(Some(savedId reply)))
+        return found detail
+    }
 
 let private posted =
     function
@@ -1276,7 +1240,7 @@ let private withConfiguredService configure configText (store: Store) root respo
         let config = Config.parse configText |> ok
         File.WriteAllText(Path.Combine(root, "config.json"), configText)
         let configuration = ClientSettings.State(root, config)
-        use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+        use transport = SocketInput.create root HostLimits.maxClients ignore
         let! services = factory [] responder root configuration CancellationToken.None
 
         use service =
@@ -1301,7 +1265,7 @@ let private expectWirePage reply =
     Expect.isLessThanOrEqual (line.Length - 1) ClientLimits.maxReplyUtf8Bytes "the entire reply fits the byte budget"
 
     Expect.isTrue
-        (ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes (Encoding.UTF8.GetString(line.Span)) = Ok notification)
+        (ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes (Encoding.UTF8.GetString(line.Span)) = Ok notification)
         "the transport returns the page itself"
 
 let private wireTests =
@@ -1314,8 +1278,8 @@ let private wireTests =
 
                 let operations =
                     [
-                        GroupRequest.List None
-                        GroupRequest.List(Some "0:next")
+                        GroupRequest.List(None, None)
+                        GroupRequest.List(None, Some "0:next")
                         GroupRequest.Create(
                             "Round table",
 
@@ -1355,58 +1319,9 @@ let private wireTests =
                     ] do
                     Expect.equal
                         (Protocol.encode notification
-                         |> ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes)
+                         |> ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes)
                         (Ok notification)
                         "group notification"
-
-            testCase "group list pages fit the wire and retain every handle across oversized groups"
-            <| fun () ->
-                let rows =
-                    [
-                        for i in 1..3500 ->
-                            {
-                                coordinator = None
-                                group_id = string (10000 + i)
-                                title = String('界', 80)
-
-                                archived = false
-                                handles =
-                                    if i = 1 then
-                                        [ for n in 1..18000 -> string n + String('a', 58) ]
-                                    else
-                                        []
-                                updated_at = 1L
-                            }
-                    ]
-
-                let load start inclusive =
-                    rows
-                    |> List.filter (fun row -> row.group_id > start || (inclusive && row.group_id = start))
-                    |> List.truncate 128
-
-                let rec collect cursor =
-                    match GroupListing.page cursor load |> ok with
-                    | GroupReply.Listed(page, next) as reply ->
-                        let notification = ServerFrame.Reply(HostReply.Group("page", reply))
-                        let line = Protocol.encode notification
-                        Expect.isLessThan (System.Text.Encoding.UTF8.GetByteCount line) 1048576 "complete frame fits"
-                        Expect.equal (ClientProtocol.decode 1048576 line) (Ok notification) "page decodes"
-                        Expect.isNonEmpty page "pages make progress"
-
-                        page
-                        @ (match next with
-                           | None -> []
-                           | Some _ -> collect next)
-                    | _ -> failtest "expected list"
-
-                let pages = collect None
-
-                Expect.equal
-                    (pages |> List.distinctBy _.group_id |> List.map _.group_id)
-                    (rows |> List.map (fun (row: GroupSummary) -> row.group_id))
-                    "all groups"
-
-                Expect.equal (pages |> List.collect _.handles) rows.Head.handles "all handles"
 
             testCase "group member wire snapshots omit storage and inactive turn fields"
             <| fun () ->
@@ -1429,9 +1344,10 @@ let private wireTests =
             testCase "a nested contract error identifies the field on the second group member"
             <| fun () ->
                 let raw =
-                    """{"v":2,"type":"request","id":"x","op":"group","args":{"kind":"create","title":"A","members":[
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"x","op":"group","args":{"kind":"create","title":"A","members":[
                       {"kind":"existing_session","session_id":"first","is_coordinator":false},
-                      {"kind":"inline_agent","spec":{"handle":"second","is_coordinator":false,"workspace":"none","model":null}}]}}"""
+                      {"kind":"inline_agent","spec":{"handle":"second","is_coordinator":false,"workspace":"none","model":null}}]}}""")
 
                 Expect.equal
                     (Protocol.decode ClientLimits.maxObjectUtf8Bytes raw |> Result.mapError _.text)
@@ -1445,22 +1361,38 @@ let private wireTests =
                 for raw in
                     [
                         """{"kind":"channel","id":"x","operation":"list"}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"title":"A","mode":"dm","members":[],"kind":"create"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"title":"A","mode":"mention","members":[],"ttl_budget":6,"kind":"create"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"title":"A","mode":"mention","members":[{"kind":"human","handle":"user"}],"kind":"create"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","handle":"user","content":"hi","delivery":{"kind":"note_only"},"kind":"post"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","content":"hi","mentions":[],"delivery":{"kind":"note_only"},"kind":"post"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","content":"hi","delivery":{"kind":"wake","member_ids":["same","same"]},"kind":"post"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","content":"hi","delivery":{"kind":"wake","member_ids":[]},"kind":"post"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","handle":"writer","kind":"trigger"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","expected_revision":0,"kind":"update"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","expected_revision":0,"title":null,"mode":null,"archived":null,"kind":"update"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","expected_revision":-1,"kind":"delete"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","expected_revision":9223372036854775808,"kind":"delete"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"page_size":16,"kind":"list"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","content":"post","delivery":"wake","kind":"post"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","after":-1,"kind":"history"}}"""
-                        """{"v":2,"type":"request","id":"x","op":"group","args":{"group_id":"r","after":9223372036854775808,"kind":"history"}}"""
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"title":"A","mode":"dm","members":[],"kind":"create"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"title":"A","mode":"mention","members":[],"ttl_budget":6,"kind":"create"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"title":"A","mode":"mention","members":[{"kind":"human","handle":"user"}],"kind":"create"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"group_id":"r","handle":"user","content":"hi","delivery":{"kind":"note_only"},"kind":"post"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"group_id":"r","content":"hi","mentions":[],"delivery":{"kind":"note_only"},"kind":"post"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"group_id":"r","content":"hi","delivery":{"kind":"wake","member_ids":["same","same"]},"kind":"post"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"group_id":"r","content":"hi","delivery":{"kind":"wake","member_ids":[]},"kind":"post"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"group_id":"r","handle":"writer","kind":"trigger"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"group_id":"r","expected_revision":0,"kind":"update"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"group_id":"r","expected_revision":0,"title":null,"mode":null,"archived":null,"kind":"update"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"group_id":"r","expected_revision":-1,"kind":"delete"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"group_id":"r","expected_revision":9223372036854775808,"kind":"delete"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"page_size":16,"kind":"list"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"group_id":"r","content":"post","delivery":"wake","kind":"post"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"group_id":"r","after":-1,"kind":"history"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"x","op":"group","args":{"group_id":"r","after":9223372036854775808,"kind":"history"}}""")
                     ] do
                     Expect.isError (decode raw) raw
 
@@ -1503,9 +1435,10 @@ let private wireTests =
                 Expect.equal (decode (ClientProtocol.encode create)) (Ok create) "existence is checked by the backend"
 
                 let invalidNotice =
-                    """{"v":2,"type":"event","event":"group.message","data":{"group_id":"r","handle":"x","message":{"group_id":"r","seq":1,"id":"m","sender_kind":"human","handle":"x","content":"hi","created_at":0}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"event","event":"group.message","data":{"group_id":"r","handle":"x","message":{"group_id":"r","seq":1,"id":"m","sender_kind":"human","handle":"x","content":"hi","created_at":0}}}""")
 
-                Expect.isError (ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes invalidNotice) "old actor"
+                Expect.isError (ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes invalidNotice) "old actor"
         ]
 
 let private patch =
@@ -1521,6 +1454,60 @@ let private creationTests =
     testList
         "group creation/unit"
         [
+            testCaseTask "group directory advances empty search pages and counts members without sending rosters"
+            <| fun () ->
+                withDirectory "group-directory-" (fun root ->
+                    task {
+                        use store = Store.Open(Config.storeDirectory root)
+
+                        do!
+                            withService
+                                store
+                                root
+                                (fun _ _ _ -> failtest "listing does not wake a Session")
+                                (fun service ->
+                                    task {
+                                        for i in 1..128 do
+                                            store.CreateGroup(
+                                                GroupId $"!{i:D3}",
+                                                "Other",
+                                                [],
+                                                DateTimeOffset.UnixEpoch
+                                            )
+                                            |> ok
+                                            |> ignore
+
+                                        let a = service.Host.CreateSession(settings root) |> ok
+
+                                        let! saved =
+                                            ask service (GroupRequest.Create("Équipe", [ sessionSpec a "Reviewer" ]))
+
+                                        let id = savedId saved
+
+                                        let read query cursor =
+                                            task {
+                                                let! result = ask service (GroupRequest.List(Some query, cursor))
+
+                                                match result with
+                                                | GroupReply.Listed(rows, next) -> return rows, next
+                                                | other ->
+                                                    return failtestf "Expected a Group directory page, got %O" other
+                                            }
+
+                                        for query in [ "review"; "éQUIPE" ] do
+                                            let! first, next = read query None
+                                            Expect.isEmpty first "scanning a bounded page can return no matches"
+                                            Expect.isSome next "a cursor advances past the scanned groups"
+                                            let! rows, last = read query next
+                                            Expect.isNone last "no more groups"
+
+                                            Expect.sequenceEqual
+                                                (rows |> List.map (fun row -> row.group_id, row.member_count))
+                                                [ id, 1L ]
+                                                "whole matching summary"
+                                    })
+                    })
+
             testCaseTask "group edits merge disjoint patches and validate removed members"
             <| fun () ->
                 withDirectory "group-atomic-edit-" (fun root ->
@@ -1536,7 +1523,7 @@ let private creationTests =
                                     let! opened =
                                         ask service (GroupRequest.Create("Before", [ sessionSpec a "alpha" ]))
 
-                                    let group = created opened
+                                    let! group = readSaved service opened
                                     let memberId = group.members.Head.session_id
 
                                     let change fields =
@@ -1573,7 +1560,8 @@ let private creationTests =
                                                     members = [ GroupMemberEdit.Remove memberId ]
                                                 })
 
-                                    Expect.equal (created latest).title "Latest" "last shared-field write wins"
+                                    let! latestGroup = readSaved service latest
+                                    Expect.equal latestGroup.title "Latest" "last shared-field write wins"
 
                                     let! refused =
                                         groupRequest
@@ -1644,7 +1632,7 @@ let private creationTests =
                                                 [ GroupMemberSpec.InlineAgent spec ]
                                             ))
 
-                                    let group = created opened
+                                    let! group = readSaved service opened
                                     let session = group.members.Head.session_id
 
                                     let command request =
@@ -1722,7 +1710,10 @@ let private routingTests =
                         let full = NotificationLine.encode (ServerFrame.Event HostEvent.ToolCatalogChanged)
 
                         let eviction =
-                            Task.Run(fun () -> transport.ReadPublication(fun () -> writer.Post full))
+                            Task.Run(fun () ->
+                                transport.PublishPrepared(fun () ->
+                                    writer.Post full
+                                    []))
 
                         try
                             do! entered.Task.WaitAsync(TimeSpan.FromSeconds 3.)
@@ -1790,7 +1781,6 @@ let private routingTests =
                                         let! _ =
                                             GroupCommands.request
                                                 service.Host
-                                                (fun _ -> failtest "no commit")
                                                 acquire
                                                 discard
                                                 prepare
@@ -1853,7 +1843,20 @@ let private routingTests =
                                     let! opened =
                                         ask service (GroupRequest.Create("Approvals", List.map snd sessions))
 
-                                    let group = created opened
+                                    let receipt = ServerFrame.Reply(HostReply.Group("create", opened))
+                                    let wire = Protocol.encode receipt
+
+                                    Expect.isLessThan
+                                        (Encoding.UTF8.GetByteCount wire)
+                                        160
+                                        "save receipt carries just the group ID"
+
+                                    Expect.equal
+                                        (ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes wire)
+                                        (Ok receipt)
+                                        "receipt round trip"
+
+                                    let! group = readSaved service opened
 
                                     let! _ =
                                         ask
@@ -1940,7 +1943,7 @@ let private routingTests =
                                             "sixteen previews leave ample space under the line limit"
 
                                         Expect.equal
-                                            (ClientProtocol.decode
+                                            (ClientProtocol.readFrame
                                                 ClientLimits.maxObjectUtf8Bytes
                                                 (Encoding.UTF8.GetString(encoded.Span)))
                                             (Ok notification)
@@ -1958,7 +1961,7 @@ let private routingTests =
                             withService store root (fun _ _ _ -> failtest "notes do not wake members") (fun service ->
                                 task {
                                     let! opened = ask service (GroupRequest.Create("History", []))
-                                    let group = (created opened).group_id
+                                    let group = savedId opened
                                     let expected = ResizeArray<GroupMessage>()
 
                                     for index in 1 .. (2 * GroupLimits.historyPageSize) do
@@ -2056,7 +2059,7 @@ let private routingTests =
                                                 [ coding "alpha" alpha; coding "beta" beta ]
                                             ))
 
-                                    let group = created opened
+                                    let! group = readSaved service opened
 
                                     let! _ =
                                         ask
@@ -2139,10 +2142,10 @@ let private restoreStartup =
                     "INSERT INTO sessions(id,parent_id,root_id,settings,spent,created_at,last_activity_at,origin_turn_id) SELECT 'child',id,id,settings,spent,created_at,last_activity_at,head_id FROM sessions"
 
                 let start () =
-                    TestAgentBackend.standalone
+                    TestAgentBackend.withClient
                         (factory [] (fun _ _ _ -> failtest "no model"))
                         app
-                        (fun _ -> InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok())))
+                        (fun _ _ -> Task.FromResult(Ok()))
                         CancellationToken.None
 
                 Directory.CreateDirectory target |> ignore
@@ -2179,10 +2182,10 @@ let private restoreStartup =
 
                 let stagePath, marker =
                     use store = Store.Open target
-                    let stage = store.StageRoot()
+                    let stage = store.StageSession()
 
                     for name in [ "uncommitted"; "golden" ] do
-                        let moved = store.StageRoot()
+                        let moved = store.StageSession()
                         File.WriteAllText(payload moved.Path, name)
                         moved.Move(folder name)
 
@@ -2283,7 +2286,7 @@ let private subscriptionBoundary =
                 let server =
                     transport.Run(
                         {
-                            sessionDetail = fun _ -> None
+                            withSessionDetail = fun (_, register) -> register None
                             request = ClientHandlers.respond handle
                             snapshots =
                                 fun () ->
@@ -2292,7 +2295,7 @@ let private subscriptionBoundary =
                                             HostEvent.Host
                                                 {
                                                     instance = transport.Instance
-                                                    mode = HostMode.Shared
+
                                                 }
                                         )
                                     ]
@@ -2329,7 +2332,7 @@ let private subscriptionBoundary =
                             HostEvent.Host
                                 {
                                     instance = transport.Instance
-                                    mode = HostMode.Shared
+
                                 }
                         ))
                         "host handshake"
@@ -2374,7 +2377,7 @@ let private ordering =
                                         [ "first"; "second" ] |> List.map (inlineSpec >> GroupMemberSpec.InlineAgent)
                                     ))
 
-                            let gid = (created opened).group_id
+                            let gid = savedId opened
 
                             let post text order =
                                 task {
@@ -2430,7 +2433,7 @@ let private admission =
                                         ]
                                     ))
 
-                            let gid = (created opened).group_id
+                            let gid = savedId opened
 
                             let direct requireIdle =
                                 AgentRequests.handle
@@ -2733,8 +2736,10 @@ exec {{realGit}} "$@"
 
                                         let! saved = creating
 
+                                        let! savedGroup = readSaved service saved
+
                                         for member_ in
-                                            (created saved).members |> List.filter (fun m -> m.handle <> "reader") do
+                                            savedGroup.members |> List.filter (fun m -> m.handle <> "reader") do
                                             let tools =
                                                 (store.Session(SessionId member_.session_id)).Value.settings.tools
 
@@ -2743,7 +2748,7 @@ exec {{realGit}} "$@"
                                                 "added_during_checkout"
                                                 "inline member resolved current defaults"
 
-                                        let gid = (created saved).group_id
+                                        let gid = savedId saved
                                         File.WriteAllText(marker "probe", "")
 
                                         try
@@ -2780,8 +2785,10 @@ exec {{realGit}} "$@"
                                                         }
                                                     ))
 
+                                            let! changedGroup = readSaved service changed
+
                                             Expect.isTrue
-                                                ((created changed).members
+                                                (changedGroup.members
                                                  |> List.exists (fun m -> m.handle = "reader" && m.muted))
                                                 "revocation commits while the wake is probing"
                                         finally

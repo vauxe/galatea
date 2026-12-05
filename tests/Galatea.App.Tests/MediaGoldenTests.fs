@@ -1,5 +1,6 @@
 module Galatea.App.MediaGoldenTests
 
+open System.Threading
 open System
 open System.IO
 open System.IO.Compression
@@ -175,7 +176,7 @@ let tests =
             testCase "additive face dissolve with horizontal and vertical feather"
             <| fun () ->
                 let pack =
-                    CompanionPack.load (Path.Combine(root, "companion"))
+                    CompanionPack.load CancellationToken.None (Path.Combine(root, "companion"))
                     |> Result.defaultWith failtest
 
                 let request =

@@ -44,7 +44,7 @@ A configured PMX model takes precedence over 2D packs. In Config, **Companion** 
 
 ### Pack format
 
-A pack contains `pack.json`, a license file, transparent RGBA PNG pose bases, and optional inner-face patches and emote overlays. Paths are relative to the pack root. Pack IDs use lowercase letters, digits, underscores, and hyphens; `auto` and `off` are reserved. This minimal pack uses one pose for missing variants:
+A pack contains `pack.json`, a license file, transparent RGBA PNG pose bases, and optional inner-face patches and emote overlays. Paths are relative to the pack root. Pack IDs use lowercase letters, digits, underscores, and hyphens; `auto` and `off` are reserved. Galatea reserves `.current` at the pack root for installation metadata. This minimal pack uses one pose for missing variants:
 
 ```json
 {
@@ -112,6 +112,8 @@ Either configure it inside the running terminal client or edit `<GALATEA_HOME>/t
 Saves omit the default display and color fields. Unknown, duplicate, or legacy avatar fields (such as `motion` or `layout`) fail validation. Restart the client only when editing `tui.json` externally.
 
 The renderer launches in a separate helper process on the first visible frame. It tries compatible hardware adapters first and can fall back to a software adapter such as Vulkan llvmpipe. Set `GALATEA_GPU=discrete` to require a discrete GPU, `GALATEA_GPU=cpu` to require software, or `GALATEA_GPU` to an adapter name or substring. The diagnostics overlay labels software FPS as **CPU**. If model loading or adapter initialization fails, the conversation remains usable and the client shows a notice.
+
+If the viewport is too large for the adapter, the stage shows its backdrop and resumes rendering when the viewport fits. Kitty and Sixel use fitted cells for any frame whose image encoding exceeds the message budget.
 
 For humanoid PMX rigs (using common Japanese bone and expression names), the renderer automatically infers anime material roles (`face`, `eye`, `hair`, `skin`, `cloth`, `metal`) and derives spring-based secondary motion from the model's PMX rigid bodies and joints.
 

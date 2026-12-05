@@ -18,8 +18,12 @@ let private objectField key (element: JsonElement) =
 let private textField key =
     objectField key >> Option.bind StrictJson.text
 
+let version = 3
+
 let private envelope family fields =
-    fields |> J.literalField "v" 2 J.int |> J.literalField "type" family J.string
+    fields
+    |> J.literalField "v" version J.int
+    |> J.literalField "type" family J.string
 
 
 let private requestCase name args inject =
@@ -104,6 +108,12 @@ let request: J.Codec<Request> =
     let getSessionCase, writeGetSession =
         requestCase "session.get" (J.record id |> J.req "target" identity id |> J.objectCodec) Request.GetSession
 
+    let continueSessionCase, writeContinueSession =
+        requestCase
+            "session.continue"
+            (J.record id |> J.req "workdir" identity id |> J.objectCodec)
+            Request.ContinueSession
+
     let sessionsCase, writeSessions =
         requestCase "session.list" sessionsQuery (fun (id, query) -> Request.Sessions(id, query))
 
@@ -176,6 +186,7 @@ let request: J.Codec<Request> =
         (textField "op")
         [
             getSessionCase
+            continueSessionCase
             answerCase
             quitAgentCase
             messageCase
@@ -205,6 +216,7 @@ let request: J.Codec<Request> =
 
              writeMessage (m.id, (m.text, m.attachments, m.context_only, idle, overrides, m.target))
          | Request.GetSession(id, target) -> writeGetSession (id, target)
+         | Request.ContinueSession(id, workdir) -> writeContinueSession (id, workdir)
          | Request.Sessions(id, query) -> writeSessions (id, query)
          | Request.Control(id, request) -> writeControl (id, request)
          | Request.Settings(id, request) -> writeSettings (id, request)

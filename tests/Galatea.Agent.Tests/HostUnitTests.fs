@@ -25,12 +25,20 @@ let tests =
                         f.store.Append(session.id, MessageBody.Assistant(turn "" [ call ]), time)
 
                     let row = f.store.CreateTask(session.id, call, TaskState.Running, origin.message.id)
-                    use runner = new HostTaskRunner(f.store, f.config, CancellationToken.None)
 
                     let diagnosed =
                         TaskCompletionSource<SessionId * exn>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                     let runtime = HostRuntime(fun id error -> diagnosed.SetResult(id, error))
+
+                    use _runtime =
+                        { new IDisposable with
+                            member _.Dispose() = runtime.Complete()
+                        }
+
+                    use runner =
+                        new HostTaskRunner(f.store, f.config, CancellationToken.None, runtime.Owner)
+
                     let failure = IOException "injected settlement failure"
                     let mutable reported = false
 
@@ -50,6 +58,11 @@ let tests =
 
                     runtime.Track(session.id, worker)
                     let! owner, error = diagnosed.Task.WaitAsync within
+
+                    let! drained =
+                        HostRuntime.WaitForIdle(Some within, fun () -> runtime.PendingWorkSnapshot())
+
+                    Expect.isTrue drained "fault reporting and tracking completed"
                     Expect.equal owner session.id "correct Session"
                     Expect.isTrue (obj.ReferenceEquals(error, failure)) "original exception"
 
@@ -348,11 +361,66 @@ let tests =
                     rejected ()
                 }
 
-            testCase "host disposal is idempotent"
+            testCaseTask "a timed-out disposal leaves one shutdown completion for the host's owner"
             <| fun () ->
-                use f = fixture id
-                (f.host :> IDisposable).Dispose()
-                (f.host :> IDisposable).Dispose()
+                task {
+                    let directory = Directory.CreateTempSubdirectory("galatea-shutdown-")
+
+                    try
+                        use store = Store.Open directory.FullName
+                        let model = FakeModel()
+                        let config = HostConfig.defaults store (fun _ -> model.Adapter) []
+                        use host = new Host(store, config, TimeSpan.FromMilliseconds 20.)
+
+                        let session =
+                            host.CreateSession(settings PermissionMode.Ask) |> Result.defaultWith failtest
+
+                        let entered, cancelled, release = signal (), signal (), signal ()
+
+                        model.ReplyAsync(fun _ token ->
+                            task {
+                                use _registration = token.Register(fun () -> cancelled.SetResult())
+                                entered.SetResult()
+                                do! release.Task
+                                token.ThrowIfCancellationRequested()
+                                return turn "unreachable" []
+                            })
+
+                        host.Send(session.id, [ Part.Text "start" ])
+                        |> Result.defaultWith failtest
+                        |> ignore
+
+                        do! entered.Task.WaitAsync within
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        let disposing = Task.Run(fun () -> (host :> IDisposable).Dispose())
+                                        do! cancelled.Task.WaitAsync within
+                                        do! disposing.WaitAsync within
+                                        let completion = host.ShutdownAsync()
+
+                                        Expect.isFalse
+                                            completion.IsCompleted
+                                            "disposal timed out while the worker is held"
+
+                                        Expect.isTrue
+                                            (obj.ReferenceEquals(completion, host.ShutdownAsync()))
+                                            "one completion"
+
+                                        (host :> IDisposable).Dispose()
+                                    })
+                                (fun () ->
+                                    task {
+                                        release.SetResult()
+                                        do! host.ShutdownAsync().WaitAsync within
+                                    })
+
+                        Expect.isTrue host.Runtime.Stopped "completion includes release of the scheduling owner"
+                    finally
+                        directory.Delete true
+                }
 
             testCaseTask "permission persistence leaves other Sessions responsive and fences closure"
             <| fun () ->

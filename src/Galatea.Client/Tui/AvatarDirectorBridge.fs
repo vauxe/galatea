@@ -69,12 +69,6 @@ module internal AvatarDirectorBridge =
         || item.state = ItemState.Unknown
         || item.body = ClientItemBody.Notice NoticeDisposition.Failure
 
-    let private position items =
-        items
-        |> List.choose (fun (item: ClientItem) -> item.recordPosition)
-        |> List.sortDescending
-        |> List.tryHead
-
     let advance nowMs (before: Galatea.Tui.DirectorInput option) (snapshot: Galatea.Tui.DirectorInput) =
         let session = snapshot.session
         let sessionId = session |> Option.map _.session
@@ -90,9 +84,11 @@ module internal AvatarDirectorBridge =
         let memory =
             previous |> Option.map _.signals |> Option.defaultValue DirectorSignals.empty
 
-        let items = snapshot.items
+        let items = snapshot.items.active
         let previousSession = previous |> Option.bind _.session
-        let previousItems = previous |> Option.map _.items |> Option.defaultValue []
+
+        let previousItems =
+            previous |> Option.map _.items |> Option.defaultValue DirectorItems.empty
 
         let retainedCalls =
             [
@@ -143,21 +139,30 @@ module internal AvatarDirectorBridge =
             |> Option.exists (fun prior ->
                 prior.historyRequest.IsSome && prior.historyRequest <> snapshot.historyRequest)
 
-        let priorById = previousItems |> List.map (fun item -> item.id, item) |> Map.ofList
-        let priorPosition = position previousItems
+        let priorById = previousItems.entries
+        let priorPosition = previousItems.position
+
+        let candidates =
+            if
+                obj.ReferenceEquals(priorById, snapshot.items.entries)
+                || not continuing
+                || historyReply
+            then
+                Seq.ofList items
+            else
+                match snapshot.items.changes with
+                | Some(previous, changed) when obj.ReferenceEquals(previous, priorById) -> Seq.append changed items
+                | _ -> Map.values snapshot.items.entries
 
         let changed =
-            items
-            |> List.filter (fun item ->
+            candidates
+            |> Seq.filter (fun item ->
                 if live observed item then
                     true
                 elif
                     not continuing
                     || historyReply
-                    || (previousItems.IsEmpty
-                        && not stepping
-                        && not wasStepping
-                        && memory.compaction.IsNone)
+                    || (priorById.IsEmpty && not stepping && not wasStepping && memory.compaction.IsNone)
                 then
                     false
                 else
@@ -169,6 +174,7 @@ module internal AvatarDirectorBridge =
                     newer
                     || (priorById.TryFind item.id
                         |> Option.exists (fun prior -> prior.state <> item.state)))
+            |> List.ofSeq
 
         let request = snapshot.compactRequest
 
@@ -201,7 +207,7 @@ module internal AvatarDirectorBridge =
                             tools = Set.empty
                             failed = false
                             answered = false
-                            boundaryKnown = not (if continuing then previousItems else items).IsEmpty
+                            boundaryKnown = not (if continuing then priorById else snapshot.items.entries).IsEmpty
                         }
                     else
                         memory.turn
@@ -211,7 +217,7 @@ module internal AvatarDirectorBridge =
                                 tools = Set.empty
                                 failed = false
                                 answered = false
-                                boundaryKnown = not previousItems.IsEmpty
+                                boundaryKnown = not priorById.IsEmpty
                             }
 
                 let tools =
@@ -259,7 +265,7 @@ module internal AvatarDirectorBridge =
                 |> Option.map (fun request ->
                     {
                         requestId = request
-                        afterPosition = position items
+                        afterPosition = snapshot.items.position
                     })
             else
                 memory.compaction
@@ -291,7 +297,7 @@ module internal AvatarDirectorBridge =
 
         let previousStreams =
             previous
-            |> Option.map (fun prior -> streams prior previousItems)
+            |> Option.map (fun prior -> streams prior previousItems.active)
             |> Option.defaultValue Map.empty
 
         let chunks =
@@ -308,7 +314,7 @@ module internal AvatarDirectorBridge =
 
         let previousActive =
             previous
-            |> Option.exists (fun prior -> modelActive prior previousSession previousItems)
+            |> Option.exists (fun prior -> modelActive prior previousSession previousItems.active)
 
         let isSending = snapshot.sending
         let wasSending = previous |> Option.exists _.sending
@@ -329,6 +335,7 @@ module internal AvatarDirectorBridge =
         {
             session = sessionId
             connection = connection
+            items = { snapshot.items with changes = None }
             turn = turn
             compaction = compact
             hasError = outcomeError && not completed
@@ -358,7 +365,7 @@ module internal AvatarDirectorBridge =
 
     let observe nowMs now clickRevision inactivitySeconds sleepSeconds (snapshot: Galatea.Tui.DirectorInput) =
         let session = snapshot.session
-        let items = snapshot.items
+        let items = snapshot.items.active
         let streaming = streams snapshot items
 
         let tools =

@@ -1106,7 +1106,7 @@ let private existingTests =
                         (ClientState.headRewound { session with head = Some "u" } state)
                         "a head that a held message follows is a rewind"
 
-                testCase "an abandoned branch read after reconnecting leaves the path and its rows disappear"
+                testCase "a live branch change drops the abandoned records and rows"
                 <| fun () ->
                     let receive notification state =
                         ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
@@ -1129,6 +1129,125 @@ let private existingTests =
 
                     Expect.isFalse (state.conversations["main"].items.ContainsKey "input:y") "the abandoned row is gone"
                     Expect.isTrue (state.conversations["main"].items.ContainsKey "input:n") "the newer row is shown"
+
+                testCase "newest-first history repair preserves live tasks and resumes at the published cursor"
+                <| fun () ->
+                    let step event = ClientTransition.update 0L event
+                    let receive frame = step (ClientEvent.Received frame)
+                    let push event = receive (ServerFrame.Event event)
+
+                    let head revision position =
+                        push (
+                            HostEvent.Session
+                                { session with
+                                    revision = revision
+                                    head = Some(string position)
+                                }
+                        )
+
+                    let repair revision position state =
+                        let offline, _ = step (ClientEvent.Disconnected "connection closed") state
+                        let online, _ = step ClientEvent.Reconnected offline
+                        head revision position online
+
+                    let page snapshot messages tasks cursor (state, effects) =
+                        let id, _ = historyRequest effects
+
+                        let data =
+                            {
+                                snapshot = Some snapshot
+                                messages = messages
+                                tasks = tasks
+                                cursor = cursor
+                            }
+
+                        receive (ServerFrame.Reply(HostReply.History(id, "s", HistoryReply.Conversation data))) state
+
+                    let user position =
+                        let parent = if position = 1L then None else Some(string (position - 1L))
+                        HistoryResponseFixtures.user "s" (string position) parent position "record"
+
+                    let spec = HistoryResponseFixtures.call "call" "shell" "{}"
+                    let assistant = HistoryResponseFixtures.assistant "s" "2" (Some "1") 2L "" [ spec ]
+                    let started = HistoryResponseFixtures.started "s" "3" (Some "2") 3L spec.id "task"
+
+                    let waiting =
+                        HistoryResponseFixtures.task "s" "task" spec.id "shell" TaskRunState.Waiting
+
+                    let outcome = HistoryResponseFixtures.outcome OutcomeKind.Returned "live completion"
+
+                    let settled =
+                        { waiting with
+                            state = TaskRunState.Done outcome
+                        }
+
+                    let initial =
+                        ClientState.create "/project" "main"
+                        |> head 1L 1L
+                        |> page 1L [ user 1L ] [] None
+                        |> fst
+                        |> ClientConversations.add
+                            "main"
+                            (ClientConversations.item
+                                "local"
+                                ItemKind.Notice
+                                "Local"
+                                ""
+                                ClientItemSource.Local
+                                ItemState.None)
+                        |> withEditor (EditorKey.Message "main") (TextEditor "unsent draft")
+
+                    for newest in [ 3L; 35L ] do
+                        let newer = List.init (int newest - 3) (fun index -> newest - int64 index)
+
+                        let published =
+                            (repair 2L newest initial, newer)
+                            ||> List.fold (fun state position ->
+                                page newest [ user position ] [] (Some(string position)) state)
+
+                        let partial, effects = page newest [ started ] [ waiting ] (Some "3") published
+
+                        Expect.isFalse
+                            (partial.records["s"].messages.ContainsKey "3")
+                            "a short batch waits for its older page"
+
+                        let live, _ = push (HostEvent.Task settled) partial
+
+                        let remaining =
+                            if newer.IsEmpty then
+                                live, effects
+                            else
+                                Expect.isTrue
+                                    (live.records["s"].messages.ContainsKey(string newest))
+                                    "the bounded batch already published the head"
+
+                                let resumed = repair 3L newest live
+                                let _, query = historyRequest (snd resumed)
+                                Expect.equal query.after (Some 1L) "repair keeps its initial lower bound"
+                                Expect.equal query.cursor (Some "4") "retry skips the published batch"
+                                page newest [ started ] [ waiting ] (Some "3") resumed
+
+                        let completed, _ = page newest [ assistant ] [] None remaining
+                        let view = ClientState.conversation completed
+
+                        let expected =
+                            [ "input:1"; "call:2/call" ]
+                            @ (newer |> List.rev |> List.map (fun position -> $"input:{position}"))
+                            @ [ "local" ]
+
+                        Expect.equal
+                            (Seq.toList view.displayOrder)
+                            expected
+                            "rows appear once in order before the existing local tail"
+
+                        Expect.equal
+                            view.items["call:2/call"].text
+                            "live completion"
+                            "the retained page cannot regress the Task"
+
+                        Expect.equal view.historyThrough (Some newest) "the watermark covers the completed gap"
+                        Expect.isNone view.historyRepair "the repair cursor retires"
+                        Expect.equal (ClientState.composerEditor completed).Text "unsent draft" "the draft stays intact"
 
                 testCase "cut tool output is partial and history restores the Calls of its tasks"
                 <| fun () ->
@@ -1255,22 +1374,57 @@ let private existingTests =
 
                     Expect.isSome (ClientState.userApprovalCall "new/same" state) "the question names the waiting Call"
 
+                testCase "live tool results and reused call IDs agree with replaying the retained chain"
+                <| fun () ->
+                    let spec = HistoryResponseFixtures.call "same" "run" "{}"
+                    let first = HistoryResponseFixtures.assistant "s" "first" None 1L "" [ spec ]
+
+                    let started =
+                        HistoryResponseFixtures.started "s" "started" (Some "first") 2L "same" "old-task"
+
+                    let second =
+                        HistoryResponseFixtures.assistant "s" "second" (Some "started") 3L "" [ spec ]
+
+                    let outcome = HistoryResponseFixtures.outcome OutcomeKind.Returned "older result"
+
+                    let old =
+                        HistoryResponseFixtures.task "s" "old-task" "same" "run" (TaskRunState.Done outcome)
+
+                    let current =
+                        HistoryResponseFixtures.task "s" "new-task" "same" "run" TaskRunState.Waiting
+
+                    let receive event state =
+                        ClientTransition.update 0L (ClientEvent.Received(ServerFrame.Event event)) state
+                        |> fst
+
+                    let state =
+                        ClientState.create "/project" "main"
+                        |> receive (HostEvent.Session { session with head = Some "first" })
+                        |> receive (HostEvent.Message first)
+                        |> receive (HostEvent.Message started)
+                        |> receive (HostEvent.Message second)
+                        |> receive (HostEvent.Task current)
+                        |> receive (HostEvent.Task old)
+
+                    let expected =
+                        RecordProjection.items [ first; started; second ] [ current; old ]
+                        |> List.map (fun item -> item.id, (item.state, item.text))
+                        |> Map.ofList
+
+                    let actual =
+                        (ClientState.conversation state).items
+                        |> Map.map (fun _ item -> item.state, item.text)
+
+                    Expect.equal actual expected "each incremental update preserves the full projection"
+
                 testCase "leaving a shared host with running work asks whether to keep or stop it"
                 <| fun () ->
                     let receive notification state =
                         ClientTransition.update 0L (ClientEvent.Received notification) state |> fst
 
-                    let attached mode state =
+                    let attached state =
                         state
-                        |> receive (
-                            ServerFrame.Event(
-                                HostEvent.Host
-                                    {
-                                        instance = session.instance
-                                        mode = mode
-                                    }
-                            )
-                        )
+                        |> receive (ServerFrame.Event(HostEvent.Host { instance = session.instance }))
                         |> receive (
                             ServerFrame.Event(
                                 HostEvent.Session
@@ -1280,8 +1434,7 @@ let private existingTests =
                             )
                         )
 
-                    let shared =
-                        ClientState.create (absolutePath "/project") "main" |> attached HostMode.Shared
+                    let shared = ClientState.create (absolutePath "/project") "main" |> attached
 
                     let asked, effects = apply ClientAction.Quit shared
 
@@ -1308,13 +1461,6 @@ let private existingTests =
                         stopped
                         [ ClientEffect.QuitAgent true ]
                         "the client shuts down the host to stop background tasks before leaving"
-
-                    let standalone =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> attached HostMode.Standalone
-
-                    let _, direct = apply ClientAction.Quit standalone
-                    Expect.equal direct [ ClientEffect.Quit ] "a standalone host stops with its client without asking"
 
                     let idle =
                         shared
@@ -1647,7 +1793,7 @@ let private existingTests =
                                     HostEvent.Host
                                         {
                                             instance = session.instance
-                                            mode = HostMode.Shared
+
                                         }
                                 )
                             ))
@@ -1868,8 +2014,10 @@ let private existingTests =
                         | result -> failtestf "Expected typed Sessions query: %O" result
 
                     Expect.equal
-                        (decode
-                            """{"v":2,"type":"request","id":"defaults","op":"session.list","args":{"include_ended":false,"attention_only":false}}""")
+                        (decode (
+                            TestJson.currentFrame
+                                """{"type":"request","id":"defaults","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
+                        ))
                         SessionsQuery.empty
                         "omitted filters use documented defaults"
 
@@ -1878,7 +2026,8 @@ let private existingTests =
                             (Protocol.decode
                                 4096
                                 (sprintf
-                                    """{"v":2,"type":"request","op":"session.list","id":"nulls","args":{"include_ended":false,"attention_only":false,"%s":null}}"""
+                                    """{"v":%d,"type":"request","op":"session.list","id":"nulls","args":{"include_ended":false,"attention_only":false,"%s":null}}"""
+                                    FrameCodec.version
                                     name))
                             (Error
                                 {
@@ -1904,8 +2053,10 @@ let private existingTests =
                     Expect.equal (decode encoded) filters "every stable filter survives both codecs"
 
                     Expect.equal
-                        (decode
-                            """{"v":2,"type":"request","id":"false","op":"session.list","args":{"include_ended":false,"attention_only":false,"query":""}}""")
+                        (decode (
+                            TestJson.currentFrame
+                                """{"type":"request","id":"false","op":"session.list","args":{"include_ended":false,"attention_only":false,"query":""}}"""
+                        ))
                         SessionsQuery.empty
                         "explicit false flags and an empty query select the unfiltered listing"
 
@@ -2731,11 +2882,13 @@ let private existingTests =
                         let detail = ((nonNull root["result"])["detail"] |> nonNull).AsObject()
                         missing |> Option.iter (detail.Remove >> ignore)
 
-                        let frame =
-                            ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes (root.ToJsonString())
-                            |> Result.defaultWith failtest
+                        let event =
+                            match ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes (root.ToJsonString()) with
+                            | Ok frame -> ClientEvent.Received frame
+                            | Error(ClientReadError.InvalidReply(id, reason)) -> ClientEvent.InvalidReply(id, reason)
+                            | Error error -> failtest error.text
 
-                        ClientTransition.update 0L (ClientEvent.Received frame) selected
+                        ClientTransition.update 0L event selected
 
                     let accepted, _ = receive None
 

@@ -89,16 +89,6 @@ type internal FileTracker() =
 
                 files[canonicalPath] <- fingerprint)
 
-    member this.Record(session, canonicalPath, bytes, ?commit) =
-        let store = this.PrepareRecord(session, canonicalPath, bytes)
-
-        match commit with
-        | Some commit -> commit store
-        | None -> store ()
-
-    member _.VerifyUnchanged(session, canonicalPath) =
-        verify canonicalPath (observation session canonicalPath) (fun () -> BoundedIO.openBoundedFile canonicalPath)
-
     member _.WithWriteFile(session, canonicalPath, create, action) =
         let recorded = observation session canonicalPath
 

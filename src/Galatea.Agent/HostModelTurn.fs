@@ -198,8 +198,36 @@ module internal HostModelTurn =
                         ports.runtime.Run(fun () ->
                             match ports.store.Session current.id with
                             | Some latest when not latest.closed ->
-                                let stored =
-                                    ports.store.Append(current.id, MessageBody.Assistant turn, ports.config.clock ())
+                                let now = ports.config.clock ()
+
+                                let stored, groupPost =
+                                    match completion, ports.runtime.FindGroupTurn current.id with
+                                    | TurnCompletion.Natural, (true, active) when
+                                        not cancellation.IsCancellationRequested
+                                        ->
+                                        let posted =
+                                            match active.post with
+                                            | GroupTurnPost.Published seq
+                                            | GroupTurnPost.WaitRequested seq -> Some seq
+                                            | _ -> None
+
+                                        let committed =
+                                            ports.store.AppendGroupReply(
+                                                current.id,
+                                                active.wake.inputId,
+                                                posted,
+                                                turn,
+                                                now
+                                            )
+
+                                        ports.runtime.SetGroupTurn
+                                            current.id
+                                            { active with
+                                                post = GroupTurnPost.Settled
+                                            }
+
+                                        committed
+                                    | _ -> ports.store.Append(current.id, MessageBody.Assistant turn, now), None
 
                                 if
                                     turn.usage.input > 0L
@@ -208,31 +236,19 @@ module internal HostModelTurn =
                                 then
                                     ports.runtime.Update(HostState.recordReportedInput current.id stored.message.id)
 
-                                Some stored
+                                Some(stored, groupPost)
                             | _ -> None)
 
                     match assistant with
                     | None -> return false
-                    | Some assistant ->
+                    | Some(assistant, groupPost) ->
                         match completion with
                         | TurnCompletion.ToolBatch ->
                             return! ports.attachTools adapters current.id turn assistant cancellation
                         | TurnCompletion.Natural ->
                             ports.config.publish (Event.MessageAppended assistant)
-                            let! more = finishTurn ports current turn cancellation
-
-                            if not more then
-                                ports.runtime.Run(fun () ->
-                                    match ports.runtime.FindGroupTurn current.id with
-                                    | true, active ->
-                                        ports.runtime.SetGroupTurn
-                                            current.id
-                                            { active with
-                                                finalReply = Some(assistant.message.id, Loop.textOf turn.parts)
-                                            }
-                                    | _ -> ())
-
-                            return more
+                            groupPost |> Option.iter (Event.GroupMessage >> ports.config.publish)
+                            return! finishTurn ports current turn cancellation
                         | TurnCompletion.Incomplete reason ->
                             ports.config.publish (Event.MessageAppended assistant)
 

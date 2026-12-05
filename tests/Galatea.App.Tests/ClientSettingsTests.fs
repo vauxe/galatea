@@ -7,6 +7,7 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Channels
+open System.Threading.Tasks
 open Expecto
 open Galatea.App
 open Galatea.Avatar
@@ -349,7 +350,8 @@ let private integrationTests =
 
                         let wire =
                             sprintf
-                                """{"v":2,"type":"request","op":"settings","id":"u","args":{"kind":"update","expected_version":%s,"sections":%s}}"""
+                                """{"v":%d,"type":"request","op":"settings","id":"u","args":{"kind":"update","expected_version":%s,"sections":%s}}"""
+                                FrameCodec.version
                                 (TestJson.text version)
                                 (TestJson.text sections)
 
@@ -414,6 +416,74 @@ let private integrationTests =
                     Expect.isFalse (get ()).restart_required "the running mount list is now empty"
                     Expect.isNone state.Current.classifierModel "null clears classifier"
                     Expect.equal removed.config.model configured.config.model "main binding remains")
+
+            testCaseTask "overlapping settings reads publish in disk observation order"
+            <| fun () ->
+                task {
+                    let directory = Directory.CreateTempSubdirectory("galatea-settings-observations-")
+                    let path = Config.configurationPath directory.FullName
+                    use firstEntered = new ManualResetEventSlim()
+                    use secondStarted = new ManualResetEventSlim()
+                    use release = new ManualResetEventSlim()
+                    let deadline = TimeSpan.FromSeconds 5.
+                    let mutable reads = 0
+
+                    let read root =
+                        if Interlocked.Increment(&reads) = 1 then
+                            firstEntered.Set()
+                            Expect.isTrue (release.Wait deadline) "first disk observation is released"
+
+                        Config.read root
+
+                    let run action =
+                        Task.Factory.StartNew(
+                            Func<_>(action),
+                            CancellationToken.None,
+                            TaskCreationOptions.LongRunning,
+                            TaskScheduler.Default
+                        )
+
+                    try
+                        File.WriteAllText(path, "{}")
+
+                        let state =
+                            ClientSettings.State(directory.FullName, Config.load directory.FullName |> ok, read)
+
+                        let first = run (fun () -> state.Get None |> ok)
+                        Expect.isTrue (firstEntered.Wait deadline) "first read reached the disk boundary"
+
+                        let second =
+                            run (fun () ->
+                                secondStarted.Set()
+                                state.Get None |> ok)
+
+                        try
+                            Expect.isTrue
+                                (secondStarted.Wait deadline)
+                                "second read started while the first owns the file"
+
+                            let! ready = Task.WhenAny(second :> Task, Task.Delay 100)
+                            Expect.isFalse (Object.ReferenceEquals(ready, second)) "second read cannot publish ahead"
+
+                            let replacement = path + ".new"
+                            File.WriteAllText(replacement, """{"shell":{"pass_env":["NEW"]}}""")
+                            File.Move(replacement, path, overwrite = true)
+                        finally
+                            release.Set()
+
+                        let! snapshots = Task.WhenAll(first, second).WaitAsync deadline
+                        Expect.equal snapshots[0].version snapshots[1].version "both readers observed the replacement"
+
+                        Expect.equal
+                            state.Current.passEnvironment
+                            (Set.singleton "NEW")
+                            "live state kept the latest bytes"
+
+                        Expect.equal reads 2 "one disk observation per reader"
+                    finally
+                        release.Set()
+                        directory.Delete true
+                }
 
             testCaseTask "two clients with one version cannot both replace configuration"
             <| fun () ->
@@ -1781,7 +1851,7 @@ let private unitTests =
                     )
 
                 Expect.equal
-                    (ClientProtocol.decode 65536 (Protocol.encode notification))
+                    (ClientProtocol.readFrame 65536 (Protocol.encode notification))
                     (Ok notification)
                     "complete snapshot survives wire encoding"
 
@@ -2146,7 +2216,7 @@ let private unitTests =
                 match
                     NotificationLine.encode (ServerFrame.Reply(HostReply.Settings("large-settings", snapshot)))
                     |> fun line -> System.Text.Encoding.UTF8.GetString(line.bytes.Span)
-                    |> ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes
+                    |> ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes
                     |> ok
                 with
                 | ServerFrame.Problem problem ->

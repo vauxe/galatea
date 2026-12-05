@@ -8,6 +8,13 @@ type ModelStep =
     | Inactive
     | Streaming of after: string option
 
+type ConversationBranch =
+    {
+        tip: string option
+        parents: Set<string>
+        abandoned: Set<string>
+    }
+
 /// The messages and tasks read for one Session, with its streaming model step.
 type SessionRecords =
     {
@@ -15,8 +22,9 @@ type SessionRecords =
         tasks: Map<string, TaskSnapshot>
         liveTasks: Set<string>
         step: ModelStep
-        timeline: Lazy<MessageSnapshot list * Set<string> * MessageSnapshot list>
-        issuingTurns: Lazy<Map<string, MessageSnapshot> * Map<string, MessageSnapshot>>
+        timeline: Lazy<ConversationBranch * MessageSnapshot list>
+        branch: Lazy<ConversationBranch>
+        tools: Lazy<RecordProjection.ToolHistory>
         position: int64
     }
 
@@ -49,7 +57,7 @@ module SessionRecords =
                 acc
 
         // Sequence orders arrivals. Parent links order the path even when earlier input was attached later.
-        let path =
+        let tip =
             attached
             |> List.fold
                 (fun latest message ->
@@ -60,8 +68,8 @@ module SessionRecords =
                         | Some prior when (prior.sequence, prior.id) >= (message.sequence, message.id) -> latest
                         | _ -> Some message)
                 None
-            |> Option.map (fun tip -> walk tip [])
-            |> Option.defaultValue []
+
+        let path = tip |> Option.map (fun tip -> walk tip []) |> Option.defaultValue []
 
         let onPath = path |> List.map _.id |> Set.ofList
 
@@ -100,46 +108,35 @@ module SessionRecords =
         let order (message: MessageSnapshot) = message.sequence, message.id
         let chain = merge path (List.sortBy order detached) [] @ List.sortBy order queued
 
-        path, abandoned, chain
-
-    let private issuingTurns (chain: MessageSnapshot list) =
-        let mutable assistant = None
-        let mutable calls = Map.empty
-        let mutable tasks = Map.empty
-
-        for message in chain do
-            match message.body with
-            | MessageContent.Assistant(_, _, toolCalls) ->
-                assistant <- Some message
-
-                for call in toolCalls do
-                    calls <- Map.add call.id message calls
-            | MessageContent.Result(call, ToolReply.Started task) ->
-                match calls.TryFind call, assistant with
-                | Some issuer, Some turn when issuer.id = turn.id -> tasks <- Map.add task issuer tasks
-                | _ -> ()
-            | _ -> ()
-
-        calls, tasks
+        {
+            tip = tip |> Option.map _.id
+            parents = parents
+            abandoned = abandoned
+        },
+        chain
 
     let empty =
+        let branch =
+            {
+                tip = None
+                parents = Set.empty
+                abandoned = Set.empty
+            }
+
         {
             messages = Map.empty
             tasks = Map.empty
             liveTasks = Set.empty
             step = ModelStep.Inactive
-            timeline = lazy ([], Set.empty, [])
-            issuingTurns = lazy (Map.empty, Map.empty)
+            timeline = lazy (branch, [])
+            branch = lazy branch
+            tools = lazy RecordProjection.emptyTools
             position = 0L
         }
 
-    let chain (records: SessionRecords) =
-        let _, _, chain = records.timeline.Value
-        chain
+    let chain (records: SessionRecords) = snd records.timeline.Value
 
-    let abandoned (records: SessionRecords) =
-        let _, abandoned, _ = records.timeline.Value
-        abandoned
+    let abandoned (records: SessionRecords) = records.branch.Value.abandoned
 
     let addMessages (messages: MessageSnapshot list) (records: SessionRecords) =
         if messages.IsEmpty then
@@ -160,11 +157,58 @@ module SessionRecords =
                 { records with
                     messages = updated
                     timeline = view
-                    issuingTurns = lazy (let _, _, chain = view.Value in issuingTurns chain)
+                    branch = lazy (fst view.Value)
+                    tools = lazy (RecordProjection.toolHistory (snd view.Value) records.tasks)
                     position =
                         (records.position, messages)
                         ||> List.fold (fun latest message -> max latest message.sequence)
                 }
+
+    /// A newly appended record cannot repair an old parent link or change branch visibility.
+    let addLiveMessage (message: MessageSnapshot) records =
+        let updated = addMessages [ message ] records
+
+        if message.sequence <= records.position || records.messages.ContainsKey message.id then
+            updated, false
+        else
+            let previous = records.branch.Value
+
+            let branch =
+                if message.queued then
+                    Some records.branch
+                elif message.parent = previous.tip && not (previous.parents.Contains message.id) then
+                    Some(
+                        lazy
+                            { previous with
+                                tip = Some message.id
+                                parents =
+                                    message.parent
+                                    |> Option.map previous.parents.Add
+                                    |> Option.defaultValue previous.parents
+                            }
+                    )
+                else
+                    None
+
+            match branch with
+            | None -> updated, false
+            | Some branch ->
+                let tools =
+                    match message.body with
+                    | MessageContent.Assistant _
+                    | MessageContent.Result _
+                    | MessageContent.Input(InputSource.Task _, _, _) ->
+                        let tools =
+                            RecordProjection.addToolMessage records.tasks records.tools.Value message
+
+                        lazy tools
+                    | _ -> records.tools
+
+                { updated with
+                    branch = branch
+                    tools = tools
+                },
+                true
 
     /// A task's states only advance; a history page read before a live update cannot move it back.
     let private progress =
@@ -175,11 +219,12 @@ module SessionRecords =
         | TaskRunState.Done _ -> 3
 
     let addTasks (tasks: TaskSnapshot list) (records: SessionRecords) =
-        let known, live =
-            ((records.tasks, records.liveTasks), tasks)
-            ||> List.fold (fun (known, live) task ->
+        let known, live, changed =
+            ((records.tasks, records.liveTasks, Set.empty), tasks)
+            ||> List.fold (fun (known, live, changed) task ->
                 match known.TryFind task.id with
-                | Some current when progress current.state > progress task.state -> known, live
+                | Some current when current = task || progress current.state > progress task.state ->
+                    known, live, changed
                 | _ ->
                     let live =
                         if task.state.settled then
@@ -187,23 +232,92 @@ module SessionRecords =
                         else
                             live.Add task.id
 
-                    known.Add(task.id, task), live)
+                    known.Add(task.id, task), live, changed.Add task.id)
 
-        { records with
-            tasks = known
-            liveTasks = live
-        }
+        if changed.IsEmpty then
+            records
+        else
+            let tools =
+                lazy
+                    (changed
+                     |> Set.fold
+                         (fun tools id -> RecordProjection.updateToolTask (records.tasks.TryFind id) known[id] tools)
+                         records.tools.Value)
+
+            { records with
+                tasks = known
+                liveTasks = live
+                tools = tools
+            }
 
     let itemsMatching includeRecord (records: SessionRecords) =
-        RecordProjection.itemsMatching includeRecord (chain records) (records.tasks |> Map.values |> List.ofSeq)
+        RecordProjection.itemsWithTools includeRecord (chain records) records.tasks records.tools.Value
 
     let items records = itemsMatching (fun _ -> true) records
 
+    let private affectedMessage message before =
+        match message.body with
+        | MessageContent.Assistant(_, _, _ :: _)
+        | MessageContent.Result _
+        | MessageContent.Input(InputSource.Task _, _, _) ->
+            RecordProjection.affectedTools message before.tools.Value before.tasks
+        | _ -> []
+
+    let private toolItems records targets =
+        if List.isEmpty targets then
+            []
+        else
+            RecordProjection.toolItems records.tasks records.tools.Value targets
+
+    let internal liveMessageItems message before after =
+        RecordProjection.messageItems message
+        @ toolItems after (affectedMessage message before)
+
+    let private affectedTask (task: TaskSnapshot) before after =
+        let target records value =
+            RecordProjection.taskIssuer value records.tools.Value
+            |> Option.map (fun owner -> owner, value.call_id)
+
+        [
+            yield! before.tasks.TryFind task.id |> Option.bind (target before) |> Option.toList
+            yield! target after after.tasks[task.id] |> Option.toList
+        ]
+
+    let internal liveTaskItems task before after =
+        toolItems after (affectedTask task before after)
+
+    /// Reuse live indexing only for a batch that provably extends the retained branch.
+    let internal tryAppendHistory messages tasks records =
+        let rec append before entries affected (remaining: MessageSnapshot list) =
+            match remaining with
+            | [] ->
+                let after = addTasks tasks before
+
+                let affected =
+                    (affected, tasks)
+                    ||> List.fold (fun targets task ->
+                        if before.tasks.TryFind task.id = after.tasks.TryFind task.id then
+                            targets
+                        else
+                            affectedTask task before after @ targets)
+
+                Some(after, (List.rev entries |> List.concat) @ toolItems after affected)
+            | message :: rest when before.messages.TryFind message.id = Some message ->
+                append before entries affected rest
+            | message :: rest when not message.queued ->
+                let after, appended = addLiveMessage message before
+
+                if appended then
+                    append
+                        after
+                        (RecordProjection.messageItems message :: entries)
+                        (affectedMessage message before @ affected)
+                        rest
+                else
+                    None
+            | _ -> None
+
+        append records [] [] messages
+
     let call (records: SessionRecords) (task: TaskSnapshot) =
-        let byCall, byTask = records.issuingTurns.Value
-
-        let issuing =
-            byTask.TryFind task.id
-            |> Option.orElseWith (fun () -> byCall.TryFind task.call_id)
-
-        RecordProjection.taskCall issuing task
+        RecordProjection.taskCall (RecordProjection.taskIssuer task records.tools.Value) task

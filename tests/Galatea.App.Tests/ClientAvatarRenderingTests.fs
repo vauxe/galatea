@@ -372,7 +372,7 @@ let private companionTests =
                         view.NextCharacter(state false |> selectCompanion (CompanionMode.Character id))
 
                     let reload () =
-                        view.SetPacks(CompanionCatalog.discover packs.Directory)
+                        view.SetPacks(CompanionCatalog.discover CancellationToken.None packs.Directory)
 
                     Expect.isNone (next "missing") "empty catalog has no shortcut"
 
@@ -416,7 +416,8 @@ let private companionTests =
                     packs.Add "qwen"
 
                     let load folder =
-                        CompanionPack.load (Path.Combine(packs.Directory, folder)) |> ok
+                        CompanionPack.load CancellationToken.None (Path.Combine(packs.Directory, folder))
+                        |> ok
 
                     let first, second = load "deepseek", load "duplicate"
                     let claude, qwen = load "claude", load "qwen"
@@ -476,7 +477,7 @@ let private companionTests =
                     try
                         do! started.Task.WaitAsync lifetime.Token
                         Directory.Move(original, moved)
-                        view.SetPacks(CompanionCatalog.discover packs.Directory)
+                        view.SetPacks(CompanionCatalog.discover CancellationToken.None packs.Directory)
                         let rediscovered = view.Resolve snapshot |> Option.get
                         Expect.equal rediscovered.RootDirectory moved "the pack now resolves at its new location"
                         Expect.equal rediscovered.AssetRevision initial.AssetRevision "moving preserves revision"
@@ -664,7 +665,7 @@ let private companionTests =
                         Expect.equal view.Output.Value.Pose PoseSlot.Proud "uncached pose selected"
                         let path = Path.Combine(packs.Directory, "deepseek", "proud.png")
                         Directory.CreateDirectory(Path.Combine(packs.Directory, "broken")) |> ignore
-                        view.SetPacks(CompanionCatalog.discover packs.Directory)
+                        view.SetPacks(CompanionCatalog.discover CancellationToken.None packs.Directory)
 
                         if corrupt then
                             File.WriteAllBytes(path, [| 1uy |])
@@ -690,14 +691,14 @@ let private companionTests =
                         Expect.isNone disabled "faulted pack stays disabled"
                         Expect.equal view.CacheMisses misses "never retries faulted revision"
                         packs.Add "deepseek"
-                        view.SetPacks(CompanionCatalog.discover packs.Directory)
+                        view.SetPacks(CompanionCatalog.discover CancellationToken.None packs.Directory)
                         Expect.isNone (view.Resolve snapshot) "same revision stays disabled after reload"
 
                         Expect.equal (view.NextCharacter snapshot) (Some "claude") "faulted Auto can recover"
                         Expect.isNone (view.NextCharacter(companionState "claude")) "cycling skips the faulted pack"
 
                         changeRevision packs "deepseek"
-                        view.SetPacks(CompanionCatalog.discover packs.Directory)
+                        view.SetPacks(CompanionCatalog.discover CancellationToken.None packs.Directory)
 
                         Expect.equal
                             (view.NextCharacter(companionState "claude"))
@@ -758,7 +759,7 @@ let private companionTests =
                             else
                                 changeRevision packs original.Id
 
-                            view.SetPacks(CompanionCatalog.discover packs.Directory)
+                            view.SetPacks(CompanionCatalog.discover CancellationToken.None packs.Directory)
                             Expect.isFalse (view.Poke(40, 12)) "the removed revision loses its hit map immediately"
 
                             view.PublishScenario(80, 24, interaction, snapshot)
@@ -836,7 +837,7 @@ let private companionTests =
                         do! oldStarted.Task.WaitAsync(TimeSpan.FromSeconds 5.)
                         let pending = view.WaitForRenderAsync()
 
-                        view.SetPacks(CompanionCatalog.discover packs.Directory)
+                        view.SetPacks(CompanionCatalog.discover CancellationToken.None packs.Directory)
                         view.PublishScenario(80, 24, mono, snapshot)
                         Expect.equal (center (backdrop mono)) original "rescan keeps the original pixels"
 
@@ -915,7 +916,7 @@ let private companionTests =
                     Expect.isNone stage "empty native canvas"
                     packs.Add "deepseek"
                     Expect.isNone (view.Resolve(state false)) "no implicit polling"
-                    view.SetPacks(CompanionCatalog.discover packs.Directory)
+                    view.SetPacks(CompanionCatalog.discover CancellationToken.None packs.Directory)
                     Expect.equal (view.Resolve(state false) |> Option.map _.Id) (Some "deepseek") "reload"
                     Expect.isNone (isolated.Resolve(state false)) "no home probing"
                 }
@@ -928,7 +929,7 @@ let private companionTests =
                     let second = Path.Combine(packs.Directory, "broken-b")
 
                     let discover () =
-                        CompanionCatalog.discover packs.Directory
+                        CompanionCatalog.discover CancellationToken.None packs.Directory
 
                     Directory.CreateDirectory first |> ignore
                     let catalog = discover ()

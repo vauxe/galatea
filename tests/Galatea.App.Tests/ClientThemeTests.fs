@@ -99,33 +99,7 @@ let private referenceScrim (p: TerminalPalette) amount =
 
     ColorPalette.blend worst p.Scrim amount
 
-let private stagePack: CompanionPack =
-    {
-        Id = "theme-preview"
-        DisplayName = "Preview"
-        Author = "Test"
-        License = "MIT"
-        LicensePath = ""
-        RootDirectory = ""
-        AssetRevision = "synthetic"
-        ModelMatch = []
-        Canvas = { Width = 32; Height = 48 }
-        FaceRect =
-            {
-                X = 8
-                Y = 4
-                Width = 16
-                Height = 12
-                RotationDeg = 0.f
-            }
-        NaturalBounds = RectF.Empty
-        HeadBounds = RectF.Empty
-        Poses = Map.empty
-        Faces = Map.empty
-        Overlays = Map.empty
-    }
-
-let private previewWizard theme =
+let private previewWizard (stagePack: CompanionPack) theme =
     let preferences =
         { ClientPreferences.defaults with
             theme = theme
@@ -142,6 +116,15 @@ let private previewWizard theme =
         loading = None
         packs = [ stagePack ]
     }
+
+let private stagePack (fixture: CompanionPackFixture.PackFixture) =
+    fixture.Manifest(
+        CompanionPackFixture.manifest
+            .Replace("\"id\":\"deepseek\"", "\"id\":\"theme-preview\"")
+            .Replace("\"display_name\":\"Whale\"", "\"display_name\":\"Preview\"")
+    )
+
+    fixture.Load()
 
 let private drawAt focused hover width height theme element =
     let bounds =
@@ -1034,6 +1017,9 @@ let tests =
                     let nested, _ = act (ClientAction.OpenSettingChoice FormField.Theme) config
                     Expect.equal (picker nested) (picker standalone) "both entries present the same picker"
 
+                    use fixture = new CompanionPackFixture.PackFixture()
+                    let pack = stagePack fixture
+
                     for dock in [ standalone; nested ] do
                         let preview, effects = pick (ChoicePickerAction.Select "dark") dock
                         Expect.isEmpty effects "navigation emits no write"
@@ -1049,7 +1035,7 @@ let tests =
                         stage.ConfigureTerminal(preview, capabilities) |> ignore
 
                         let setup, _ =
-                            stage.PrepareSetup(false, ignore, preview, previewWizard ClientTheme.Light)
+                            stage.PrepareSetup(false, ignore, preview, previewWizard pack ClientTheme.Light)
 
                         Expect.equal
                             setup.Background
@@ -1251,10 +1237,13 @@ let tests =
                             Color = StageColor.Color
                         }
 
+                    use fixture = new CompanionPackFixture.PackFixture()
+                    let pack = stagePack fixture
+
                     for theme in ClientTheme.ordered do
                         for depth in [ TrueColor; Palette256; Palette16 ] do
                             for background in [ None; Some(16uy, 24uy, 32uy); Some(245uy, 240uy, 226uy) ] do
-                                let wizard = previewWizard theme
+                                let wizard = previewWizard pack theme
                                 let initial = ClientState.create "" "main"
 
                                 let workspace =
@@ -1537,9 +1526,12 @@ let tests =
             testCaseTask "partial companion previews paint both wizard layouts without flattening the nameplate"
             <| fun () ->
                 task {
+                    use fixture = new CompanionPackFixture.PackFixture()
+                    let pack = stagePack fixture
+
                     for theme in [ ClientTheme.Dark; ClientTheme.Light ] do
                         let p = palette theme
-                        let wizard = previewWizard theme
+                        let wizard = previewWizard pack theme
 
                         for columns, rows in [ 80, 24; 100, 30; 50, 30 ] do
                             let layout = SetupWizardView.layout columns rows true
@@ -1550,7 +1542,7 @@ let tests =
                             let backdrop =
                                 Ui.empty |> Ui.paint (Style.Default |> Style.withBackground companionColor)
 
-                            let stage = SetupWizardView.stage p width height stagePack backdrop
+                            let stage = SetupWizardView.stage p width height pack backdrop
 
                             let screen =
                                 SetupWizardView.renderWithGallery

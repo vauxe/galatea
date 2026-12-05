@@ -64,7 +64,8 @@ type ClientOperation =
         match request with
         | Request.Message _ -> ClientOperation.Message
         | Request.Answer _ -> ClientOperation.Answer
-        | Request.GetSession _ -> ClientOperation.SessionMetadata
+        | Request.GetSession _
+        | Request.ContinueSession _ -> ClientOperation.SessionMetadata
         | Request.Sessions _ -> ClientOperation.Sessions
         | Request.Rename _ -> ClientOperation.Rename
         | Request.Btw _ -> ClientOperation.Btw

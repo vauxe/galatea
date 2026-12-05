@@ -11,22 +11,22 @@ open Galatea.App.Common.ResultWorkflow
 /// OpenAI-compatible Chat Completions requests and streams.
 /// Native data: plaintext reasoning and signed extensions, replayed at their original levels.
 module internal ChatDialect =
-    let private chatBlock detail (block: Block) : JsonNode =
+    let private chatBlock (block: Block) : JsonNode =
         match block with
         | Block.Text value -> node [ "type", text "text"; "text", text value ]
-        | Block.Image(mediaType, data) ->
+        | Block.Image(mediaType, data, detail) ->
             node
                 [
                     "type", text "image_url"
                     "image_url", node [ "url", Blocks.dataUrl mediaType data; "detail", text detail ]
                 ]
 
-    let private userMessage (model: RequestModel) blocks : JsonNode =
+    let private userMessage blocks : JsonNode =
         let content =
-            match ModelCapabilities.imageDetail model.configuration model.model with
-            | Some detail when Blocks.hasImage blocks -> blocks |> List.map (chatBlock detail) |> array
-            | Some _ -> text (Blocks.joinedText blocks)
-            | None -> text (Blocks.joinedText (Blocks.omitImages blocks))
+            if Blocks.hasImage blocks then
+                blocks |> List.map chatBlock |> array
+            else
+                text (Blocks.joinedText blocks)
 
         node [ "role", text "user"; "content", content ]
 
@@ -77,19 +77,19 @@ module internal ChatDialect =
         }
 
     /// Chat tool messages carry text only; their images follow in one user message after the results.
-    let private flush model (rendering: Rendering) =
+    let private flush (rendering: Rendering) =
         match rendering.images with
         | [] -> rendering
         | images ->
             {
-                messages = userMessage model (List.rev images) :: rendering.messages
+                messages = userMessage (List.rev images) :: rendering.messages
                 images = []
             }
 
-    let private add model images (rendering: Rendering) (message: Message) =
+    let private add (model: RequestModel) images (rendering: Rendering) (message: Message) =
         match message.body with
         | MessageBody.Result(callId, reply) ->
-            let blocks = Blocks.ofReply images message.session reply
+            let blocks = Blocks.ofReply model.imageDetail images message.session reply
 
             let tool =
                 node
@@ -112,16 +112,16 @@ module internal ChatDialect =
         | MessageBody.Input _
         | MessageBody.Summary _
         | MessageBody.Notice _ ->
-            let flushed = flush model rendering
+            let flushed = flush rendering
 
-            match Blocks.ofInput images message.session message.body with
+            match Blocks.ofInput model.imageDetail images message.session message.body with
             | Some blocks ->
                 { flushed with
-                    messages = userMessage model blocks :: flushed.messages
+                    messages = userMessage blocks :: flushed.messages
                 }
             | None -> flushed
         | MessageBody.Assistant turn ->
-            let flushed = flush model rendering
+            let flushed = flush rendering
 
             { flushed with
                 messages = assistant model turn :: flushed.messages
@@ -137,7 +137,7 @@ module internal ChatDialect =
         let rendered =
             request.messages
             |> List.fold (add model images) { messages = []; images = [] }
-            |> flush model
+            |> flush
 
         let tools =
             request.tools

@@ -8,9 +8,20 @@ open Microsoft.Win32.SafeHandles
 
 /// Linux statx and Darwin stat64 expose the same file type and identity on both host platforms.
 module internal UnixFileStatus =
+    [<Struct; StructLayout(LayoutKind.Sequential, Size = 16)>]
+    type private StatxTimestamp =
+        val mutable seconds: int64
+        val mutable nanoseconds: uint32
+
     [<Struct; StructLayout(LayoutKind.Sequential, Size = 96)>]
     type private StatxFieldsAfterInode =
         val mutable size: uint64
+        val mutable blocks: uint64
+        val mutable attributesMask: uint64
+        val mutable accessed: StatxTimestamp
+        val mutable birth: StatxTimestamp
+        val mutable changed: StatxTimestamp
+        val mutable modified: StatxTimestamp
 
     [<Struct; StructLayout(LayoutKind.Sequential, Size = 256)>]
     type private LinuxStatus =
@@ -27,6 +38,11 @@ module internal UnixFileStatus =
         val mutable major: uint32
         val mutable minor: uint32
 
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type private DarwinTimestamp =
+        val mutable seconds: int64
+        val mutable nanoseconds: int64
+
     [<Struct; StructLayout(LayoutKind.Sequential, Size = 256)>]
     type private DarwinStatus =
         val mutable device: uint32
@@ -34,6 +50,13 @@ module internal UnixFileStatus =
         val mutable links: uint16
         val mutable inode: uint64
         val mutable owner: uint32
+        val mutable group: uint32
+        val mutable specialDevice: uint32
+        val mutable accessed: DarwinTimestamp
+        val mutable modified: DarwinTimestamp
+        val mutable changed: DarwinTimestamp
+        val mutable birth: DarwinTimestamp
+        val mutable size: int64
 
     [<DllImport("libc", SetLastError = true)>]
     extern int private statx(int directory, string path, int flags, uint32 mask, LinuxStatus& status)
@@ -56,6 +79,9 @@ module internal UnixFileStatus =
             owner: uint32
             device: uint64
             inode: uint64
+            size: uint64
+            modified: struct (int64 * int64)
+            changed: struct (int64 * int64)
         }
 
     // An empty name inspects the open descriptor; executable lookup follows the leaf.
@@ -78,6 +104,9 @@ module internal UnixFileStatus =
                     owner = status.owner
                     inode = status.inode
                     device = (uint64 status.major <<< 32) ||| uint64 status.minor
+                    size = status.other.size
+                    modified = struct (status.other.modified.seconds, int64 status.other.modified.nanoseconds)
+                    changed = struct (status.other.changed.seconds, int64 status.other.changed.nanoseconds)
                 }
             elif OperatingSystem.IsMacOS() then
                 let mutable status = Unchecked.defaultof<DarwinStatus>
@@ -102,6 +131,9 @@ module internal UnixFileStatus =
                     owner = status.owner
                     inode = status.inode
                     device = uint64 status.device
+                    size = uint64 status.size
+                    modified = struct (status.modified.seconds, status.modified.nanoseconds)
+                    changed = struct (status.changed.seconds, status.changed.nanoseconds)
                 }
 
             else
@@ -123,6 +155,10 @@ module internal UnixFileStatus =
 
     let statusAt parent name =
         checkedStatus (fun err -> err = 2 && name <> "") parent name 0x10bu
+
+    // Request SIZE, MTIME, and CTIME in addition to the regular identity fields.
+    let revisionAt parent name =
+        checkedStatus (fun err -> err = 2 && name <> "") parent name 0x3cbu
 
     let pathStatus path = statusAt (cwd ()) path
 

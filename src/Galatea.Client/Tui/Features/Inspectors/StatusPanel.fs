@@ -378,7 +378,12 @@ module internal StatusPanel =
                         "Connected clients", plain (string<int> status.connected_clients)
                         "Database", plain (storage status.db_bytes)
                         "WAL", plain (storage status.wal_bytes)
-                        "Session files", plain (storage status.sessions_dir_bytes)
+                        "Session files",
+                        plain (
+                            status.sessions_dir_bytes
+                            |> Option.map storage
+                            |> Option.defaultValue "Unavailable"
+                        )
                         "Leaf task slots",
                         plain (
                             $"{status.leaf_tasks_running} running · {status.leaf_tasks_pending} queued · {status.leaf_tasks_limit} limit"

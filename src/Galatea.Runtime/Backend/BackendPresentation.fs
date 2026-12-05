@@ -18,7 +18,7 @@ type internal Presentation =
     {
         /// The message each Session's streaming model step follows, from its first delta until its turn is stored.
         steps: Map<SessionId, MessageId option>
-        /// The last snapshot published for each Session, so unchanged snapshots are skipped.
+        /// The last projections of changed open Sessions, so unchanged snapshots are skipped.
         presented: Map<SessionId, SessionDetail * SessionListEntry>
     }
 
@@ -40,14 +40,6 @@ module internal Presentation =
             steps = Map.empty
             presented = Map.empty
         }
-
-    let openSnapshots presentation =
-        presentation.presented
-        |> Map.values
-        |> Seq.filter (fun (snapshot, _) -> snapshot.state <> SessionRunState.Closed)
-        |> Seq.sortBy (fun (snapshot, row) -> -row.last_activity, snapshot.session)
-        |> Seq.map (fun (_, row) -> ServerFrame.Event(HostEvent.SummaryUpdated row))
-        |> List.ofSeq
 
     /// The Session an event concerns.
     let sessionOf =
@@ -97,14 +89,6 @@ module internal Presentation =
                 last_activity = observed.summary.lastActivityAt.ToUnixTimeMilliseconds()
             }
 
-        let snapshot =
-            { snapshot with
-                revision =
-                    presentation.presented.TryFind id
-                    |> Option.map (fst >> _.revision)
-                    |> Option.defaultValue 0L
-            }
-
         let entry = snapshot, row
 
         match presentation.presented.TryFind id with
@@ -117,7 +101,11 @@ module internal Presentation =
                     ServerFrame.Event(HostEvent.Session snapshot)
             ],
             { presentation with
-                presented = presentation.presented.Add(id, entry)
+                presented =
+                    if snapshot.state = SessionRunState.Closed then
+                        presentation.presented.Remove id
+                    else
+                        presentation.presented.Add(id, entry)
             }
 
     let private snapshotOf context (observed: Observed option) presentation =

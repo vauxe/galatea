@@ -5916,7 +5916,7 @@ let private terminalTests =
             let services =
                 { fixtureServices initial with
                     writeKey = fun _ _ -> Ok "/private/deepseek.key"
-                    companionPacks = fun () -> CompanionCatalog.discover root
+                    companionPacks = fun () -> CompanionCatalog.discover CancellationToken.None root
                     install =
                         fun spec progress token ->
                             task {
@@ -5999,10 +5999,16 @@ let private terminalTests =
             Expect.equal attempts 5 "only one queued pack started after the first publish"
             Expect.equal cancelled 4 "all four active downloads unwound"
 
+            let folders = Directory.GetDirectories root |> Array.toList |> Set.ofList
+
+            let pack =
+                CompanionPack.load CancellationToken.None (Path.Combine(root, "deepseek"))
+                |> Result.defaultWith failtest
+
             Expect.equal
-                (Directory.GetDirectories root |> Array.map Path.GetFileName)
-                [| "deepseek" |]
-                "only the published pack remains on disk"
+                folders
+                (Set.ofList [ Path.Combine(root, "deepseek"); pack.RootDirectory ])
+                "only the published pack and its version remain on disk"
 
             Expect.equal
                 (savedOptions |> Option.map _.Display)

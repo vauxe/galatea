@@ -36,14 +36,13 @@ module internal ResponsesDialect =
     let private isSubscription (model: RequestModel) =
         ProviderKinds.isSubscription model.configuration.kind
 
-    let private content (model: RequestModel) (blocks: Block list) : JsonNode =
-        match ModelCapabilities.imageDetail model.configuration model.model with
-        | Some detail when Blocks.hasImage blocks ->
+    let private content (blocks: Block list) : JsonNode =
+        if Blocks.hasImage blocks then
             blocks
             |> List.map (fun block ->
                 match block with
                 | Block.Text value -> node [ "type", text "input_text"; "text", text value ] :> JsonNode
-                | Block.Image(mediaType, data) ->
+                | Block.Image(mediaType, data, detail) ->
                     node
                         [
                             "type", text "input_image"
@@ -51,8 +50,8 @@ module internal ResponsesDialect =
                             "detail", text detail
                         ])
             |> array
-        | Some _ -> text (Blocks.joinedText blocks)
-        | None -> text (Blocks.joinedText (Blocks.omitImages blocks))
+        else
+            text (Blocks.joinedText blocks)
 
     let private call (model: RequestModel) (value: ToolCall) : JsonNode =
         node
@@ -140,8 +139,8 @@ module internal ResponsesDialect =
         | MessageBody.Input _
         | MessageBody.Summary _
         | MessageBody.Notice _ ->
-            Blocks.ofInput images message.session message.body
-            |> Option.map (fun blocks -> [ node [ "role", text "user"; "content", content model blocks ] :> JsonNode ])
+            Blocks.ofInput model.imageDetail images message.session message.body
+            |> Option.map (fun blocks -> [ node [ "role", text "user"; "content", content blocks ] :> JsonNode ])
             |> Option.defaultValue []
         | MessageBody.Result(callId, reply) ->
             [
@@ -149,7 +148,7 @@ module internal ResponsesDialect =
                     [
                         "type", text "function_call_output"
                         "call_id", text callId
-                        "output", content model (Blocks.ofReply images message.session reply)
+                        "output", content (Blocks.ofReply model.imageDetail images message.session reply)
                     ]
             ]
         | MessageBody.Assistant turn ->

@@ -1,5 +1,6 @@
 module Galatea.App.JsonCodecTests
 
+open System.Threading
 open System
 open System.Diagnostics
 open System.IO
@@ -140,7 +141,9 @@ let reflectionDisabledProbe () =
         Expect.equal state.state ChatGptCredentials.LocalState.SignedOut "registration without tokens"
 
         let pack =
-            Galatea.Avatar.CompanionPack.load (Path.Combine(__SOURCE_DIRECTORY__, "Golden", "companion"))
+            Galatea.Avatar.CompanionPack.load
+                CancellationToken.None
+                (Path.Combine(__SOURCE_DIRECTORY__, "Golden", "companion"))
 
         Expect.equal (pack |> Result.map _.Id) (Ok "golden") "load the complete companion pack"
 

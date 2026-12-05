@@ -2,7 +2,7 @@
 
 This page records compatibility baselines, known limits, and verification boundaries. Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and the subsystem documents.
 
-Protocol v2 changes the shared-host connection and stream-JSON format. Clients and hosts must use the same wire version. SQLite retains its version 1 storage baseline.
+The current [client protocol](client.md) returns whole Group directory summaries, adds `session.continue`, and requires a four-byte minimum record-text window. Clients and hosts must use the same wire version. SQLite retains its version 1 storage baseline.
 
 ## Compatibility
 
@@ -30,12 +30,13 @@ Protocol v2 changes the shared-host connection and stream-JSON format. Clients a
 TUI redesign Milestones 1–5B are implemented: the native-canvas Composer Dock and trays, embedded-rule sheets, the four-step setup wizard (`galatea setup` and `/setup`) with the 3×3 silhouette companion roster and `key_file` support, Config and model-picker forms, panel external editing, unified browsers and Compact Docks, and the shared avatar director with 2D companion TUI, Config wiring, and pinned `companions-v1` GitHub Release downloads (verified end-to-end against the public release in a tmux PTY). [Terminal client](terminal-client.md) defines the interaction contract. Real desktop terminal OAuth/resize runs and hardware GPU acceptance of the unified director and companion wiring remain pending.
 
 - Attached Group wakes settle as interrupted on startup recovery (cancelling any remaining serial suffix with an idempotent recovery notice) without automatically replaying turns that may have external side effects, while unstarted pending wakes resume cleanly. Open private children interrupted across a restart settle symmetrically through `RecoverPrivateChildren` (delivering unreported saved replies or one idempotent interruption report to their open on-branch parent via `parent_reported_id`). Startup also seals restored worktrees whose path falls outside the active host's managed worktree root, completes missing diff summaries on sealed local checkouts, and seals or auto-reclaims ownerless active checkouts; deleting a restored owner Session removes its local store record without touching the foreign checkout on disk.
-- `Group.List` paginates summaries under the 1 MiB wire frame budget. If a subscription or save reply contains a serialized `GroupSnapshot` that exceeds the frame limit, the transport replaces the reply with a `too_large` problem frame.
+- `Group.List` paginates summaries under the 1 MiB wire frame budget. If a subscription contains a serialized `GroupSnapshot` that exceeds the frame limit, the transport replaces the reply with a `too_large` problem frame.
 - Session snapshots include the profile name and workspace state but omit `raw_prompt` and original instructions, so the Settings drawer marks both as set at creation once a Session is live.
 - The HTTP transport and Web UI are not yet implemented, and `@path` completion assumes the client runs on the same machine as the host.
 - Local `!` shell output sharing is capped at 64 KiB below the capture limit; oversized output stays local with a refusal notice.
 - Cross-machine OSC 52 delivery over SSH and Mosh still needs verification with real receiving clipboards, both directly and through tmux and GNU screen. Automated checks can observe the bytes and client feedback.
 - Real-terminal acceptance (glyph width, font fallback, theme, OSC 12/112 cursor color, and backdrop-scrim contrast, IME composition, screen readers, and real Wayland/X11/macOS/Windows clipboard interoperability) and end-to-end reflow/table latency remain unqualified.
+- Distinct version directories from local installations and Companion updates stay on disk so running readers can keep using them. Automatic reclamation is pending.
 - A blocked terminal can prevent escape-based mode restoration on exit, and terminals without color-scheme notifications keep startup colors until restart.
 
 ## Terminal rendering and avatar
@@ -66,13 +67,13 @@ Local Linux x64 / WSL2 measurements from one Release run:
 
 | measurement | result |
 |---|---|
-| Delivery directory | One executable, 57,187,344 bytes (54.538 MiB) |
+| Delivery directory | One executable, 57,720,176 bytes (55.046 MiB) |
 | ELF dependency list | `linux-vdso.so.1`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2` |
 | Highest required GLIBC symbol | `GLIBC_2.35` |
-| `--help` | 18.34 ms wall time, 38,584 KiB peak RSS |
-| `status --json` | 23.62 ms wall time, 54,560 KiB peak RSS |
+| `--help` | 19.07 ms wall time, 39,396 KiB peak RSS |
+| `status --json` | 22.36 ms wall time, 55,156 KiB peak RSS |
 | Native compiler | Zero IL2xxx and IL3xxx warnings in application code and dependencies |
-| Software GPU | Two completed frames, 960 × 640 RGB PNG readback, worker exit code 0 |
+| Software GPU | Two verified 960 × 640 RGB PNG readbacks, worker exit code 0 |
 
 Startup samples measure a fresh process, include process launch, and use the existing OS page cache. The status client contacted an already running host. The Linux artifact CI job saves its own measurements with the executable.
 

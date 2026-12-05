@@ -370,18 +370,7 @@ module internal ClientRuntime =
 
         let requestExit () =
             if not (exiting ()) then
-                let stopHost = (state.host |> Option.map _.mode) = Some HostMode.Standalone
-
-                let pendingGroupPost =
-                    state.pending
-                    |> Map.exists (fun _ pending ->
-                        match pending.request with
-                        | Request.Group(_, GroupRequest.Post _) -> true
-                        | _ -> false)
-
-                if stopHost && not pendingGroupPost then
-                    requestQuitAgent true
-                elif not state.connected then
+                if not state.connected then
                     stopped <- true
                     app |> Option.iter _.Stop()
                 else
@@ -394,8 +383,6 @@ module internal ClientRuntime =
                         task {
                             use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
                             deadline.CancelAfter(TimeSpan.FromSeconds 10.)
-
-                            let mutable shutdownAfterDrain = false
 
                             try
                                 let awaitingAdmission () =
@@ -434,8 +421,6 @@ module internal ClientRuntime =
                                                     "Still open because a message was rejected. Check your recovered draft before leaving."
                                             )
                                         )
-                                elif stopHost then
-                                    shutdownAfterDrain <- true
                                 else
                                     let! drain = onLoop deadline.Token (fun () -> transport.Finish generation)
                                     do! drain.WaitAsync deadline.Token
@@ -458,12 +443,7 @@ module internal ClientRuntime =
                                                 "Still open because some messages are unconfirmed. Check or retry your messages before leaving."
                                         ))
 
-                            do!
-                                enqueue cancellation (fun () ->
-                                    act (ClientAction.SetExiting false)
-
-                                    if shutdownAfterDrain && state.connected && transport.IsCurrent generation then
-                                        requestQuitAgent true)
+                            do! enqueue cancellation (fun () -> act (ClientAction.SetExiting false))
                         }
 
                     shutdownTask <- Some(Task.Run(Func<Task>(fun () -> finish () :> Task)))

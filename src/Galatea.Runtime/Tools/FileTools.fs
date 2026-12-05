@@ -16,14 +16,6 @@ type FileKind =
     | Binary
     | Text
 
-/// The lines a `read` window selects.
-[<RequireQualifiedAccess>]
-type LineWindow =
-    | Empty
-    | PastEnd of lineCount: int
-    /// Numbered lines, and the offset of the next window when more lines follow.
-    | Lines of lines: (int * string) list * next: int option
-
 [<RequireQualifiedAccess>]
 type Occurrences =
     | Unique
@@ -37,6 +29,11 @@ type EditRefusal =
 
 /// File text with its byte-order mark recorded, so an edit writes the mark back.
 type Utf8Text = { bom: bool; text: string }
+
+[<RequireQualifiedAccess>]
+type internal WorkspacePublication =
+    | Published
+    | SyncFailed of reason: string
 
 /// Pure decisions for the file tools.
 module FileText =
@@ -52,55 +49,100 @@ module FileText =
         | _ when Array.contains 0uy sample -> FileKind.Binary
         | _ -> FileKind.Text
 
-    /// Selects lines `offset .. offset + limit - 1` (numbered from 1). The sequence is consumed lazily and
-    /// only through the first line after the window, which tells whether more follow.
-    let window (offset: int) (limit: int) (lines: string seq) =
-        let stop = int64 offset + int64 limit
-        let read = int (min stop (int64 Int32.MaxValue))
+    [<Literal>]
+    let maximumPageBytes = 24 * 1024
 
-        let seen, shown =
-            lines
-            |> Seq.truncate read
-            |> Seq.fold
-                (fun (seen, shown) line ->
-                    let number = seen + 1
+    let private preamble = Encoding.UTF8.GetPreamble()
 
-                    let shown =
-                        if number >= offset && int64 number < stop then
-                            (number, line) :: shown
-                        else
-                            shown
+    let private textBytes (bytes: byte array) =
+        let span = ReadOnlySpan bytes
 
-                    number, shown)
-                (0, [])
+        if span.StartsWith(preamble.AsSpan()) then
+            span.Slice preamble.Length
+        else
+            span
 
-        match seen, shown with
-        | 0, _ -> LineWindow.Empty
-        | count, [] -> LineWindow.PastEnd count
-        | count, shown ->
-            let next = if int64 count >= stop then Some(int stop) else None
-            LineWindow.Lines(List.rev shown, next)
+    let renderPage path offset limit (bytes: byte array) (cancellation: CancellationToken) =
+        let continuation number =
+            $"(More lines follow. Continue with offset %d{number}.)\n"
 
-    let private renderLine (number: int, line: string) =
-        let shown =
-            if line.Length > maximumLineCharacters then
-                line.Substring(0, maximumLineCharacters) + " [line truncated]"
+        let budget = maximumPageBytes - Utf8.byteCount (continuation Int32.MaxValue)
+        let data = textBytes bytes
+        let decoder = Utf8.decoder ()
+
+        try
+            // Validate the whole observed version even when the caller asks for only one line.
+            decoder.GetCharCount(data, true) |> ignore
+            cancellation.ThrowIfCancellationRequested()
+            let output = StringBuilder()
+            let prefix = Array.zeroCreate<char> maximumLineCharacters
+            let mutable position = 0
+            let mutable number = 1
+            let mutable shown = 0
+            let mutable used = 0
+            let mutable full = false
+
+            while position < data.Length && shown < limit && not full do
+                cancellation.ThrowIfCancellationRequested()
+                let remaining = data.Slice position
+                let newline = remaining.IndexOfAny(byte '\r', byte '\n')
+                let length = if newline < 0 then remaining.Length else newline
+
+                let separator =
+                    if newline < 0 then
+                        0
+                    elif
+                        length + 1 < remaining.Length
+                        && remaining[length] = byte '\r'
+                        && remaining[length + 1] = byte '\n'
+                    then
+                        2
+                    else
+                        1
+
+                if number < offset then
+                    number <- number + 1
+                    position <- position + length + separator
+                else
+                    decoder.Reset()
+                    let mutable consumed = 0
+                    let mutable characters = 0
+                    let mutable complete = false
+
+                    decoder.Convert(
+                        remaining.Slice(0, length),
+                        prefix.AsSpan(),
+                        true,
+                        &consumed,
+                        &characters,
+                        &complete
+                    )
+
+                    let body = String(prefix, 0, characters)
+                    let marker = if complete then "" else " [line truncated]"
+                    let line = $"{number, 6}\t%s{body}%s{marker}\n"
+                    let size = Utf8.byteCount line
+
+                    if used + size > budget then
+                        full <- true
+                    else
+                        output.Append line |> ignore
+                        used <- used + size
+                        shown <- shown + 1
+                        number <- number + 1
+                        position <- position + length + separator
+
+            if data.IsEmpty then
+                Ok "(The file is empty.)"
+            elif number <= offset then
+                Error $"The file has %d{number - 1} lines; offset %d{offset} is past the end."
             else
-                line
+                if position < data.Length then
+                    output.Append(continuation number) |> ignore
 
-        $"{number, 6}\t%s{shown}\n"
-
-    let render offset window =
-        match window with
-        | LineWindow.Empty -> Ok "(The file is empty.)"
-        | LineWindow.PastEnd count -> Error $"The file has %d{count} lines; offset %d{offset} is past the end."
-        | LineWindow.Lines(lines, next) ->
-            let marker =
-                next
-                |> Option.map (fun next -> $"(More lines follow. Continue with offset %d{next}.)\n")
-                |> Option.defaultValue ""
-
-            Ok((lines |> List.map renderLine |> String.concat "") + marker)
+                Ok(output.ToString())
+        with :? DecoderFallbackException ->
+            Error $"%s{path} is not UTF-8 text."
 
     let occurrences (text: string) (value: string) =
         let rec count from total =
@@ -137,19 +179,18 @@ module FileText =
         | EditRefusal.Ambiguous count ->
             $"'old_string' occurs %d{count} times. Include more surrounding text to make it unique, or set replace_all."
 
-    let private preamble = Encoding.UTF8.GetPreamble()
     let private utf8 = UTF8Encoding(false)
 
     /// Strict UTF-8 decoding; `None` for bytes that are not UTF-8 text.
     let decode (bytes: byte array) =
-        let bom = bytes.AsSpan().StartsWith(preamble.AsSpan())
-        let start = if bom then preamble.Length else 0
+        let span = textBytes bytes
+        let bom = span.Length <> bytes.Length
 
         try
             Some
                 {
                     bom = bom
-                    text = Utf8.decodeSpan (ReadOnlySpan(bytes, start, bytes.Length - start))
+                    text = Utf8.decodeSpan span
                 }
         with :? DecoderFallbackException ->
             None
@@ -269,20 +310,6 @@ module FileTools =
         let count = stream.ReadAtLeast(buffer.AsSpan(), buffer.Length, false)
         Array.truncate count buffer
 
-    let private showLines request (current: Utf8Text) =
-        result {
-            use reader = new StringReader(current.text)
-
-            let lines =
-                Seq.unfold (fun () -> reader.ReadLine() |> Option.ofObj |> Option.map (fun line -> line, ())) ()
-
-            let! shown =
-                FileText.window request.offset request.limit lines
-                |> FileText.render request.offset
-
-            return [ Part.Text shown ]
-        }
-
     let private runRead
         (tracker: FileTracker)
         maximumImageBytes
@@ -318,10 +345,20 @@ module FileTools =
                                 | FileKind.Binary -> Error $"%s{path} is a binary file and cannot be shown as text."
                                 | FileKind.Text ->
                                     result {
-                                        let! current, bytes = readText path prefix stream
-                                        let! shown = showLines request current
-                                        tracker.Record(context.session, path, bytes, context.commitObservation)
-                                        return shown
+                                        let bytes =
+                                            BoundedIO.readOpenFileWithPrefix
+                                                FileTracker.maximumTextBytes
+                                                "text file"
+                                                prefix
+                                                stream
+
+                                        let! shown =
+                                            FileText.renderPage path request.offset request.limit bytes cancellation
+
+                                        tracker.PrepareRecord(context.session, path, bytes)
+                                        |> context.commitObservation
+
+                                        return [ Part.Text shown ]
                                     })
                     }
 
@@ -390,6 +427,7 @@ module FileTools =
         parent
         name
         (entry: Galatea.UnixFileStatus.FileStatus option)
+        (expected: byte array option)
         bytes
         (cancellation: CancellationToken)
         =
@@ -398,11 +436,68 @@ module FileTools =
 
         let record = tracker.PrepareRecord(context.session, path, bytes)
 
-        SafeFs.replaceAt syncParent parent name bytes mode (fun publish ->
-            context.CommitIfActive(fun () ->
+        let revision () =
+            match Galatea.UnixFileStatus.revisionAt parent name with
+            | Some destination when destination.mode &&& 0xf000us = 0xa000us ->
+                raise (IOException("Write path contains a symbolic link: " + name))
+            | current -> current
+
+        let compareContent (original: byte[]) =
+            readInput path (fun () -> SafeFs.openAt parent name) (fun input ->
+                let buffer = Array.zeroCreate<byte>(min original.Length 8192)
+                let mutable offset = 0
+                let mutable equal = input.Length = int64 original.Length
+
+                while equal && offset < original.Length do
+                    cancellation.ThrowIfCancellationRequested()
+                    let count = input.Read(buffer, 0, min buffer.Length (original.Length - offset))
+
+                    equal <-
+                        count > 0
+                        && buffer.AsSpan(0, count).SequenceEqual(original.AsSpan(offset, count))
+
+                    offset <- offset + count
+
+                Ok equal)
+
+        let stale = "The file changed before publication. Read it again before modifying."
+
+        SafeFs.replaceAt parent name bytes mode (fun publish ->
+            result {
                 cancellation.ThrowIfCancellationRequested()
-                publish ()
-                record ()))
+                do! check (revision () = entry) stale
+
+                match expected with
+                | Some original ->
+                    let! same = compareContent original
+                    do! check same stale
+                | None -> ()
+
+                return!
+                    context.CommitIfActive(fun () ->
+                        result {
+                            cancellation.ThrowIfCancellationRequested()
+                            do! check (revision () = entry) stale
+                            publish ()
+                            return record ()
+                        })
+                    |> Result.bind id
+            })
+        |> Result.map (fun () ->
+            try
+                syncParent parent
+                WorkspacePublication.Published
+            with
+            | :? IOException
+            | :? UnauthorizedAccessException as failure -> WorkspacePublication.SyncFailed failure.Message)
+
+    let private durabilityNote =
+        function
+        | WorkspacePublication.Published -> []
+        | WorkspacePublication.SyncFailed reason ->
+            [
+                Part.Text $"The write was applied, but its durability is unknown: %s{reason}"
+            ]
 
     let private runEdit (tracker: FileTracker) (context: ToolContext) arguments (cancellation: CancellationToken) =
         let command =
@@ -415,10 +510,10 @@ module FileTools =
 
                 let edit parent name openInput verified =
                     result {
-                        let entry = Galatea.UnixFileStatus.statusAt parent name
+                        let entry = Galatea.UnixFileStatus.revisionAt parent name
                         do! check entry.IsSome $"File not found: %s{path}"
 
-                        let! current, _ =
+                        let! current, original =
                             match verified with
                             | Some bytes -> decodeText path bytes
                             | None -> readInput path openInput (readText path Array.empty)
@@ -436,7 +531,7 @@ module FileTools =
 
                         cancellation.ThrowIfCancellationRequested()
 
-                        do!
+                        let! publication =
                             writeAtomic
                                 SafeFs.syncWorkspaceParent
                                 context
@@ -445,6 +540,7 @@ module FileTools =
                                 parent
                                 name
                                 entry
+                                (Some original)
                                 bytes
                                 cancellation
 
@@ -452,7 +548,10 @@ module FileTools =
                             diff context "Edit applied. Full diff could not be saved." path current.text edited
 
                         let noun = if count = 1 then "occurrence" else "occurrences"
-                        return Part.Text $"Edited %s{path}: replaced %d{count} %s{noun}." :: patch
+
+                        return
+                            Part.Text $"Edited %s{path}: replaced %d{count} %s{noun}."
+                            :: (durabilityNote publication @ patch)
                     }
 
                 return path, fun () -> tracker.WithWriteFile(context.session, path, false, edit)
@@ -487,15 +586,7 @@ module FileTools =
             return { path = path; content = content }
         }
 
-    let private previousText path openInput verified =
-        let bytes =
-            match verified with
-            | Some bytes -> Some bytes
-            | None ->
-                readInput path openInput (fun input ->
-                    Ok(BoundedIO.readOpenFile FileTracker.maximumTextBytes "text file" input))
-                |> Result.toOption
-
+    let private previousText (bytes: byte array option) =
         bytes
         |> Option.filter (fun value -> not (value.AsSpan().Contains 0uy))
         |> Option.bind FileText.decode
@@ -512,7 +603,7 @@ module FileTools =
 
                 let write parent name openInput verified =
                     result {
-                        let entry = Galatea.UnixFileStatus.statusAt parent name
+                        let entry = Galatea.UnixFileStatus.revisionAt parent name
 
                         do!
                             check
@@ -521,17 +612,23 @@ module FileTools =
 
                         let existed = entry.IsSome
 
-                        let before =
+                        let original =
                             if existed then
-                                previousText path openInput verified
+                                verified
+                                |> Option.orElseWith (fun () ->
+                                    readInput path openInput (fun input ->
+                                        Ok(BoundedIO.readOpenFile FileTracker.maximumTextBytes "text file" input))
+                                    |> Result.toOption)
                             else
-                                Some ""
+                                None
+
+                        let before = if existed then previousText original else Some ""
 
                         let bytes = FileText.encode { bom = false; text = request.content }
 
                         cancellation.ThrowIfCancellationRequested()
 
-                        do!
+                        let! publication =
                             writeAtomic
                                 SafeFs.syncWorkspaceParent
                                 context
@@ -540,6 +637,7 @@ module FileTools =
                                 parent
                                 name
                                 entry
+                                original
                                 bytes
                                 cancellation
 
@@ -550,7 +648,10 @@ module FileTools =
                             |> Option.defaultValue []
 
                         let verb = if existed then "Overwrote" else "Created"
-                        return Part.Text $"%s{verb} %s{path} (%d{bytes.Length} bytes)." :: patch
+
+                        return
+                            Part.Text $"%s{verb} %s{path} (%d{bytes.Length} bytes)."
+                            :: (durabilityNote publication @ patch)
                     }
 
                 return path, fun () -> tracker.WithWriteFile(context.session, path, true, write)

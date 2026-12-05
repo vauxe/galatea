@@ -31,8 +31,8 @@ type ConversationWindow =
         tip: MessageId option
         watermark: int64
         afterOnTip: bool
-        newestFirst: StoredMessage list
-        checkpoints: Map<MessageId, ConversationAnchor>
+        newestFirst: (StoredMessage * ConversationAnchor option) list
+        continuation: (ConversationAnchor * ConversationAnchor option) option
     }
 
 module internal StoreMessages =
@@ -673,16 +673,14 @@ module internal StoreMessages =
                 |> Option.map (queuedPage transaction session.id after watermark take)
                 |> Option.defaultValue []
 
-            let attached =
-                match head with
-                | Some _ when take < 0 || queued.Length < take ->
-                    let remaining = if take < 0 then take else take - queued.Length
-                    attachedPage transaction session.id after watermark remaining head
-                | _ -> []
+            let remaining = take - queued.Length
 
-            queued @ attached
+            if remaining > 0 && head.IsSome then
+                queued @ attachedPage transaction session.id after watermark remaining head
+            else
+                queued
 
-        let newestFirst =
+        let page =
             match select with
             | None ->
                 let take = pageSize + 1
@@ -696,9 +694,10 @@ module internal StoreMessages =
                         read center true take
                     | _ -> read before false take
 
-                rows |> List.map (fun row -> row, None)
+                Ok(rows |> List.map (fun row -> row, None), None)
             | Some filter ->
-                let checkpoint = position |> Option.bind _.checkpoint
+                let budget = 4096
+                let mutable continuation = Ok None
 
                 let selected =
                     seq {
@@ -706,21 +705,27 @@ module internal StoreMessages =
                             Dictionary<string, LinkedListNode<ConversationAnchor>>(StringComparer.Ordinal)
 
                         let outstanding = LinkedList<ConversationAnchor>()
-                        let mutable replaying = checkpoint.IsSome
+
+                        let checkpoint = position |> Option.bind _.checkpoint
+                        let mutable replayUntil = if checkpoint.IsSome then before else None
                         let mutable start = Option.orElse before checkpoint
-                        let mutable inclusive = replaying
+                        let mutable inclusive = checkpoint.IsSome
+                        let mutable remaining = budget
                         let mutable finished = false
 
-                        while not finished do
-                            let batch = read start inclusive 32
+                        let pendingAnchor () =
+                            outstanding.First |> Option.ofObj |> Option.map _.Value
+
+                        while not finished && remaining > 0 do
+                            let size = min 32 remaining
+                            let batch = read start inclusive size
 
                             for stored in batch do
                                 let anchor = pageAnchor stored
-                                let matched = filter stored
-                                let mutable issuing = false
+                                let mutable selected = filter stored
 
                                 match stored.message.body with
-                                | MessageBody.Result(call, _) when matched ->
+                                | MessageBody.Result(call, _) when selected ->
                                     match pending.TryGetValue call with
                                     | true, node -> outstanding.Remove node
                                     | _ -> ()
@@ -728,44 +733,50 @@ module internal StoreMessages =
                                     pending[call] <- outstanding.AddLast anchor
                                 | MessageBody.Assistant turn ->
                                     for call in turn.calls do
-                                        match pending.TryGetValue call.id with
-                                        | true, node ->
-                                            pending.Remove call.id |> ignore
+                                        let mutable node = Unchecked.defaultof<LinkedListNode<ConversationAnchor>>
+
+                                        if pending.Remove(call.id, &node) then
                                             outstanding.Remove node
-                                            issuing <- true
-                                        | _ -> ()
+                                            selected <- true
                                 | _ -> ()
 
-                                if replaying then
-                                    if Some anchor = before then
-                                        replaying <- false
-                                elif matched || issuing then
-                                    yield
-                                        stored,
-                                        (if outstanding.Count = 0 then
-                                             None
-                                         else
-                                             Some (nonNull outstanding.First).Value)
+                                remaining <- remaining - 1
 
-                            finished <- batch.Length < 32
+                                match replayUntil with
+                                | Some through when through = anchor ->
+                                    replayUntil <- None
+                                    remaining <- budget
+                                | None when selected -> yield stored, pendingAnchor ()
+                                | _ -> ()
+
+                            finished <- batch.Length < size
                             start <- batch |> List.tryLast |> Option.map pageAnchor
                             inclusive <- false
+
+                        if replayUntil.IsSome then
+                            continuation <-
+                                Error
+                                    "A matched tool result spans more history than one search cursor can replay. Use session_query."
+                        elif not finished && not (read start false 1).IsEmpty then
+                            continuation <- Ok(start |> Option.map (fun anchor -> anchor, pendingAnchor ()))
                     }
 
-                match before, around with
-                | None, Some target -> centeredSearch pageSize target selected
-                | _ -> selected |> Seq.truncate (pageSize + 1) |> Seq.toList
+                let rows =
+                    match before, around with
+                    | None, Some target -> centeredSearch pageSize target selected
+                    | _ -> selected |> Seq.truncate (pageSize + 1) |> Seq.toList
 
-        {
-            tip = tip
-            watermark = watermark
-            afterOnTip = afterOnTip
-            newestFirst = List.map fst newestFirst
-            checkpoints =
-                newestFirst
-                |> List.choose (fun (row, cp) -> cp |> Option.map (fun anchor -> row.message.id, anchor))
-                |> Map.ofList
-        }
+                continuation |> Result.map (fun next -> rows, next)
+
+        page
+        |> Result.map (fun (rows, continuation) ->
+            {
+                tip = tip
+                watermark = watermark
+                afterOnTip = afterOnTip
+                newestFirst = rows
+                continuation = continuation
+            })
 
     let attachQueued transaction (SessionId id as session) =
         let queued =

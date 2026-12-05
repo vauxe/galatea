@@ -15,6 +15,7 @@ type internal RequestModel =
         scope: string
         effort: string option
         suppressThinking: bool
+        imageDetail: string option
         /// Bound on one SSE event.
         maxEventBytes: int
         /// Bound on the whole response; it grows with the output token limit.
@@ -38,15 +39,18 @@ module internal RequestModel =
             settings.model
 
     let resolve (configuration: ProviderConfiguration) (settings: Settings) scope =
+        let model = effectiveModel configuration settings
+
         let eventBytes, totalBytes =
             bounds configuration.maxResponseBytes configuration.maxOutputTokens
 
         {
             configuration = configuration
-            model = effectiveModel configuration settings
+            model = model
             scope = scope
             effort = settings.effort
             suppressThinking = false
+            imageDetail = ModelCapabilities.imageDetail configuration model
             maxEventBytes = eventBytes
             maxResponseBytes = totalBytes
         }
@@ -397,10 +401,10 @@ type internal Images = Map<SessionId * FileRef, Result<byte array, string>>
 [<RequireQualifiedAccess>]
 type internal Block =
     | Text of string
-    | Image of mediaType: string * data: byte array
+    | Image of mediaType: string * data: byte array * detail: string
 
 module internal Blocks =
-    let ofParts (images: Images) (session: SessionId) (parts: Part list) =
+    let private ofParts imageDetail (images: Images) (session: SessionId) (parts: Part list) =
         parts
         |> List.choose (function
             | Part.Diff _ -> None
@@ -410,10 +414,14 @@ module internal Blocks =
             | Part.Image(file, mediaType) when not (Presentation.isImageType mediaType) ->
                 Some(Block.Text(Presentation.imageNote file $"omitted; media type %s{mediaType} cannot be presented"))
             | Part.Image(file, mediaType) ->
-                match Map.tryFind (session, file) images with
-                | Some(Ok data) -> Some(Block.Image(mediaType.ToLowerInvariant(), data))
-                | Some(Error reason) -> Some(Block.Text(Presentation.imageNote file ("could not be read: " + reason)))
-                | None -> Some(Block.Text(Presentation.imageNote file "was not loaded")))
+                match imageDetail with
+                | None -> Some(Block.Text "[Image omitted: this model does not support images.]")
+                | Some detail ->
+                    match Map.tryFind (session, file) images with
+                    | Some(Ok data) -> Some(Block.Image(mediaType.ToLowerInvariant(), data, detail))
+                    | Some(Error reason) ->
+                        Some(Block.Text(Presentation.imageNote file ("could not be read: " + reason)))
+                    | None -> Some(Block.Text(Presentation.imageNote file "was not loaded")))
 
     let withHeader source blocks =
         match Presentation.sourceHeader source, blocks with
@@ -427,12 +435,6 @@ module internal Blocks =
             | Block.Image _ -> true
             | Block.Text _ -> false)
 
-    let omitImages blocks =
-        blocks
-        |> List.map (function
-            | Block.Image _ -> Block.Text "[Image omitted: this model does not support images.]"
-            | block -> block)
-
     let joinedText blocks =
         blocks
         |> List.choose (function
@@ -444,20 +446,20 @@ module internal Blocks =
         RequestImage.node $"data:%s{mediaType};base64," data
 
     /// Blocks of an input-like message: user input, summary, or notice.
-    let ofInput images session body =
+    let ofInput imageDetail images session body =
         match body with
-        | MessageBody.Input(source, parts) -> Some(ofParts images session parts |> withHeader source)
+        | MessageBody.Input(source, parts) -> Some(ofParts imageDetail images session parts |> withHeader source)
         | MessageBody.Summary value -> Some [ Block.Text(Presentation.summary value) ]
         | MessageBody.Notice value -> Some(withHeader Presentation.noticeSource [ Block.Text value ])
         | MessageBody.Assistant _
         | MessageBody.Result _ -> None
 
     /// Tool result blocks for a call reply.
-    let ofReply images session reply =
+    let ofReply imageDetail images session reply =
         match reply with
         | TaskReply.Started(task, output) -> [ Block.Text(Presentation.started task output) ]
         | TaskReply.Finished(Outcome.Returned parts) ->
-            match ofParts images session parts with
+            match ofParts imageDetail images session parts with
             | [] -> [ Block.Text Presentation.emptyResult ]
             | blocks -> blocks
         | TaskReply.Finished outcome ->

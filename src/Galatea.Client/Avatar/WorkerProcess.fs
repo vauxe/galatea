@@ -315,7 +315,7 @@ module internal WorkerProcess =
         let mutable payload = Array.empty<byte>
         let mutable payloadLength = 0
 
-        member _.Encode columns rows scrims format encode width height (samples: uint32 array) =
+        member _.Encode budget columns rows scrims format encode width height (samples: uint32 array) =
             tint.Apply columns rows scrims width height samples
 
             let count = width * height
@@ -331,34 +331,38 @@ module internal WorkerProcess =
                 same <- rgb[i] = (samples[i * 2] &&& 0x00ffffffu)
                 i <- i + 1
 
-            if same then
+            if same && payloadLength <= budget then
                 let bytes = ArrayPool<byte>.Shared.Rent payloadLength
                 payload.AsSpan(0, payloadLength).CopyTo(bytes.AsSpan())
-                struct (bytes, payloadLength)
+                ValueSome(struct (bytes, payloadLength))
             else
-                let struct (bytes: byte array, length: int) = encode width height samples
-
-                try
-                    let nextRgb = if rgb.Length < count then Array.zeroCreate count else rgb
-
-                    let nextPayload =
-                        if payload.Length < length then
-                            Array.zeroCreate length
-                        else
-                            payload
-
-                    for pixel = 0 to count - 1 do
-                        nextRgb[pixel] <- samples[pixel * 2] &&& 0x00ffffffu
-
-                    bytes.AsSpan(0, length).CopyTo(nextPayload.AsSpan())
-                    rgb <- nextRgb
-                    payload <- nextPayload
-                    payloadLength <- length
-                    key <- ValueSome(struct (width, height, format))
-                    struct (bytes, length)
-                with _ ->
+                match encode width height samples with
+                | ValueNone -> ValueNone
+                | ValueSome(struct (bytes, length)) when length > budget ->
                     ArrayPool<byte>.Shared.Return bytes
-                    reraise ()
+                    ValueNone
+                | ValueSome(struct (bytes, length)) ->
+                    try
+                        let nextRgb = if rgb.Length < count then Array.zeroCreate count else rgb
+
+                        let nextPayload =
+                            if payload.Length < length then
+                                Array.zeroCreate length
+                            else
+                                payload
+
+                        for pixel = 0 to count - 1 do
+                            nextRgb[pixel] <- samples[pixel * 2] &&& 0x00ffffffu
+
+                        bytes.AsSpan(0, length).CopyTo(nextPayload.AsSpan())
+                        rgb <- nextRgb
+                        payload <- nextPayload
+                        payloadLength <- length
+                        key <- ValueSome(struct (width, height, format))
+                        ValueSome(struct (bytes, length))
+                    with _ ->
+                        ArrayPool<byte>.Shared.Return bytes
+                        reraise ()
 
     let private create options =
         let model = Model.load options.Model
@@ -384,7 +388,10 @@ module internal WorkerProcess =
             member _.Camera = camera
 
             member _.Render(state, columns, rows, cellPixelWidth, cellPixelHeight, scrims) =
-                let encode = graphics.Encode columns rows scrims
+                let budget = WorkerProtocol.graphicsPayloadLimit columns rows
+
+                let encode format =
+                    graphics.Encode budget columns rows scrims format
 
                 match state.Mode with
                 | AvatarRenderMode.Graphics ->
@@ -394,7 +401,8 @@ module internal WorkerProcess =
                         rows,
                         cellPixelWidth,
                         cellPixelHeight,
-                        encode GraphicsFormat.KittyPng pngScratch.EncodeUtf8,
+                        encode GraphicsFormat.KittyPng (fun w h pixels -> ValueSome(pngScratch.EncodeUtf8 w h pixels)),
+                        maximumPixels = max 1 ((budget - 65536) / 5),
                         graphicsFormat = GraphicsFormat.KittyPng
                     )
                 | AvatarRenderMode.Sixel ->
@@ -404,7 +412,7 @@ module internal WorkerProcess =
                         rows,
                         cellPixelWidth,
                         cellPixelHeight,
-                        encode GraphicsFormat.SixelDcs sixelEncoder.EncodeUtf8,
+                        encode GraphicsFormat.SixelDcs (sixelEncoder.EncodeUtf8 budget),
                         graphicsFormat = GraphicsFormat.SixelDcs
                     )
                 | AvatarRenderMode.Cell _ -> renderer.RenderFrame(state, columns, rows)

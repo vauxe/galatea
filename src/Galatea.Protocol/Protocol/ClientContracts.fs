@@ -195,7 +195,7 @@ type HostStatusSnapshot =
         connected_clients: int
         db_bytes: int64
         wal_bytes: int64
-        sessions_dir_bytes: int64
+        sessions_dir_bytes: int64 option
         leaf_tasks_running: int
         leaf_tasks_pending: int
         leaf_tasks_limit: int
@@ -221,7 +221,10 @@ module HostStatusSnapshot =
                 })
             |> Seq.toList
 
-        { latest with sessions = sessions }
+        { latest with
+            sessions = sessions
+            sessions_dir_bytes = pages |> List.tryPick _.sessions_dir_bytes
+        }
 
 /// Stable filters for an authorized, paged Session listing.
 type SessionsQuery =
@@ -275,6 +278,13 @@ type ToolSummary =
 /// Byte ranges and history queries are decoded before client or backend state handling.
 type HistoryRange = { offset: int64; maximumBytes: int }
 
+module internal HistoryRange =
+    let minBytes = 4
+    let maxBytes = 16_384
+
+    let valid offset maximum =
+        offset >= 0L && maximum >= minBytes && maximum <= maxBytes
+
 type ConversationQuery =
     {
         query: string option
@@ -320,12 +330,7 @@ module HistoryRead =
                 ()
             | HistoryReadView.RecordText(record, _, range) ->
                 let! _ = RequestChecks.nonBlank "$.record" record.value
-                let! _ = RequestChecks.nonnegative "$.offset" (Some range.offset)
-
-                let! _ =
-                    RequestChecks.size "$.maximum_bytes" 16_384 16_384 (Some(int64 range.maximumBytes))
-
-                ()
+                do! check (HistoryRange.valid range.offset range.maximumBytes) "Record text bounds are invalid."
             | HistoryReadView.Conversation query ->
                 let! _ =
                     traverseOption

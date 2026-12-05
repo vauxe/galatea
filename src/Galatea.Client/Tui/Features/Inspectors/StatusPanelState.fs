@@ -70,6 +70,7 @@ module internal StatusPanelState =
 
                 { status with
                     sessions = List.foldBack prepend previous.sessions status.sessions
+                    sessions_dir_bytes = previous.sessions_dir_bytes
                 }
             | _ -> status
 

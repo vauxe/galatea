@@ -3,14 +3,14 @@ module TestSuites
 open System
 open System.Diagnostics
 open System.IO
+open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open System.Xml.Linq
 
 let runProcess (start: ProcessStartInfo) (timeout: TimeSpan) (log: string) =
-    use file = new StreamWriter(log, false, AutoFlush = true)
-    use writer = TextWriter.Synchronized file
+    use file = new StreamWriter(log, false, UTF8Encoding(false), AutoFlush = true)
     use deadline = new CancellationTokenSource(timeout)
     let owner = TestProcess.start start
 
@@ -21,6 +21,30 @@ let runProcess (start: ProcessStartInfo) (timeout: TimeSpan) (log: string) =
 
     owner.child.StandardInput.Close()
 
+    let logLock = obj ()
+    let mutable headRemaining = 1024 * 1024
+    let tail = Array.zeroCreate<char> 8192
+    let mutable tailEnd = 0
+    let mutable tailCount = 0
+
+    let record (buffer: char array) count =
+        lock logLock (fun () ->
+            let headCount = min count headRemaining
+
+            if headCount > 0 then
+                file.Write(buffer, 0, headCount)
+                headRemaining <- headRemaining - headCount
+
+            let surplus = min (count - headCount) tail.Length
+
+            if surplus > 0 then
+                let start = count - surplus
+                let first = min surplus (tail.Length - tailEnd)
+                Array.Copy(buffer, start, tail, tailEnd, first)
+                Array.Copy(buffer, start + first, tail, 0, surplus - first)
+                tailEnd <- (tailEnd + surplus) % tail.Length
+                tailCount <- min tail.Length (tailCount + surplus))
+
     let copy (reader: StreamReader) =
         task {
             let buffer = Array.zeroCreate<char> 4096
@@ -29,31 +53,37 @@ let runProcess (start: ProcessStartInfo) (timeout: TimeSpan) (log: string) =
             while reading do
                 let! count = reader.ReadAsync(buffer.AsMemory(), deadline.Token)
 
-                if count = 0 then
-                    reading <- false
-                else
-                    writer.Write(buffer, 0, count)
+                if count = 0 then reading <- false else record buffer count
         }
 
     try
-        Task
-            .WhenAll(
-                [|
-                    copy owner.child.StandardOutput :> Task
-                    copy owner.child.StandardError :> Task
-                    owner.completion.WaitAsync(deadline.Token) :> Task
-                |]
-            )
-            .GetAwaiter()
-            .GetResult()
+        try
+            Task
+                .WhenAll(
+                    [|
+                        copy owner.child.StandardOutput :> Task
+                        copy owner.child.StandardError :> Task
+                        owner.completion.WaitAsync(deadline.Token) :> Task
+                    |]
+                )
+                .GetAwaiter()
+                .GetResult()
 
-        owner.completion.GetAwaiter().GetResult()
-    with error ->
-        // boundary: Translate deadline cancellation to a suite timeout and propagate every other failure.
-        if deadline.IsCancellationRequested then
-            raise (TimeoutException($"Test process exceeded {timeout}.", error))
-        else
-            reraise ()
+            owner.completion.GetAwaiter().GetResult()
+        with error ->
+            // boundary: Translate deadline cancellation to a suite timeout and propagate every other failure.
+            if deadline.IsCancellationRequested then
+                raise (TimeoutException($"Test process exceeded {timeout}.", error))
+            else
+                reraise ()
+    finally
+        if tailCount > 0 then
+            let first = (tailEnd + tail.Length - tailCount) % tail.Length
+            let count = min tailCount (tail.Length - first)
+            file.WriteLine()
+            file.WriteLine("[Test output limit exceeded. Showing final output.]")
+            file.Write(tail, first, count)
+            file.Write(tail, 0, tailCount - count)
 
 let private targetPath repo project log =
     let query = ProcessStartInfo("dotnet", WorkingDirectory = repo)
@@ -71,7 +101,7 @@ let private targetPath repo project log =
             query.ArgumentList.Add arg
 
         if runProcess query (TimeSpan.FromSeconds 30.) log <> 0 then
-            failwithf "Could not resolve TargetPath for %s: %s" project (File.ReadAllText log)
+            failwithf "Could not resolve TargetPath for %s." project
 
         let path = (File.ReadAllText result).Trim()
 
@@ -98,9 +128,13 @@ let private consoleLock = obj ()
 let private reportFailure log =
     lock consoleLock (fun () ->
         if File.Exists log then
-            eprintfn "%s" (File.ReadAllText log)
+            use file = File.OpenRead log
+            let bytes = Array.zeroCreate<byte>(int (min file.Length (32L * 1024L)))
+            file.Position <- file.Length - int64 bytes.Length
+            file.ReadExactly bytes
+            eprintfn "%s" (Encoding.UTF8.GetString bytes)
 
-        eprintfn "Full test log: %s" log)
+        eprintfn "Test log: %s" log)
 
 type Suite =
     {
@@ -109,9 +143,13 @@ type Suite =
         Kinds: Set<string>
     }
 
+let private resultsDirectory repo =
+    Path.Combine(repo, "artifacts", "test-results", Guid.NewGuid().ToString("N"))
+    |> Directory.CreateDirectory
+    |> _.FullName
+
 let discover repo (projects: string list) =
-    let directory = Path.Combine(repo, "artifacts", "test-results")
-    Directory.CreateDirectory directory |> ignore
+    let directory = resultsDirectory repo
 
     projects
     |> List.map (fun project ->
@@ -127,7 +165,8 @@ let discover repo (projects: string list) =
             if code <> 0 then
                 failwithf "Test discovery failed for %s (exit %d)." project code
 
-            use document = JsonDocument.Parse(File.ReadAllText log)
+            use file = File.OpenRead log
+            use document = JsonDocument.Parse file
 
             let kinds =
                 document.RootElement.EnumerateArray()
@@ -146,7 +185,7 @@ let discover repo (projects: string list) =
             reportFailure log
             reraise ())
 
-let internal checkReport requireExecuted (path: string) =
+let internal checkReport (path: string) =
     let cases = XDocument.Load(path).Descendants(XName.Get "testcase") |> Seq.toArray
 
     let count name =
@@ -157,25 +196,18 @@ let internal checkReport requireExecuted (path: string) =
     let executed = cases.Length - skipped
     let failures, errors = count "failure", count "error"
 
-    if
-        cases.Length = 0
-        || (requireExecuted && executed = 0)
-        || failures <> 0
-        || errors <> 0
-    then
+    if executed = 0 || failures <> 0 || errors <> 0 then
         failwith "empty or failing test report"
 
     executed, skipped, failures, errors
 
 let private filtered repo suite label arguments environment timeout verify =
-    let directory = Path.Combine(repo, "artifacts", "test-results")
-    Directory.CreateDirectory directory |> ignore
+    let directory = resultsDirectory repo
 
     let project = Path.Combine(repo, "tests", suite, suite + ".fsproj")
 
     let report = Path.Combine(directory, $"{suite}-{label}.xml")
     let log = Path.ChangeExtension(report, ".log")
-    File.Delete report
 
     try
         let code =
@@ -190,7 +222,7 @@ let private filtered repo suite label arguments environment timeout verify =
         if code <> 0 then
             failwithf "%s tests exited with %d." label code
 
-        let executed, skipped, _, _ = checkReport true report
+        let executed, skipped, _, _ = checkReport report
         verify executed skipped
         printfn "%s: %d executed, %d skipped" label executed skipped
     with _ ->
@@ -236,8 +268,7 @@ let terminalLifecycle repo =
 let internal maxParallelism processorCount = max 1 (min 4 (processorCount / 2))
 
 let internal runWith invoke repo (projects: Suite list) (kinds: string list) =
-    let directory = Path.Combine(repo, "artifacts", "test-results")
-    Directory.CreateDirectory directory |> ignore
+    let directory = resultsDirectory repo
     lock consoleLock (fun () -> printfn "Test reports and logs: %s" directory)
 
     let failures = ResizeArray<string>()
@@ -248,46 +279,42 @@ let internal runWith invoke repo (projects: Suite list) (kinds: string list) =
         ParallelOptions(MaxDegreeOfParallelism = maxParallelism Environment.ProcessorCount)
 
     for kind in kinds do
-        let results = Array.create projects.Length None
+        let suites = projects |> Array.filter (fun suite -> suite.Kinds.Contains kind)
+
+        if suites.Length = 0 then
+            failures.Add $"No suites discovered for '{kind}'."
+
+        let results = Array.create suites.Length None
 
         Parallel.For(
             0,
-            projects.Length,
+            suites.Length,
             options,
             fun index ->
-                let suite = projects[index]
+                let suite = suites[index]
                 let label = $"{Path.GetFileNameWithoutExtension suite.Project}-{kind}"
                 let report = Path.Combine(directory, label + ".xml")
                 let log = Path.Combine(directory, label + ".log")
 
                 try
-                    File.Delete report
-                    File.Delete log
+                    lock consoleLock (fun () -> printfn "Running %s..." label)
+                    let timer = Stopwatch.StartNew()
 
-                    if Set.contains kind suite.Kinds then
-                        lock consoleLock (fun () -> printfn "Running %s..." label)
-                        let timer = Stopwatch.StartNew()
+                    let code =
+                        invoke
+                            repo
+                            suite.Assembly
+                            [ "--filter-test-list"; kind; "--junit-summary"; report ]
+                            (TimeSpan.FromMinutes 10.)
+                            log
 
-                        let code =
-                            invoke
-                                repo
-                                suite.Assembly
-                                [ "--filter-test-list"; kind; "--junit-summary"; report ]
-                                (TimeSpan.FromMinutes 10.)
-                                log
+                    if code <> 0 then
+                        failwithf "exit %d" code
 
-                        if code <> 0 then
-                            failwithf "exit %d" code
+                    let executed, skipped, _, _ = checkReport report
 
-                        let executed, skipped, _, _ = checkReport false report
-
-                        lock consoleLock (fun () ->
-                            printfn
-                                "%s: %d passed, %d skipped (%.2fs)"
-                                label
-                                executed
-                                skipped
-                                timer.Elapsed.TotalSeconds)
+                    lock consoleLock (fun () ->
+                        printfn "%s: %d passed, %d skipped (%.2fs)" label executed skipped timer.Elapsed.TotalSeconds)
                 with failure ->
                     // boundary: Preserve suite diagnostics and collect failures while the remaining suites finish.
                     reportFailure log

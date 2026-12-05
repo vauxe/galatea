@@ -550,74 +550,97 @@ let groupTests =
                     Expect.equal (f.store.GroupMember(sid "reader")).Value.deliveredSeq 65L "actual delivery watermark"
                     Expect.isEmpty (f.host.GroupPendingWakes id) "completed wake"
                 }
-        testCaseTask "a note-only terminal yield survives restart at tool-result commit"
-        <| fun () ->
-            task {
-                let restartDir storeDir = Path.Combine(storeDir, "restart")
+        for terminalYield in [ true; false ] do
+            let name =
+                if terminalYield then
+                    "a note-only terminal yield survives restart at tool-result commit"
+                else
+                    "a natural Group reply and successor survive restart at assistant commit"
 
-                use f =
-                    fixtureWithStore (fun store c ->
-                        { c with
-                            publish =
-                                fun event ->
-                                    c.publish event
+            testCaseTask name
+            <| fun () ->
+                task {
+                    let restartDir storeDir = Path.Combine(storeDir, "restart")
 
-                                    match event with
-                                    | Event.MessageAppended {
-                                                                message = {
-                                                                              body = MessageBody.Result("yield", _)
-                                                                          }
-                                                            } ->
-                                        let copy = Directory.CreateDirectory(restartDir store.Directory)
+                    use f =
+                        fixtureWithStore (fun store c ->
+                            { c with
+                                publish =
+                                    fun event ->
+                                        c.publish event
 
-                                        use source =
-                                            new SqliteConnection(
-                                                "Data Source="
-                                                + Path.Combine(store.Directory, "galatea.sqlite")
-                                                + ";Pooling=False"
-                                            )
+                                        let committed =
+                                            match event with
+                                            | Event.MessageAppended {
+                                                                        message = {
+                                                                                      body = MessageBody.Result("yield",
+                                                                                                                _)
+                                                                                  }
+                                                                    } -> terminalYield
+                                            | Event.MessageAppended {
+                                                                        message = {
+                                                                                      session = session
+                                                                                      body = MessageBody.Assistant _
+                                                                                  }
+                                                                    } -> not terminalYield && session = sid "first"
+                                            | _ -> false
 
-                                        use target =
-                                            new SqliteConnection(
-                                                "Data Source="
-                                                + Path.Combine(copy.FullName, "galatea.sqlite")
-                                                + ";Pooling=False"
-                                            )
+                                        if committed then
+                                            let copy = Directory.CreateDirectory(restartDir store.Directory)
 
-                                        source.Open()
-                                        target.Open()
-                                        source.BackupDatabase target
-                                    | _ -> ()
-                        })
+                                            use source =
+                                                new SqliteConnection(
+                                                    "Data Source="
+                                                    + Path.Combine(store.Directory, "galatea.sqlite")
+                                                    + ";Pooling=False"
+                                                )
 
-                create f [ "first", false; "next", false ] |> ignore
-                f.model.Reply(fun _ -> turn "" [ call "yield" "group_post" """{"message":"handoff","wait":true}""" ])
-                f.model.Reply(fun _ -> turn "next reply" [])
-                post f "start" (serial [ "first"; "next" ]) |> ignore
-                do! settle f
-                Expect.hasLength f.model.Requests 2 "note-only wait yields immediately"
-                use store = Store.Open(restartDir f.directory)
-                let pending = store.GroupPendingWakes id |> List.exactlyOne
+                                            use target =
+                                                new SqliteConnection(
+                                                    "Data Source="
+                                                    + Path.Combine(copy.FullName, "galatea.sqlite")
+                                                    + ";Pooling=False"
+                                                )
 
-                Expect.equal
-                    (pending.sessionId, pending.triggerSeq, pending.attachedSeq)
-                    (sid "next", 2L, None)
-                    "atomic handoff"
+                                            source.Open()
+                                            target.Open()
+                                            source.BackupDatabase target
+                            })
 
-                let model = FakeModel()
-                model.Reply(fun _ -> turn "recovered reply" [])
+                    create f [ "first", false; "next", false ] |> ignore
 
-                use restarted =
-                    new Host(store, HostConfig.defaults store (fun _ -> model.Adapter) [])
+                    f.model.Reply(fun _ ->
+                        if terminalYield then
+                            turn "" [ call "yield" "group_post" """{"message":"handoff","wait":true}""" ]
+                        else
+                            turn "handoff" [])
 
-                let! idle = restarted.WhenIdle within
-                Expect.isTrue idle "successor finished"
+                    f.model.Reply(fun _ -> turn "next reply" [])
+                    post f "start" (serial [ "first"; "next" ]) |> ignore
+                    do! settle f
+                    Expect.hasLength f.model.Requests 2 "first turn advances the serial successor"
+                    use store = Store.Open(restartDir f.directory)
+                    let pending = store.GroupPendingWakes id |> List.exactlyOne
 
-                Expect.equal
-                    (store.GroupHistory(id, 0L, 10) |> List.map _.content)
-                    [ "start"; "handoff"; "recovered reply" ]
-                    "no replay or recovery cancellation"
-            }
+                    Expect.equal
+                        (pending.sessionId, pending.triggerSeq, pending.attachedSeq)
+                        (sid "next", 2L, None)
+                        "atomic handoff"
+
+                    let model = FakeModel()
+                    model.Reply(fun _ -> turn "recovered reply" [])
+
+                    use restarted =
+                        new Host(store, HostConfig.defaults store (fun _ -> model.Adapter) [])
+
+                    let! idle = restarted.WhenIdle within
+                    Expect.isTrue idle "successor finished"
+
+                    Expect.equal
+                        (store.GroupHistory(id, 0L, 10) |> List.map _.content)
+                        [ "start"; "handoff"; "recovered reply" ]
+                        "no replay or recovery cancellation"
+                }
         testCaseTask "queued task work alternates with group wakes and cannot publish or settle a serial turn"
         <| fun () ->
             task {

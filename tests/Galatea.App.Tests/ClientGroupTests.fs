@@ -136,7 +136,7 @@ let private groupRequest expected effects =
 
 let private listed snapshots state =
     let drawer, effects = act (ClientAction.OpenHubGroups) state
-    let id = groupRequest (GroupRequest.List None) effects
+    let id = groupRequest (GroupRequest.List(None, None)) effects
 
     note
         (ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed(List.map GroupSummary.ofSnapshot snapshots, None))))
@@ -335,7 +335,7 @@ let private unitTests =
             <| fun () ->
                 let snapshot = group [ memberFixture "me" ]
                 let drawer, effects = act (ClientAction.OpenHubGroups) (baseState ())
-                let id = groupRequest (GroupRequest.List None) effects
+                let id = groupRequest (GroupRequest.List(None, None)) effects
                 let back = drawer.panel.Value.keyScope.key "scroll"
 
                 let list = PanelList.Hub.terminalKey
@@ -375,7 +375,7 @@ let private unitTests =
                 let original = { group [] with title = "Original" }
                 let active, _ = enter original (baseState ())
                 let hub, effects = act ClientAction.OpenHubGroups active
-                let id = groupRequest (GroupRequest.List None) effects
+                let id = groupRequest (GroupRequest.List(None, None)) effects
                 let renamed = { original with title = "Renamed" }
                 let hub = note (ServerFrame.Event(HostEvent.GroupUpdated renamed)) hub
 
@@ -399,7 +399,7 @@ let private unitTests =
                             HostEvent.Host
                                 {
                                     instance = name
-                                    mode = HostMode.Shared
+
                                 }
                         )
                     )
@@ -412,7 +412,7 @@ let private unitTests =
                     ClientTransition.update 0L (ClientEvent.Disconnected "Host A stopped") onA
 
                 let onB, effects = ClientTransition.update 0L ClientEvent.Reconnected offline
-                let id = groupRequest (GroupRequest.List None) effects
+                let id = groupRequest (GroupRequest.List(None, None)) effects
 
                 let shown =
                     note
@@ -422,42 +422,24 @@ let private unitTests =
                 Expect.equal shown.host.Value.instance "B" "connected to a distinct host"
                 Expect.equal (browserIds shown) [ "g" ] "new host owns its directory"
 
-            testCase "Hub continues a group list and joins a split roster"
+            testCase "Hub advances an empty Group search page and shows complete counts"
             <| fun () ->
-                let summary = group [ memberFixture "first" ] |> GroupSummary.ofSnapshot
-                let drawer, effects = act ClientAction.OpenHubGroups (baseState ())
-                let id = groupRequest (GroupRequest.List None) effects
+                let summary =
+                    group [ memberFixture "first"; memberFixture "second" ]
+                    |> GroupSummary.ofSnapshot
 
-                Expect.exists
-                    (sends effects)
-                    (function
-                    | Request.Sessions(_, q) -> q.query.IsNone
-                    | _ -> false)
-                    "default Hub uses the unfiltered index"
+                let drawer, effects = act ClientAction.OpenHubGroups (baseState ())
+                let id = groupRequest (GroupRequest.List(None, None)) effects
 
                 let partial, effects =
-                    receive
-                        (ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed([ summary ], Some "1:group"))))
-                        drawer
+                    receive (ServerFrame.Reply(HostReply.Group(id, GroupReply.Listed([], Some "scan-boundary")))) drawer
 
-                Expect.isEmpty partial.groupSummaries "a partial roster stays out of the directory"
-                let next = groupRequest (GroupRequest.List(Some "1:group")) effects
+                let next = groupRequest (GroupRequest.List(None, Some "scan-boundary")) effects
 
                 let complete =
-                    note
-                        (ServerFrame.Reply(
-                            HostReply.Group(next, GroupReply.Listed([ { summary with handles = [ "second" ] } ], None))
-                        ))
-                        partial
+                    note (ServerFrame.Reply(HostReply.Group(next, GroupReply.Listed([ summary ], None)))) partial
 
-                Expect.equal
-                    complete.groupSummaries
-                    [
-                        { summary with
-                            handles = summary.handles @ [ "second" ]
-                        }
-                    ]
-                    "complete roster"
+                Expect.sequenceEqual (complete.groupSummaries |> List.map _.member_count) [ 2L ] "one complete row"
             testCase "idle Group Ctrl+C clears a draft and exits on an empty composer"
             <| fun () ->
                 let group, _ =
@@ -1825,7 +1807,7 @@ let private unitTests =
                 let saved =
                     editing
                     |> note (ServerFrame.Event(HostEvent.GroupUpdated updated))
-                    |> note (ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved updated)))
+                    |> note (ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved updated.group_id)))
 
                 checkForm updated saved
 
@@ -1874,11 +1856,26 @@ let private unitTests =
                         title = "In flight"
                     }
 
-                let updated =
-                    note (ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved created))) browser
+                let refreshing, effects =
+                    receive (ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved created.group_id))) browser
 
-                Expect.equal (browserIds updated) [ "created"; "group" ] "the saved group joins the workspace"
-                Expect.isTrue ((updated.groupView "created").IsSome) "the group is cached after closing the form"
+                let listId = groupRequest (GroupRequest.List(None, None)) effects
+
+                let updated =
+                    note
+                        (ServerFrame.Reply(
+                            HostReply.Group(
+                                listId,
+                                GroupReply.Listed(List.map GroupSummary.ofSnapshot [ created; snapshot ], None)
+                            )
+                        ))
+                        refreshing
+
+                Expect.equal
+                    (browserIds updated)
+                    [ "created"; "group" ]
+                    "the refreshed directory includes the saved group"
+
                 Expect.equal updated.panel.Value.scope browser.panel.Value.scope "reply keeps the browser open"
 
             testCase "an edit refusal preserves the complete form"
@@ -2319,7 +2316,7 @@ let private unitTests =
                 let saved =
                     saving
                     |> note (ServerFrame.Event(HostEvent.GroupUpdated snapshot))
-                    |> note (ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved snapshot)))
+                    |> note (ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved snapshot.group_id)))
 
                 Expect.isNone saved.panel.Value.request "the save completes"
                 Expect.isNone saved.panel.Value.notice "the editor has no save error"
@@ -2474,155 +2471,139 @@ let private exitJourney =
     testList
         "integration"
         [
-            for mode in [ HostMode.Shared; HostMode.Standalone ] do
-                yield
-                    testCaseTask (sprintf "%O exit awaits Group post admission and reports refusals" mode)
-                    <| fun () ->
+            testCaseTask "exit awaits Group post admission and reports refusals"
+            <| fun () ->
+                task {
+                    use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                    let token = lifetime.Token
+                    use peer = new ClientConnectionFixture(exposeSubscriptions = true)
+                    let terminal = TestPresentation(108, 32)
+                    let snapshot = group [ memberFixture "me" ]
+
+                    let read label pick =
                         task {
-                            use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
-                            let token = lifetime.Token
-                            use peer = new ClientConnectionFixture(exposeSubscriptions = true)
-                            let terminal = TestPresentation(108, 32)
-                            let snapshot = group [ memberFixture "me" ]
+                            use deadline = CancellationTokenSource.CreateLinkedTokenSource token
+                            deadline.CancelAfter(TimeSpan.FromSeconds 5.)
 
-                            let read label pick =
+                            try
+                                return! readUntil peer deadline.Token pick
+                            with :? OperationCanceledException ->
+                                return failtestf "Timed out waiting for %s. Screen:\n%s" label terminal.Screen
+                        }
+
+                    let running =
+                        TerminalClient.runWith
+                            terminal.Device
+                            terminal.Attach
+                            (fun _ -> Ok())
+                            (Path.GetTempPath())
+                            "private"
+                            peer.Connection
+                            token
+
+                    do!
+                        withAsyncCleanup
+                            (fun () ->
                                 task {
-                                    use deadline = CancellationTokenSource.CreateLinkedTokenSource token
-                                    deadline.CancelAfter(TimeSpan.FromSeconds 5.)
+                                    do!
+                                        peer.Notify(
+                                            ServerFrame.Event(HostEvent.Host { instance = "exit-test" }),
+                                            token
+                                        )
 
-                                    try
-                                        return! readUntil peer deadline.Token pick
-                                    with :? OperationCanceledException ->
-                                        return failtestf "Timed out waiting for %s. Screen:\n%s" label terminal.Screen
-                                }
+                                    do! terminal.WaitFor("❯ ", token)
+                                    terminal.Push "/groups\r"
 
-                            let running =
-                                TerminalClient.runWith
-                                    terminal.Device
-                                    terminal.Attach
-                                    (fun _ -> Ok())
-                                    (Path.GetTempPath())
-                                    "private"
-                                    peer.Connection
-                                    token
+                                    let! listId =
+                                        read "list request" (function
+                                            | Request.Group(id, GroupRequest.List(None, None)) -> Some id
+                                            | _ -> None)
 
-                            do!
-                                withAsyncCleanup
-                                    (fun () ->
+                                    do!
+                                        peer.Notify(
+                                            ServerFrame.Reply(
+                                                HostReply.Group(
+                                                    listId,
+                                                    GroupReply.Listed([ GroupSummary.ofSnapshot snapshot ], None)
+                                                )
+                                            ),
+                                            token
+                                        )
+
+                                    do! terminal.WaitFor("Review ·", token)
+                                    do! terminal.TabToMetric("hub:list", token)
+                                    terminal.Push "\r"
+
+                                    let! subId =
+                                        read "Group subscription" (function
+                                            | Request.Group(id, GroupRequest.Subscribe(Some "group")) -> Some id
+                                            | _ -> None)
+
+                                    do!
+                                        peer.Notify(
+                                            ServerFrame.Reply(
+                                                HostReply.Group(subId, GroupReply.Subscribed(Some snapshot))
+                                            ),
+                                            token
+                                        )
+
+                                    do! terminal.WaitFor("#Review", token)
+
+                                    let quitWhilePosting text =
                                         task {
-                                            do!
-                                                peer.Notify(
-                                                    ServerFrame.Event(
-                                                        HostEvent.Host { instance = "exit-test"; mode = mode }
-                                                    ),
-                                                    token
-                                                )
+                                            do! terminal.TabToMetric("composer:editor", token)
+                                            terminal.Push(text + "\r")
 
-                                            do! terminal.WaitFor("❯ ", token)
-                                            terminal.Push "/groups\r"
-
-                                            let! listId =
-                                                read "list request" (function
-                                                    | Request.Group(id, GroupRequest.List None) -> Some id
-                                                    | _ -> None)
-
-                                            do!
-                                                peer.Notify(
-                                                    ServerFrame.Reply(
-                                                        HostReply.Group(
-                                                            listId,
-                                                            GroupReply.Listed(
-                                                                [ GroupSummary.ofSnapshot snapshot ],
-                                                                None
-                                                            )
-                                                        )
-                                                    ),
-                                                    token
-                                                )
-
-                                            do! terminal.WaitFor("Review ·", token)
-                                            do! terminal.TabToMetric("hub:list", token)
-                                            terminal.Push "\r"
-
-                                            let! subId =
-                                                read "Group subscription" (function
-                                                    | Request.Group(id, GroupRequest.Subscribe(Some "group")) ->
+                                            let! id =
+                                                read "post request" (function
+                                                    | Request.Group(id,
+                                                                    GroupRequest.Post("group",
+                                                                                      actual,
+                                                                                      Galatea.Protocol.GroupDispatch.All Galatea.Protocol.GroupOrder.Parallel)) when
+                                                        actual = text
+                                                        ->
                                                         Some id
                                                     | _ -> None)
 
+                                            terminal.Push "\u0010quit\r"
+
                                             do!
-                                                peer.Notify(
-                                                    ServerFrame.Reply(
-                                                        HostReply.Group(subId, GroupReply.Subscribed(Some snapshot))
-                                                    ),
+                                                terminal.WaitFor(
+                                                    "Waiting for message confirmation before closing.",
                                                     token
                                                 )
 
-                                            do! terminal.WaitFor("#Review", token)
+                                            Expect.isFalse
+                                                running.IsCompleted
+                                                "writing a Group post alone does not complete the exit"
 
-                                            let quitWhilePosting text =
-                                                task {
-                                                    do! terminal.TabToMetric("composer:editor", token)
-                                                    terminal.Push(text + "\r")
+                                            return id
+                                        }
 
-                                                    let! id =
-                                                        read "post request" (function
-                                                            | Request.Group(id,
-                                                                            GroupRequest.Post("group",
-                                                                                              actual,
-                                                                                              Galatea.Protocol.GroupDispatch.All Galatea.Protocol.GroupOrder.Parallel)) when
-                                                                actual = text
-                                                                ->
-                                                                Some id
-                                                            | _ -> None)
+                                    let! failed = quitWhilePosting "keep this"
+                                    do! peer.Notify(problem failed "Post rejected.", token)
+                                    do! terminal.WaitFor("Still open because a message was rejected.", token)
+                                    do! terminal.WaitFor("keep this", token)
+                                    Expect.isFalse running.IsCompleted "post refusal cancels exit"
 
-                                                    terminal.Push "\u0010quit\r"
+                                    terminal.Push "\u0003"
+                                    let! accepted = quitWhilePosting "leave on confirmation"
+                                    let committed = post snapshot 1L None "me" "leave on confirmation"
 
-                                                    do!
-                                                        terminal.WaitFor(
-                                                            "Waiting for message confirmation before closing.",
-                                                            token
-                                                        )
+                                    do!
+                                        peer.Notify(
+                                            ServerFrame.Reply(HostReply.Group(accepted, receipt committed)),
+                                            token
+                                        )
 
-                                                    Expect.isFalse
-                                                        running.IsCompleted
-                                                        "writing a Group post alone does not complete the exit"
-
-                                                    return id
-                                                }
-
-                                            let! failed = quitWhilePosting "keep this"
-                                            do! peer.Notify(problem failed "Post rejected.", token)
-                                            do! terminal.WaitFor("Still open because a message was rejected.", token)
-                                            do! terminal.WaitFor("keep this", token)
-                                            Expect.isFalse running.IsCompleted "post refusal cancels exit"
-
-                                            terminal.Push "\u0003"
-                                            let! accepted = quitWhilePosting "leave on confirmation"
-                                            let committed = post snapshot 1L None "me" "leave on confirmation"
-
-                                            do!
-                                                peer.Notify(
-                                                    ServerFrame.Reply(HostReply.Group(accepted, receipt committed)),
-                                                    token
-                                                )
-
-                                            if mode = HostMode.Standalone then
-                                                let! quit =
-                                                    read "host quit" (function
-                                                        | Request.QuitAgent id -> Some id
-                                                        | _ -> None)
-
-                                                do! peer.Notify(ServerFrame.Reply(HostReply.Quitting quit), token)
-
-                                            do! running.WaitAsync token
-                                        })
-                                    (fun () ->
-                                        task {
-                                            lifetime.Cancel()
-                                            do! peer.Connection.Close()
-                                        })
-                        }
+                                    do! running.WaitAsync token
+                                })
+                            (fun () ->
+                                task {
+                                    lifetime.Cancel()
+                                    do! peer.Connection.Close()
+                                })
+                }
         ]
 
 let private interactions =
@@ -2696,7 +2677,7 @@ let private interactions =
 
                     let listRequest =
                         function
-                        | Request.Group(id, GroupRequest.List None) -> Some id
+                        | Request.Group(id, GroupRequest.List(None, None)) -> Some id
                         | _ -> None
 
                     let reviewer = agent "reviewer" SessionRunState.Running
@@ -3117,7 +3098,7 @@ let private managementJourney =
 
                                     let! id =
                                         readUntil peer token (function
-                                            | Request.Group(id, GroupRequest.List None) -> Some id
+                                            | Request.Group(id, GroupRequest.List(None, None)) -> Some id
                                             | _ -> None)
 
                                     do!
@@ -3208,7 +3189,23 @@ let private managementJourney =
 
                                     do!
                                         peer.Notify(
-                                            ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved snapshot)),
+                                            ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved snapshot.group_id)),
+                                            token
+                                        )
+
+                                    let! detail =
+                                        readUntil peer token (function
+                                            | Request.Group(id, GroupRequest.Subscribe(Some group)) when
+                                                group = snapshot.group_id
+                                                ->
+                                                Some id
+                                            | _ -> None)
+
+                                    do!
+                                        peer.Notify(
+                                            ServerFrame.Reply(
+                                                HostReply.Group(detail, GroupReply.Subscribed(Some snapshot))
+                                            ),
                                             token
                                         )
 
@@ -3249,7 +3246,7 @@ let private managementJourney =
 
                                     let! query =
                                         readUntil peer token (function
-                                            | Request.Group(id, GroupRequest.List None) -> Some id
+                                            | Request.Group(id, GroupRequest.List(None, None)) -> Some id
                                             | _ -> None)
 
                                     do!
@@ -3394,7 +3391,23 @@ let private managementJourney =
 
                                     do!
                                         peer.Notify(
-                                            ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved snapshot)),
+                                            ServerFrame.Reply(HostReply.Group(id, GroupReply.Saved snapshot.group_id)),
+                                            token
+                                        )
+
+                                    let! detail =
+                                        readUntil peer token (function
+                                            | Request.Group(id, GroupRequest.Subscribe(Some group)) when
+                                                group = snapshot.group_id
+                                                ->
+                                                Some id
+                                            | _ -> None)
+
+                                    do!
+                                        peer.Notify(
+                                            ServerFrame.Reply(
+                                                HostReply.Group(detail, GroupReply.Subscribed(Some snapshot))
+                                            ),
                                             token
                                         )
 
@@ -3635,10 +3648,10 @@ let private workspaceAndCockpit =
                 Expect.isFalse (screen.Contains "@bob") "no prefilled roster"
                 Expect.equal editor.panel.Value.name PanelKind.GroupEditor "activation enters the editor"
 
-            testCase "workspace filters group summaries locally while Sessions page on the Host"
+            testCase "Hub searches both directories on the Host and ignores the previous Group query"
             <| fun () ->
                 let opened, effects = act ClientAction.OpenHubGroups (baseState ())
-                let groupId = groupRequest (GroupRequest.List None) effects
+                let groupId = groupRequest (GroupRequest.List(None, None)) effects
                 let olderSession, _ = sessionRequest effects
 
                 let first =
@@ -3660,22 +3673,12 @@ let private workspaceAndCockpit =
                         title = "Planning"
                     }
 
-                let loaded =
-                    note
-                        (ServerFrame.Reply(
-                            HostReply.Group(
-                                groupId,
-                                GroupReply.Listed(List.map GroupSummary.ofSnapshot [ first; second; third ], None)
-                            )
-                        ))
-                        opened
-
                 let filtered, effects =
-                    loaded |> changeQuery "  review  " |> act (ClientAction.SearchSessions None)
+                    opened |> changeQuery "  review  " |> act (ClientAction.SearchSessions None)
 
                 let sessionId, query = sessionRequest effects
-                Expect.equal query.query (Some "review") "Sessions still use Host query"
-                Expect.hasLength (sends effects) 1 "groups generate no wire request when filtering"
+                Expect.equal query.query (Some "review") "Sessions use the normalized query"
+                let searched = groupRequest (GroupRequest.List(Some "review", None)) effects
 
                 let filtered =
                     filtered
@@ -3685,11 +3688,24 @@ let private workspaceAndCockpit =
                         )
                     )
                     |> note (ServerFrame.Reply(HostReply.Sessions(olderSession, sessionPage None [ "stale" ])))
+                    |> note (
+                        ServerFrame.Reply(
+                            HostReply.Group(
+                                searched,
+                                GroupReply.Listed(List.map GroupSummary.ofSnapshot [ first; second ], None)
+                            )
+                        )
+                    )
+                    |> note (
+                        ServerFrame.Reply(
+                            HostReply.Group(groupId, GroupReply.Listed([ GroupSummary.ofSnapshot third ], None))
+                        )
+                    )
 
                 Expect.equal
                     (browserIds filtered)
-                    [ "first"; "second"; "third" ]
-                    "the complete summary list stays loaded"
+                    [ "first"; "second" ]
+                    "late replies do not replace the active Group search"
 
                 let screen, _ = render 120 40 filtered
                 Expect.stringContains screen "Review desk" "a title matches"
@@ -3701,13 +3717,13 @@ let private workspaceAndCockpit =
                     ClientTransition.update 0L (ClientEvent.Disconnected "offline") filtered
 
                 let _, effects = ClientTransition.update 0L ClientEvent.Reconnected disconnected
-                groupRequest (GroupRequest.List None) effects |> ignore
+                groupRequest (GroupRequest.List(Some "review", None)) effects |> ignore
 
             testCase "Enter opens the visible fallback Session after the focused group is deleted"
             <| fun () ->
                 let opened, effects = act ClientAction.OpenHubSessions (baseState ())
                 let sid, _ = sessionRequest effects
-                let cid = groupRequest (GroupRequest.List None) effects
+                let cid = groupRequest (GroupRequest.List(None, None)) effects
                 let snapshot = group []
 
                 let loaded =

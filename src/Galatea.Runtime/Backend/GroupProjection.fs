@@ -23,84 +23,23 @@ type internal PreparedGroupMember =
     }
 
 module internal GroupListing =
-    let page cursor (load: string -> bool -> GroupSummary list) =
-        let start =
-            match cursor with
-            | None -> Ok("", 0)
-            | Some(text: string) ->
-                match text.Split(':', 2) with
-                | [| offset; id |] when id <> "" ->
-                    match Int32.TryParse offset with
-                    | true, n when n >= 0 -> Ok(id, n)
-                    | _ -> Error "Invalid group list cursor."
-                | _ -> Error "Invalid group list cursor."
+    let page (host: Host) query cursor =
+        let rows, after = host.GroupSummariesFrom(cursor, query, 128)
 
-        result {
-            let! startId, offset = start
+        GroupReply.Listed(
+            rows
+            |> List.map (fun row ->
+                let (GroupId id) = row.id
 
-            let rec batches start inclusive =
-                seq {
-                    let batch = load start inclusive
-                    yield! batch
-
-                    match List.tryLast batch with
-                    | Some last -> yield! batches last.group_id false
-                    | None -> ()
-                }
-
-            use rows = (batches startId true).GetEnumerator()
-            let budget = ClientLimits.maxReplyUtf8Bytes
-
-            let rec collect bytes acc =
-                if not (rows.MoveNext()) then
-                    GroupReply.Listed(List.rev acc, None)
-                else
-                    let row = rows.Current
-
-                    let skipped =
-                        if row.group_id = startId then
-                            min offset row.handles.Length
-                        else
-                            0
-
-                    let row =
-                        if skipped = 0 then
-                            row
-                        else
-                            { row with
-                                handles = List.skip skipped row.handles
-                            }
-
-                    let size = (JsonCodec.encodeToBytes ProtocolCodecs.groupSummary row).Length + 1
-
-                    let cursor (index: int) =
-                        Some(string<int> index + ":" + row.group_id)
-
-                    if bytes + int64 size <= int64 budget then
-                        collect (bytes + int64 size) (row :: acc)
-                    elif not acc.IsEmpty then
-                        GroupReply.Listed(List.rev acc, cursor skipped)
-                    else
-                        // A single group's handles can themselves span several frames.
-                        let header =
-                            (JsonCodec.encodeToBytes ProtocolCodecs.groupSummary { row with handles = [] }).Length
-
-                        let rec prefix left taken rest =
-                            match rest with
-                            | [] -> List.rev taken
-                            | handle :: tail ->
-                                let cost = (JsonCodec.encodeToBytes JsonCodec.string handle).Length + 1
-
-                                if cost > left then
-                                    List.rev taken
-                                else
-                                    prefix (left - cost) (handle :: taken) tail
-
-                        let handles = prefix (budget - header) [] row.handles
-                        GroupReply.Listed([ { row with handles = handles } ], cursor (skipped + handles.Length))
-
-            return collect 0L []
-        }
+                {
+                    group_id = id
+                    title = UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes) row.title
+                    archived = row.archived
+                    member_count = row.memberCount
+                    updated_at = row.updatedAt.ToUnixTimeMilliseconds()
+                }),
+            after
+        )
 
 module internal GroupProjection =
     let groupKey (GroupId key) = key
@@ -185,7 +124,7 @@ module internal GroupCommands =
         | GroupDispatch.All order -> Galatea.Agent.GroupDispatch.All(coreOrder order)
         | GroupDispatch.Handles(names, order) -> Galatea.Agent.GroupDispatch.Handles(names, coreOrder order)
 
-    let request (host: Host) snapshot acquire discard prepareMember id command (ct: CancellationToken) =
+    let request (host: Host) acquire discard prepareMember id command (ct: CancellationToken) =
         let get group =
             host.GetGroup(GroupId group) |> ofOption "Group is unavailable."
 
@@ -201,7 +140,10 @@ module internal GroupCommands =
                     | [] ->
                         let result = commit (fun () -> List.rev edits |> List.map (fun edit -> edit ()))
                         committed <- Result.isOk result
-                        return result |> Result.bind snapshot |> Result.map GroupReply.Saved
+
+                        return
+                            result
+                            |> Result.map (fun (row: GroupRecord) -> GroupReply.Saved(groupKey row.id))
                     | m :: rest ->
                         let add binding () =
                             let binding =
@@ -330,19 +272,7 @@ module internal GroupCommands =
                                 members = edits @ additions ()
                             })
                     ))
-        | GroupRequest.List cursor ->
-            GroupListing.page cursor (fun start inclusive ->
-                host.GroupSummariesFrom(start, inclusive, 128)
-                |> List.map (fun row ->
-                    {
-                        group_id = groupKey row.id
-                        title = row.title
-                        archived = row.archived
-                        coordinator = row.coordinator
-                        handles = row.handles
-                        updated_at = row.updatedAt.ToUnixTimeMilliseconds()
-                    }))
-            |> Task.FromResult
+        | GroupRequest.List(query, cursor) -> GroupListing.page host query cursor |> Ok |> Task.FromResult
         | GroupRequest.Subscribe _ -> invalidOp "Capture subscriptions at the publication boundary."
         | GroupRequest.Delete group ->
             host.DeleteGroup(GroupId group)

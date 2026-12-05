@@ -659,23 +659,23 @@ module internal BackendProjection =
         let invalid = Error(ProblemCode.InvalidRequest, "Conversation cursor is invalid.")
 
         try
-            if text.Length > 4096 then
+            let separator = text.IndexOf('.')
+
+            if text.Length > 4096 || separator < 1 || separator = text.Length - 1 then
                 invalid
             else
-                let separator = text.IndexOf('.')
-                let payload = if separator < 0 then text else text.Substring(0, separator)
-                let raw = Base64Url.DecodeFromChars(payload.AsSpan())
+                let raw = Base64Url.DecodeFromChars(text.AsSpan(0, separator))
+                let signature = Base64Url.DecodeFromChars(text.AsSpan(separator + 1))
+                let expected: byte array = tag raw
+
                 // An issued anchor already belonged to the frozen tip. After a restart SQLite proves membership again.
                 let issued =
-                    separator >= 0
-                    && Security.Cryptography.CryptographicOperations.FixedTimeEquals(
-                        (tag raw: byte array).AsSpan(),
-                        Base64Url.DecodeFromChars(text.AsSpan(separator + 1)).AsSpan()
-                    )
+                    Security.Cryptography.CryptographicOperations.FixedTimeEquals(expected.AsSpan(), signature.AsSpan())
 
                 match JsonCodec.decodeBytes 4096 cursorFields (ReadOnlyMemory raw) with
                 | Ok [| session; tip; watermark; before; segment; checkpoint; after; afterOnTip; filter |] when
-                    not (String.IsNullOrWhiteSpace session)
+                    signature.Length = expected.Length
+                    && not (String.IsNullOrWhiteSpace session)
                     && not (String.IsNullOrWhiteSpace before)
                     && (checkpoint = ""
                         || (checkpoint.Length > 1 && (checkpoint[0] = 'q' || checkpoint[0] = 'a')))
@@ -752,39 +752,34 @@ module internal BackendProjection =
         let after = defaultArg query.after 0L
 
         let rec build size =
-            let messages = window.newestFirst |> List.truncate size |> List.rev
+            let rows = window.newestFirst |> List.truncate size |> List.rev
+            let messages = List.map fst rows
+
+            let boundary =
+                if window.newestFirst.Length > size then
+                    let oldest, checkpoint = List.head rows
+                    Some(StoreMessages.pageAnchor oldest, checkpoint)
+                else
+                    window.continuation
 
             let next =
-                if window.newestFirst.Length > size then
-                    let oldest = List.head messages
-
-                    Some(
-                        encodeCursor
-                            tag
-                            {
-                                session = session
-                                position =
-                                    {
-                                        tip = window.tip
-                                        checkpoint = window.checkpoints.TryFind oldest.message.id
-                                        afterOnTip = window.afterOnTip
-                                        watermark = window.watermark
-                                        before =
-                                            {
-                                                message = oldest.message.id
-                                                segment =
-                                                    if oldest.queued then
-                                                        ConversationSegment.Queued
-                                                    else
-                                                        ConversationSegment.Attached
-                                            }
-                                    }
-                                after = after
-                                query = query.query
-                            }
-                    )
-                else
-                    None
+                boundary
+                |> Option.map (fun (anchor, checkpoint) ->
+                    encodeCursor
+                        tag
+                        {
+                            session = session
+                            position =
+                                {
+                                    tip = window.tip
+                                    checkpoint = checkpoint
+                                    afterOnTip = window.afterOnTip
+                                    watermark = window.watermark
+                                    before = anchor
+                                }
+                            after = after
+                            query = query.query
+                        })
 
             let page =
                 {
@@ -897,7 +892,7 @@ module internal BackendProjection =
         }
 
     let validTextRange offset maximum =
-        check (offset >= 0L && maximum >= 1 && maximum <= 16_384) "Record text bounds are invalid."
+        check (HistoryRange.valid offset maximum) "Record text bounds are invalid."
 
     let sliceWindow
         record
@@ -920,13 +915,6 @@ module internal BackendProjection =
 
             while ending > start && isContinuation ending do
                 ending <- ending - 1
-
-            if ending = start && count > 0 then
-                // One character wider than the window still makes progress.
-                ending <- start + 1
-
-                while isContinuation ending do
-                    ending <- ending + 1
 
             let next = offset + int64 (ending - start)
 

@@ -100,6 +100,15 @@ let tryRun argv =
                         testList "integration" [ testCase "excluded" (fun () -> failtest "wrong kind executed") ]
                     ])
             |> Some
+        elif mode = "noisy" then
+            Console.WriteLine "log start"
+            let line = String('x', 4095)
+
+            for _ in 1..1024 do
+                Console.WriteLine line
+
+            Console.WriteLine "late stdout"
+            Some 7
         else
             use _held =
                 new FileStream(
@@ -191,6 +200,14 @@ let private assertLockReleased root mode message =
         Expect.isTrue released message
     }
 
+let private reports root name =
+    Directory.GetFiles(Path.Combine(root, "artifacts", "test-results"), name, SearchOption.AllDirectories)
+    |> Array.filter (fun path ->
+        (Path.GetDirectoryName path |> nonNull)
+        <> Path.Combine(root, "artifacts", "test-results"))
+
+let private report root name = reports root name |> Array.exactlyOne
+
 let tests =
     testList
         "test infrastructure"
@@ -208,33 +225,30 @@ let tests =
                                 (runTests [| "--filter-test-list"; "unit" |] tree)
                                 2
                                 "filtering cannot hide focused tests")
-                    testCase "filtered terminal reports require an executed case" (fun () ->
+                    testCase "reports require an executed case" (fun () ->
                         temporary (fun root ->
                             let path = Path.Combine(root, "report.xml")
 
-                            let check requireExecuted cases =
+                            let check cases =
                                 File.WriteAllText(path, $"<testsuite>{cases}</testsuite>")
-                                TestSuites.checkReport requireExecuted path
+                                TestSuites.checkReport path
 
                             let skipped = "<testcase><skipped/></testcase>"
 
-                            Expect.throws
-                                (fun () -> check true skipped |> ignore)
-                                "filtered terminal suites must execute"
+                            for cases in
+                                [
+                                    ""
+                                    skipped
+                                    "<testcase><error/></testcase>"
+                                    "<testcase><failure/></testcase>"
+                                ] do
+                                Expect.throws (fun () -> check cases |> ignore) "invalid suite cannot pass CI"
 
-                            Expect.equal (check false skipped) (0, 1, 0, 0) "ordinary suites may skip every case"
-
-                            for requireExecuted in [ true; false ] do
-                                for cases in
-                                    [ ""; "<testcase><error/></testcase>"; "<testcase><failure/></testcase>" ] do
-                                    Expect.throws
-                                        (fun () -> check requireExecuted cases |> ignore)
-                                        "invalid suite cannot pass CI"
-
-                                Expect.equal
-                                    (check requireExecuted ("<testcase/>" + skipped))
-                                    (1, 1, 0, 0)
-                                    "only executed cases count"))
+                            Expect.equal (check ("<testcase/>" + skipped)) (1, 1, 0, 0) "only executed cases count"))
+                    testCase "a missing test kind fails the target" (fun () ->
+                        temporary (fun root ->
+                            Expect.throwsC (fun () -> TestSuites.run root [] [ "e2e" ]) (fun error ->
+                                Expect.stringContains error.Message "No suites discovered for 'e2e'." "required kind")))
                     testCase "project concurrency scales with processor count and stays bounded" (fun () ->
                         for processorCount, expected in [ 1, 1; 2, 1; 3, 1; 4, 2; 6, 3; 8, 4; 16, 4 ] do
                             Expect.equal
@@ -333,10 +347,9 @@ let tests =
 
                                 for kind in kinds do
                                     for index in 0..7 do
-                                        let prefix =
-                                            Path.Combine(root, "artifacts", "test-results", $"Fixture{index}-{kind}")
+                                        let prefix = report root $"Fixture{index}-{kind}.xml"
 
-                                        let cases = XDocument.Load(prefix + ".xml").Descendants(XName.Get "testcase")
+                                        let cases = XDocument.Load(prefix).Descendants(XName.Get "testcase")
                                         let result = Seq.exactlyOne cases
 
                                         Expect.equal
@@ -345,7 +358,7 @@ let tests =
                                             "every project keeps its own report"
 
                                         Expect.equal
-                                            (File.ReadAllText(prefix + ".log"))
+                                            (File.ReadAllText(Path.ChangeExtension(prefix, ".log")))
                                             $"Fixture{index}.dll:{kind}:stdout\nFixture{index}.dll:{kind}:stderr\n"
                                             "every project keeps its complete log"))
                     testCase "setsid PATH lookup skips blank entries and unusable files" (fun () ->
@@ -639,8 +652,15 @@ let tests =
                                 "a filter matching zero cases must fail"
 
                             Expect.isEmpty
-                                (XDocument.Load(lifecycleReport).Descendants(XName.Get "testcase"))
+                                (XDocument
+                                    .Load(report root "Galatea.Terminal.Tests-single-worker.xml")
+                                    .Descendants(XName.Get "testcase"))
                                 "Expecto wrote an empty replacement report"
+
+                            Expect.stringContains
+                                (File.ReadAllText lifecycleReport)
+                                "<testcase/>"
+                                "an older report remains untouched"
 
                             let kinds = [ "unit"; "integration"; "e2e" ]
 
@@ -663,8 +683,8 @@ let tests =
                                     failed
                                     "only failed suites appear in the summary"
 
-                                let prefix = Path.Combine(root, "artifacts/test-results", label)
-                                let cases = XDocument.Load(prefix + ".xml").Descendants(XName.Get "testcase")
+                                let prefix = report root (label + ".xml")
+                                let cases = XDocument.Load(prefix).Descendants(XName.Get "testcase")
                                 let result = Seq.exactlyOne cases
 
                                 Expect.equal
@@ -673,7 +693,7 @@ let tests =
                                     "each suite wrote its result"
 
                                 Expect.stringContains
-                                    (File.ReadAllText(prefix + ".log"))
+                                    (File.ReadAllText(Path.ChangeExtension(prefix, ".log")))
                                     "EXPECTO!"
                                     "each suite wrote its log"
 
@@ -684,7 +704,8 @@ let tests =
                                 Expect.equal error.Message "empty or failing test report" "report rejected")
 
                             let skipped =
-                                XDocument.Load(lifecycleReport).Descendants(XName.Get "testcase")
+                                reports root "Galatea.Terminal.Tests-single-worker.xml"
+                                |> Seq.collect (fun path -> XDocument.Load(path).Descendants(XName.Get "testcase"))
                                 |> Seq.exactlyOne
 
                             Expect.isNotNull
@@ -762,6 +783,20 @@ let tests =
 
                                     Expect.equal running.Result 7 "nonzero exit codes are preserved"
                                 }))
+                    testCase "large process logs keep bounded head and tail and drain to the exit code" (fun () ->
+                        temporary (fun root ->
+                            let log = Path.Combine(root, "noisy.log")
+
+                            Expect.equal
+                                (TestSuites.runProcess (start "noisy" root) (TimeSpan.FromSeconds 10.) log)
+                                7
+                                "logging drains the process to completion"
+
+                            Expect.isLessThan (FileInfo(log).Length) (1100L * 1024L) "retained output stays bounded"
+                            let retained = File.ReadAllText log
+                            Expect.stringStarts retained "log start" "keeps startup diagnostics"
+                            Expect.stringContains retained "Test output limit exceeded" "marks incomplete output"
+                            Expect.stringContains retained "late stdout" "keeps the final diagnostic"))
                     testCaseTask "process deadlines retain logs and terminate descendants" (fun () ->
                         temporaryAsync (fun root ->
                             task {

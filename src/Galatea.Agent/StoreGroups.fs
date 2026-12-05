@@ -14,6 +14,43 @@ module internal GroupStore =
         | Posted
         | RelayPaused of notice: GroupMessageRecord
 
+    let private attachedWake tx receipt =
+        wakes tx "input_id=@input AND attached_seq IS NOT NULL" [ input receipt ]
+        |> List.tryHead
+
+    let private completeTurn tx (wake: GroupWake) (posted: int64 option) mid text now =
+        let post =
+            if posted.IsNone && not (String.IsNullOrWhiteSpace text) then
+                let m = members tx wake.groupId |> List.find (fun m -> m.sessionId = wake.sessionId)
+                let (MessageId inputId) = wake.inputId
+
+                Some(
+                    append
+                        tx
+                        wake.groupId
+                        "agent"
+                        (Some m.sessionId)
+                        m.handle
+                        (HostGroups.finalText m.sessionId mid text)
+                        (Some
+                            {
+                                id = "turn:" + inputId
+                                digest = inputId
+                            })
+                        now
+                )
+            else
+                None
+
+        let seq =
+            post
+            |> Option.map _.seq
+            |> Option.orElse posted
+            |> Option.defaultValue wake.triggerSeq
+
+        completeWake tx wake seq
+        post
+
     let private editMember tx id now (notices: ResizeArray<GroupMessageRecord>) edit =
         let change sid sql args cancel =
             if cancel then
@@ -160,27 +197,60 @@ module internal GroupStore =
                 query tx "SELECT id FROM groups ORDER BY updated_at DESC,id" [] (fun r -> GroupId(r.GetString 0))
                 |> List.choose (get tx))
 
-        member store.GroupSummariesFrom(start: string, inclusive: bool, limit: int) : GroupSummaryRecord list =
+        member store.GroupSummariesFrom(cursor, needle, limit) : GroupSummaryRecord list * string option =
             store.ReadTransaction(fun tx ->
-                query
-                    tx
-                    "SELECT id,title,archived,updated_at,(SELECT handle FROM group_members WHERE group_id=groups.id AND is_coordinator=1) FROM groups WHERE id>@start OR (@inclusive AND id=@start) ORDER BY id LIMIT @limit"
-                    [ "@start", box start; "@inclusive", box inclusive; "@limit", box limit ]
-                    (fun r -> r.GetString 0, r.GetString 1, r.GetBoolean 2, r.GetInt64 3, text r 4)
-                |> List.map (fun (id, title, archived, updated, coordinator) ->
-                    {
-                        id = GroupId id
-                        title = title
-                        archived = archived
-                        updatedAt = ofUnix updated
-                        coordinator = coordinator
-                        handles =
-                            query
-                                tx
-                                "SELECT handle FROM group_members WHERE group_id=@group ORDER BY position"
-                                [ group (GroupId id) ]
-                                (fun r -> r.GetString 0)
-                    }))
+                (nonNull tx.Connection)
+                    .CreateFunction(
+                        "group_directory_contains",
+                        Func<string, string, bool>(fun text query ->
+                            text.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    )
+
+                let rows =
+                    query
+                        tx
+                        """WITH page AS MATERIALIZED (
+                               SELECT id,title,archived,updated_at FROM groups
+                               WHERE id > @start ORDER BY id LIMIT @limit
+                           )
+                           SELECT id,title,archived,updated_at,
+                               CASE WHEN @query IS NULL
+                                   OR group_directory_contains(page.id,@query)
+                                   OR group_directory_contains(page.title,@query)
+                                   OR EXISTS (SELECT 1 FROM group_members
+                                              WHERE group_id=page.id AND group_directory_contains(handle,@query))
+                               THEN (SELECT count(*) FROM group_members WHERE group_id=page.id) END
+                           FROM page ORDER BY id"""
+                        [
+                            "@start", box (defaultArg cursor "")
+                            "@limit", box limit
+                            "@query", optional needle
+                        ]
+                        (fun r ->
+                            let id = r.GetString 0
+
+                            id,
+                            (if r.IsDBNull 4 then
+                                 None
+                             else
+                                 Some(
+                                     {
+                                         id = GroupId id
+                                         title = r.GetString 1
+                                         archived = r.GetBoolean 2
+                                         updatedAt = ofUnix (r.GetInt64 3)
+                                         memberCount = r.GetInt64 4
+                                     }
+                                     : GroupSummaryRecord
+                                 )))
+
+                let after =
+                    if rows.Length = limit then
+                        List.tryLast rows |> Option.map fst
+                    else
+                        None
+
+                List.choose snd rows, after)
 
         member store.CreateGroup(id, title: string, entries, now) =
             store.WriteTransaction(fun tx ->
@@ -403,15 +473,13 @@ module internal GroupStore =
                     let sessions =
                         query
                             tx
-                            "SELECT id,settings,closed FROM sessions WHERE id IN (SELECT session_id FROM group_members WHERE group_id=@group)"
+                            ("SELECT "
+                             + StoreSessions.sessionColumns
+                             + " FROM sessions WHERE id IN (SELECT session_id FROM group_members WHERE group_id=@group)")
                             [ group id ]
                             (fun r ->
-                                let sid = SessionId(r.GetString 0)
-
-                                sid,
-                                ((StoreJson.decodeSettings (r.GetString 1)).workspace,
-                                 r.GetBoolean 2,
-                                 defaultArg (tasks.TryFind sid) []))
+                                let memberSession = StoreSessions.readSession r
+                                memberSession.id, (memberSession, defaultArg (tasks.TryFind memberSession.id) []))
                         |> Map.ofList
 
                     row, sessions, wakes tx "group_id=@group" [ group id ]))
@@ -528,46 +596,28 @@ module internal GroupStore =
                 |> List.isEmpty
                 |> not)
 
-        member internal store.SettleGroupWake
-            (receipt, success, posted: int64 option, final: (MessageId * string) option, now)
-            =
+        member internal store.AppendGroupReply(session, receipt, posted, turn, now) =
+            let text = Part.text turn.parts
+
             store.WriteTransaction(fun tx ->
-                match wakes tx "input_id=@input AND attached_seq IS NOT NULL" [ input receipt ] with
-                | [] -> Ok None
-                | wake :: _ when not success -> Ok(cancel tx wake false now)
-                | wake :: _ ->
-                    let post =
-                        match posted, final with
-                        | None, Some(mid, text) when not (String.IsNullOrWhiteSpace text) ->
-                            let m = members tx wake.groupId |> List.find (fun m -> m.sessionId = wake.sessionId)
-                            let (MessageId inputId) = receipt
-                            let content = HostGroups.finalText m.sessionId mid text
+                let current = StoreSessions.sessionIn tx session |> Option.get
 
-                            Some(
-                                append
-                                    tx
-                                    wake.groupId
-                                    "agent"
-                                    (Some m.sessionId)
-                                    m.handle
-                                    content
-                                    (Some
-                                        {
-                                            id = "turn:" + inputId
-                                            digest = inputId
-                                        })
-                                    now
-                            )
-                        | _ -> None
+                let assistant =
+                    StoreMessages.appendAfter tx session current.head [ MessageBody.Assistant turn, None, now ]
+                    |> List.exactlyOne
 
-                    let seq =
-                        post
-                        |> Option.map _.seq
-                        |> Option.orElse posted
-                        |> Option.defaultValue wake.triggerSeq
+                let post =
+                    attachedWake tx receipt
+                    |> Option.bind (fun wake -> completeTurn tx wake posted assistant.message.id text now)
 
-                    completeWake tx wake seq
-                    Ok post)
+                Ok(assistant, post))
+            |> Result.defaultWith invalidOp
+
+        member internal store.CancelGroupWake(receipt, now) =
+            store.WriteTransaction(fun tx ->
+                attachedWake tx receipt
+                |> Option.bind (fun wake -> cancel tx wake false now)
+                |> Ok)
             |> Result.defaultWith invalidOp
 
         member internal store.RecoverGroupWakes(now) =

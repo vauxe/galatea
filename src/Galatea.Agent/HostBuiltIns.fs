@@ -122,6 +122,7 @@ module internal HostBuiltIns =
         (resolved: Settings)
         workspace
         reviewed
+        fork
         =
         let writable = request.workspace = SpawnWorkspace.Worktree
 
@@ -161,14 +162,14 @@ module internal HostBuiltIns =
                             defaultArg request.tools parent.settings.tools
                         ]
 
-                ports.store.SpawnChildSession(
+                ports.store.CommitChildSession(
                     { settings with tools = tools },
                     parent.id,
                     origin,
                     request.prompt,
                     request.autoClose,
                     ports.config.clock (),
-                    request.context,
+                    fork,
                     childId,
                     ?reviewedMount = reviewed
                 )
@@ -225,14 +226,30 @@ module internal HostBuiltIns =
                 | Error reason -> return failed reason
                 | Ok(workspace, reviewed) ->
                     let start () =
-                        ports.runtime.Run(fun () ->
-                            if cancellation.IsCancellationRequested then
-                                Error "The spawn request was cancelled."
-                            else
-                                match ports.store.Session current.id with
-                                | None -> Error "The Session is closed."
-                                | Some parent ->
-                                    spawnChildSession ports parent origin childId request resolved workspace reviewed)
+                        ports.store.WithChildFork(
+                            current.id,
+                            origin,
+                            request.context,
+                            cancellation,
+                            fun fork ->
+                                ports.runtime.Run(fun () ->
+                                    if cancellation.IsCancellationRequested then
+                                        Error "The spawn request was cancelled."
+                                    else
+                                        match ports.store.Session current.id with
+                                        | None -> Error "The Session is closed."
+                                        | Some parent ->
+                                            spawnChildSession
+                                                ports
+                                                parent
+                                                origin
+                                                childId
+                                                request
+                                                resolved
+                                                workspace
+                                                reviewed
+                                                fork)
+                        )
 
                     let discard () =
                         match Workspace.ownedWorktree workspace with

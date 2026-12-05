@@ -216,11 +216,11 @@ type private PtyBackend(directory: string) =
 
     let handlers =
         {
-            sessionDetail =
-                fun key ->
+            withSessionDetail =
+                fun (key, register) ->
                     match details.TryGetValue key with
-                    | true, detail -> Some detail
-                    | _ -> None
+                    | true, detail -> register (Some detail)
+                    | _ -> register None
             request =
                 fun request cancellation ->
                     match request with
@@ -262,7 +262,7 @@ type private PtyBackend(directory: string) =
                             HostEvent.Host
                                 {
                                     instance = "00112233445566778899aabbccddeeff"
-                                    mode = HostMode.Shared
+
                                 }
                         )
                     ]
@@ -277,8 +277,8 @@ type private PtyBackend(directory: string) =
 
     member _.Emit(packet: string) =
         let notification =
-            ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes packet
-            |> Result.defaultWith failtest
+            ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes packet
+            |> Result.defaultWith (fun error -> failtest error.text)
 
         match notification with
         | ServerFrame.Event(HostEvent.Session detail) -> details[detail.session] <- detail
@@ -330,7 +330,7 @@ type private PtyBackend(directory: string) =
                         let! result = running
                         result |> Result.defaultWith failtest
                     finally
-                        transport.Dispose()
+                        (transport :> IDisposable).Dispose()
                         claim.Dispose()
                 }
                 :> Task
@@ -2848,7 +2848,7 @@ let tryRunSpatialChild (argv: string array) =
                             | Request.Settings(id, SettingsRequest.Get _) ->
                                 ServerFrame.Reply(HostReply.Settings(id, SettingsFixtures.defaults))
                             | Request.Sessions(id, _) -> ServerFrame.Reply(HostReply.Sessions(id, page))
-                            | Request.Group(id, GroupRequest.List None) ->
+                            | Request.Group(id, GroupRequest.List(None, None)) ->
                                 let groups =
                                     if groupJourney then
                                         [ GroupSummary.ofSnapshot spatialGroup ]

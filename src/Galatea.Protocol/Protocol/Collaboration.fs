@@ -226,8 +226,7 @@ type GroupSummary =
         group_id: string
         title: string
         archived: bool
-        coordinator: string option
-        handles: string list
+        member_count: int64
         updated_at: int64
     }
 
@@ -235,10 +234,9 @@ module internal GroupSummary =
     let ofSnapshot (snapshot: GroupSnapshot) =
         {
             group_id = snapshot.group_id
-            title = snapshot.title
-            coordinator = snapshot.members |> List.tryFind _.is_coordinator |> Option.map _.handle
+            title = UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes) snapshot.title
             archived = snapshot.archived
-            handles = List.map _.handle snapshot.members
+            member_count = int64 snapshot.members.Length
             updated_at = snapshot.updated_at
         }
 
@@ -304,7 +302,7 @@ type GroupEdit =
 
 [<RequireQualifiedAccess>]
 type GroupRequest =
-    | List of cursor: string option
+    | List of query: string option * cursor: string option
     | Create of title: string * members: GroupMemberSpec list
     | CreateFromPreset of name: string * workdir: string
     | Edit of group_id: string * changes: GroupEdit
@@ -317,7 +315,7 @@ type GroupRequest =
 [<RequireQualifiedAccess>]
 type GroupReply =
     | Listed of groups: GroupSummary list * next_cursor: string option
-    | Saved of snapshot: GroupSnapshot
+    | Saved of group_id: string
     | Deleted of group_id: string
     | Posted of message: GroupMessage
     | Continued of group_id: string
@@ -387,10 +385,10 @@ module GroupRequest =
 
     let matches request reply =
         match request, reply with
-        | GroupRequest.List cursor, GroupReply.Listed(_, next) -> next.IsNone || next <> cursor
+        | GroupRequest.List(_, cursor), GroupReply.Listed(_, next) -> next.IsNone || next <> cursor
         | GroupRequest.CreateFromPreset _, GroupReply.Saved _
         | GroupRequest.Create _, GroupReply.Saved _ -> true
-        | GroupRequest.Edit(id, _), GroupReply.Saved snapshot -> id = snapshot.group_id
+        | GroupRequest.Edit(id, _), GroupReply.Saved saved -> id = saved
         | GroupRequest.Delete id, GroupReply.Deleted deleted
         | GroupRequest.Continue id, GroupReply.Continued deleted -> id = deleted
         | GroupRequest.Post(id, content, _), GroupReply.Posted message ->

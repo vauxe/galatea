@@ -134,14 +134,12 @@ type GroupListRead =
     {
         members: Set<string>
         changed: Set<string>
-        partial: GroupSummary option
     }
 
     static member Empty =
         {
             members = Set.empty
             changed = Set.empty
-            partial = None
         }
 
 [<RequireQualifiedAccess>]
@@ -581,6 +579,7 @@ type RequestContext =
     | RestorePrompt of InputDraft
     | RecordText of displayId: string
     | ConversationBody of displayId: string
+    | ConversationCatchUp of ConversationPage list
     | GroupCandidates of append: bool
     | GroupProfile of draft: int
     | GroupAnswer of groupId: string
@@ -734,6 +733,8 @@ type Conversation =
     | Draft of DraftConversation
     | Bound of BoundConversation
 
+type HistoryRepair = { after: int64; cursor: string option }
+
 /// Focus and reading state are client values, independent of rendered controls.
 type ConversationState =
     {
@@ -744,9 +745,11 @@ type ConversationState =
         gitBranchRequest: (string * string * string option) option
         items: Map<string, ClientItem>
         displayOrder: ImmutableList<string>
+        unreadBodies: Set<string>
         cursor: string option
         historyLoaded: bool
         historyThrough: int64 option
+        historyRepair: HistoryRepair option
         historyRequest: (string * HistoryTarget option) option
         desiredHistoryTarget: HistoryTarget option
         reveal: HistoryTarget option
@@ -863,6 +866,15 @@ module ConversationItems =
     let private key (item: ClientItem) =
         item.recordPosition.IsNone, item.recordPosition, (if item.kind = ItemKind.Reasoning then 0 else 1), item.id
 
+    let private indexBody (known: Set<string>) (item: ClientItem) =
+        if
+            ClientItem.hasConversationBody item
+            && item.availability = Some ContentAvailability.Chunked
+        then
+            known.Add item.id
+        else
+            known.Remove item.id
+
     let private merge existing incoming =
         let rec collect existing incoming reversed =
             match existing, incoming with
@@ -893,6 +905,12 @@ module ConversationItems =
 
             merge existing incoming
 
+    let internal set (item: ClientItem) (view: ConversationState) =
+        { view with
+            items = view.items.Add(item.id, item)
+            unreadBodies = indexBody view.unreadBodies item
+        }
+
     let put (item: ClientItem) (view: ConversationState) =
         let order =
             if view.items.ContainsKey item.id then
@@ -902,10 +920,7 @@ module ConversationItems =
             else
                 (ordered view |> Seq.map _.id |> ImmutableList.CreateRange).Add item.id
 
-        let items = view.items.Add(item.id, item)
-
-        { view with
-            items = items
+        { set item view with
             displayOrder = order
         }
 
@@ -913,25 +928,58 @@ module ConversationItems =
         { view with
             items = view.items |> Map.filter (fun id _ -> not (Set.contains id ids))
             displayOrder = view.displayOrder.RemoveAll(fun id -> Set.contains id ids)
+            unreadBodies = Set.difference view.unreadBodies ids
         }
 
     /// Merge a whole page once; existing display slots never move.
-    let mergeHistory items (view: ConversationState) =
-        let updated = { view with items = items }
+    let internal placeHistory (previous: ConversationState) (changes: ClientItem list) (view: ConversationState) =
+        if previous.displayOrder.Count <> previous.items.Count then
+            { view with
+                displayOrder = ordered view |> Seq.map _.id |> ImmutableList.CreateRange
+            }
+        else
+            let mutable incoming =
+                changes
+                |> List.choose (fun item ->
+                    if previous.items.ContainsKey item.id then
+                        None
+                    else
+                        Some(key item, item.id))
+                |> List.sortBy fst
 
-        { updated with
-            displayOrder = ordered updated |> Seq.map _.id |> ImmutableList.CreateRange
-        }
+            if incoming.IsEmpty then
+                view
+            else
+                let order = previous.displayOrder.ToBuilder()
+                use shown = (previous.displayOrder :> seq<string>).GetEnumerator()
+                let mutable index = 0
+
+                while not incoming.IsEmpty && shown.MoveNext() do
+                    let shownKey = key view.items[shown.Current]
+
+                    while not incoming.IsEmpty && fst incoming.Head < shownKey do
+                        order.Insert(index, snd incoming.Head)
+                        incoming <- incoming.Tail
+                        index <- index + 1
+
+                    index <- index + 1
+
+                order.AddRange(incoming |> Seq.map snd)
+
+                { view with
+                    displayOrder = order.ToImmutable()
+                }
 
     let rename oldId newId (view: ConversationState) =
         match view.items.TryFind oldId with
         | None -> view
         | Some item ->
+            let renamed =
+                view.items.TryFind newId |> Option.defaultValue { item with id = newId }
+
             { view with
-                items =
-                    view.items
-                        .Remove(oldId)
-                        .Add(newId, view.items.TryFind newId |> Option.defaultValue { item with id = newId })
+                items = view.items.Remove(oldId).Add(newId, renamed)
+                unreadBodies = indexBody (view.unreadBodies.Remove oldId) renamed
                 displayOrder =
                     view.displayOrder
                     |> Seq.map (fun id -> if id = oldId then newId else id)
@@ -1310,10 +1358,66 @@ type DirectorConnection =
     | Observing of staleCalls: Set<string>
     | AwaitingRefresh of previous: SessionDetail option * staleCalls: Set<string>
 
+/// Activity derived once from an immutable conversation item map.
+type DirectorItems =
+    {
+        entries: Map<string, ClientItem>
+        active: ClientItem list
+        position: int64 option
+        changes: (Map<string, ClientItem> * ClientItem list) option
+    }
+
+module DirectorItems =
+    let empty =
+        {
+            entries = Map.empty
+            active = []
+            position = None
+            changes = None
+        }
+
+    let private isActive (item: ClientItem) =
+        item.state = ItemState.Running || item.state = ItemState.Streaming
+
+    let append entries (added: ClientItem list) previous =
+        let addedIds = added |> List.map _.id |> Set.ofList
+
+        let active =
+            (previous.active |> List.filter (fun item -> not (addedIds.Contains item.id)))
+            @ List.filter isActive added
+
+        {
+            entries = entries
+            active = active
+            position =
+                (previous.position, added)
+                ||> List.fold (fun last item -> max last item.recordPosition)
+            changes = Some(previous.entries, added)
+        }
+
+    let observe (entries: Map<string, ClientItem>) previous =
+        if obj.ReferenceEquals(entries, previous.entries) then
+            previous
+        else
+            let active, position =
+                (([], None), entries)
+                ||> Map.fold (fun (active, position) _ item ->
+                    let active = if isActive item then item :: active else active
+
+                    active, max position item.recordPosition)
+
+            {
+                entries = entries
+                active = active
+                position = position
+                changes = None
+            }
+
 type DirectorSignals =
     {
         session: string option
         connection: DirectorConnection
+        items: DirectorItems
         turn: DirectorTurn option
         compaction: DirectorCompaction option
         hasError: bool
@@ -1330,6 +1434,7 @@ module DirectorSignals =
         {
             session = None
             connection = DirectorConnection.Initial
+            items = DirectorItems.empty
             turn = None
             compaction = None
             hasError = false
@@ -1340,6 +1445,13 @@ module DirectorSignals =
             lastTurnToolCount = 0
             lastModelActivityMs = None
         }
+
+type RecordTextProgress =
+    {
+        nextOffset: int64
+        totalBytes: int64
+        text: ClientText
+    }
 
 type ClientSnapshot =
     {
@@ -1352,6 +1464,7 @@ type ClientSnapshot =
         groupReturn: GroupReturn option
         groupDirectory: Map<string, GroupDirectoryEntry>
         groupRead: GroupListRead option
+        groupListQuery: string option
         groupListError: string option
         subscribedGroup: string option
         groupOpenVersion: int64
@@ -1375,7 +1488,7 @@ type ClientSnapshot =
         drafts: Map<string, PromptDraft>
         metadataRefresh: string list
         compactingSessions: Set<string>
-        recordProgress: Map<string * RetainedEntry * RecordField, int64 * ClientText>
+        recordProgress: Map<string * RetainedEntry * RecordField, RecordTextProgress>
         pendingCopy: PendingCopy option
         modelCapabilities: Map<string, ProviderDto * Map<string, AvailableModel>>
         conversationDefaults: SettingsSnapshot option

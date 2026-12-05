@@ -409,7 +409,7 @@ module internal AgentRequests =
                 try
                     match newRoot with
                     | Some(settings, selector, title, budget) ->
-                        use stage = service.Store.StageRoot()
+                        use stage = service.Store.StageSession()
                         let files = BackendFiles.save stage.Path (ResizeArray()) plans
 
                         BackendContent.messageParts request.text files
@@ -618,8 +618,7 @@ module internal AgentRequests =
                 else
                     Some request.title
 
-            service.Store.UpdateSession(session.id, fun s -> { s with title = title })
-            |> ignore
+            do! check (service.Store.SetTitle(session.id, title)) "The Session is unavailable."
 
             service.PublishSession session.id
             return ServerFrame.Reply(HostReply.Renamed(id, text session.id))
@@ -853,6 +852,11 @@ module internal AgentRequests =
                                 text = "Session is unavailable."
                             }
                     ))
+        | Request.ContinueSession(id, workdir) ->
+            runSync (fun () ->
+                existingDirectory workdir
+                |> Result.bind (fun directory -> service.ContinueDetail(directory, cancellation))
+                |> Result.map (fun detail -> ServerFrame.Reply(HostReply.SessionDetail(id, detail))))
         | Request.Sessions(id, query) -> runSync (fun () -> Ok(sessions service id query))
         | Request.SubscribeSession(id, session) ->
             runSync (fun () -> Ok(ServerFrame.Reply(HostReply.Subscribed(id, Some session))))
@@ -954,16 +958,15 @@ module internal AgentRequests =
     let handle (service: AgentService) request cancellation =
         service.UseRequest(cancellation, dispatch service request)
 
-    let snapshots (service: AgentService) mode () =
+    let snapshots (service: AgentService) () =
         [
             ServerFrame.Event(
                 HostEvent.Host
                     {
                         instance = service.Context.instance
-                        mode = mode
+
                     }
             )
-            yield! service.OpenSessionSnapshots()
             for index, notice in List.indexed service.Notices do
                 if not (String.IsNullOrWhiteSpace notice) then
                     ServerFrame.Event(HostEvent.StartupNotice(service.Context.instance, index, notice))
@@ -1023,15 +1026,26 @@ module internal AgentBackend =
                 return raise failure
         }
 
-    let internal run
-        directory
+    /// A background host may exit after its first connection, or after the initial listening grace.
+    let startWithClock
+        (clock: TimeProvider)
+        maximumClients
         (factory: ServiceFactory)
+        directory
         idleExit
         beforeStart
-        create
-        (onReady: AgentService -> ClientTransport -> unit)
-        (cancellation: CancellationToken)
+        ready
+        cancellation
         =
+        let admissions = SocketInput.Admissions()
+
+        let listening =
+            TaskCompletionSource<int64>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let onListen () =
+            listening.SetResult(clock.GetTimestamp())
+            ready ()
+
         task {
             try
                 match BackendDiscovery.claimSupervisor directory with
@@ -1055,30 +1069,38 @@ module internal AgentBackend =
                                 }
 
                             use store = Store.Open(Config.storeDirectory directory)
-                            store.RecoverRootDirectories()
-                            use transport: ClientTransport = create config
+                            store.RecoverSessionDirectories()
+
+                            use transport =
+                                new SocketInput.SocketTransport(directory, maximumClients, onListen, admissions)
+
                             use shutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
 
                             use service =
                                 AgentService.Open(directory, configuration, store, transport, services)
-
-                            onReady service transport
 
                             let handlers =
                                 {
                                     request = ClientHandlers.respond (AgentRequests.handle service)
                                     failed = fun _ -> shutdown.Cancel()
                                     stop = shutdown.Cancel
-                                    sessionDetail = service.PublishedDetail
-                                    snapshots = AgentRequests.snapshots service transport.Mode
+                                    withSessionDetail = service.WithSessionDetail
+                                    snapshots = AgentRequests.snapshots service
                                 }
 
                             use watching = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
 
                             let watcher =
                                 match idleExit with
-                                | Some(clock, grace, admissions, listening) ->
-                                    exitWhenIdle clock service admissions listening grace shutdown.Cancel watching.Token
+                                | Some grace ->
+                                    exitWhenIdle
+                                        clock
+                                        service
+                                        admissions
+                                        listening.Task
+                                        grace
+                                        shutdown.Cancel
+                                        watching.Token
                                 | None -> Task.FromResult()
 
                             let running =
@@ -1094,8 +1116,6 @@ module internal AgentBackend =
 
                             do! Task.WhenAll(running :> Task, watcher :> Task)
 
-                            do! transport.Complete()
-
                             return running.Result
             with
             // A stop signal during startup (for example while MCP servers start) is an ordinary shutdown.
@@ -1104,25 +1124,5 @@ module internal AgentBackend =
             | failure -> return Error failure.Message
         }
 
-    /// A background host may exit after its first connection, or after the initial listening grace.
-    let startWithClock (clock: TimeProvider) factory directory idleExit beforeStart ready cancellation =
-        let admissions = SocketInput.Admissions()
-
-        let listening =
-            TaskCompletionSource<int64>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-        let onListen () =
-            listening.SetResult(clock.GetTimestamp())
-            ready ()
-
-        run
-            directory
-            factory
-            (idleExit |> Option.map (fun grace -> clock, grace, admissions, listening.Task))
-            beforeStart
-            (fun config -> SocketInput.createWithAdmissions directory config.maxClients onListen admissions)
-            (fun _ _ -> ())
-            cancellation
-
     let start factory =
-        startWithClock TimeProvider.System factory
+        startWithClock TimeProvider.System HostLimits.maxClients factory

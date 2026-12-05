@@ -1451,7 +1451,7 @@ let tests =
                                                     HostEvent.Host
                                                         {
                                                             instance = "fixture"
-                                                            mode = HostMode.Shared
+
                                                         }
                                                 ))
                                                 cancellation

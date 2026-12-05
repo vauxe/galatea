@@ -117,6 +117,7 @@ module internal ClientState =
             groupReturn = None
             groupDirectory = Map.empty
             groupRead = None
+            groupListQuery = None
             groupListError = None
             subscribedGroup = None
             groupOpenVersion = 0L
@@ -950,6 +951,11 @@ module internal ClientState =
                     (fun value ->
                         { value with
                             historyRequest = Some(id, reveal)
+                            historyRepair =
+                                value.historyRepair
+                                |> Option.orElseWith (fun () ->
+                                    query.after
+                                    |> Option.map (fun after -> { after = after; cursor = query.cursor }))
                             reveal = reveal |> Option.orElse value.reveal
                         })
                     state
@@ -963,7 +969,8 @@ module internal ClientState =
     let private knownThrough target (state: ClientSnapshot) =
         let view = state.conversations[target]
 
-        view.historyThrough
+        (view.historyRepair |> Option.map _.after)
+        |> Option.orElse view.historyThrough
         |> Option.orElse (
             view.session
             |> Option.bind state.records.TryFind
@@ -971,12 +978,14 @@ module internal ClientState =
             |> Option.filter (fun position -> position > 0L)
         )
 
-    /// Reads the records after the latest one the conversation holds, paging until it is current. A conversation
-    /// that holds the host's head is current already.
+    /// A repair can hold the host's head while older pages in its gap are still missing.
     let private behind target (state: ClientSnapshot) =
-        state.conversations[target].session
-        |> Option.bind state.sessions.detail
-        |> Option.exists (fun snapshot -> missingHead snapshot state)
+        let view = state.conversations[target]
+
+        view.historyRepair.IsSome
+        || (view.session
+            |> Option.bind state.sessions.detail
+            |> Option.exists (fun snapshot -> missingHead snapshot state))
 
     let synchronizeHistory initiatedByUser target state =
         let view = state.conversations[target]
@@ -990,7 +999,7 @@ module internal ClientState =
                 {
                     query = None
                     around = None
-                    cursor = None
+                    cursor = view.historyRepair |> Option.bind _.cursor
                     after = Some known
                     pageSize = 32
                 }
@@ -1938,8 +1947,6 @@ module internal ClientState =
 /// Leaving a background host while work runs offers to keep that work or stop it first.
 module internal LeaveChoices =
     let hasRunningWork (state: ClientSnapshot) =
-        match state.host |> Option.map _.mode with
-        | Some HostMode.Shared ->
-            state.sessions.details
-            |> Seq.exists (fun session -> session.state = SessionRunState.Running)
-        | _ -> false
+        state.host.IsSome
+        && (state.sessions.details
+            |> Seq.exists (fun session -> session.state = SessionRunState.Running))

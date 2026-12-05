@@ -453,8 +453,7 @@ type GroupSummaryRecord =
         title: string
         archived: bool
         updatedAt: DateTimeOffset
-        coordinator: string option
-        handles: string list
+        memberCount: int64
     }
 
 [<RequireQualifiedAccess>]

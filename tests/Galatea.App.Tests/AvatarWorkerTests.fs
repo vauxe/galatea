@@ -338,8 +338,9 @@ let tests =
                         use frame = new CellFrame(1, 1)
                         frame.Buffer.AsSpan(0, 5).Clear()
                         frame.Buffer[0] <- 0x20u
-                        let bytes = WorkerProtocol.encodeFrame frame
-                        use decoded = WorkerProtocol.decodeFrame 1 1 bytes
+                        use decoded = AvatarTests.roundTripFrame frame
+                        let bytes = Array.zeroCreate<byte>(WorkerProtocol.dimensions 1 1)
+                        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(), 0x20u)
 
                         Expect.sequenceEqual
                             (decoded.Words.ToArray())
@@ -360,6 +361,13 @@ let tests =
                                     use _decoded = WorkerProtocol.decodeFrameWithKind kind 1 1 (ReadOnlyMemory bytes) in
                                     ())
                                 "a control message cannot be interpreted as a frame")
+                    testCase "an unavailable viewport crosses the worker wire without cells"
+                    <| fun () ->
+                        use frame = new CellFrame(480, 135, unavailable = true)
+                        use decoded = AvatarTests.roundTripFrame frame
+                        Expect.isTrue decoded.IsUnavailable "the result reports a temporary viewport refusal"
+                        Expect.equal (decoded.Columns, decoded.Rows) (480, 135) "dimensions come from the request"
+
                     testCase "active and calm pacing respect renderer and user caps"
                     <| fun () ->
                         for mode in CellDisplay.Ordered do
@@ -477,7 +485,7 @@ let tests =
                             encodes <- encodes + 1
                             let payload = ArrayPool<byte>.Shared.Rent 1
                             payload[0] <- byte samples[0]
-                            struct (payload, 1)
+                            ValueSome(struct (payload, 1))
 
                         let scrim amount =
                             {
@@ -494,7 +502,8 @@ let tests =
                                 Array.init (width * height * 2) (fun i -> if i % 2 = 0 then word else pick)
 
                             let struct (bytes, length) =
-                                graphics.Encode 1 1 scrims format encode width height samples
+                                graphics.Encode 1 1 1 scrims format encode width height samples
+                                |> ValueOption.get
 
                             let result = new CellFrame(1, 1, graphicsFormat = format)
                             result.SetGraphicsUtf8(bytes, length)
@@ -518,10 +527,14 @@ let tests =
 
                         (first :> IDisposable).Dispose()
                         use changed = frame kitty 2 1 0xFF000043u 13u [ scrim 0. ]
-                        Expect.equal changed.GraphicsPayload (Some "C") "new scrims update reused lookup tables"
 
                         Expect.equal
-                            same.GraphicsPayload
+                            (AvatarTests.graphicsText changed)
+                            (Some "C")
+                            "new scrims update reused lookup tables"
+
+                        Expect.equal
+                            (AvatarTests.graphicsText same)
                             (Some "A")
                             "disposing the first frame leaves its successor intact"
 
@@ -529,25 +542,41 @@ let tests =
 
                         (same :> IDisposable).Dispose()
                         use reused = frame kitty 2 1 0x00000043u 0u []
-                        Expect.equal reused.GraphicsPayload (Some "C") "post-scrim cache outlives every owning frame"
+
+                        Expect.equal
+                            (AvatarTests.graphicsText reused)
+                            (Some "C")
+                            "post-scrim cache outlives every owning frame"
+
                         Expect.equal encodes 2 "different scrim lists can produce identical RGB"
+
+                        let samples = [| 67u; 0u; 67u; 0u |]
+                        let refused = graphics.Encode 0 1 1 [] kitty encode 2 1 samples
+                        Expect.isTrue refused.IsNone "the same RGB cannot reuse a payload with a tighter budget"
+                        Expect.equal encodes 3 "the over-budget encoder result does not become a cache entry"
+
                         use resized = frame kitty 1 2 0x00000043u 0u []
-                        Expect.equal encodes 3 "equal pixel counts with different dimensions miss the cache"
+                        Expect.equal encodes 4 "equal pixel counts with different dimensions miss the cache"
                         use switched = frame sixel 1 2 0x00000043u 0u []
-                        Expect.equal encodes 4 "changing formats misses the cache"
+                        Expect.equal encodes 5 "changing formats misses the cache"
                         use sixelAgain = frame sixel 1 2 0x00000043u 0u []
-                        Expect.equal sixelAgain.GraphicsPayload switched.GraphicsPayload "Sixel also reuses the payload"
-                        Expect.equal encodes 4 "identical Sixel body is encoded once"
+
+                        Expect.equal
+                            (AvatarTests.graphicsText sixelAgain)
+                            (AvatarTests.graphicsText switched)
+                            "Sixel also reuses the payload"
+
+                        Expect.equal encodes 5 "identical Sixel body is encoded once"
 
                         let samples = [| 0x00000043u; 0u; 0x00000044u; 0u |]
-                        let reuse = graphics.Encode 1 1 [ scrim 0. ] sixel encode 1 2
+                        let reuse = graphics.Encode 1 1 1 [ scrim 0. ] sixel encode 1 2
 
                         let render () =
-                            let struct (bytes, _) = reuse samples
+                            let struct (bytes, _) = reuse samples |> ValueOption.get
                             ArrayPool<byte>.Shared.Return bytes
 
                         render ()
-                        Expect.equal encodes 5 "a difference in the last pixel misses the cache"
+                        Expect.equal encodes 6 "a difference in the last pixel misses the cache"
 
                         let before = GC.GetAllocatedBytesForCurrentThread()
 
@@ -621,6 +650,7 @@ let tests =
                                 "the malformed payload is rejected during decoding"
 
                         rejects WorkerProtocol.graphicsFrame "bm90IGEgcG5n"B
+                        rejects WorkerProtocol.graphicsFrame "iVBORw0KGgo"B
                         rejects WorkerProtocol.graphicsFrame "iVBORw0KGgoA\u001b\\AA"B
                         rejects WorkerProtocol.sixelFrame "\u001bP0;1;0q\"\u001b\\"B
 

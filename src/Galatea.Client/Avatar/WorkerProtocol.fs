@@ -31,6 +31,7 @@ module internal WorkerProtocol =
     let stop = 5uy
     let graphicsFrame = 6uy
     let sixelFrame = 7uy
+    let private unavailableFrame = 8uy
     let controlLimit = 65536
     let private requestHeaderSize = 114
     let private scrimSize = 27
@@ -200,6 +201,9 @@ module internal WorkerProtocol =
             raise (InvalidDataException "Invalid avatar frame dimensions.")
 
         columns * rows * 20
+
+    let graphicsPayloadLimit columns rows =
+        maximumGraphicsFrameBytes - dimensions columns rows - 4
 
     let private compositionCode =
         function
@@ -471,81 +475,47 @@ module internal WorkerProtocol =
         | GraphicsFormat.KittyPng -> graphicsFrame
         | GraphicsFormat.SixelDcs -> sixelFrame
 
-    let encodeFrame (value: CellFrame) =
-        let cellBytes = dimensions value.Columns value.Rows
-
-        match value.TryGetGraphicsUtf8() with
-        | ValueSome(struct (utf8Buf, utf8Len)) ->
-            if cellBytes + 4 + utf8Len > maximumGraphicsFrameBytes then
-                raise (InvalidDataException "Avatar graphics frame exceeds its size limit.")
-
-            let bytes = Array.zeroCreate<byte>(cellBytes + 4 + utf8Len)
-            copyCellsLittleEndian value cellBytes (bytes.AsSpan(0, cellBytes))
-            BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(cellBytes, 4), utf8Len)
-            ReadOnlySpan<byte>(utf8Buf, 0, utf8Len).CopyTo(bytes.AsSpan(cellBytes + 4, utf8Len))
-            bytes
-        | ValueNone ->
-            match value.GraphicsPayload with
-            | None ->
-                let bytes = Array.zeroCreate<byte> cellBytes
-                copyCellsLittleEndian value cellBytes (bytes.AsSpan(0, cellBytes))
-                bytes
-            | Some payload ->
-                let payloadBytes = Encoding.ASCII.GetBytes payload
-
-                if cellBytes + 4 + payloadBytes.Length > maximumGraphicsFrameBytes then
-                    raise (InvalidDataException "Avatar graphics frame exceeds its size limit.")
-
-                let bytes = Array.zeroCreate<byte>(cellBytes + 4 + payloadBytes.Length)
-                copyCellsLittleEndian value cellBytes (bytes.AsSpan(0, cellBytes))
-                BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(cellBytes, 4), payloadBytes.Length)
-                payloadBytes.CopyTo(bytes.AsSpan(cellBytes + 4))
-                bytes
-
-    /// Zero-intermediate-array pipe write directly from pooled CellFrame buffers.
-    let writeFrame (stream: Stream) (value: CellFrame) (token: CancellationToken) =
+    /// Writes directly from the owned CellFrame buffers.
+    let private writeAvailableFrame (stream: Stream) (value: CellFrame) (token: CancellationToken) =
         task {
             let cellBytes = dimensions value.Columns value.Rows
-            let gfxKind = graphicsWireKind value.GraphicsFormat
+            let payload = value.TryGetGraphicsUtf8()
 
-            match value.TryGetGraphicsUtf8() with
-            | ValueSome(struct (utf8Buf, utf8Len)) ->
-                let bodyLen = cellBytes + 4 + utf8Len
+            let kind, bodyLength =
+                match payload with
+                | ValueNone -> frame, cellBytes
+                | ValueSome(struct (_, length)) ->
+                    if length > graphicsPayloadLimit value.Columns value.Rows then
+                        raise (InvalidDataException "Avatar graphics frame exceeds its size limit.")
 
-                if bodyLen > maximumGraphicsFrameBytes then
-                    raise (InvalidDataException "Avatar graphics frame exceeds its size limit.")
+                    graphicsWireKind value.GraphicsFormat, cellBytes + 4 + length
 
-                let total = 5 + bodyLen
-                let rented = ArrayPool<byte>.Shared.Rent total
+            let total = 5 + bodyLength
+            let bytes = ArrayPool<byte>.Shared.Rent total
 
-                try
-                    rented[0] <- gfxKind
-                    BinaryPrimitives.WriteInt32LittleEndian(rented.AsSpan(1, 4), bodyLen)
-                    copyCellsLittleEndian value cellBytes (rented.AsSpan(5, cellBytes))
-                    BinaryPrimitives.WriteInt32LittleEndian(rented.AsSpan(5 + cellBytes, 4), utf8Len)
-                    ReadOnlySpan<byte>(utf8Buf, 0, utf8Len).CopyTo(rented.AsSpan(9 + cellBytes, utf8Len))
-                    do! stream.WriteAsync(rented.AsMemory(0, total), token)
-                finally
-                    ArrayPool<byte>.Shared.Return rented
-            | ValueNone ->
-                match value.GraphicsPayload with
-                | None ->
-                    let total = 5 + cellBytes
-                    let rented = ArrayPool<byte>.Shared.Rent total
+            try
+                bytes[0] <- kind
+                BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(1, 4), bodyLength)
+                copyCellsLittleEndian value cellBytes (bytes.AsSpan(5, cellBytes))
 
-                    try
-                        rented[0] <- frame
-                        BinaryPrimitives.WriteInt32LittleEndian(rented.AsSpan(1, 4), cellBytes)
-                        copyCellsLittleEndian value cellBytes (rented.AsSpan(5, cellBytes))
-                        do! stream.WriteAsync(rented.AsMemory(0, total), token)
-                    finally
-                        ArrayPool<byte>.Shared.Return rented
-                | Some _ ->
-                    let encoded = encodeFrame value
-                    do! write stream gfxKind encoded token
+                match payload with
+                | ValueNone -> ()
+                | ValueSome(struct (buffer, length)) ->
+                    BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(5 + cellBytes, 4), length)
+                    buffer.AsSpan(0, length).CopyTo(bytes.AsSpan(9 + cellBytes, length))
+
+                do! stream.WriteAsync(bytes.AsMemory(0, total), token)
+            finally
+                ArrayPool<byte>.Shared.Return bytes
         }
 
-    let decodeFrameWithKind kind columns rows (bytes: ReadOnlyMemory<byte>) =
+    let writeFrame stream (value: CellFrame) token =
+        if value.IsUnavailable then
+            write stream unavailableFrame Array.empty token
+        else
+            writeAvailableFrame stream value token
+
+    let private decodeAvailableFrame kind columns rows (bytes: ReadOnlyMemory<byte>) =
         let cellBytes = dimensions columns rows
 
         let graphics =
@@ -621,6 +591,17 @@ module internal WorkerProtocol =
         with _ ->
             (result :> IDisposable).Dispose()
             reraise ()
+
+    let decodeFrameWithKind kind columns rows (bytes: ReadOnlyMemory<byte>) =
+        if kind = unavailableFrame then
+            dimensions columns rows |> ignore
+
+            if not bytes.IsEmpty then
+                raise (InvalidDataException "Unexpected payload for an unavailable avatar viewport.")
+
+            new CellFrame(columns, rows, unavailable = true)
+        else
+            decodeAvailableFrame kind columns rows bytes
 
     let decodeFrame columns rows (bytes: byte array) =
         decodeFrameWithKind frame columns rows (ReadOnlyMemory bytes)

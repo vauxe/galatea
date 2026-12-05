@@ -80,7 +80,18 @@ let private fixtureScope = String('a', 64)
 let private resolved kind model =
     RequestModel.resolve (configuration kind "http://provider.invalid") (settings model) fixtureScope
 
-let private noFiles (_: SessionId) (_: FileRef) : 'a = failwith "no files in this fixture"
+let private noFiles (_: SessionId) (_: FileRef) : Stream = failwith "no files in this fixture"
+
+let private testScopeKey = Some(Array.create 32 0x5auy)
+
+let private scopeWithTransport transport =
+    ProviderScope.createAdapter (fun () -> testScopeKey) false transport
+
+let private scopeWithSource config createSource =
+    scopeWithTransport ProviderHttpStream.read config noFiles (RegistrationSources createSource)
+
+let private testScope config =
+    scopeWithSource config ChatGptAuth.createSource
 
 let private parse (value: string) = JsonNode.Parse value |> nonNull
 
@@ -892,22 +903,25 @@ let private renderingTests =
                     }
                     :> Stream
 
-                let exact = ImageFiles.load 9L true files history |> decoded
+                let exact = ImageFiles.load 9L (Some "high") files history |> decoded
                 Expect.sequenceEqual opened [ missing; first; repeated ] "read every distinct file once"
                 Expect.equal exact[session, repeated] (Ok [| 1uy; 2uy; 3uy |]) "exact limit preserves the snapshot"
                 Expect.equal exact[session, missing] (Error "fixture missing") "unreadable image retains its note"
                 bytesRead <- 0
 
-                match ImageFiles.load 8L true files history with
+                match ImageFiles.load 8L (Some "high") files history with
                 | Ok _ -> failtest "Repeated image exceeded the request budget."
                 | Error fault ->
                     Expect.equal fault.kind ProviderErrorKind.ContextLimit "the host can compact"
                     Expect.isFalse fault.submitted "refused locally"
                     Expect.equal bytesRead 3 "the file whose copies overflow was never read"
 
-                bytesRead <- 0
-                ImageFiles.load 0L false files history |> decoded |> ignore
-                Expect.equal bytesRead 0 "omitted images consume no read or wire budget"
+                let omitted = ImageFiles.load 0L None noFiles history |> decoded
+                Expect.isEmpty omitted "omitted images never open an attachment or create an image snapshot"
+
+                let contents = Blocks.ofInput None omitted session history.messages.Head.body
+                let omittedImage = Block.Text "[Image omitted: this model does not support images.]"
+                Expect.equal contents (Some(List.replicate 3 omittedImage)) "all references yield an omission"
 
             testCaseTask "Each dialect streams intact multi-chunk image fields and text with a known length"
             <| fun () ->
@@ -1057,7 +1071,8 @@ let private renderingTests =
                 let body =
                     ChatDialect.render
                         model
-                        (ImageFiles.load ContentMedia.maximumAttachmentBytes true files images |> decoded)
+                        (ImageFiles.load ContentMedia.maximumAttachmentBytes model.imageDetail files images
+                         |> decoded)
                         images
                     |> parseRendered
 
@@ -1907,8 +1922,7 @@ let private wireErrorCases =
 
 let private refreshFailure config refresh : Task<ProviderError> =
     task {
-        let scope =
-            ProviderScope.createWithSource config noFiles (ChatGptAuth.createSourceWith refresh)
+        let scope = scopeWithSource config (ChatGptAuth.createSourceWith refresh)
 
         let! result =
             (scope (settings "fixture-model")).stream
@@ -2244,7 +2258,7 @@ let private httpTests =
                                 return body
                             }
 
-                        let scope = ProviderScope.create config noFiles
+                        let scope = testScope config
                         let deltas = ResizeArray<string>()
 
                         let! result =
@@ -2324,7 +2338,7 @@ let private httpTests =
                                                 ])
                             }
 
-                        let scope = ProviderScope.create config noFiles
+                        let scope = testScope config
                         let adapter = scope (settings "fixture-model")
 
                         for history in [ [ user "first" ]; [ user "first"; user "second" ] ] do
@@ -2395,7 +2409,7 @@ let private httpTests =
                                             ])
                             }
 
-                        let scope = ProviderScope.create config noFiles
+                        let scope = testScope config
                         let adapter = scope (settings "fixture-model")
 
                         let! refused =
@@ -2460,7 +2474,7 @@ let private httpTests =
                                         }
                                 }
 
-                            let adapter = ProviderScope.create config noFiles (settings "fixture-model")
+                            let adapter = testScope config (settings "fixture-model")
 
                             let! result =
                                 adapter.stream (request "fixture-model" [ user "ask" ]) (fun _ _ -> ()) deadline.Token
@@ -2475,8 +2489,7 @@ let private httpTests =
             testCaseTask "Missing credentials refuse before any request"
             <| fun () ->
                 task {
-                    let scope =
-                        ProviderScope.create (configuration ProviderKind.OpenAi "http://127.0.0.1:9") noFiles
+                    let scope = testScope (configuration ProviderKind.OpenAi "http://127.0.0.1:9")
 
                     let! result =
                         (scope (settings "fixture-model")).stream
@@ -2533,7 +2546,7 @@ let private httpTests =
                                     do! respond context 200 "text/event-stream" [] (sse events)
                             }
 
-                        let scope = ProviderScope.create config noFiles
+                        let scope = testScope config
                         let adapter = scope (settings "fixture-model")
 
                         let! first =
@@ -2654,8 +2667,7 @@ let private credentialRegressionTests =
                         }
 
                     let scope =
-                        ProviderScope.createWithSource config noFiles (fun _ ->
-                            raise (ProviderErrors.local "unsafe credentials"))
+                        scopeWithSource config (fun _ -> raise (ProviderErrors.local "unsafe credentials"))
 
                     let! result =
                         (scope (settings "fixture")).stream
@@ -2783,7 +2795,7 @@ let private credentialRegressionTests =
                                 authorize = fun _ -> Task.FromResult(Ok headers)
                             }
 
-                        let scope = ProviderScope.createWithSource config noFiles (fun _ -> Ok(Some source))
+                        let scope = scopeWithSource config (fun _ -> Ok(Some source))
 
                         let! result =
                             (scope (settings "fixture")).stream
@@ -2817,12 +2829,13 @@ let private apiKeyConfiguration kind endpoint key =
     }
 
 let private testAdapterFor client clock config =
-    ProviderScope.createWithTransport
+    scopeWithTransport
         (ProviderHttpStream.readWith
             client
             clock
             ProviderHttpStream.responseHeadersTimeout
-            ProviderHttpStream.bodyInactivityTimeout)
+            ProviderHttpStream.bodyInactivityTimeout
+            ProviderHttpStream.responseTimeout)
         config
         noFiles
         (RegistrationSources ChatGptAuth.createSource)
@@ -2864,9 +2877,10 @@ let private wireCompatibilityTest =
                             TimeProvider.System
                             ProviderHttpStream.responseHeadersTimeout
                             ProviderHttpStream.bodyInactivityTimeout
+                            ProviderHttpStream.responseTimeout
 
                     let adapter =
-                        ProviderScope.createWithTransport
+                        scopeWithTransport
                             transport
                             config
                             noFiles
@@ -2926,7 +2940,7 @@ let private deadlineTests =
                             :> Stream
 
                         let adapter =
-                            ProviderScope.createWithTransport
+                            scopeWithTransport
                                 (fun _ _ _ _ _ _ -> failtest "Over-budget request reached transport.")
                                 (apiKeyConfiguration ProviderKind.OpenAi "https://provider.invalid" key)
                                 files
@@ -2958,6 +2972,7 @@ let private deadlineTests =
                                 (fun _ _ -> ())
                                 CancellationToken.None
 
+                        let! _ = clock.Next() // Total request deadline.
                         let! deadline = clock.Next()
                         Expect.equal deadline.due (TimeSpan.FromSeconds 120.) "headers deadline"
                         Expect.isTrue (deadline.expire ()) "the pending headers deadline expired"
@@ -2997,6 +3012,7 @@ let private deadlineTests =
                                 host.CreateSession(settings "fixture-model") |> Result.defaultWith failtest
 
                             host.Send(root.id, [ Part.Text "go" ]) |> Result.defaultWith failtest |> ignore
+                            let! _ = clock.Next() // Total request deadline.
                             let! _ = clock.Next()
                             let! _ = clock.Next()
                             let! deadline = clock.Next()
@@ -3036,6 +3052,7 @@ let private deadlineTests =
                                 (fun _ _ -> ())
                                 CancellationToken.None
 
+                        let! _ = clock.Next() // Total request deadline.
                         let! _ = clock.Next()
                         let! _ = clock.Next()
                         let! firstRead = clock.Next()
@@ -3057,21 +3074,27 @@ let private deadlineTests =
                         Expect.isFalse stream.CanRead "terminal SSE disposes immediately"
                     })
 
-            testCaseTask "a stalled diagnostic body preserves the 429 status and retry header"
+            testCaseTask "heartbeats do not renew the total response deadline"
             <| fun () ->
                 withKey (fun key ->
                     task {
                         let clock = DeadlineClock()
-                        use stream = chunkStream stalledRead
+
+                        let heartbeat =
+                            TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let mutable first = true
+
+                        use stream =
+                            chunkStream (fun token ->
+                                if first then
+                                    first <- false
+                                    heartbeat.Task.WaitAsync token
+                                else
+                                    stalledRead token)
 
                         use client =
-                            deadlineClient (fun _ ->
-                                let response = testResponse HttpStatusCode.TooManyRequests stream
-
-                                response.Headers.RetryAfter <-
-                                    Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds 7.)
-
-                                Task.FromResult response)
+                            deadlineClient (fun _ -> Task.FromResult(testResponse HttpStatusCode.OK stream))
 
                         let running =
                             (testAdapter client clock key).stream
@@ -3079,15 +3102,55 @@ let private deadlineTests =
                                 (fun _ _ -> ())
                                 CancellationToken.None
 
+                        let! total = clock.Next()
                         let! _ = clock.Next()
                         let! _ = clock.Next()
-                        let! deadline = clock.Next()
-                        Expect.isTrue (deadline.expire ()) "diagnostic stalls"
+                        let! firstRead = clock.Next()
+                        heartbeat.SetResult ": heartbeat\n\n"
+                        let! nextRead = clock.Next()
+                        Expect.isFalse (firstRead.expire ()) "the heartbeat renews the inactive read"
+                        Expect.equal nextRead.due ProviderHttpStream.bodyInactivityTimeout "idle timer was renewed"
+                        Expect.equal total.due ProviderHttpStream.responseTimeout "independent total deadline"
+                        Expect.isTrue (total.expire ()) "total deadline was still armed"
                         let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
-                        let error = failed result
-                        Expect.equal error.kind ProviderErrorKind.RateLimit "the HTTP status still applies"
-                        Expect.equal error.retryAfter (Some(TimeSpan.FromSeconds 7.)) "headers still apply"
-                        Expect.isFalse error.started "a diagnostic response did not start generation"
+                        Expect.stringContains (failed result).message "total deadline" "reports total time exhaustion"
+                        Expect.isFalse stream.CanRead "response was released"
+                    })
+
+            testCaseTask "diagnostic deadlines preserve the 429 status and retry header"
+            <| fun () ->
+                withKey (fun key ->
+                    task {
+                        for overall in [ false; true ] do
+                            let clock = DeadlineClock()
+                            use stream = chunkStream stalledRead
+
+                            use client =
+                                deadlineClient (fun _ ->
+                                    let response = testResponse HttpStatusCode.TooManyRequests stream
+
+                                    response.Headers.RetryAfter <-
+                                        Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds 7.)
+
+                                    Task.FromResult response)
+
+                            let running =
+                                (testAdapter client clock key).stream
+                                    (request "fixture-model" [])
+                                    (fun _ _ -> ())
+                                    CancellationToken.None
+
+                            let! total = clock.Next()
+                            let! _ = clock.Next()
+                            let! _ = clock.Next()
+                            let! idle = clock.Next()
+                            let deadline = if overall then total else idle
+                            Expect.isTrue (deadline.expire ()) "diagnostic stalls"
+                            let! result = running.WaitAsync(TimeSpan.FromSeconds 5.)
+                            let error = failed result
+                            Expect.equal error.kind ProviderErrorKind.RateLimit "the HTTP status still applies"
+                            Expect.equal error.retryAfter (Some(TimeSpan.FromSeconds 7.)) "headers still apply"
+                            Expect.isFalse error.started "a diagnostic response did not start generation"
                     })
 
             testCaseTask "caller cancellation remains cancellation even when a read deadline is armed"
@@ -3107,6 +3170,7 @@ let private deadlineTests =
                                 (fun _ _ -> ())
                                 caller.Token
 
+                        let! _ = clock.Next() // Total request deadline.
                         let! _ = clock.Next()
                         let! _ = clock.Next()
                         let! _ = clock.Next()
@@ -3719,12 +3783,7 @@ let private scopeTests =
                                 ))
 
                         let adapter =
-                            ProviderScope.createWithTransport
-                                transport
-                                config
-                                noFiles
-                                sources
-                                (settings "fixture-model")
+                            scopeWithTransport transport config noFiles sources (settings "fixture-model")
 
                         let! response = adapter.stream modelRequest (fun _ _ -> ()) CancellationToken.None
                         return ok response, sent
@@ -3825,7 +3884,7 @@ let private persistentScopeTests =
                             | _ -> Task.FromResult(Ok())
 
                         let adapter =
-                            ProviderScope.createWithTransport
+                            scopeWithTransport
                                 transport
                                 config
                                 noFiles
@@ -3946,8 +4005,9 @@ let private persistentScopeTests =
                                             | _ -> Task.FromResult(Ok())
 
                                         let adapter =
-                                            ProviderScope.createWithKeyAndTransport
-                                                loaded
+                                            ProviderScope.createAdapter
+                                                (fun () -> Some loaded)
+                                                false
                                                 transport
                                                 config
                                                 noFiles
@@ -4561,6 +4621,7 @@ let private boundaryRegressionTests =
                                 TimeProvider.System
                                 ProviderHttpStream.responseHeadersTimeout
                                 ProviderHttpStream.bodyInactivityTimeout
+                                ProviderHttpStream.responseTimeout
                                 model
                                 "http://provider.invalid"
                                 []
@@ -4818,6 +4879,7 @@ let private boundaryRegressionTests =
                                     TimeProvider.System
                                     ProviderHttpStream.responseHeadersTimeout
                                     ProviderHttpStream.bodyInactivityTimeout
+                                    ProviderHttpStream.responseTimeout
 
                             let adapter =
                                 ProviderScope.createAdapter

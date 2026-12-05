@@ -2,6 +2,8 @@ module internal Galatea.Build.LocalInstall
 
 open System
 open System.IO
+open System.Security.Cryptography
+open System.Text
 
 let private absolutePath name (path: string) =
     if String.IsNullOrWhiteSpace path || not (Path.IsPathRooted path) then
@@ -13,6 +15,32 @@ let resolvePaths (profile: string) =
     let profile = absolutePath "profile" profile
     Path.Combine(profile, ".local", "share", "galatea"), Path.Combine(profile, ".local", "bin")
 
+let private fingerprint directory =
+    use hash = IncrementalHash.CreateHash HashAlgorithmName.SHA256
+
+    let feed (value: string) =
+        let bytes = Encoding.UTF8.GetBytes value
+        hash.AppendData(BitConverter.GetBytes bytes.Length)
+        hash.AppendData bytes
+
+    let rec visit path =
+        for entry in Directory.EnumerateFileSystemEntries path |> Seq.sort do
+            match Galatea.UnixFileStatus.pathStatus entry with
+            | Some status ->
+                feed (Path.GetRelativePath(directory, entry))
+                feed (string status.mode)
+
+                match status.mode &&& 0xf000us with
+                | 0x4000us -> visit entry
+                | 0x8000us ->
+                    use input = File.OpenRead entry
+                    hash.AppendData(SHA256.HashData input)
+                | _ -> invalidOp "The publish directory must contain regular files and directories."
+            | None -> raise (FileNotFoundException("A publish entry disappeared.", entry))
+
+    visit directory
+    Convert.ToHexStringLower(hash.GetHashAndReset())
+
 let install root bin publish =
     if not (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()) then
         invalidOp "Local installation supports Linux and macOS only."
@@ -21,14 +49,12 @@ let install root bin publish =
     let bin = absolutePath "bin" bin
     Directory.CreateDirectory root |> ignore
     Directory.CreateDirectory bin |> ignore
-    // Serialize installers so rollback always restores the installation this operation replaced.
+
     use lease =
         new FileStream(Path.Combine(root, "install.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
 
     let suffix = Guid.NewGuid().ToString("N")
-    let staging = Path.Combine(root, "staging-" + suffix)
-    let backup = Path.Combine(root, "backup-" + suffix)
-    let app = Path.Combine(root, "app")
+    let staging = Path.Combine(root, ".stage-" + suffix)
     let command = Path.Combine(bin, "galatea")
     let temporaryLink = Path.Combine(bin, ".galatea-" + suffix)
     Directory.CreateDirectory staging |> ignore
@@ -36,35 +62,48 @@ let install root bin publish =
     try
         publish staging
 
-        // Publishing must supply the apphost before we replace a working command.
         if not (File.Exists(Path.Combine(staging, "Galatea.App"))) then
             invalidOp "Publish did not produce the Galatea.App executable."
 
-        File.CreateSymbolicLink(temporaryLink, Path.Combine(app, "Galatea.App"))
-        |> ignore
+        let rec syncTree directory =
+            for path in Directory.EnumerateFiles directory do
+                use file = File.OpenHandle(path)
+                RandomAccess.FlushToDisk file
 
-        let hadInstall = Directory.Exists app
+            for child in Directory.EnumerateDirectories directory do
+                syncTree child
 
-        if hadInstall then
-            Directory.Move(app, backup)
+            Galatea.UnixFileStatus.syncDirectory directory
+
+        let digest = fingerprint staging
+        let version = Path.Combine(root, "version-" + digest)
+
+        let added = not (Directory.Exists version)
+
+        if added then
+            syncTree staging
+            Directory.Move(staging, version)
+        elif
+            not (isNull (DirectoryInfo(version).LinkTarget))
+            || fingerprint version <> digest
+        then
+            invalidOp "An installed version no longer matches its content digest."
 
         try
-            Directory.Move(staging, app)
+            Galatea.UnixFileStatus.syncDirectory root
 
-            try
-                File.Move(temporaryLink, command, true)
-            with _ ->
-                Directory.Move(app, staging)
-                reraise ()
+            File.CreateSymbolicLink(temporaryLink, Path.Combine(version, "Galatea.App"))
+            |> ignore
+
+            File.Move(temporaryLink, command, true)
+        // boundary: An unsuccessful link replacement leaves only a new, unreferenced version to remove.
         with _ ->
-            if hadInstall then
-                Directory.Move(backup, app)
+            if added then
+                Directory.Delete(version, true)
 
             reraise ()
 
-        if hadInstall then
-            Directory.Delete(backup, true)
-
+        Galatea.UnixFileStatus.syncDirectory bin
         command
     finally
         File.Delete temporaryLink
@@ -94,7 +133,6 @@ let run repo =
                 ])
 
     printfn "Installed: %s" command
-    printfn "If a background host is running, run 'galatea stop' to use the new installation on the next launch."
 
     let path =
         Environment.GetEnvironmentVariable "PATH"

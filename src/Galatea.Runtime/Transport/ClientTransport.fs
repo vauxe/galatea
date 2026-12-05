@@ -14,8 +14,8 @@ type internal ClientHandlers =
         request: Request -> CancellationToken -> Task<ServerFrame>
         failed: exn -> unit
         stop: unit -> unit
-        /// Reads in-memory state under the transport's publication gate.
-        sessionDetail: string -> SessionDetail option
+        /// Invokes registration with the target's ordered Session baseline.
+        withSessionDetail: string * (SessionDetail option -> unit) -> unit
         snapshots: unit -> ServerFrame list
     }
 
@@ -97,19 +97,6 @@ type internal SideQuestionRequests() =
                         "This connection has too many pending requests."
                     | _ -> "This connection has too many pending side questions."
             }
-
-type internal ClientTransport =
-    inherit IDisposable
-    abstract Instance: string
-    abstract Mode: HostMode
-    /// Admitted clients, including connections whose requests or output are still cleaning up.
-    abstract Clients: int
-    abstract ReadPublication<'T> : (unit -> 'T) -> 'T
-    abstract PublishPrepared: (unit -> ServerFrame list) -> unit
-    abstract Publish: ServerFrame -> unit
-    /// The client outcome, or Ok when a shared host stops serving.
-    abstract Run: ClientHandlers * CancellationToken -> Task<Result<unit, string>>
-    abstract Complete: unit -> Task<unit>
 
 module internal NotificationRouting =
     let detailSession =
@@ -211,7 +198,7 @@ type internal ClientOutput(output: Stream, maximumBytes: int64, close: unit -> u
 
         pending
 
-    let enqueue background (line: NotificationLine) =
+    let enqueue (line: NotificationLine) =
         let bytes = int64 line.bytes.Length
 
         let overflow =
@@ -227,9 +214,7 @@ type internal ClientOutput(output: Stream, maximumBytes: int64, close: unit -> u
                     false)
 
         if overflow then
-            disconnect background
-        else
-            Task.CompletedTask
+            disconnect true |> ignore
 
     let pump =
         task {
@@ -268,12 +253,8 @@ type internal ClientOutput(output: Stream, maximumBytes: int64, close: unit -> u
 
     member _.Cancellation = stop.Token
 
-    /// Queues one line from `NotificationLine.encode`.
-    member _.Send(line: NotificationLine) =
-        (enqueue false line).GetAwaiter().GetResult()
-
     /// Publication ends admission immediately. The connection owner joins teardown.
-    member _.Post(line: NotificationLine) = enqueue true line |> ignore
+    member _.Post(line: NotificationLine) = enqueue line
 
 
     member _.Disconnect() = disconnect true |> ignore
@@ -314,8 +295,8 @@ module internal ClientTransports =
     let outputBytes = 8L * 1024L * 1024L
 
 // The transport's publication gate owns registration and the bounded snapshot handoff.
-type internal ChannelSubscription<'Frame>(send: 'Frame -> unit, size: 'Frame -> int64, close: unit -> unit) =
-    let pending = ResizeArray<struct ('Frame * string option * bool)>()
+type internal ChannelSubscription(send: NotificationLine -> unit, close: unit -> unit) =
+    let pending = ResizeArray<struct (NotificationLine * string option * bool)>()
     let mutable target: string option = None
     let mutable captured = 0
     let mutable capturing = false
@@ -332,7 +313,7 @@ type internal ChannelSubscription<'Frame>(send: 'Frame -> unit, size: 'Frame -> 
 
     member _.Publish(notification, frame) =
         if capturing then
-            let size = size frame
+            let size = frame.sourceBytes
 
             if size > ClientTransports.outputBytes - bytes then
                 pending.Clear()
@@ -372,7 +353,3 @@ type internal ChannelSubscription<'Frame>(send: 'Frame -> unit, size: 'Frame -> 
 
         pending.Clear()
         bytes <- 0L
-
-/// The backend orders this marker with Group event preparation. A decoded request belongs to one connection.
-type internal GroupSnapshotBoundary =
-    abstract Captured: GroupRequest -> unit

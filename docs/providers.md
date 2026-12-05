@@ -27,7 +27,7 @@ The streaming callback takes `(isReasoning: bool) (text: string)`. `ModelRequest
 
 `ProviderError` carries a `kind`, bounded diagnostic message, whether generation may have `started`, and an optional provider `retryAfter` delay.
 
-`started` becomes `true` once the adapter observes any generation progress (emitted text or reasoning, output item or content block events, or tool calls), receives a terminal provider failure after generation has begun, or hits a transport or I/O failure while reading the response stream after HTTP 2xx headers (except `ContextLimit`, which is always `started = false`). Transport or I/O failures before HTTP 2xx headers, and explicit stream error events received before any generation progress, leave `started = false` so the host may retry them. Provider HTTP calls enforce a 10-second connect timeout, a 120-second deadline to response headers, and a 180-second read-inactivity deadline across SSE, JSON, and diagnostic bodies (reset on every received chunk or heartbeat); internal deadline expiries map to `Unavailable` (`started = false` before 2xx headers, `started = true` after 2xx headers), while stalled non-2xx diagnostic bodies preserve HTTP status classification. Responses match `application/json` case-insensitively (requiring a non-empty JSON body) and otherwise require `text/event-stream` or an absent `Content-Type` for SSE (skipping empty `data:` keepalive frames and rejecting unrelated media types as malformed).
+`started` becomes `true` once the adapter observes any generation progress (emitted text or reasoning, output item or content block events, or tool calls), receives a terminal provider failure after generation has begun, or hits a transport or I/O failure while reading the response stream after HTTP 2xx headers (except `ContextLimit`, which is always `started = false`). Transport or I/O failures before HTTP 2xx headers, and explicit stream error events received before any generation progress, leave `started = false` so the host may retry them. Provider HTTP calls enforce a 10-second connect timeout, a 120-second deadline to response headers, and a 180-second read-inactivity deadline across SSE, JSON, and diagnostic bodies (reset on every received chunk or heartbeat); internal deadline expiries map to `Unavailable` (`started = false` before 2xx headers, `started = true` after 2xx headers), while non-2xx responses preserve status classification and retry headers when a diagnostic read reaches either deadline. Responses match `application/json` case-insensitively (requiring a non-empty JSON body) and otherwise require `text/event-stream` or an absent `Content-Type` for SSE (skipping empty `data:` keepalive frames and rejecting unrelated media types as malformed).
 
 | kind | classification |
 |---|---|
@@ -42,7 +42,7 @@ The host retries only unstarted `RateLimit` and `Unavailable` errors. OpenAI req
 
 ### Images
 
-`Image` parts reference Session files. The adapter reads each referenced image once and sends native image blocks when supported. For OpenAI models on the canonical default OpenAI endpoint, image support and detail (including `"original"` when supported) come from the bundled model catalog; other endpoints assume image support with `"auto"` detail. Unreadable images degrade to a short text note instead of failing the request.
+`Image` parts reference Session files. When the model supports images, the adapter reads each distinct referenced file once and sends native image blocks. Otherwise it emits an omission note without opening the image files. For OpenAI models on the canonical default OpenAI endpoint, the bundled catalog provides image support and `"original"` detail where available. Other image-capable models use `"high"` detail in dialects that send it. Unreadable images degrade to a short text note.
 
 ## Dialects
 
@@ -109,6 +109,8 @@ Image-capable requests accept up to 64 MiB of image file bytes across the conver
 ## Response limits
 
 Each SSE event is capped at 4,194,304 UTF-16 code units. Total response bodies are capped at 4 MiB plus 512 UTF-8 bytes per configured output token (`RequestModel.bounds`). Exceeding either bound fails the request cleanly while keeping prior conversation state intact.
+
+Each HTTP response also has a 15-minute total deadline. Heartbeats renew the inactivity timer within that deadline.
 
 ## Operating instruction
 

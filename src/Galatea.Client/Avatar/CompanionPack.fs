@@ -6,7 +6,6 @@ open System.IO.Compression
 open System.Net.Http
 open System.Security.Cryptography
 open System.Runtime.InteropServices
-open System.ComponentModel
 open System.Text.Json
 open System.Text
 open System.Threading
@@ -28,6 +27,11 @@ type CompanionOptions =
     }
 
 module internal CompanionValidation =
+    let sha256Length = 64
+
+    let isSha256 (value: string) =
+        value.Length = sha256Length && Seq.forall Uri.IsHexDigit value
+
     let matching modelMatch packs value =
         value
         |> Option.bind (fun (value: string) ->
@@ -124,9 +128,13 @@ module internal CompanionValidation =
             [ OneImage.PngFormat.Instance ]
             (OneImage.ImageLimits(MaxDimension = 4096, MaxPixelsPerFrame = 16_777_216L, MaxFrames = 1))
 
-    let decodePng (bytes: byte array) =
+    let decodePngWithin maximumPixels (bytes: byte array) =
         try
             let info = OneImage.Image.Identify(ReadOnlyMemory bytes, pngOptions)
+            let area = int64 info.Width * int64 info.Height
+
+            if area > maximumPixels then
+                raise (InvalidDataException "Companion assets exceed the total PNG pixel budget.")
 
             let image =
                 Galatea.Imaging.ImageInput.load bytes info pngOptions
@@ -141,10 +149,13 @@ module internal CompanionValidation =
                 let premul c = byte ((int c * int p.A + 127) / 255)
                 pixels[i] <- OneImage.Rgba32(premul p.R, premul p.G, premul p.B, p.A)
 
-            Ok bitmap
+            Ok(bitmap, area)
         // boundary: refuse invalid or incomplete external pack assets.
         with ex ->
             Error("Cannot decode companion PNG: " + ex.Message)
+
+    let decodePng bytes =
+        decodePngWithin Int64.MaxValue bytes |> Result.map fst
 
 module CompanionOptions =
     open ResultWorkflow
@@ -249,26 +260,44 @@ type FaceRect =
 
 type CanvasSize = { Width: int; Height: int }
 
+type CompanionAssets =
+    private
+        {
+            LicensePath: string
+            RootDirectory: string
+            Revision: string
+            Canvas: CanvasSize
+            FaceRect: FaceRect
+            NaturalBounds: RectF
+            HeadBounds: RectF
+            Poses: Map<PoseSlot, string>
+            Faces: Map<PoseSlot, Map<string, string>>
+            Overlays: Map<EmoteOverlay, string>
+        }
+
 type CompanionPack =
     {
         Id: string
         DisplayName: string
         Author: string
         License: string
-        LicensePath: string
-        RootDirectory: string
-        AssetRevision: string
         ModelMatch: string list
-        Canvas: CanvasSize
-        FaceRect: FaceRect
-        NaturalBounds: RectF
-        HeadBounds: RectF
-        Poses: Map<PoseSlot, string>
-        Faces: Map<PoseSlot, Map<string, string>>
-        Overlays: Map<EmoteOverlay, string>
+        Assets: CompanionAssets
     }
 
-    member this.Identity = struct (this.Id, this.AssetRevision, this.RootDirectory)
+    member this.LicensePath = this.Assets.LicensePath
+    member this.RootDirectory = this.Assets.RootDirectory
+    member this.AssetRevision = this.Assets.Revision
+    member this.Canvas = this.Assets.Canvas
+    member this.FaceRect = this.Assets.FaceRect
+    member this.NaturalBounds = this.Assets.NaturalBounds
+    member this.HeadBounds = this.Assets.HeadBounds
+    member this.Poses = this.Assets.Poses
+    member this.Faces = this.Assets.Faces
+    member this.Overlays = this.Assets.Overlays
+
+    member this.Identity =
+        struct (this.Id, this.Assets.Revision, this.Assets.RootDirectory)
 
 module CompanionPack =
     open ResultWorkflow
@@ -401,10 +430,31 @@ module CompanionPack =
 
         body, float32 headTop
 
-    let load packDirectory : Result<CompanionPack, string> =
+    let internal currentMarker directory = Path.Combine(directory, ".current")
+
+    let internal versionDirectory directory version =
+        Path.Combine(directory, ".pack-" + version)
+
+    let private assetRoot directory =
+        let marker = currentMarker directory
+
+        if File.Exists marker then
+            let version =
+                BoundedIO.readDirectFile CompanionValidation.sha256Length "companion revision" marker
+                |> Utf8.decode
+
+            if CompanionValidation.isSha256 version then
+                CompanionValidation.plainPath (versionDirectory (Path.GetDirectoryName directory |> nonNull) version)
+            else
+                Error "Invalid companion revision pointer."
+        else
+            Ok directory
+
+    let load (cancellation: CancellationToken) packDirectory : Result<CompanionPack, string> =
         try
             result {
-                let! root = CompanionValidation.plainPath packDirectory
+                cancellation.ThrowIfCancellationRequested()
+                let! root = CompanionValidation.plainPath packDirectory |> Result.bind assetRoot
                 do! check (Directory.Exists root) "Pack directory does not exist."
 
                 let! manifest =
@@ -460,23 +510,6 @@ module CompanionPack =
                     CompanionValidation.relativePath root relative
                     |> Result.bind (CompanionValidation.regularFile limit)
 
-                let png inspect (relative: string) =
-                    result {
-                        do!
-                            check
-                                (String.Equals(Path.GetExtension relative, ".png", StringComparison.OrdinalIgnoreCase))
-                                "Pack images must be PNG files."
-
-                        let! path = file (8L * 1024L * 1024L) relative
-                        let imageBytes = File.ReadAllBytes path
-                        let! decoded = CompanionValidation.decodePng imageBytes
-                        inspect decoded
-                        revision.AppendData(SHA256.HashData(Encoding.UTF8.GetBytes relative))
-                        revision.AppendData(SHA256.HashData imageBytes)
-
-                        return path
-                    }
-
                 let! license = file (8L * 1024L * 1024L) dto.license_file
 
                 let poseKey value =
@@ -489,20 +522,44 @@ module CompanionPack =
                 let rotated = face.RotatedBounds f.rotation_deg
                 let margin = rotated.Width * 0.1f
 
-                let mutable head =
+                let head =
                     RectF.Intersect(
                         canvas,
                         RectF(rotated.Left - margin, rotated.Top, rotated.Right + margin, rotated.Bottom)
                     )
 
+                let mutable remainingPixels = 128L * 1024L * 1024L
+
+                let images =
+                    System.Collections.Generic.Dictionary<string, (RectF * float32) option>(StringComparer.Ordinal)
+
+                let png isPose (relative: string) =
+                    result {
+                        cancellation.ThrowIfCancellationRequested()
+
+                        do!
+                            check
+                                (String.Equals(Path.GetExtension relative, ".png", StringComparison.OrdinalIgnoreCase))
+                                "Pack images must be PNG files."
+
+                        let! candidate = CompanionValidation.relativePath root relative
+
+                        match images.TryGetValue candidate with
+                        | true, bounds -> return candidate, bounds
+                        | false, _ ->
+                            let! path = CompanionValidation.regularFile (8L * 1024L * 1024L) candidate
+                            let imageBytes = File.ReadAllBytes path
+                            let! bitmap, area = CompanionValidation.decodePngWithin remainingPixels imageBytes
+                            remainingPixels <- remainingPixels - area
+                            let bounds = if isPose then Some(poseBounds c head bitmap) else None
+                            images.Add(path, bounds)
+                            revision.AppendData(SHA256.HashData(Encoding.UTF8.GetBytes relative))
+                            revision.AppendData(SHA256.HashData imageBytes)
+                            return path, bounds
+                    }
+
+                let mutable headTop = head.Top
                 let mutable natural = canvas
-
-                let inspectPose slot bitmap =
-                    let body, headTop = poseBounds c head bitmap
-                    head <- RectF(head.Left, headTop, head.Right, head.Bottom)
-
-                    if slot = PoseSlot.Natural && not body.IsEmpty then
-                        natural <- body
 
                 let! poses =
                     dto.poses
@@ -510,7 +567,16 @@ module CompanionPack =
                     |> traverse (fun (key, value) ->
                         result {
                             let! slot = poseKey key
-                            let! path = png (inspectPose slot) value
+                            let! path, bounds = png true value
+
+                            match bounds with
+                            | Some(body, top) ->
+                                headTop <- min headTop top
+
+                                if slot = PoseSlot.Natural && not body.IsEmpty then
+                                    natural <- body
+                            | None -> invalidOp "Pose bounds must be computed before overlays."
+
                             return slot, path
                         })
 
@@ -538,7 +604,7 @@ module CompanionPack =
                                                         (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c = '_'))
                                                 "Invalid face key."
 
-                                        let! path = png ignore value
+                                        let! path, _ = png false value
                                         return face, path
                                     })
 
@@ -551,7 +617,7 @@ module CompanionPack =
                     |> traverse (fun (key, value) ->
                         result {
                             let! overlay = EmoteOverlay.tryParse key |> ofOption ("Unknown overlay: " + key)
-                            let! path = png ignore value
+                            let! path, _ = png false value
                             return overlay, path
                         })
 
@@ -561,24 +627,27 @@ module CompanionPack =
                         DisplayName = dto.display_name
                         Author = dto.author
                         License = dto.license
-                        LicensePath = license
-                        RootDirectory = root
-                        AssetRevision = Convert.ToHexString(revision.GetHashAndReset())
                         ModelMatch = dto.model_match
-                        Canvas = { Width = c.width; Height = c.height }
-                        FaceRect =
+                        Assets =
                             {
-                                X = f.x
-                                Y = f.y
-                                Width = f.width
-                                Height = f.height
-                                RotationDeg = f.rotation_deg
+                                LicensePath = license
+                                RootDirectory = root
+                                Revision = Convert.ToHexString(revision.GetHashAndReset())
+                                Canvas = { Width = c.width; Height = c.height }
+                                FaceRect =
+                                    {
+                                        X = f.x
+                                        Y = f.y
+                                        Width = f.width
+                                        Height = f.height
+                                        RotationDeg = f.rotation_deg
+                                    }
+                                NaturalBounds = natural
+                                HeadBounds = RectF(head.Left, headTop, head.Right, head.Bottom)
+                                Poses = poses
+                                Faces = Map.ofList faces
+                                Overlays = Map.ofList overlays
                             }
-                        NaturalBounds = natural
-                        HeadBounds = head
-                        Poses = poses
-                        Faces = Map.ofList faces
-                        Overlays = Map.ofList overlays
                     }
             }
         with
@@ -589,7 +658,9 @@ module CompanionPack =
         | :? JsonException as error -> Error error.Message
 
 module CompanionCatalog =
-    let discover companionsRoot =
+    let discover (cancellation: CancellationToken) companionsRoot =
+        cancellation.ThrowIfCancellationRequested()
+
         if not (Directory.Exists companionsRoot) then
             [], []
         else
@@ -600,10 +671,11 @@ module CompanionCatalog =
                     let packs, errors =
                         Directory.EnumerateDirectories root
                         |> Seq.filter (fun path ->
+                            cancellation.ThrowIfCancellationRequested()
                             not (Path.GetFileName(path).StartsWith(".", StringComparison.Ordinal)))
                         |> Seq.fold
                             (fun (packs, errors) path ->
-                                match CompanionPack.load path with
+                                match CompanionPack.load cancellation path with
                                 | Ok pack -> pack :: packs, errors
                                 | Error error -> packs, (Path.GetFileName path + ": " + error) :: errors)
                             ([], [])
@@ -745,7 +817,7 @@ module CompanionPackInstaller =
     let private oversized = "Companion archive exceeds 16 MiB."
 
     let verifySha256 (expectedHex: string) (bytes: byte array) =
-        if expectedHex.Length <> 64 || not (expectedHex |> Seq.forall Uri.IsHexDigit) then
+        if not (CompanionValidation.isSha256 expectedHex) then
             Error "SHA-256 must contain 64 hexadecimal characters."
         elif
             CryptographicOperations.FixedTimeEquals(
@@ -756,29 +828,6 @@ module CompanionPackInstaller =
             Ok()
         else
             Error "Companion archive SHA-256 mismatch."
-
-    [<DllImport("libc", EntryPoint = "renameat2", SetLastError = true)>]
-    extern int private exchangeLinux(int oldDirectory, string oldPath, int newDirectory, string newPath, uint32 flags)
-
-    [<DllImport("libc", EntryPoint = "renamex_np", SetLastError = true)>]
-    extern int private exchangeMac(string oldPath, string newPath, uint32 flags)
-
-    let private publish source destination =
-        if not (Directory.Exists destination) then
-            Directory.Move(source, destination)
-        else
-            let status =
-                if OperatingSystem.IsLinux() then
-                    exchangeLinux (-100, source, -100, destination, 2u)
-                elif OperatingSystem.IsMacOS() then
-                    exchangeMac (source, destination, 2u)
-                else
-                    raise (IOException "Atomic companion replacement requires Linux or macOS.")
-
-            if status <> 0 then
-                raise (
-                    IOException("Atomic companion replacement failed.", Win32Exception(Marshal.GetLastPInvokeError()))
-                )
 
     let private attempt operation =
         try
@@ -797,30 +846,73 @@ module CompanionPackInstaller =
         | :? IOException -> ()
         | :? UnauthorizedAccessException -> ()
 
-    let internal publishValidated (cancellation: CancellationToken) staging source destination validate =
-        let mutable backupRetained = false
+    let private verifyInstalled (cancellation: CancellationToken) source target =
+        result {
+            for path in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories) do
+                cancellation.ThrowIfCancellationRequested()
+                let expected = File.ReadAllBytes path
+                let installed = Path.Combine(target, Path.GetRelativePath(source, path))
 
-        try
-            let replacing = Directory.Exists destination
+                let actual =
+                    SafeFs.withFileParent installed false (fun parent name ->
+                        use input = SafeFs.openAt parent name
+                        BoundedIO.readOpenFile (max 1 expected.Length) "installed Companion asset" input)
+
+                do!
+                    check
+                        (actual.AsSpan().SequenceEqual expected)
+                        "The installed Companion version no longer matches its verified archive."
+        }
+
+    let internal publishValidated (cancellation: CancellationToken) version destination (pack: CompanionPack) =
+        let source = pack.RootDirectory
+        cancellation.ThrowIfCancellationRequested()
+        Directory.CreateDirectory destination |> ignore
+        let parent = Path.GetDirectoryName destination |> nonNull
+        let target = CompanionPack.versionDirectory parent version
+
+        let atPublishedRoot path =
+            Path.Combine(target, Path.GetRelativePath(source, path))
+
+        let installed =
+            { pack with
+                Assets =
+                    { pack.Assets with
+                        RootDirectory = target
+                        LicensePath = atPublishedRoot pack.LicensePath
+                        Poses = pack.Poses |> Map.map (fun _ -> atPublishedRoot)
+                        Faces = pack.Faces |> Map.map (fun _ -> Map.map (fun _ -> atPublishedRoot))
+                        Overlays = pack.Overlays |> Map.map (fun _ -> atPublishedRoot)
+                    }
+            }
+
+        let rec syncTree path =
+            for directory in Directory.EnumerateDirectories path do
+                syncTree directory
+
+            SafeFs.syncDirectory path
+
+        syncTree source
+
+        let ready =
+            try
+                Directory.Move(source, target)
+                Ok()
+            with :? IOException when Directory.Exists target ->
+                verifyInstalled cancellation source target
+
+        ready
+        |> Result.map (fun () ->
+            SafeFs.syncDirectory parent
             cancellation.ThrowIfCancellationRequested()
-            publish source destination
-            backupRetained <- replacing
-            let validated = attempt (fun () -> validate destination)
 
-            match validated with
-            | Ok _ -> backupRetained <- false
-            | Error _ ->
-                if replacing then
-                    publish source destination
-                else
-                    Directory.Move(destination, source)
+            SafeFs.replaceFile
+                (CompanionPack.currentMarker destination)
+                (Utf8.encode version)
+                (enum 0o600)
+                (fun publish -> publish ())
 
-                backupRetained <- false
-
-            validated
-        finally
-            if not backupRetained then
-                cleanup staging
+            installed)
 
     let private installZip
         (cancellation: CancellationToken)
@@ -837,85 +929,87 @@ module CompanionPackInstaller =
             let destination = Path.Combine(root, spec.Id)
 
             let prepare () =
-                attempt (fun () ->
-                    result {
-                        Directory.CreateDirectory root |> ignore
-                        Directory.CreateDirectory staging |> ignore
-                        use memory = new MemoryStream(archiveBytes, false)
-                        use archive = new ZipArchive(memory, ZipArchiveMode.Read)
-                        do! check (archive.Entries.Count <= 128) "Companion archive exceeds 128 entries."
-                        let mutable total = 0L
-                        let buffer = Array.zeroCreate<byte> 81920
+                result {
+                    Directory.CreateDirectory root |> ignore
+                    Directory.CreateDirectory staging |> ignore
+                    use memory = new MemoryStream(archiveBytes, false)
+                    use archive = new ZipArchive(memory, ZipArchiveMode.Read)
+                    do! check (archive.Entries.Count <= 128) "Companion archive exceeds 128 entries."
+                    let mutable total = 0L
+                    let buffer = Array.zeroCreate<byte> 81920
 
-                        for entry in archive.Entries do
-                            cancellation.ThrowIfCancellationRequested()
+                    for entry in archive.Entries do
+                        cancellation.ThrowIfCancellationRequested()
 
-                            do!
-                                check
-                                    ((entry.ExternalAttributes >>> 16 &&& 0xF000) <> 0xA000
-                                     && (entry.ExternalAttributes &&& int FileAttributes.ReparsePoint) = 0)
-                                    "Archive links are forbidden."
+                        do!
+                            check
+                                ((entry.ExternalAttributes >>> 16 &&& 0xF000) <> 0xA000
+                                 && (entry.ExternalAttributes &&& int FileAttributes.ReparsePoint) = 0)
+                                "Archive links are forbidden."
 
-                            let directory = entry.FullName.EndsWith("/", StringComparison.Ordinal)
+                        let directory = entry.FullName.EndsWith("/", StringComparison.Ordinal)
 
-                            let name =
-                                if directory then
-                                    entry.FullName.TrimEnd('/')
-                                else
-                                    entry.FullName
-
-                            let! path = CompanionValidation.relativePath staging name
-
+                        let name =
                             if directory then
-                                Directory.CreateDirectory path |> ignore
+                                entry.FullName.TrimEnd('/')
                             else
-                                Directory.CreateDirectory((Path.GetDirectoryName path |> nonNull)) |> ignore
-                                use source = entry.Open()
+                                entry.FullName
 
-                                use target =
-                                    new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+                        let! path = CompanionValidation.relativePath staging name
 
-                                let mutable reading = true
+                        if directory then
+                            Directory.CreateDirectory path |> ignore
+                        else
+                            Directory.CreateDirectory((Path.GetDirectoryName path |> nonNull)) |> ignore
+                            use source = entry.Open()
 
-                                while reading do
-                                    cancellation.ThrowIfCancellationRequested()
-                                    let count = source.Read(buffer, 0, buffer.Length)
-                                    total <- total + int64 count
+                            use target =
+                                new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None)
 
-                                    do! check (total <= 32L * 1024L * 1024L) "Companion archive expands beyond 32 MiB."
+                            let mutable reading = true
 
-                                    target.Write(buffer, 0, count)
-                                    reading <- count > 0
+                            while reading do
+                                cancellation.ThrowIfCancellationRequested()
+                                let count = source.Read(buffer, 0, buffer.Length)
+                                total <- total + int64 count
 
-                        let sourceRoot =
-                            if File.Exists(Path.Combine(staging, "pack.json")) then
-                                Ok staging
-                            else
-                                match Directory.GetFileSystemEntries staging with
-                                | [| single |] when Path.GetFileName single = spec.Id && Directory.Exists single ->
-                                    Ok single
-                                | _ -> Error "Archive must contain pack.json at its root or in its character folder."
+                                do! check (total <= 32L * 1024L * 1024L) "Companion archive expands beyond 32 MiB."
 
-                        let! sourceRoot = sourceRoot
-                        let! loaded = CompanionPack.load sourceRoot
-                        do! check (loaded.Id = spec.Id) "Archive character ID does not match its release."
-                        let! _ = CompanionValidation.plainPath destination
-                        do! check (not (File.Exists destination)) "Companion destination is a file."
-                        return sourceRoot
-                    })
+                                target.Write(buffer, 0, count)
+                                reading <- count > 0
 
+                            target.Flush true
 
-            return!
-                try
-                    match prepare () with
-                    | Error error ->
-                        cleanup staging
-                        Error error
-                    | Ok source ->
-                        attempt (fun () -> publishValidated cancellation staging source destination CompanionPack.load)
-                with :? OperationCanceledException ->
-                    cleanup staging
-                    reraise ()
+                    let sourceRoot =
+                        if File.Exists(Path.Combine(staging, "pack.json")) then
+                            Ok staging
+                        else
+                            match Directory.GetFileSystemEntries staging with
+                            | [| single |] when Path.GetFileName single = spec.Id && Directory.Exists single ->
+                                Ok single
+                            | _ -> Error "Archive must contain pack.json at its root or in its character folder."
+
+                    let! sourceRoot = sourceRoot
+
+                    do!
+                        check
+                            (not (Path.Exists(CompanionPack.currentMarker sourceRoot)))
+                            "Companion archives cannot contain an installed revision pointer."
+
+                    let! loaded = CompanionPack.load cancellation sourceRoot
+                    do! check (loaded.Id = spec.Id) "Archive character ID does not match its release."
+                    let! _ = CompanionValidation.plainPath destination
+                    do! check (not (File.Exists destination)) "Companion destination is a file."
+                    return loaded
+                }
+
+            try
+                return!
+                    attempt (fun () ->
+                        prepare ()
+                        |> Result.bind (publishValidated cancellation (spec.Sha256.ToLowerInvariant()) destination))
+            finally
+                cleanup staging
         }
 
     let installZipBytes companionsRoot spec archiveBytes =

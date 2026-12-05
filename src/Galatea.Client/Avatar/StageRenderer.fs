@@ -94,6 +94,7 @@ module StageRenderer =
                 cellPixelHeight,
                 encodeUtf8,
                 ?graphicsFormat: GraphicsFormat,
+                ?maximumPixels: int,
                 ?cancellationToken: CancellationToken
             ) =
             gpu.RenderGraphicsFrame(
@@ -105,6 +106,7 @@ module StageRenderer =
                 cellPixelHeight,
                 encodeUtf8,
                 defaultArg cancellationToken CancellationToken.None,
+                ?maximumPixels = maximumPixels,
                 ?graphicsFormat = graphicsFormat
             )
 

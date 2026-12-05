@@ -31,6 +31,11 @@ module internal ClientNotifications =
                                 v.historyThrough
                             else
                                 None
+                        historyRepair =
+                            if v.session = Some snapshot.session then
+                                v.historyRepair
+                            else
+                                None
                         historyRequest =
                             if v.session = Some snapshot.session then
                                 v.historyRequest
@@ -73,9 +78,11 @@ module internal ClientNotifications =
                     { view with
                         items = local
                         displayOrder = view.displayOrder.RemoveAll(fun id -> not (local.ContainsKey id))
+                        unreadBodies = view.unreadBodies |> Set.filter local.ContainsKey
                         cursor = None
                         historyLoaded = false
                         historyThrough = None
+                        historyRepair = None
                         historyRequest = None
                         desiredHistoryTarget = None
                         reveal = None
@@ -321,7 +328,7 @@ module internal ClientNotifications =
                     |> Option.exists (fun previous -> previous.historyLoaded)
 
                 if
-                    (pathChanged || missingHead snapshot current)
+                    (pathChanged || view.historyRepair.IsSome || missingHead snapshot current)
                     && (key = current.selected || view.historyLoaded || wasLoaded)
                     && view.historyRequest.IsNone
                 then
@@ -1106,22 +1113,6 @@ module internal ClientNotifications =
             else
                 change target (ConversationItems.remove ids) state
 
-    /// Merges display items into a conversation. Existing rows keep their place and longer retained text.
-    let private mergeEntries target (entries: ClientItem list) (state: ClientSnapshot) =
-        change
-            target
-            (fun view ->
-                let items =
-                    entries
-                    |> List.fold
-                        (fun items entry ->
-                            let entry = sharedShell view entry
-                            Map.add entry.id (mergeItem (Map.tryFind entry.id items) entry) items)
-                        view.items
-
-                ConversationItems.mergeHistory items view)
-            state
-
     /// A live update can settle older call rows. Other rows only change when their own record changes
     /// or becomes visible again after the timeline has been reconciled.
     let private presentRecords session updatedMessage previous (state: ClientSnapshot) =
@@ -1139,23 +1130,40 @@ module internal ClientNotifications =
             updatedMessage = Some message.id || restored.Contains message.id
 
         let next =
-            change
-                target
-                (fun view ->
-                    (view, SessionRecords.itemsMatching includeRecord records)
-                    ||> List.fold (fun current entry ->
-                        let entry = sharedShell current entry
-                        let existing = current.items.TryFind entry.id
-                        let merged = mergeItem existing entry
-
-                        match existing with
-                        | Some shown when obj.ReferenceEquals(shown, merged) || shown = merged -> current
-                        | _ -> ConversationItems.put merged current))
-                state
+            state |> addEntries target (SessionRecords.itemsMatching includeRecord records)
 
         match previous with
         | Some prior when obj.ReferenceEquals(prior.timeline, records.timeline) -> next
         | _ -> hideAbandoned target abandoned next
+
+    let private mergeConversationHistory target session catchingUp (pages: ConversationPage list) state =
+        let before =
+            state.records.TryFind session |> Option.defaultValue SessionRecords.empty
+
+        let arrival = List.rev pages
+        let tasks = List.collect (fun (page: ConversationPage) -> page.tasks) arrival
+
+        let messages pages =
+            List.collect (fun (page: ConversationPage) -> page.messages) pages
+
+        let appended =
+            if catchingUp then
+                SessionRecords.tryAppendHistory (messages pages) tasks before
+            else
+                None
+
+        match appended with
+        | Some(after, entries) -> state |> updateRecords session (fun _ -> after) |> mergeHistory target entries
+        | None ->
+            let records =
+                before
+                |> SessionRecords.addMessages (messages arrival)
+                |> SessionRecords.addTasks tasks
+
+            state
+            |> updateRecords session (fun _ -> records)
+            |> mergeHistory target (SessionRecords.items records)
+            |> hideAbandoned target (SessionRecords.abandoned records)
 
     let private receivedHistory id (reply: HistoryReply) (state: ClientSnapshot) =
         match state.pending.TryFind id with
@@ -1232,53 +1240,38 @@ module internal ClientNotifications =
                 ->
                 next, []
             | HistoryReply.Conversation records ->
-                let session =
-                    match pending.request with
-                    | Request.ReadHistory(_, read) -> Some read.session
-                    | _ -> None
-
-                // The conversation keeps every record it has read, so a call's later results settle its item; a
-                // detail or panel page shows only its own records.
-                let next =
-                    match session with
-                    | Some session when pending.operation = ClientOperation.History ->
-                        updateRecords
-                            session
-                            (SessionRecords.addMessages records.messages
-                             >> SessionRecords.addTasks records.tasks)
-                            next
-                    | _ -> next
-
-                let data: HistoryPage =
-                    {
-                        snapshot = records.snapshot
-                        entries =
-                            match session |> Option.bind next.records.TryFind with
-                            | Some known when pending.operation = ClientOperation.History -> SessionRecords.items known
-                            | _ -> RecordProjection.items records.messages records.tasks
-                        cursor = records.cursor
-                    }
-
                 match pending.operation, pending.request with
                 | ClientOperation.History,
                   Request.ReadHistory(_,
                                       {
+                                          session = session
                                           view = HistoryReadView.Conversation query
                                       }) ->
-                    let next =
-                        mergeEntries pending.target data.entries next
-                        |> fun merged ->
-                            match session |> Option.bind next.records.TryFind with
-                            | Some known -> hideAbandoned pending.target (SessionRecords.abandoned known) merged
-                            | None -> merged
-
-                    let freshCursor = data.cursor
+                    let freshCursor = records.cursor
                     let catchingUp = query.after.IsSome
                     let completeWindow = not catchingUp || freshCursor.IsNone
+                    let target = pending.target
+
+                    let pages =
+                        match pending.context with
+                        | RequestContext.ConversationCatchUp previous -> records :: previous
+                        | _ -> [ records ]
+
+                    // The host sends newer pages first. Keep at most 32 frames before publishing a batch.
+                    let publish =
+                        completeWindow
+                        || pages.Length >= 32
+                        || next.conversations[target].desiredHistoryTarget.IsSome
+
+                    let next =
+                        if publish then
+                            mergeConversationHistory target session catchingUp pages next
+                        else
+                            next
 
                     let next =
                         change
-                            pending.target
+                            target
                             (fun view ->
                                 { view with
                                     cursor =
@@ -1295,23 +1288,47 @@ module internal ClientNotifications =
                                             && query.around.IsNone
                                             && (query.cursor.IsNone || catchingUp)
                                         then
-                                            data.snapshot |> Option.orElse view.historyThrough
+                                            records.snapshot |> Option.orElse view.historyThrough
                                         else
                                             view.historyThrough
+                                    historyRepair =
+                                        match query.after with
+                                        | Some after when publish ->
+                                            freshCursor
+                                            |> Option.map (fun cursor -> { after = after; cursor = Some cursor })
+                                        | _ -> view.historyRepair
                                 })
                             next
 
-                    let next, effects = finishHistory pending.target id next
+                    let next, effects = finishHistory target id next
 
                     if not effects.IsEmpty then
                         next, effects
                     elif catchingUp && freshCursor.IsSome then
-                        requestHistory
-                            false
-                            pending.target
-                            next.conversations[pending.target].reveal
-                            { query with cursor = freshCursor }
-                            next
+                        let updated, effects =
+                            requestHistory
+                                false
+                                target
+                                next.conversations[target].reveal
+                                { query with cursor = freshCursor }
+                                next
+
+                        let updated =
+                            match updated.conversations[target].historyRequest with
+                            | Some(id, _) when not publish ->
+                                { updated with
+                                    pending =
+                                        updated.pending
+                                        |> Map.change
+                                            id
+                                            (Option.map (fun pending ->
+                                                { pending with
+                                                    context = RequestContext.ConversationCatchUp pages
+                                                }))
+                                }
+                            | _ -> updated
+
+                        updated, effects
                     else
                         next, []
                 | ClientOperation.History, _ ->
@@ -1320,6 +1337,13 @@ module internal ClientNotifications =
                     }
                     |> finishHistory pending.target id
                 | _ ->
+                    let data: HistoryPage =
+                        {
+                            snapshot = records.snapshot
+                            entries = RecordProjection.items records.messages records.tasks
+                            cursor = records.cursor
+                        }
+
                     PanelRouter.reply
                         pending
                         id
@@ -1591,8 +1615,12 @@ module internal ClientNotifications =
                 }
             | _ -> state
 
-        let next =
-            updateRecords message.session (SessionRecords.addMessages [ message ]) state
+        let previous = state.records.TryFind message.session
+
+        let records, appended =
+            SessionRecords.addLiveMessage message (defaultArg previous SessionRecords.empty)
+
+        let next = updateRecords message.session (fun _ -> records) state
 
         let next =
             match message.body with
@@ -1618,7 +1646,15 @@ module internal ClientNotifications =
             | MessageContent.Result _ -> next
 
         let next =
-            presentRecords message.session (Some message.id) (state.records.TryFind message.session) next
+            if appended then
+                let target = keyFor message.session next
+
+                let entries =
+                    SessionRecords.liveMessageItems message (defaultArg previous SessionRecords.empty) records
+
+                addEntries target entries next
+            else
+                presentRecords message.session (Some message.id) previous next
 
         let target = keyFor message.session next
 
@@ -1634,8 +1670,17 @@ module internal ClientNotifications =
             next, []
 
     let private receivedTask (task: TaskSnapshot) (state: ClientSnapshot) =
-        let next = updateRecords task.session (SessionRecords.addTasks [ task ]) state
-        presentRecords task.session None (state.records.TryFind task.session) next, []
+        let previous =
+            state.records.TryFind task.session |> Option.defaultValue SessionRecords.empty
+
+        let records = SessionRecords.addTasks [ task ] previous
+
+        if obj.ReferenceEquals(records, previous) then
+            state, []
+        else
+            let next = updateRecords task.session (fun _ -> records) state
+            let target = keyFor task.session next
+            addEntries target (SessionRecords.liveTaskItems task previous records) next, []
 
     let private receivedStepDelta session (after: string option) reasoning text (state: ClientSnapshot) =
         let records = defaultArg (state.records.TryFind session) SessionRecords.empty

@@ -244,14 +244,7 @@ let observationTests =
                 let origin = f.store.Append(root.id, MessageBody.Notice "delegate", now).message.id
 
                 let child =
-                    f.store.CreateAgentSession(
-                        root.settings,
-                        root.id,
-                        origin,
-                        "original request",
-                        now,
-                        SpawnContext.Fresh
-                    )
+                    f.store.SeedAgentChild(root.settings, root.id, origin, "original request", now, SpawnContext.Fresh)
                     |> Result.defaultWith failtest
 
                 let prompt = f.store.AttachQueued child.id |> List.exactlyOne

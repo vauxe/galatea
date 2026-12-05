@@ -20,19 +20,43 @@ module ClientProtocol =
         && slice.complete = (slice.range_end = slice.total_bytes)
         && (slice.complete || slice.range_end > range.offset)
 
-    let private replyId (root: JsonElement) =
-        let memberText name =
-            match StrictJson.uniqueProperty name root with
-            | Ok(ValueSome value) -> StrictJson.text value
-            | _ -> None
-
+    let private property name (root: JsonElement) =
         if root.ValueKind = JsonValueKind.Object then
-            if memberText "type" = Some "reply" then
-                memberText "id" |> Option.filter (RequestChecks.identity "$.id" >> Result.isOk)
-            else
-                None
+            match StrictJson.uniqueProperty name root with
+            | Ok(ValueSome value) -> Some value
+            | _ -> None
         else
             None
+
+    let private textProperty name root =
+        property name root |> Option.bind StrictJson.text
+
+    let private replyId root =
+        if textProperty "type" root = Some "reply" then
+            textProperty "id" root
+            |> Option.filter (RequestChecks.identity "$.id" >> Result.isOk)
+        else
+            None
+
+    let private unsupportedVersion root =
+        match property "v" root with
+        | Some value when value.ValueKind = JsonValueKind.Number ->
+            match value.TryGetInt32() with
+            | true, version when version <> FrameCodec.version -> Some version
+            | _ -> None
+        | _ -> None
+
+    let private readError root text =
+        match unsupportedVersion root with
+        | Some version ->
+            ClientReadError.Connection(
+                $"Protocol version mismatch: the running host speaks v{version} and this client requires v{FrameCodec.version}."
+                + " Stop the old host before reconnecting."
+            )
+        | None ->
+            match replyId root with
+            | Some id -> ClientReadError.InvalidReply(id, text)
+            | None -> ClientReadError.Connection text
 
     /// Decodes one notification line. A malformed query reply reports its error to the waiting request.
     let internal readFrame maximumBytes (line: string) =
@@ -46,66 +70,10 @@ module ClientProtocol =
             use document = document
             let root = document.RootElement
 
-            let decoded =
-                JsonCodec.decode FrameCodec.server root
-                |> Result.mapError string
-                |> Result.bind (function
-                    | ServerFrame.Reply(HostReply.Group(_, GroupReply.Listed(groups, Some cursor))) as notification ->
-                        result {
-                            let! _ = RequestChecks.identity "$.next_cursor" cursor
-                            do! check (not groups.IsEmpty) "A continued group page requires an entry."
-                            return notification
-                        }
-                    | notification when not (Response.consistent notification) ->
-                        Error "Conflicting targets in host frame."
-                    | notification -> Ok notification)
-
-            let legacyField key =
-                if
-                    root.ValueKind = JsonValueKind.Object
-                    && StrictJson.uniqueProperty "v" root = Ok ValueNone
-                then
-                    match StrictJson.uniqueProperty key root with
-                    | Ok(ValueSome value) -> StrictJson.text value
-                    | _ -> None
-                else
-                    None
-
-            match decoded with
-            | Error _ when legacyField "kind" = Some "host" || legacyField "kind" = Some "problem" ->
-                let reason =
-                    match StrictJson.uniqueProperty "problem" root with
-                    | Ok(ValueSome body) when body.ValueKind = JsonValueKind.Object ->
-                        match StrictJson.uniqueProperty "text" body with
-                        | Ok(ValueSome value) -> StrictJson.text value
-                        | _ -> None
-                    | _ -> legacyField "text"
-
-                let reason = reason |> Option.map ((+) " ") |> Option.defaultValue ""
-
-                Error(
-                    ClientReadError.Connection(
-                        "Protocol version mismatch: the running host speaks v1 and this client requires v2."
-                        + reason
-                        + " Stop the old host before reconnecting."
-                    )
-                )
-            | Ok notification -> Ok notification
-            | Error text ->
-                match replyId root with
-                | Some id -> Error(ClientReadError.InvalidReply(id, text))
-                | None -> Error(ClientReadError.Connection text))
-
-    /// Presents a correlated decode failure as a diagnostic frame for standalone protocol inspection.
-    let decode maximumBytes line =
-        match readFrame maximumBytes line with
-        | Error(ClientReadError.InvalidReply(id, text)) ->
-            Ok(
-                ServerFrame.Problem
-                    {
-                        owner = ProblemOwner.Request id
-                        code = ProblemCode.InvalidRequest
-                        text = text
-                    }
-            )
-        | result -> result |> Result.mapError _.text
+            JsonCodec.decode FrameCodec.server root
+            |> Result.mapError string
+            |> Result.bind (function
+                | notification when not (Response.consistent notification) ->
+                    Error "Conflicting targets in host frame."
+                | notification -> Ok notification)
+            |> Result.mapError (readError root))

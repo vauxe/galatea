@@ -323,10 +323,6 @@ let tests =
 
                             check preset "https://private.example/v1" slug 128_000L
 
-                    testCase "fixed host limits use their constants"
-                    <| fun () ->
-                        let config = Config.parse """{}""" |> ok
-                        Expect.equal config.maxClients HostLimits.maxClients "client bound"
                     testCase "unsandboxed command policy accepts strict booleans and reloads in existing settings"
                     <| fun () ->
                         for source in

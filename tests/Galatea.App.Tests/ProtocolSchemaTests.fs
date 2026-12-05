@@ -12,7 +12,7 @@ let private schemaPath =
     Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../src/Galatea.Protocol/Protocol/protocol.schema.json"))
 
 let private decode = Protocol.decode ClientLimits.maxObjectUtf8Bytes
-let private receive = ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes
+let private receive = ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes
 
 let tests =
     testList
@@ -33,31 +33,6 @@ let tests =
                     expected
                     "regenerate using GALATEA_UPDATE_SCHEMA=1"
 
-            testCase "all three frame families have explicit versions and discriminators"
-            <| fun () ->
-                let request = Request.HostStatus("id", None, None)
-                Expect.equal (ClientProtocol.encode request |> decode) (Ok request) "request"
-
-                for frame in
-                    [
-                        ServerFrame.Event(
-                            HostEvent.Host
-                                {
-                                    instance = "host"
-                                    mode = HostMode.Shared
-                                }
-                        )
-                        ServerFrame.Event(HostEvent.TurnFinished("session", "input"))
-                        ServerFrame.Reply(HostReply.Renamed("id", "session"))
-                        ServerFrame.Problem
-                            {
-                                owner = ProblemOwner.Request "id"
-                                code = ProblemCode.Refused
-                                text = "closed"
-                            }
-                    ] do
-                    Expect.equal (Protocol.encode frame |> receive) (Ok frame) "host frame"
-
             testCase "invalid record identities cannot reach the client projection"
             <| fun () ->
                 let message = HistoryResponseFixtures.user "s" "record-placeholder" None 1L "hello"
@@ -68,11 +43,8 @@ let tests =
 
                         match receive wire with
                         | Error _ when Response.requestId frame = None -> ()
-                        | Ok(ServerFrame.Problem error) ->
-                            Expect.equal
-                                (error.id, error.code)
-                                (Response.requestId frame, ProblemCode.InvalidRequest)
-                                "malformed correlated reply"
+                        | Error(ClientReadError.InvalidReply(id, _)) ->
+                            Expect.equal (Some id) (Response.requestId frame) "malformed correlated reply"
                         | result -> failtestf "accepted invalid identity %O" result
 
                     reject (ServerFrame.Event(HostEvent.Message message))
@@ -129,13 +101,17 @@ let tests =
                 for raw, expected in
                     [
                         """{"v":1,"type":"request","id":"i","op":"host.status","args":{}}""", Some "i"
-                        """{"v":2,"type":"reply","id":"i","op":"host.status","args":{}}""", Some "i"
-                        """{"v":2,"type":"request","id":"i","op":"unknown","args":{}}""", Some "i"
-                        """{"v":2,"type":"request","id":"i","op":"host.status","args":{"extra":1}}""", Some "i"
-                        """{"v":2,"type":"request","id":"i","op":"session.control","args":{"kind":"unknown"}}""",
+                        (TestJson.currentFrame """{"type":"reply","id":"i","op":"host.status","args":{}}"""), Some "i"
+                        (TestJson.currentFrame """{"type":"request","id":"i","op":"unknown","args":{}}"""), Some "i"
+                        (TestJson.currentFrame """{"type":"request","id":"i","op":"host.status","args":{"extra":1}}"""),
                         Some "i"
-                        """{"v":2,"type":"request","id":"i","id":"j","op":"host.status","args":{}}""", None
-                        """{"v":2,"type":"request","id":"i","op":"session.get","args":{"target":"s","target":"s"}}""",
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"i","op":"session.control","args":{"kind":"unknown"}}"""),
+                        Some "i"
+                        (TestJson.currentFrame """{"type":"request","id":"i","id":"j","op":"host.status","args":{}}"""),
+                        None
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"i","op":"session.get","args":{"target":"s","target":"s"}}"""),
                         Some "i"
                     ] do
                     match decode raw with
@@ -151,13 +127,12 @@ let tests =
                         """"result":{"op":"unknown"}"""
                         """"error":{"code":"refused","text":"closed","extra":1}"""
                     ] do
-                    match receive ("""{"v":2,"type":"reply","id":"i",""" + members + "}") with
-                    | Ok(ServerFrame.Problem p) ->
-                        Expect.equal (p.id, p.code) (Some "i", ProblemCode.InvalidRequest) members
+                    match receive ((TestJson.currentFrame """{"type":"reply","id":"i",""") + members + "}") with
+                    | Error(ClientReadError.InvalidReply(id, _)) -> Expect.equal id "i" members
                     | _ -> failtest members
 
                 Expect.isError
-                    (receive """{"v":2,"type":"event","id":"i","event":"unknown","data":{}}""")
+                    (receive (TestJson.currentFrame """{"type":"event","id":"i","event":"unknown","data":{}}"""))
                     "an event cannot own a reply"
 
             testCase "frame and identity limits count UTF-8 bytes"
@@ -198,7 +173,7 @@ let tests =
                         | _ -> None)
 
                 let request op args =
-                    """{"v":2,"type":"request","id":"i","op":"""
+                    (TestJson.currentFrame """{"type":"request","id":"i","op":""")
                     + TestJson.text op
                     + ""","args":"""
                     + args
@@ -253,9 +228,9 @@ let tests =
                         $"""{{"kind":"record_text","record":"m","field":{{"kind":"part","index":{index}}},"range":{{"offset":{offset},"maximum_bytes":{maximum}}}}}"""
                     )
 
-                numeric (definition "HistoryRange") "offset" 0L Int64.MaxValue (fun n -> slice n 1L 0L)
-                numeric (definition "HistoryRange") "maximum_bytes" 1L 16384L (fun n -> slice 0L n 0L)
-                numeric (variant "RecordField" "part") "index" 0L (int64 Int32.MaxValue) (slice 0L 1L)
+                numeric (definition "HistoryRange") "offset" 0L Int64.MaxValue (fun n -> slice n 4L 0L)
+                numeric (definition "HistoryRange") "maximum_bytes" 4L 16384L (fun n -> slice 0L n 0L)
+                numeric (variant "RecordField" "part") "index" 0L (int64 Int32.MaxValue) (slice 0L 4L)
 
                 numeric (definition "CapabilityQuery") "page_size" 1L 100L (fun n ->
                     request
@@ -309,7 +284,8 @@ let tests =
                     "unique tool identities"
 
                 let page names =
-                    """{"v":2,"type":"reply","id":"q","result":{"op":"settings.capabilities","items":{"entries":[],"inherited_tools":["""
+                    (TestJson.currentFrame
+                        """{"type":"reply","id":"q","result":{"op":"settings.capabilities","items":{"entries":[],"inherited_tools":[""")
                     + String.concat "," names
                     + "]}}}"
 
@@ -319,12 +295,12 @@ let tests =
                     match receive raw with
                     | Ok(ServerFrame.Reply(HostReply.Capabilities _)) ->
                         Expect.isTrue expected "within schema and wire limit"
-                    | Ok(ServerFrame.Problem problem) ->
-                        Expect.equal (expected, problem.id) (false, Some "q") "correlated refusal"
+                    | Error(ClientReadError.InvalidReply(id, _)) ->
+                        Expect.equal (expected, id) (false, "q") "correlated refusal"
                     | other -> failtestf "unexpected capability response %O" other
 
                 match receive (page [ TestJson.text "tool"; TestJson.text "tool" ]) with
-                | Ok(ServerFrame.Problem error) -> Expect.equal error.id (Some "q") "duplicate inherited tool refused"
+                | Error(ClientReadError.InvalidReply(id, _)) -> Expect.equal id "q" "duplicate inherited tool refused"
                 | other -> failtestf "Expected duplicate-tool refusal, got %O" other
 
                 Expect.isError (decode ((groupAfter 2L).Replace("2}", "2.0}"))) "wire requires integer token spelling"
@@ -431,8 +407,7 @@ let tests =
                         "no foreign records merged"
 
                     match receive (Protocol.encode frame) with
-                    | Ok(ServerFrame.Problem p) ->
-                        Expect.equal (p.id, p.code) (Some "q", ProblemCode.InvalidRequest) "reject entire reply"
+                    | Error(ClientReadError.InvalidReply(id, _)) -> Expect.equal id "q" "reject entire reply"
                     | other -> failtestf "foreign row accepted %O" other
 
                 for group, session, handle in [ "A", None, "user"; "B", Some "other", "user"; "B", None, "wrong" ] do

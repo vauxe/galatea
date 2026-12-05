@@ -719,17 +719,17 @@ let privateChildTests =
                 f.store.ActivateWorktree(wt.id, now) |> Result.defaultWith failtest
 
                 let child =
-                    f.store.SpawnChildSession(
+                    f.store.SeedAgentChild(
                         { root.settings with
                             workspace = Workspace.Worktree(wt, WorkspaceAccess.ReadWrite)
                         },
                         root.id,
                         origin,
                         "work",
-                        true,
                         now,
                         SpawnContext.Fresh,
-                        SessionId "auto"
+                        id = SessionId "auto",
+                        autoClose = true
                     )
                     |> Result.defaultWith failtest
 
@@ -1101,7 +1101,7 @@ let privateChildTests =
             let origin = f.store.Append(root.id, MessageBody.Notice "delegate", now).message.id
 
             let child =
-                f.store.CreateAgentSession(root.settings, root.id, origin, "round 1", now, SpawnContext.Fresh)
+                f.store.SeedAgentChild(root.settings, root.id, origin, "round 1", now, SpawnContext.Fresh)
                 |> Result.defaultWith failtest
 
             f.store.AttachQueued child.id |> List.exactlyOne |> ignore
@@ -1213,14 +1213,7 @@ let privateChildTests =
             let child = childOf f root
 
             let interrupted parent origin prompt =
-                f.store.CreateAgentSession(
-                    child.settings,
-                    parent,
-                    origin,
-                    prompt,
-                    f.config.clock (),
-                    SpawnContext.Fresh
-                )
+                f.store.SeedAgentChild(child.settings, parent, origin, prompt, f.config.clock (), SpawnContext.Fresh)
                 |> Result.defaultWith failtest
 
             f.store.Queue(

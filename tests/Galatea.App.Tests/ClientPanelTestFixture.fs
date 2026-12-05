@@ -394,7 +394,7 @@ let groupsWith snapshots =
     let id =
         effects
         |> List.pick (function
-            | ClientEffect.Send(Request.Group(id, GroupRequest.List None)) -> Some id
+            | ClientEffect.Send(Request.Group(id, GroupRequest.List(None, None))) -> Some id
             | _ -> None)
 
     ClientTransition.update

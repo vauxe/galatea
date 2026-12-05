@@ -67,6 +67,9 @@ type FrameRequest =
     member this.IsSettledSleep = AvatarPresence.isSettledSleep this.State
 
 module internal FrameRequest =
+    let viewport (request: FrameRequest) =
+        struct (request.Columns, request.Rows, request.CellPixelWidth, request.CellPixelHeight, request.State.Mode)
+
     let sameRender (current: FrameRequest) (previous: FrameRequest) =
         { current with
             InputChangedAt = previous.InputChangedAt
@@ -300,10 +303,7 @@ module FrameAcceptance =
     let accepts (current: FrameRequest) (completed: FrameRequest) =
         let a, b = current.State, completed.State
 
-        current.Columns = completed.Columns
-        && current.Rows = completed.Rows
-        && current.CellPixelWidth = completed.CellPixelWidth
-        && current.CellPixelHeight = completed.CellPixelHeight
+        FrameRequest.viewport current = FrameRequest.viewport completed
         && current.Scrims = completed.Scrims
         && current.Animating = completed.Animating
         && (current.Animating || a.Time = b.Time)
@@ -366,6 +366,7 @@ type FrameCoordinator
         task {
             try
                 let mutable previous = None
+                let mutable unavailable = false
                 let mutable lastStartedAt = 0L
                 let mutable lastActive = false
                 let mutable sequence = 0L
@@ -383,6 +384,11 @@ type FrameCoordinator
 
                     let pendingWait =
                         match previous with
+                        | Some last when unavailable ->
+                            if FrameRequest.viewport request = FrameRequest.viewport last then
+                                Double.PositiveInfinity
+                            else
+                                0.
                         | Some last when not request.Animating || request.IsSettledSleep ->
                             if FrameRequest.sameRender request last then
                                 Double.PositiveInfinity
@@ -392,10 +398,7 @@ type FrameCoordinator
                             // Give a fresh publication the first slot from calm, then pace subsequent updates.
                             let immediate =
                                 last.IsSettledSleep
-                                || last.Columns <> request.Columns
-                                || last.Rows <> request.Rows
-                                || last.CellPixelWidth <> request.CellPixelWidth
-                                || last.CellPixelHeight <> request.CellPixelHeight
+                                || FrameRequest.viewport request <> FrameRequest.viewport last
                                 || (freshInput && (not last.Animating || not lastActive))
 
                             if immediate then
@@ -420,6 +423,7 @@ type FrameCoordinator
                         lastStartedAt <- startedAt
                         lastActive <- active
                         let! cells = render request frameCancellation.Token
+                        unavailable <- cells.IsUnavailable
                         let elapsed = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds
                         sequence <- sequence + 1L
 

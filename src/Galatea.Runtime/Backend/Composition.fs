@@ -240,9 +240,10 @@ module internal Composition =
                             let model thinking settings =
                                 match Config.sessionModel settings with
                                 | Ok(Some configured) ->
-                                    ProviderScope.createWithScopeKey
+                                    ProviderScope.createAdapter
                                         scopeKey
                                         (thinking = ModelThinking.Suppressed)
+                                        ProviderHttpStream.read
                                         configured
                                         (sessionFiles directory)
                                         registrations

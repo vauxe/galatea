@@ -114,35 +114,35 @@ let private packTests =
                         <| fun () ->
                             use fixture = new PackFixture()
                             fixture.Manifest(manifest.Replace(before, after, StringComparison.Ordinal))
-                            CompanionPack.load fixture.Root |> refused
+                            CompanionPack.load CancellationToken.None fixture.Root |> refused
                 ]
             testCase "missing empty oversized files and symbolic links are rejected"
             <| fun () ->
                 use fixture = new PackFixture()
                 let license = Path.Combine(fixture.Root, "LICENSE.txt")
                 File.Delete license
-                CompanionPack.load fixture.Root |> refused
+                CompanionPack.load CancellationToken.None fixture.Root |> refused
                 File.WriteAllText(license, "")
-                CompanionPack.load fixture.Root |> refused
+                CompanionPack.load CancellationToken.None fixture.Root |> refused
                 File.WriteAllText(license, "license")
                 let pose = Path.Combine(fixture.Root, "pose.png")
                 File.Delete pose
                 File.CreateSymbolicLink(pose, Path.Combine(fixture.Root, "green.png")) |> ignore
-                CompanionPack.load fixture.Root |> refused
+                CompanionPack.load CancellationToken.None fixture.Root |> refused
                 File.Delete pose
                 File.WriteAllBytes(pose, Array.zeroCreate (8 * 1024 * 1024 + 1))
-                CompanionPack.load fixture.Root |> refused
+                CompanionPack.load CancellationToken.None fixture.Root |> refused
                 fixture.Manifest(String.replicate 65537 " ")
-                CompanionPack.load fixture.Root |> refused
+                CompanionPack.load CancellationToken.None fixture.Root |> refused
             testCase "relative directories and symbolic link roots are refused"
             <| fun () ->
-                CompanionPack.load "relative" |> refused
+                CompanionPack.load CancellationToken.None "relative" |> refused
                 use fixture = new PackFixture()
                 let link = fixture.Root + "-link"
 
                 try
                     Directory.CreateSymbolicLink(link, fixture.Root) |> ignore
-                    CompanionPack.load link |> refused
+                    CompanionPack.load CancellationToken.None link |> refused
                 finally
                     Directory.Delete link
             testCase "reserved mode names are refused as pack and release IDs"
@@ -161,10 +161,13 @@ let private packTests =
                     for file in Directory.GetFiles fixture.Root do
                         File.Copy(file, Path.Combine(candidate, Path.GetFileName file))
 
-                    Expect.equal (CompanionPack.load candidate) (Error "Invalid companion ID.") id
+                    Expect.equal
+                        (CompanionPack.load CancellationToken.None candidate)
+                        (Error "Invalid companion ID.")
+                        id
 
                     Expect.equal
-                        (CompanionCatalog.discover root)
+                        (CompanionCatalog.discover CancellationToken.None root)
                         ([], [ "candidate: Invalid companion ID." ])
                         $"discovery rejects %s{id}"
 
@@ -183,7 +186,12 @@ let private packTests =
                 use fixture = new PackFixture()
                 let root = Path.Combine(fixture.Root, "catalog")
                 Directory.CreateDirectory root |> ignore
-                Expect.equal (CompanionCatalog.discover (Path.Combine(root, "missing"))) ([], []) "no installation"
+
+                Expect.equal
+                    (CompanionCatalog.discover CancellationToken.None (Path.Combine(root, "missing")))
+                    ([], [])
+                    "no installation"
+
                 let pack = fixture.Load()
 
                 let other =
@@ -199,7 +207,7 @@ let private packTests =
                 let installed =
                     CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
 
-                let packs, errors = CompanionCatalog.discover root
+                let packs, errors = CompanionCatalog.discover CancellationToken.None root
                 Expect.equal (List.map (fun (pack: CompanionPack) -> pack.Id) packs) [ "deepseek" ] "valid packs"
                 Expect.equal errors.Length 1 "nonfatal broken folder"
 
@@ -242,35 +250,82 @@ let private packTests =
                             let spec = release bytes
                             let root = Path.Combine(fixture.Root, "installed")
                             let pack = CompanionPackInstaller.installZipBytes root spec bytes |> ok
-                            Expect.equal pack.RootDirectory (Path.Combine(root, "deepseek")) "published paths"
-                            let replaced = CompanionPackInstaller.installZipBytes root spec bytes |> ok
-                            Expect.isTrue (File.Exists replaced.LicensePath) "replacement remains valid"
-                            Expect.equal (Directory.GetDirectories root |> Array.length) 1 "staging and backup removed"
+
+                            Expect.equal
+                                (pack.RootDirectory |> Path.GetDirectoryName)
+                                root
+                                "version resides beside the logical pack"
+
+                            Expect.equal
+                                (CompanionPack.load CancellationToken.None (Path.Combine(root, "deepseek")) |> ok)
+                                pack
+                                "active pointer resolves"
+
+                            Expect.isEmpty (Directory.GetDirectories(root, ".stage-*")) "staging removed"
                 ]
-            testCase "cancelling a validated replacement before publish removes only staging"
+            testCase "reinstalling identical archive bytes keeps one asset directory"
             <| fun () ->
                 use fixture = new PackFixture()
-                let destination = Path.Combine(fixture.Root, "installed")
-                let staging = Path.Combine(fixture.Root, ".stage-fixture")
-                Directory.CreateDirectory destination |> ignore
-                Directory.CreateDirectory staging |> ignore
-                File.WriteAllText(Path.Combine(destination, "original"), "installed")
+                let root = Path.Combine(fixture.Root, "installed")
+                let bytes = packZip fixture ""
+
+                let install () =
+                    CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
+
+                let first = install ()
+                let second = install ()
+                Expect.equal second.RootDirectory first.RootDirectory "same verified archive has one version"
+
+                Expect.sequenceEqual
+                    (Directory.GetDirectories(root, ".pack-*"))
+                    [ first.RootDirectory ]
+                    "one version on disk"
+
+                Expect.isEmpty (Directory.GetDirectories(root, ".stage-*")) "no private staging left"
+
+                let license = File.ReadAllBytes first.LicensePath
+                license[0] <- license[0] ^^^ 1uy
+                File.WriteAllBytes(first.LicensePath, license)
+                CompanionPackInstaller.installZipBytes root (release bytes) bytes |> refused
+                Expect.isEmpty (Directory.GetDirectories(root, ".stage-*")) "a changed version is not reused"
+
+            testCase "catalog discovery observes cancellation"
+            <| fun () ->
+                use fixture = new PackFixture()
+                use stop = new CancellationTokenSource()
+                stop.Cancel()
+
+                Expect.throwsT<OperationCanceledException>
+                    (fun () -> CompanionCatalog.discover stop.Token fixture.Root |> ignore)
+                    "cancelled discovery does not begin a decode"
+
+            testCase "cancelling at the publication boundary leaves the active revision intact"
+            <| fun () ->
+                use fixture = new PackFixture()
+                let root = Path.Combine(fixture.Root, "installed")
+                let destination = Path.Combine(root, "deepseek")
+                let bytes = packZip fixture ""
+
+                let installed =
+                    CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
+
+                let replacement = fixture.Load()
+
                 use stop = new CancellationTokenSource()
                 stop.Cancel()
 
                 Expect.throwsT<OperationCanceledException>
                     (fun () ->
-                        CompanionPackInstaller.publishValidated
-                            stop.Token
-                            staging
-                            staging
-                            destination
-                            CompanionPack.load
+                        CompanionPackInstaller.publishValidated stop.Token (String('a', 64)) destination replacement
                         |> ignore)
-                    "cancel at publish boundary"
+                    "cancellation reaches publication"
 
-                Expect.isTrue (File.Exists(Path.Combine(destination, "original"))) "previous installation survives"
-                Expect.isFalse (Directory.Exists staging) "staging removed"
+                Expect.equal (CompanionPack.load CancellationToken.None destination |> ok) installed "still active"
+
+                Expect.sequenceEqual
+                    (Directory.GetDirectories(root, ".pack-*"))
+                    [ installed.RootDirectory ]
+                    "no new version"
             testCase "pinned digest is validated before attempting ZIP parsing"
             <| fun () ->
                 let bytes = [| 1uy; 2uy |]
@@ -342,12 +397,20 @@ let private packTests =
                                 [| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |]
                             )
 
-                            CompanionPack.load fixture.Root |> refused
+                            CompanionPack.load CancellationToken.None fixture.Root |> refused
                             let invalid = packZip fixture ""
                             CompanionPackInstaller.installZipBytes root (release invalid) invalid |> refused
-                            let retained = CompanionPack.load installed.RootDirectory |> ok
+
+                            let retained =
+                                CompanionPack.load CancellationToken.None (Path.Combine(root, "deepseek")) |> ok
+
                             Expect.equal retained.AssetRevision installed.AssetRevision "working pack remains active"
-                            Expect.equal (Directory.GetDirectories root |> Array.length) 1 "invalid staging removed"
+                            Expect.isEmpty (Directory.GetDirectories(root, ".stage-*")) "invalid staging removed"
+
+                            Expect.equal
+                                (Directory.GetDirectories(root, ".pack-*") |> Array.toList)
+                                [ installed.RootDirectory ]
+                                "only the valid version remains"
                 ]
 
             testCase "PNG decoding rejects incomplete streams and dimensions outside the asset limit"
@@ -356,73 +419,16 @@ let private packTests =
                 let pose = Path.Combine(fixture.Root, "pose.png")
                 let original = File.ReadAllBytes pose
                 File.WriteAllBytes(pose, original[..40])
-                CompanionPack.load fixture.Root |> refused
+                CompanionPack.load CancellationToken.None fixture.Root |> refused
 
                 for width, height in [ 4097, 1; 1, 4097 ] do
                     writePng pose width height Colors.white false
-                    CompanionPack.load fixture.Root |> refused
+                    CompanionPack.load CancellationToken.None fixture.Root |> refused
 
                 writePng pose 4096 1 Colors.white false
                 fixture.Load() |> ignore
 
-            testList
-                "post-swap validation rollback"
-                [
-                    for nested in [ false; true ] do
-                        testCase (if nested then "nested pack" else "root pack")
-                        <| fun () ->
-                            use fixture = new PackFixture()
-                            let root = Path.Combine(fixture.Root, "installed")
-                            let bytes = packZip fixture ""
-
-                            let installed =
-                                CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
-
-                            writePng (Path.Combine(fixture.Root, "pose.png")) 32 48 Colors.magenta true
-
-                            for throws in [ false; true ] do
-                                let staging = Path.Combine(root, ".stage-test")
-
-                                let source =
-                                    if nested then
-                                        Path.Combine(staging, "deepseek")
-                                    else
-                                        staging
-
-                                Directory.CreateDirectory source |> ignore
-
-                                for file in Directory.GetFiles fixture.Root do
-                                    File.Copy(file, Path.Combine(source, Path.GetFileName file))
-
-                                let validate destination =
-                                    Expect.equal destination installed.RootDirectory "validation uses final paths"
-                                    let backup = CompanionPack.load source |> ok
-
-                                    Expect.equal
-                                        backup.AssetRevision
-                                        installed.AssetRevision
-                                        "backup intact until validation"
-
-                                    if throws then
-                                        raise (IOException "post-swap read failed")
-                                    else
-                                        File.WriteAllBytes(Path.Combine(destination, "pose.png"), [| 1uy |])
-                                        CompanionPack.load destination
-
-                                CompanionPackInstaller.publishValidated
-                                    CancellationToken.None
-                                    staging
-                                    source
-                                    installed.RootDirectory
-                                    validate
-                                |> refused
-
-                                let restored = CompanionPack.load installed.RootDirectory |> ok
-                                Expect.equal restored.AssetRevision installed.AssetRevision "previous pack restored"
-                                Expect.isFalse (Directory.Exists staging) "failed new pack removed"
-                ]
-
-            testCase "validated install succeeds when the old backup cannot be removed"
+            testCase "updates retain the previous reader snapshot without needing delete permissions"
             <| fun () ->
                 use fixture = new PackFixture()
                 let root = Path.Combine(fixture.Root, "installed")
@@ -431,6 +437,8 @@ let private packTests =
                 let installed =
                     CompanionPackInstaller.installZipBytes root (release bytes) bytes |> ok
 
+                let pose (pack: CompanionPack) = pack.Poses[PoseSlot.Natural]
+                let original = File.ReadAllBytes(pose installed)
                 let blocked = Path.Combine(installed.RootDirectory, "blocked")
                 Directory.CreateDirectory blocked |> ignore
                 let file = Path.Combine(blocked, "keep.txt")
@@ -445,7 +453,7 @@ let private packTests =
                         "fixture prevents backup deletion"
 
                     writePng (Path.Combine(fixture.Root, "pose.png")) 32 48 Colors.magenta true
-                    let updated = packZip fixture ""
+                    let updated = packZip fixture "deepseek/"
 
                     let active =
                         CompanionPackInstaller.installZipBytes root (release updated) updated |> ok
@@ -453,13 +461,13 @@ let private packTests =
                     Expect.notEqual active.AssetRevision installed.AssetRevision "new artwork committed"
 
                     Expect.equal
-                        (fixture.Load()).AssetRevision
-                        active.AssetRevision
-                        "reported success matches active pack"
+                        (CompanionPack.load CancellationToken.None (Path.Combine(root, "deepseek")) |> ok)
+                        active
+                        "new readers see the published snapshot"
 
-                    Expect.isNonEmpty
-                        (Directory.GetDirectories(root, ".stage-*"))
-                        "unremovable backup retained for cleanup"
+                    Expect.equal (File.ReadAllBytes(pose installed)) original "old readers retain their original asset"
+                    Expect.isTrue (File.Exists file) "undeletable files in the old version are retained"
+                    Expect.isEmpty (Directory.GetDirectories(root, ".stage-*")) "staging is not retained"
                 finally
                     for directory in Directory.GetDirectories(root, "blocked", SearchOption.AllDirectories) do
                         File.SetUnixFileMode(directory, permissions)
@@ -502,16 +510,6 @@ let private packTests =
 
                 CompanionPackInstaller.installZipBytes fixture.Root (release huge) huge
                 |> refused
-            testCase "release ID mismatch leaves existing installation intact"
-            <| fun () ->
-                use fixture = new PackFixture()
-                let bytes = packZip fixture ""
-                let spec = { release bytes with Id = "claude" }
-
-                CompanionPackInstaller.installZipBytes (Path.Combine(fixture.Root, "installed")) spec bytes
-                |> refused
-
-                Expect.isTrue (File.Exists(Path.Combine(fixture.Root, "pack.json"))) "source intact"
             testCaseAsync "download refuses HTTP and propagates offline errors"
             <| async {
                 let mutable calls = 0
@@ -843,19 +841,43 @@ let tests =
 
                         let original = File.ReadAllBytes installed.Poses[PoseSlot.Natural]
 
+                        let marker = Path.Combine(fixture.Root, ".current")
+                        File.WriteAllText(marker, "untrusted pointer")
+                        let withPointer = packZip fixture ""
+                        File.Delete marker
+
                         fixture.Manifest(
                             manifest.Replace("\"id\":\"deepseek\"", "\"id\":\"claude\"", StringComparison.Ordinal)
                         )
 
-                        let invalid = packZip fixture ""
-                        CompanionPackInstaller.installZipBytes root (release invalid) invalid |> refused
+                        let mismatchedId = packZip fixture ""
 
-                        Expect.sequenceEqual
+                        for invalid, error in
+                            [
+                                mismatchedId, "Archive character ID does not match its release."
+                                withPointer, "Companion archives cannot contain an installed revision pointer."
+                            ] do
+                            Expect.equal
+                                (CompanionPackInstaller.installZipBytes root (release invalid) invalid)
+                                (Error error)
+                                "invalid update refused before publication"
+
+                            Expect.equal
+                                (CompanionPack.load CancellationToken.None (Path.Combine(root, "deepseek")) |> ok)
+                                installed
+                                "the previous revision is still active"
+
+                            Expect.isEmpty (Directory.GetDirectories(root, ".stage-*")) "no staging remnants"
+
+                            Expect.sequenceEqual
+                                (Directory.GetDirectories(root, ".pack-*"))
+                                [ installed.RootDirectory ]
+                                "invalid updates never publish a version"
+
+                        Expect.equal
                             (File.ReadAllBytes installed.Poses[PoseSlot.Natural])
                             original
-                            "original installation retained"
-
-                        Expect.equal (Directory.GetDirectories root |> Array.length) 1 "no staging remnants"
+                            "original asset bytes are retained"
                     testCaseAsync "HTTPS fetch installs verified bytes and forwards cancellation token"
                     <| async {
                         use fixture = new PackFixture()

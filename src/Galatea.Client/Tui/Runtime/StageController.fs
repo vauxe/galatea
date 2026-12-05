@@ -233,7 +233,7 @@ module internal StageController =
             CatalogDiscovery(
                 (fun () ->
                     companionsDirectory
-                    |> Option.map CompanionCatalog.discover
+                    |> Option.map (CompanionCatalog.discover cancellation)
                     |> Option.defaultValue ([], [])),
                 enqueue,
                 (fun catalog ->

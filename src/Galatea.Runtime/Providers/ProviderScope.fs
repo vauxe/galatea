@@ -114,7 +114,7 @@ module internal Credentials =
 
 module internal ImageFiles =
     /// One snapshot per file; repeated occurrences still consume their full wire share.
-    let load maximum present (files: SessionId -> FileRef -> Stream) (request: ModelRequest) =
+    let load maximum imageDetail (files: SessionId -> FileRef -> Stream) (request: ModelRequest) =
         let rec read remaining images references =
             match references with
             | [] -> Ok images
@@ -124,13 +124,13 @@ module internal ImageFiles =
                         use input = files session file
                         let length = input.Length
 
-                        if present && length > remaining / int64 copies then
+                        if length > remaining / int64 copies then
                             Error(
                                 Fault.create
                                     ProviderErrorKind.ContextLimit
                                     $"Request images exceed the {maximum}-byte limit."
                             )
-                        elif present then
+                        else
                             let bytes = Array.zeroCreate<byte>(int length)
                             input.ReadExactly bytes
 
@@ -138,8 +138,6 @@ module internal ImageFiles =
                                 raise (IOException "Image file changed while reading.")
 
                             Ok(Ok bytes, length * int64 copies)
-                        else
-                            Ok(Ok Array.empty, 0L)
                     with
                     | :? IOException
                     | :? UnauthorizedAccessException as error -> Ok(Error error.Message, 0L)
@@ -148,44 +146,64 @@ module internal ImageFiles =
                 | Error failure -> Error failure
                 | Ok(value, used) -> read (remaining - used) (Map.add key value images) rest
 
-        read maximum Map.empty (Blocks.references request)
+        match imageDetail with
+        | Some _ -> read maximum Map.empty (Blocks.references request)
+        | None -> Ok Map.empty
 
 /// Shares each account binding across Sessions that use the same registration file.
 type internal RegistrationSources
     (createSource: string -> Result<ChatGptAuth.Source option, ProviderError * string option>) =
     let gate = obj ()
-    let sources = Dictionary<string, ChatGptAuth.Source>(StringComparer.Ordinal)
+
+    let sources =
+        Dictionary<string, Lazy<Result<ChatGptAuth.Source, ProviderError>>>(StringComparer.Ordinal)
 
     let paths = Dictionary<string, string>(StringComparer.Ordinal)
 
     member _.Get(path: string) =
-        lock gate (fun () ->
-            ChatGptCredentials.canonicalPath path
-            |> Result.mapError ProviderErrors.localError
-            |> Result.bind (fun canonical ->
-                match paths.TryGetValue path with
-                | true, original when original <> canonical ->
-                    Error(
-                        ProviderErrors.localError
-                            "The ChatGPT registration path changed. Run /stop-host and reconnect."
-                    )
-                | _ ->
-                    paths[path] <- canonical
+        ChatGptCredentials.canonicalPath path
+        |> Result.mapError ProviderErrors.localError
+        |> Result.bind (fun canonical ->
+            let source =
+                lock gate (fun () ->
+                    match paths.TryGetValue path with
+                    | true, original when original <> canonical ->
+                        Error(
+                            ProviderErrors.localError
+                                "The ChatGPT registration path changed. Run /stop-host and reconnect."
+                        )
+                    | _ ->
+                        paths[path] <- canonical
 
-                    match sources.TryGetValue canonical with
-                    | true, value -> Ok(canonical, value)
-                    | false, _ ->
-                        match createSource canonical with
-                        | Error(error, _) -> Error { error with started = false }
-                        | Ok None -> Error(Credentials.missingRegistration canonical)
-                        | Ok(Some value) ->
+                        match sources.TryGetValue canonical with
+                        | true, value -> Ok value
+                        | false, _ ->
+                            let value =
+                                lazy
+                                    (match createSource canonical with
+                                     | Error(error, _) -> Error { error with started = false }
+                                     | Ok None -> Error(Credentials.missingRegistration canonical)
+                                     | Ok(Some source) -> Ok source)
+
                             sources.Add(canonical, value)
-                            Ok(canonical, value)))
+                            Ok value)
+
+            source
+            |> Result.bind (fun value ->
+                match value.Value with
+                | Ok source -> Ok(canonical, source)
+                | Error error ->
+                    lock gate (fun () ->
+                        match sources.TryGetValue canonical with
+                        | true, current when Object.ReferenceEquals(current, value) ->
+                            sources.Remove canonical |> ignore
+                        | _ -> ())
+
+                    Error error))
 
 module ProviderScope =
     let private keyLength = 32
     let private keyMode = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
-    let private processKey = lazy (RandomNumberGenerator.GetBytes keyLength)
 
     [<DllImport("libc", SetLastError = true)>]
     extern int private link(string source, string target)
@@ -412,10 +430,7 @@ module ProviderScope =
                             }
 
                         let render =
-                            let present =
-                                ModelCapabilities.imageDetail configuration model.model |> Option.isSome
-
-                            ImageFiles.load ContentMedia.maximumAttachmentBytes present files request
+                            ImageFiles.load ContentMedia.maximumAttachmentBytes model.imageDetail files request
                             |> Result.bind (fun images ->
                                 let body =
                                     match dialect with
@@ -427,7 +442,7 @@ module ProviderScope =
                                 |> Result.map (fun json ->
                                     {
                                         json = json
-                                        hasImages = present && not images.IsEmpty
+                                        hasImages = images |> Map.exists (fun _ -> Result.isOk)
                                     }))
 
                         match render with
@@ -461,21 +476,3 @@ module ProviderScope =
             native (ProviderKinds.dialect configuration.kind) settings request onDelta cancellation
 
         fun settings -> { stream = stream settings }
-
-    let internal createWithKeyAndTransport key transport configuration files sources =
-        createAdapter (fun () -> Some key) false transport configuration files sources
-
-    let internal createWithTransport transport configuration files sources =
-        createWithKeyAndTransport processKey.Value transport configuration files sources
-
-    let internal createWithScopeKey key suppressThinking configuration files sources =
-        createAdapter key suppressThinking ProviderHttpStream.read configuration files sources
-
-    let internal createWithSource configuration files createSource =
-        createWithTransport ProviderHttpStream.read configuration files (RegistrationSources createSource)
-
-    let create configuration files =
-        let openFile session file =
-            new MemoryStream((files session file: byte array), false) :> Stream
-
-        createWithSource configuration openFile ChatGptAuth.createSource

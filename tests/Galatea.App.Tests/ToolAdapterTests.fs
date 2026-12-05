@@ -388,7 +388,10 @@ let private atomicWriteTests =
                         Expect.equal (File.ReadAllText path) value "published via search descriptor"
 
                     File.WriteAllText(path, "external")
-                    Expect.isError (h.tracker.VerifyUnchanged(h.context.session, path)) "recorded published bytes"
+
+                    Expect.isError
+                        (h.tracker.WithWriteFile(h.context.session, path, false, fun _ _ _ bytes -> Ok bytes))
+                        "recorded published bytes"
                 finally
                     File.SetUnixFileMode(directory, enum 0o700)
             }
@@ -399,7 +402,7 @@ let private atomicWriteTests =
                 let path = Path.Combine(h.directory, "synced")
                 let bytes = Encoding.UTF8.GetBytes "new"
                 File.WriteAllText(path, "old")
-                h.tracker.Record(h.context.session, path, Encoding.UTF8.GetBytes "old")
+                h.tracker.PrepareRecord (h.context.session, path, Encoding.UTF8.GetBytes "old") ()
                 let mutable inGate = false
 
                 let sync _ =
@@ -413,37 +416,83 @@ let private atomicWriteTests =
                         publish ()
 
                         Expect.equal
-                            (h.tracker.VerifyUnchanged(h.context.session, path))
+                            (h.tracker.WithWriteFile(h.context.session, path, false, fun _ _ _ bytes -> Ok bytes))
                             (Ok(Some bytes))
                             "fingerprint inside gate"
                     finally
                         inGate <- false
 
-                Expect.throwsT<IOException>
-                    (fun () ->
-                        SafeFs.withFileParent path false (fun parent name ->
-                            let entry = Galatea.UnixFileStatus.statusAt parent name
+                let publication =
+                    SafeFs.withFileParent path false (fun parent name ->
+                        let entry = Galatea.UnixFileStatus.revisionAt parent name
 
-                            let context =
-                                { h.context with
-                                    commitObservation = commit
-                                }
+                        let context =
+                            { h.context with
+                                commitObservation = commit
+                            }
 
-                            FileTools.writeAtomic
-                                sync
-                                context
-                                h.tracker
-                                path
-                                parent
-                                name
-                                entry
-                                bytes
-                                CancellationToken.None
-                            |> ignore))
-                    "post-publication sync error is reported"
+                        FileTools.writeAtomic
+                            sync
+                            context
+                            h.tracker
+                            path
+                            parent
+                            name
+                            entry
+                            (Some(Encoding.UTF8.GetBytes "old"))
+                            bytes
+                            CancellationToken.None)
+
+                Expect.equal
+                    publication
+                    (Ok(WorkspacePublication.SyncFailed "directory sync failed"))
+                    "the already committed write preserves its distinct outcome"
 
                 Expect.equal (File.ReadAllBytes path) bytes "rename succeeded"
-                Expect.equal (h.tracker.VerifyUnchanged(h.context.session, path)) (Ok(Some bytes)) "new fingerprint"
+
+                Expect.equal
+                    (h.tracker.WithWriteFile(h.context.session, path, false, fun _ _ _ bytes -> Ok bytes))
+                    (Ok(Some bytes))
+                    "new fingerprint"
+            }
+
+        fileCase "an external save before publication is preserved"
+        <| fun h ->
+            task {
+                let path = Path.Combine(h.directory, "external.txt")
+                File.WriteAllText(path, "initial text")
+                h.tracker.PrepareRecord (h.context.session, path, Encoding.UTF8.GetBytes "initial text") ()
+
+                let editorText = "external txt"
+
+                let context =
+                    { h.context with
+                        commitObservation =
+                            fun commit ->
+                                File.WriteAllText(path, editorText)
+                                File.SetLastWriteTimeUtc(path, DateTime.UnixEpoch)
+                                commit ()
+                    }
+
+                let! result =
+                    (FileTools.edit h.tracker).run
+                        context
+                        (args (
+                            TestJson.objectValue
+                                [
+                                    "path", box "external.txt"
+                                    "old_string", box "initial text"
+                                    "new_string", box "replacement"
+                                ]
+                        ))
+                        CancellationToken.None
+
+                Expect.stringContains
+                    (failedText result.outcome)
+                    "changed before publication"
+                    "reject stale prepared edit"
+
+                Expect.equal (File.ReadAllText path) editorText "same-size external save remains intact"
             }
 
         fileCase "a replaced ancestor cannot redirect a prepared file or its cleanup"
@@ -583,6 +632,7 @@ let private atomicWriteTests =
         fileCase "atomic write prepares its temporary file before acquiring the commit gate"
         <| fun h ->
             task {
+                File.WriteAllText(Path.Combine(h.directory, "a.txt"), String('x', 2_000_000))
                 let mutable prepared = false
 
                 let context =
@@ -596,8 +646,15 @@ let private atomicWriteTests =
                                     "prepared"
                                     "the complete file exists before commit"
 
-                                prepared <- true
+                                let allocated = GC.GetAllocatedBytesForCurrentThread()
                                 commit ()
+
+                                Expect.isLessThan
+                                    (GC.GetAllocatedBytesForCurrentThread() - allocated)
+                                    65536L
+                                    "publication does not buffer source bytes under the commit gate"
+
+                                prepared <- true
                     }
 
                 let! result =
@@ -661,6 +718,34 @@ let private readTests =
                 Expect.stringContains (failedText past) "past the end" "an offset past the end is refused"
             }
 
+        fileCase "a large explicit read window stops at its encoded page budget"
+        <| fun h ->
+            task {
+                let path = Path.Combine(h.directory, "large.txt")
+                File.WriteAllText(path, String('\n', 2_000_000))
+
+                let read offset =
+                    run
+                        (Composition.readFile h.tracker)
+                        h
+                        (TestJson.objectValue
+                            [ "path", box "large.txt"; "offset", box offset; "limit", box Int32.MaxValue ])
+
+                let! first = read 1
+                let page = returnedText first
+                let lines = page.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                Expect.isLessThanOrEqual (Encoding.UTF8.GetByteCount page) FileText.maximumPageBytes "page fits"
+                let next = lines.Length
+
+                Expect.equal
+                    lines[lines.Length - 1]
+                    $"(More lines follow. Continue with offset %d{next}.)"
+                    "exact next offset"
+
+                let! second = read next
+                Expect.stringStarts (returnedText second) $"%6d{next}\t\n" "no skipped row"
+            }
+
         fileCase "text read preserves UTF-8 and the fingerprint across the sample boundary"
         <| fun h ->
             task {
@@ -677,7 +762,7 @@ let private readTests =
                 Expect.equal (returnedText window) "     2\t界end\n" "the sampled byte and remaining UTF-8 bytes join"
 
                 Expect.equal
-                    (h.tracker.VerifyUnchanged(h.context.session, path))
+                    (h.tracker.WithWriteFile(h.context.session, path, false, fun _ _ _ bytes -> Ok bytes))
                     (Ok(Some bytes))
                     "full content observed"
             }
@@ -759,14 +844,6 @@ let private readTests =
                     Expect.equal mediaType "image/png" "the media type is kept"
                     let saved = File.ReadAllBytes(Path.Combine(h.sessionDirectory, file))
                     Expect.equal saved bytes "the prepared image is saved in the Session"
-
-                    let images = Map.ofList [ (h.context.session, FileRef file), Ok saved ]
-                    let reply = TaskReply.Finished outcome
-
-                    Expect.equal
-                        (Blocks.ofReply images h.context.session reply)
-                        [ Block.Text text; Block.Image(mediaType, saved) ]
-                        "a vision-capable Session request presents the same saved image"
                 | other -> failtestf "unexpected image outcome: %O" other
             }
 
@@ -2456,9 +2533,15 @@ let private shellTests =
 
                 let row = store.CreateTask(session.id, call, TaskState.Running, message.message.id)
                 let config = HostConfig.defaults store (fun _ -> failtest "unused") []
+                let owner = ScheduleOwner()
+
+                use _owner =
+                    { new IDisposable with
+                        member _.Dispose() = owner.Complete()
+                    }
 
                 use runner =
-                    new HostTaskRunner(store, { config with maxTasks = 1 }, CancellationToken.None)
+                    new HostTaskRunner(store, { config with maxTasks = 1 }, CancellationToken.None, owner)
 
                 let failure = IOException "injected task log I/O error"
                 let mutable settled = None
@@ -3134,18 +3217,25 @@ let private propertyTests =
                 Prop.forAll windowCase (fun (lines, offset, limit) ->
                     let count = lines.Length
 
-                    match FileText.window offset limit lines with
-                    | LineWindow.Empty -> count = 0
-                    | LineWindow.PastEnd n -> n = count && count > 0 && offset > count
-                    | LineWindow.Lines(shown, next) ->
-                        let last = min count (offset + limit - 1)
+                    let expected =
+                        if count = 0 then
+                            Ok "(The file is empty.)"
+                        elif offset > count then
+                            Error $"The file has %d{count} lines; offset %d{offset} is past the end."
+                        else
+                            let last = min count (offset + limit - 1)
 
-                        shown = [ for number in offset..last -> number, lines[number - 1] ]
-                        && next =
-                            (if count >= offset + limit then
-                                 Some(offset + limit)
-                             else
-                                 None))
+                            [
+                                for number in offset..last do
+                                    $"%6d{number}\t%s{lines[number - 1]}\n"
+                                if last < count then
+                                    $"(More lines follow. Continue with offset %d{last + 1}.)\n"
+                            ]
+                            |> String.concat ""
+                            |> Ok
+
+                    let bytes = Encoding.UTF8.GetBytes(String.concat "\n" lines)
+                    FileText.renderPage "file" offset limit bytes CancellationToken.None = expected)
             )
 
         testCase "relative paths resolve like a walk from the working directory"
@@ -3585,7 +3675,7 @@ let private diffTests =
                         "no patch was saved"
 
                     Expect.equal
-                        (h.tracker.VerifyUnchanged(h.context.session, path))
+                        (h.tracker.WithWriteFile(h.context.session, path, false, fun _ _ _ bytes -> Ok bytes))
                         (Ok None)
                         "tracker has no committed observation"
                 }

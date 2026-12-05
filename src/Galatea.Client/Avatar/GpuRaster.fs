@@ -30,6 +30,9 @@ module GpuCompletion =
 
 /// Offscreen graphics and adaptive character matching through wgpu-native.
 module GpuRaster =
+    [<Literal>]
+    let private viewportUnavailable = -1
+
     let internal multiplyMorphRgb (weight: float32) (diffuse: Vector4) (texture: Vector4) =
         let rgb (value: Vector4) = Vector3(value.X, value.Y, value.Z)
 
@@ -250,14 +253,14 @@ module GpuRaster =
 
     /// Graphics pixels cover each cell at its reported pixel size, scaled down uniformly to fit
     /// 8,388,608 pixels and 8192 pixels per side.
-    let graphicsOutputSize columns rows (cellPixelWidth: int) (cellPixelHeight: int) =
+    let private graphicsOutputSizeFor maximumPixels columns rows (cellPixelWidth: int) (cellPixelHeight: int) =
         let width = int64 columns * int64 (Math.Clamp(cellPixelWidth, 1, 128))
         let height = int64 rows * int64 (Math.Clamp(cellPixelHeight, 1, 255))
 
         let scale =
             [
                 1.0
-                sqrt (8_388_608.0 / float (width * height))
+                sqrt (float (min 8_388_608 maximumPixels) / float (width * height))
                 8192.0 / float width
                 8192.0 / float height
             ]
@@ -267,6 +270,9 @@ module GpuRaster =
             int width, int height
         else
             max 1 (int (float width * scale)), max 1 (int (float height * scale))
+
+    let graphicsOutputSize columns rows cellPixelWidth cellPixelHeight =
+        graphicsOutputSizeFor 8_388_608 columns rows cellPixelWidth cellPixelHeight
 
     let private nativeText (handle: Handle) read =
         let text =
@@ -888,6 +894,29 @@ module GpuRaster =
                 HeadForward = headFwd
             )
 
+        let requireViewport status =
+            if status = viewportUnavailable then
+                invalidOp "Avatar viewport exceeds the GPU frame budget or device limits."
+
+            check status
+
+        let checkSubmission status =
+            if status = 0 then
+                Native.avatar_gpu_cancel_cells handle
+                check status
+
+        let waitReadback token =
+            GpuCompletion.wait
+                (fun () ->
+                    let status = Native.avatar_gpu_wait_cells handle
+
+                    if status < 0 then
+                        check 0
+
+                    status = 1)
+                token
+                (TimeSpan.FromSeconds 10.)
+
         member _.Description = description
         member _.IsSoftware = isSoftware
         member _.Anisotropy = anisotropy
@@ -920,51 +949,48 @@ module GpuRaster =
 
             token.ThrowIfCancellationRequested()
             let mutable parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
-            let frame = new CellFrame(columns, rows)
 
-            try
+            let submitted =
                 if capture then
-                    Native.avatar_gpu_submit_capture (handle, columns, rows, &parameters) |> check
+                    Native.avatar_gpu_submit_capture (handle, columns, rows, &parameters)
                 else
-                    Native.avatar_gpu_submit_cells (handle, 0n, columns, rows, &parameters) |> check
+                    Native.avatar_gpu_submit_cells (handle, 0n, columns, rows, &parameters)
 
-                let samples =
+            if submitted = viewportUnavailable then
+                new CellFrame(columns, rows, unavailable = true), Array.empty
+            else
+                checkSubmission submitted
+                let frame = new CellFrame(columns, rows)
+
+                try
+                    let samples =
+                        if capture then
+                            Array.zeroCreate<uint32>(columns * rows * 128 * 2)
+                        else
+                            Array.empty
+
+                    waitReadback token
+
+                    let bytes = unativeint (columns * rows * 20)
+
                     if capture then
-                        Array.zeroCreate<uint32>(columns * rows * 128 * 2)
+                        Native.avatar_gpu_collect_capture (
+                            handle,
+                            frame.Buffer,
+                            bytes,
+                            samples,
+                            unativeint (samples.Length * 4)
+                        )
+                        |> check
                     else
-                        Array.empty
+                        Native.avatar_gpu_collect_cells (handle, frame.Buffer, bytes) |> check
 
-                GpuCompletion.wait
-                    (fun () ->
-                        let status = Native.avatar_gpu_wait_cells handle
-
-                        if status < 0 then
-                            check 0
-
-                        status = 1)
-                    token
-                    (TimeSpan.FromSeconds 10.)
-
-                let bytes = unativeint (columns * rows * 20)
-
-                if capture then
-                    Native.avatar_gpu_collect_capture (
-                        handle,
-                        frame.Buffer,
-                        bytes,
-                        samples,
-                        unativeint (samples.Length * 4)
-                    )
-                    |> check
-                else
-                    Native.avatar_gpu_collect_cells (handle, frame.Buffer, bytes) |> check
-
-                GC.KeepAlive(handle)
-                frame, samples
-            with _ ->
-                Native.avatar_gpu_cancel_cells handle
-                (frame :> IDisposable).Dispose()
-                reraise ()
+                    GC.KeepAlive(handle)
+                    frame, samples
+                with _ ->
+                    Native.avatar_gpu_cancel_cells handle
+                    (frame :> IDisposable).Dispose()
+                    reraise ()
 
         member this.RenderFrame(state, pose, columns, rows, ?cancellationToken: CancellationToken) =
             this.Render(state, pose, columns, rows, false, defaultArg cancellationToken CancellationToken.None)
@@ -980,37 +1006,35 @@ module GpuRaster =
                 rows: int,
                 cellPixelWidth: int,
                 cellPixelHeight: int,
-                encodeUtf8: int -> int -> uint32 array -> struct (byte array * int),
+                encodeUtf8: int -> int -> uint32 array -> struct (byte array * int) voption,
                 token: CancellationToken,
+                ?maximumPixels: int,
                 ?graphicsFormat: GraphicsFormat
             ) =
             requireOwner ()
-            let width, height = graphicsOutputSize columns rows cellPixelWidth cellPixelHeight
-            let sampleLen = width * height * 2
-            let rented = ArrayPool<uint32>.Shared.Rent sampleLen
+            ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
+            token.ThrowIfCancellationRequested()
 
-            try
+            let width, height =
+                graphicsOutputSizeFor (defaultArg maximumPixels 8_388_608) columns rows cellPixelWidth cellPixelHeight
+
+            let mutable parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
+
+            let submitted =
+                Native.avatar_gpu_submit_graphics (handle, columns, rows, width, height, &parameters)
+
+            if submitted = viewportUnavailable then
+                new CellFrame(columns, rows, unavailable = true)
+            else
+                checkSubmission submitted
                 let frame = new CellFrame(columns, rows, ?graphicsFormat = graphicsFormat)
 
                 try
-                    ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
-                    token.ThrowIfCancellationRequested()
-                    let mutable parameters = prepare state (pose ()) (columns * 8) (rows * 16) 1.f
+                    let sampleLen = width * height * 2
+                    let rented = ArrayPool<uint32>.Shared.Rent sampleLen
 
                     try
-                        Native.avatar_gpu_submit_graphics (handle, columns, rows, width, height, &parameters)
-                        |> check
-
-                        GpuCompletion.wait
-                            (fun () ->
-                                let status = Native.avatar_gpu_wait_cells handle
-
-                                if status < 0 then
-                                    check 0
-
-                                status = 1)
-                            token
-                            (TimeSpan.FromSeconds 10.)
+                        waitReadback token
 
                         Native.avatar_gpu_collect_capture (
                             handle,
@@ -1022,18 +1046,18 @@ module GpuRaster =
                         |> check
 
                         GC.KeepAlive(handle)
-                    with _ ->
-                        Native.avatar_gpu_cancel_cells handle
-                        reraise ()
 
-                    let struct (utf8Buf, utf8Len) = encodeUtf8 width height rented
-                    frame.SetGraphicsUtf8(utf8Buf, utf8Len)
-                    frame
+                        match encodeUtf8 width height rented with
+                        | ValueSome(struct (bytes, length)) -> frame.SetGraphicsUtf8(bytes, length)
+                        | ValueNone -> ()
+
+                        frame
+                    finally
+                        ArrayPool<uint32>.Shared.Return rented
                 with _ ->
+                    Native.avatar_gpu_cancel_cells handle
                     (frame :> IDisposable).Dispose()
                     reraise ()
-            finally
-                ArrayPool<uint32>.Shared.Return rented
 
         /// Pixel output skips glyph matching. The caller must dispose the returned frame.
         member _.RenderPixels(state, pose: unit -> Pose, width, height, ?cancellationToken: CancellationToken) =
@@ -1057,21 +1081,13 @@ module GpuRaster =
             let mutable frame: PixelFrame option = None
 
             try
-                Native.avatar_gpu_submit_pixels (handle, width, height, &parameters) |> check
+                Native.avatar_gpu_submit_pixels (handle, width, height, &parameters)
+                |> requireViewport
 
                 let owned = new PixelFrame(width, height)
                 frame <- Some owned
 
-                GpuCompletion.wait
-                    (fun () ->
-                        let status = Native.avatar_gpu_wait_cells handle
-
-                        if status < 0 then
-                            check 0
-
-                        status = 1)
-                    token
-                    (TimeSpan.FromSeconds 10.)
+                waitReadback token
 
                 Native.avatar_gpu_collect_pixels (handle, owned.Buffer, unativeint (width * height * 8))
                 |> check
@@ -1089,6 +1105,9 @@ module GpuRaster =
                 this.Render(state, pose, columns, rows, true, defaultArg cancellationToken CancellationToken.None)
 
             use owned = frame
+
+            if owned.IsUnavailable then
+                requireViewport viewportUnavailable
 
             {
                 Columns = columns

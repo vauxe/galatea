@@ -48,10 +48,14 @@ let private withBackend maximum action =
             use stop = new CancellationTokenSource()
 
             let server =
-                TestAgentBackend.standalone
+                AgentBackend.startWithClock
+                    TimeProvider.System
+                    maximum
                     Fixtures.services
                     directory
-                    (fun _ -> SocketInput.create directory maximum ignore)
+                    None
+                    ignore
+                    ignore
                     stop.Token
 
             return!
@@ -101,7 +105,7 @@ let private greeting instance =
         HostEvent.Host
             {
                 instance = instance
-                mode = HostMode.Shared
+
             }
     )
 
@@ -110,11 +114,11 @@ let private handlers instance request =
         request = request
         failed = ignore
         stop = ignore
-        sessionDetail = fun _ -> None
+        withSessionDetail = fun (_, register) -> register None
         snapshots = fun () -> [ greeting instance ]
     }
 
-let private subscriptionHandoff socket =
+let private subscriptionHandoff () =
     withDirectory "Group-handoff-" (fun directory ->
         task {
             use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
@@ -147,19 +151,7 @@ let private subscriptionHandoff socket =
 
                 ServerFrame.Event(HostEvent.GroupMessage(group, None, "user", message))
 
-            let connection =
-                TaskCompletionSource<IClientConnection>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-            let finished =
-                TaskCompletionSource<Result<unit, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-            use transport: ClientTransport =
-                if socket then
-                    SocketInput.create directory 1 ignore
-                else
-                    InProcessTransport.create (fun client _ _ ->
-                        connection.SetResult client
-                        finished.Task)
+            use transport = SocketInput.create directory 1 ignore
 
             let handle request cancellation =
                 task {
@@ -202,15 +194,9 @@ let private subscriptionHandoff socket =
             let running = transport.Run(handlers transport.Instance handle, stop.Token)
 
             try
-                let! client =
-                    task {
-                        if socket then
-                            let! path = ready directory running
-                            let! attached = SocketClientConnection.Attach(directory, path, stop.Token)
-                            return attached |> ok
-                        else
-                            return! connection.Task.WaitAsync(stop.Token)
-                    }
+                let! path = ready directory running
+                let! attached = SocketClientConnection.Attach(directory, path, stop.Token)
+                let client = attached |> ok
 
                 let read () =
                     task {
@@ -281,7 +267,6 @@ let private subscriptionHandoff socket =
 
                 do! client.Close()
             finally
-                finished.TrySetResult(Ok()) |> ignore
                 stop.Cancel()
 
             let! _ = running.WaitAsync(TimeSpan.FromSeconds 5.)
@@ -294,15 +279,14 @@ let private integration =
         [
             testCaseTask
                 "socket Group posts during snapshot handoff are delivered without holding the publication lock"
-                (fun () -> subscriptionHandoff true)
-            testCaseTask
-                "in-process Group posts during snapshot handoff are delivered without holding the publication lock"
-                (fun () -> subscriptionHandoff false)
+                subscriptionHandoff
             testCaseTask "socket publication atomically replaces a stale path with a private listener" (fun () ->
                 withDirectory "socket-publication-" (fun directory ->
                     task {
                         use _claim = BackendDiscovery.claimSupervisor directory |> ok
                         let path = leaveStaleSocket directory
+                        Expect.isFalse (hasSharedHost directory) "the stale socket is not listening"
+                        Expect.isTrue (File.Exists path) "discovery leaves replacement to the socket owner"
 
                         let inode () =
                             match BackendDiscovery.verifySocket directory path |> ok with
@@ -415,7 +399,8 @@ let private integration =
                                 stream
                                 reader
                                 "bad"
-                                """{"v":2,"type":"request","id":"bad","op":"session.list","args":{"unknown":true,"include_ended":false,"attention_only":false}}"""
+                                (TestJson.currentFrame
+                                    """{"type":"request","id":"bad","op":"session.list","args":{"unknown":true,"include_ended":false,"attention_only":false}}""")
 
                         Expect.equal (kind invalid) "error" "an invalid request receives a problem"
 
@@ -430,7 +415,7 @@ let private integration =
                             TestJson.text (
                                 TestJson.objectValue
                                     [
-                                        "v", box (2)
+                                        "v", box (FrameCodec.version)
                                         "type", box ("request")
                                         "id", box ("unicode")
                                         "op", box ("session.message")
@@ -474,7 +459,7 @@ let private integration =
 
                         Expect.isTrue refused "overflow receives a problem before closure"
                     }))
-            testCaseTask "a Session rename during connect follows the initial snapshot exactly once" (fun () ->
+            testCaseTask "Session updates follow the greeting and subscription baseline" (fun () ->
                 withDirectory "socket-snapshot-" (fun directory ->
                     task {
                         use _claim = BackendDiscovery.claimSupervisor directory |> ok
@@ -520,9 +505,29 @@ let private integration =
                         let renaming =
                             TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously)
 
+                        let baselineReady =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let registerBaseline =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
                         let server =
                             transport.Run(
                                 { handlers transport.Instance (ClientHandlers.respond (AgentRequests.handle service)) with
+                                    withSessionDetail =
+                                        fun (id, register) ->
+                                            service.WithSessionDetail(
+                                                id,
+                                                fun detail ->
+                                                    baselineReady.SetResult()
+
+                                                    registerBaseline.Task
+                                                        .WaitAsync(stop.Token)
+                                                        .GetAwaiter()
+                                                        .GetResult()
+
+                                                    register detail
+                                            )
                                     snapshots =
                                         fun () ->
                                             try
@@ -531,7 +536,7 @@ let private integration =
                                                 let competing =
                                                     Task.Run(fun () ->
                                                         attempted.Set()
-                                                        transport.ReadPublication(fun () -> ()))
+                                                        transport.PublishPrepared(fun () -> []))
 
                                                 Expect.isTrue
                                                     (attempted.Wait(TimeSpan.FromSeconds 3.))
@@ -568,7 +573,7 @@ let private integration =
                                                     "Rename commits while connect holds the publication lock"
 
                                                 renaming.SetResult rename
-                                                AgentRequests.snapshots service transport.Mode ()
+                                                AgentRequests.snapshots service ()
                                             with error ->
                                                 renaming.TrySetException error |> ignore
                                                 reraise ()
@@ -591,7 +596,8 @@ let private integration =
                                                 let! line = receive reader stop.Token
 
                                                 return
-                                                    ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes line |> ok
+                                                    ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes line
+                                                    |> ok
                                             }
 
                                         let! host = read ()
@@ -608,7 +614,6 @@ let private integration =
                                                     return failtestf "Expected Session snapshot, got %O" notification
                                             }
 
-                                        let! initial = title ()
                                         let! notice = read ()
 
                                         Expect.equal
@@ -624,12 +629,7 @@ let private integration =
 
                                         let! live = title ()
 
-                                        Expect.equal
-                                            initial
-                                            (Some "before")
-                                            "snapshot precedes the concurrent publication"
-
-                                        Expect.equal live (Some "after") "the live Rename follows the snapshot"
+                                        Expect.equal live (Some "after") "the live Rename follows the handshake"
 
                                         let marker =
                                             ServerFrame.Event(
@@ -638,7 +638,69 @@ let private integration =
 
                                         transport.Publish marker
                                         let! next = read ()
-                                        Expect.equal next marker "no stale or duplicate snapshots follow"
+                                        Expect.equal next marker "no stale or duplicate summaries follow"
+
+                                        do!
+                                            send
+                                                stream
+                                                (ClientProtocol.encode (Request.SubscribeSession("detail", id)))
+                                                stop.Token
+
+                                        do! baselineReady.Task.WaitAsync stop.Token
+
+                                        let publishing =
+                                            try
+                                                let committed =
+                                                    store.UpdateSession(
+                                                        session.id,
+                                                        fun s -> { s with title = Some "newer" }
+                                                    )
+
+                                                Expect.isSome committed "the next rename commits before registration"
+                                                Task.Run(fun () -> service.PublishSession session.id)
+                                            finally
+                                                registerBaseline.SetResult()
+
+                                        let! subscribed = read ()
+
+                                        Expect.equal
+                                            subscribed
+                                            (ServerFrame.Reply(HostReply.Subscribed("detail", Some id)))
+                                            "receipt first"
+
+                                        let detail () =
+                                            task {
+                                                match! read () with
+                                                | ServerFrame.Event(HostEvent.Session detail) -> return detail
+                                                | other -> return failtestf "Expected Session detail, got %O" other
+                                            }
+
+                                        let! baseline = detail ()
+
+                                        Expect.equal
+                                            baseline.title
+                                            (Some "after")
+                                            "registration captured the earlier observation"
+
+                                        let! changed = title ()
+
+                                        Expect.equal
+                                            changed
+                                            (Some "newer")
+                                            "the committed summary follows the baseline"
+
+                                        let! updated = detail ()
+
+                                        Expect.equal
+                                            updated.title
+                                            (Some "newer")
+                                            "the live detail follows the baseline"
+
+                                        Expect.isTrue
+                                            (updated.revision > baseline.revision)
+                                            "revisions increase in wire order"
+
+                                        do! publishing.WaitAsync stop.Token
                                     })
                                 (fun () ->
                                     task {
@@ -708,7 +770,7 @@ let private integration =
                                         let! rejection = receive extraReader stop.Token
 
                                         match
-                                            ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes rejection |> ok
+                                            ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes rejection |> ok
                                         with
                                         | ServerFrame.Problem problem ->
                                             Expect.equal
@@ -776,16 +838,12 @@ let private integration =
                         do!
                             send
                                 stream
-                                """{"v":2,"type":"request","id":"pending","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
+                                (ClientProtocol.encode (Request.Sessions("pending", SessionsQuery.empty)))
                                 deadline.Token
 
                         do! entered.Task.WaitAsync deadline.Token
 
-                        do!
-                            send
-                                stream
-                                """{"v":2,"type":"request","id":"quit","op":"host.quit","args":{}}"""
-                                deadline.Token
+                        do! send stream (ClientProtocol.encode (Request.QuitAgent "quit")) deadline.Token
 
                         let! a = receive reader deadline.Token
                         let! b = receive reader deadline.Token
@@ -794,7 +852,7 @@ let private integration =
 
                         let replies =
                             [ a; b; stopping ]
-                            |> List.map (ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes >> ok)
+                            |> List.map (ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes >> ok)
 
                         Expect.contains
                             replies
@@ -845,7 +903,7 @@ let private integration =
                                 stream
                                 reader
                                 "fault"
-                                """{"v":2,"type":"request","id":"fault","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
+                                (ClientProtocol.encode (Request.Sessions("fault", SessionsQuery.empty)))
 
                         Expect.equal (kind reply) "error" "a fault is correlated to the request"
 
@@ -872,7 +930,7 @@ let private integration =
                             TestJson.text (
                                 TestJson.objectValue
                                     [
-                                        "v", box (2)
+                                        "v", box (FrameCodec.version)
                                         "type", box ("request")
                                         "id", box ("first")
                                         "op", box ("session.message")
@@ -903,11 +961,7 @@ let private integration =
                         let session = (TestJson.payload added).GetProperty("session").GetString() |> nonNull
 
                         let! reply =
-                            post
-                                stream
-                                reader
-                                "quit"
-                                """{"v":2,"type":"request","id":"quit","op":"host.quit","args":{}}"""
+                            post stream reader "quit" (ClientProtocol.encode (Request.QuitAgent "quit"))
 
                         Expect.equal (kind reply) "host.quit" "the host acknowledges shutdown"
                         let! outcome = server.WaitAsync stop.Token
@@ -946,7 +1000,9 @@ let private integration =
                                                     writer
                                                     writerReader
                                                     "still-live"
-                                                    """{"v":2,"type":"request","id":"still-live","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
+                                                    (ClientProtocol.encode (
+                                                        Request.Sessions("still-live", SessionsQuery.empty)
+                                                    ))
 
                                             Expect.equal
                                                 (kind reply)
@@ -1024,7 +1080,7 @@ let private integration =
                                                     if id = "first" then
                                                         (TestJson.objectValue
                                                             [
-                                                                "v", box (2)
+                                                                "v", box (FrameCodec.version)
                                                                 "type", box ("request")
                                                                 "id", box (id)
                                                                 "op", box ("session.message")
@@ -1060,7 +1116,7 @@ let private integration =
                                                         // so history grows by pages while the client is away.
                                                         (TestJson.objectValue
                                                             [
-                                                                "v", box (2)
+                                                                "v", box (FrameCodec.version)
                                                                 "type", box ("request")
                                                                 "id", box (id)
                                                                 "op", box ("session.message")
@@ -1286,6 +1342,7 @@ let private integration =
                         let server =
                             AgentBackend.startWithClock
                                 clock
+                                HostLimits.maxClients
                                 factory
                                 directory
                                 (Some grace)
@@ -1403,7 +1460,8 @@ let private integration =
                                                 stream
                                                 reader
                                                 "turn"
-                                                """{"v":2,"type":"request","id":"turn","op":"session.message","args":{"text":"finish after disconnect","attachments":[],"context_only":false,"target":{"kind":"session","id":"drain"}}}"""
+                                                (TestJson.currentFrame
+                                                    """{"type":"request","id":"turn","op":"session.message","args":{"text":"finish after disconnect","attachments":[],"context_only":false,"target":{"kind":"session","id":"drain"}}}""")
 
                                         Expect.equal
                                             (kind reply)

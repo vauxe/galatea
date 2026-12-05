@@ -6,6 +6,7 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
 open Expecto
+open Galatea.App.Backend
 open Galatea.App.Fixtures
 open Galatea.Protocol
 open Galatea.App.Common
@@ -212,7 +213,7 @@ let tests =
                             json (
                                 TestJson.objectValue
                                     [
-                                        "v", box (2)
+                                        "v", box (FrameCodec.version)
                                         "type", box ("request")
                                         "id", box ("explicit")
                                         "op", box ("session.message")
@@ -269,7 +270,7 @@ let tests =
                                     message "second" "b" b (Some fallback.model)
                                     explicit
                                     cleared
-                                    """{"v":2,"type":"request","id":"initial","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
+                                    (ClientProtocol.encode (Request.Sessions("initial", SessionsQuery.empty)))
                                 ]
 
                         let! initial = sessions home initialEvents
@@ -308,9 +309,10 @@ let tests =
                                     explicit
                                     explicit.Replace("medium", "high")
                                     explicit.Replace("explicit", "new-selection")
-                                    """{"v":2,"type":"request","id":"followup","op":"session.message","args":{"text":"saved context","context_only":true,"attachments":[],"target":{"kind":"selector","selector":"a","setup":{}}}}"""
+                                    (TestJson.currentFrame
+                                        """{"type":"request","id":"followup","op":"session.message","args":{"text":"saved context","context_only":true,"attachments":[],"target":{"kind":"selector","selector":"a","setup":{}}}}""")
                                     message "invalid" "new" a None
-                                    """{"v":2,"type":"request","id":"resumed","op":"session.list","args":{"include_ended":false,"attention_only":false}}"""
+                                    (ClientProtocol.encode (Request.Sessions("resumed", SessionsQuery.empty)))
                                 ]
 
                         let hasEvent kind id =
@@ -362,43 +364,60 @@ let tests =
                     File.WriteAllText(configPath, original)
 
                     let create =
-                        json (
-                            TestJson.objectValue
-                                [
-                                    "v", box (2)
-                                    "type", box ("request")
-                                    "id", box ("create")
-                                    "op", box ("session.message")
-                                    "args",
-                                    box (
-                                        (TestJson.objectValue
-                                            [
-                                                "text", box ("hello")
-                                                "attachments", box ([])
-                                                "context_only", box (false)
-                                                "target",
-                                                box (
-                                                    (TestJson.objectValue
-                                                        [
-                                                            "kind", box ("selector")
-                                                            "selector", box ("windows")
-                                                            "setup",
-                                                            box ((TestJson.objectValue [ "workdir", box (root) ]))
-                                                        ])
-                                                )
-                                            ])
+                        Request.Message
+                            {
+                                id = "create"
+                                target =
+                                    MessageTarget.Selector(
+                                        "windows",
+                                        { SessionSetup.empty with
+                                            workdir = Some root
+                                        }
                                     )
-                                ]
-                        )
+                                text = "hello"
+                                attachments = []
+                                context_only = false
+                                admission = MessageAdmission.RequireIdle None
+                            }
 
-                    let! created = run home [ create ]
+                    let! created =
+                        TestAgentBackend.withClient
+                            Fixtures.services
+                            home
+                            (fun connection token ->
+                                task {
+                                    let! subscribed =
+                                        CliRequest.subscribe
+                                            ignore
+                                            connection
+                                            token
+                                            (Request.Subscribe("follow", Some "windows"))
 
-                    let session =
-                        created
-                        |> List.find (fun item -> TestJson.operation item = "session.message")
-                        |> TestJson.payload
-                        |> _.GetProperty("session").GetString()
-                        |> nonNull
+                                    let session = subscribed |> ok
+                                    let mutable finished = None
+
+                                    let observe =
+                                        function
+                                        | ServerFrame.Event(HostEvent.TurnFinished(target, input)) when
+                                            target = session
+                                            ->
+                                            finished <- Some input
+                                        | _ -> ()
+
+                                    match! CliRequest.exchange connection token token observe create with
+                                    | Ok(ServerFrame.Reply(HostReply.Accepted(_, _, target, input, _))) ->
+                                        Expect.equal target session "the receipt matches the subscription"
+
+                                        while finished <> Some input do
+                                            let! frame = CliRequest.read connection token
+                                            observe (frame |> ok)
+
+                                        return Ok session
+                                    | other -> return failtestf "Expected a message receipt, got %O" other
+                                })
+                            CancellationToken.None
+
+                    let session = created |> ok
 
                     let persisted provider slug total output =
                         use store = Galatea.Agent.Store.Open(Config.storeDirectory home)
@@ -453,7 +472,7 @@ let tests =
                         json (
                             TestJson.objectValue
                                 [
-                                    "v", box (2)
+                                    "v", box (FrameCodec.version)
                                     "type", box ("request")
                                     "id", box ("idle")
                                     "op", box ("session.message")
@@ -501,7 +520,7 @@ let tests =
                         json (
                             TestJson.objectValue
                                 [
-                                    "v", box (2)
+                                    "v", box (FrameCodec.version)
                                     "type", box ("request")
                                     "id", box ("saved")
                                     "op", box ("session.message")
@@ -526,7 +545,7 @@ let tests =
                         json (
                             TestJson.objectValue
                                 [
-                                    "v", box (2)
+                                    "v", box (FrameCodec.version)
                                     "type", box ("request")
                                     "id", box ("close")
                                     "op", box ("session.control")

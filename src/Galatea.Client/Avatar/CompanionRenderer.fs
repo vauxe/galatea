@@ -6,7 +6,7 @@ open System.IO
 open System.Numerics
 
 [<Struct; NoComparison>]
-type private CompanionRequestKey =
+type internal CompanionVisualKey =
     {
         Assets: struct (string * string * string)
         Grid: struct (int * int * int * int)
@@ -22,6 +22,18 @@ type private CompanionRequestKey =
         Backdrop: struct (byte * byte * byte)
         Foreground: struct (byte * byte * byte)
     }
+
+    member this.SameGeometry(other: CompanionVisualKey) =
+        let key = this
+
+        { key with
+            Face = other.Face
+            PreviousFace = other.PreviousFace
+            Dissolve = other.Dissolve
+            Emote = other.Emote
+        }
+            =
+            other
 
 [<CustomEquality; NoComparison>]
 type CompanionRenderRequest =
@@ -45,17 +57,18 @@ type CompanionRenderRequest =
         ForegroundColor: struct (byte * byte * byte)
     }
 
-    member internal this.DissolveStep =
-        float32 (Math.Round(float this.DissolveProgress * 3.)) / 3.f
-
-    member private this.Key =
-        let progress = this.DissolveStep
+    member internal this.Key =
+        let progress = float32 (Math.Round(float this.DissolveProgress * 3.)) / 3.f
         let previous = if progress = 1.f then None else this.PreviousFaceKey
 
         {
             Assets = this.Pack.Identity
             Grid = struct (this.Columns, this.Rows, this.CellPixelWidth, this.CellPixelHeight)
-            Pose = this.Pose
+            Pose =
+                if this.Pose = PoseSlot.Natural || this.Pack.Poses.ContainsKey this.Pose then
+                    this.Pose
+                else
+                    PoseSlot.Natural
             Face = this.FaceKey
             PreviousFace = previous
             Dissolve = if previous.IsNone then 1.f else progress
@@ -84,36 +97,6 @@ type CompanionRenderRequest =
             match other with
             | null -> false
             | request -> this.Key = request.Key
-
-[<Struct>]
-type private CompanionFrameKey =
-    {
-        PackIdentity: struct (string * string * string)
-        Pose: PoseSlot
-        PosePath: string
-        FacePath: string option
-        PreviousFacePath: string option
-        OverlayPath: string option
-        CanvasWidth: int
-        CanvasHeight: int
-        FaceBounds: struct (int * int * int * int * float32)
-        NaturalBounds: RectF
-        HeadBounds: RectF
-        Face: string
-        PreviousFace: string option
-        Dissolve: float32
-        Emote: EmoteOverlay
-        Columns: int
-        Rows: int
-        CellWidth: int
-        CellHeight: int
-        Mode: CellDisplay
-        FitCanvas: bool
-        Silhouette: bool
-        Color: StageColor
-        Backdrop: struct (byte * byte * byte)
-        Foreground: struct (byte * byte * byte)
-    }
 
 module CompanionRenderer =
     let shouldRender columns rows =
@@ -299,9 +282,9 @@ type CompanionRenderer
     let frameBudget = defaultArg maxCachedFrameBytes (32L * 1024L * 1024L)
 
     let recent =
-        LinkedList<struct (CompanionRenderRequest * TerminalFrame.Image * int64)>()
+        LinkedList<struct (CompanionRenderRequest * CompanionVisualKey * TerminalFrame.Image * int64)>()
 
-    let frames = Dictionary<CompanionFrameKey, LinkedListNode<_>>()
+    let frames = Dictionary<CompanionVisualKey, LinkedListNode<_>>()
     let mutable scratch: RgbaBitmap option = None
     let mutable frameBytes = 0L
 
@@ -452,54 +435,6 @@ type CompanionRenderer
                 let struct (x, y) = emoteAnchor working.Width rect
                 Raster.emote working req.Emote x y
 
-    let frameGeometry (req: CompanionRenderRequest) =
-        struct (req.Pack.AssetRevision,
-                req.Pose,
-                req.Columns,
-                req.Rows,
-                req.CellPixelWidth,
-                req.CellPixelHeight,
-                req.Mode,
-                req.FitCanvas,
-                req.Silhouette,
-                req.Color,
-                req.BackdropColor,
-                req.ForegroundColor)
-
-    let frameKey (req: CompanionRenderRequest) =
-        {
-            PackIdentity = req.Pack.Identity
-            Pose = req.Pose
-            PosePath = req.Pack.Poses[req.Pose]
-            FacePath = facePath req req.FaceKey
-            PreviousFacePath = req.PreviousFaceKey |> Option.bind (facePath req)
-            OverlayPath = req.Pack.Overlays.TryFind req.Emote
-            CanvasWidth = req.Pack.Canvas.Width
-            CanvasHeight = req.Pack.Canvas.Height
-            FaceBounds =
-                struct (req.Pack.FaceRect.X,
-                        req.Pack.FaceRect.Y,
-                        req.Pack.FaceRect.Width,
-                        req.Pack.FaceRect.Height,
-                        req.Pack.FaceRect.RotationDeg)
-            NaturalBounds = req.Pack.NaturalBounds
-            HeadBounds = req.Pack.HeadBounds
-            Face = req.FaceKey
-            PreviousFace = req.PreviousFaceKey
-            Dissolve = req.DissolveProgress
-            Emote = req.Emote
-            Columns = req.Columns
-            Rows = req.Rows
-            CellWidth = req.CellPixelWidth
-            CellHeight = req.CellPixelHeight
-            Mode = req.Mode
-            FitCanvas = req.FitCanvas
-            Silhouette = req.Silhouette
-            Color = req.Color
-            Backdrop = req.BackdropColor
-            Foreground = req.ForegroundColor
-        }
-
     let workingBitmap (req: CompanionRenderRequest) =
         match scratch with
         | Some bitmap when bitmap.Width = req.Pack.Canvas.Width && bitmap.Height = req.Pack.Canvas.Height -> bitmap
@@ -512,7 +447,7 @@ type CompanionRenderer
 
     let mutable incrementalFrames = 0L
 
-    let renderFrame (req: CompanionRenderRequest) =
+    let renderFrame (req: CompanionRenderRequest) (key: CompanionVisualKey) =
         let working = workingBitmap req
 
         let w = float32 (req.Columns * req.CellPixelWidth)
@@ -526,15 +461,14 @@ type CompanionRenderer
             else
                 CompanionRenderer.placement req.Pack w h
 
-        let geometry = frameGeometry req
         let mutable next = recent.First
         let mutable previous = ValueNone
 
         while not (isNull next) do
             let node = nonNull next
-            let struct (old, image, _) = node.Value
+            let struct (old, oldKey, image, _) = node.Value
 
-            if obj.ReferenceEquals(old.Pack, req.Pack) && frameGeometry old = geometry then
+            if oldKey.SameGeometry key then
                 let dirty = canvasChanges old req
 
                 let region =
@@ -614,46 +548,34 @@ type CompanionRenderer
         then
             invalidArg "request" "Invalid companion render dimensions or dissolve progress."
 
-        let pose =
-            if request.Pack.Poses.ContainsKey request.Pose then
-                request.Pose
-            else
-                PoseSlot.Natural
-
-        let progress = request.DissolveStep
-
-        let req =
-            { request with
-                Pose = pose
-                DissolveProgress = progress
-                PreviousFaceKey = if progress >= 0.99f then None else request.PreviousFaceKey
-                Emote =
-                    if request.EmotesEnabled then
-                        request.Emote
-                    else
-                        EmoteOverlay.NoEmote
-            }
-
-        let key = frameKey req
+        let key = request.Key
 
         match frames.TryGetValue key with
         | true, node ->
             hits <- hits + 1L
             recent.Remove node
             recent.AddFirst node
-            let struct (_, image, _) = node.Value
+            let struct (_, _, image, _) = node.Value
             image
         | _ ->
             misses <- misses + 1L
 
-            let image, size = renderFrame req
-            let node = recent.AddFirst(struct (req, image, size))
+            let normalized =
+                { request with
+                    Pose = key.Pose
+                    PreviousFaceKey = key.PreviousFace
+                    DissolveProgress = key.Dissolve
+                    Emote = key.Emote
+                }
+
+            let image, size = renderFrame normalized key
+            let node = recent.AddFirst(struct (normalized, key, image, size))
             frames.Add(key, node)
             frameBytes <- frameBytes + size
 
             while frames.Count > 1 && (frames.Count > capacity || frameBytes > frameBudget) do
-                let struct (old, _, oldSize) = (recent.Last |> nonNull).Value
-                frames.Remove(frameKey old) |> ignore
+                let struct (_, oldKey, _, oldSize) = (recent.Last |> nonNull).Value
+                frames.Remove oldKey |> ignore
                 recent.RemoveLast()
                 frameBytes <- frameBytes - oldSize
 

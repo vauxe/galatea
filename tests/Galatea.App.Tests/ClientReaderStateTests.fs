@@ -485,7 +485,7 @@ let private existingTests =
                     Expect.equal entry.label "Context compacted · through #12" "the label uses the record position"
                     Expect.equal entry.text text "the source text stays literal"
 
-                testCase "changing one conversation item preserves the rest of the item map"
+                testCase "a stream delta does not rebuild retained history"
                 <| fun () ->
                     let initial = ClientState.create "/project" "main"
 
@@ -494,30 +494,28 @@ let private existingTests =
                             for index in 1..20000 ->
                                 let id = $"input:{index}"
 
-                                id, ((toolItem id ItemKind.User (int64 index) ItemState.Admitted "prompt"))
+                                toolItem id ItemKind.User (int64 index) ItemState.Admitted "prompt"
                         ]
-                        |> Map.ofList
 
-                    let view = ConversationItems.mergeHistory items initial.conversations["main"]
+                    let seeded = ClientConversations.mergeHistory "main" items initial
 
-                    let stream text =
-                        ({ toolItem "stream:turn" ItemKind.Assistant 0L ItemState.Streaming text with
-                            source = ClientItemSource.Local
-                        })
+                    let delta text state =
+                        ClientTransition.update
+                            0L
+                            (ClientEvent.Received(ServerFrame.Event(HostEvent.Delta("main", Some "turn", false, text))))
+                            state
+                        |> fst
 
-                    let streamed =
-                        view
-                        |> ConversationItems.put (stream "a")
-                        |> ConversationItems.put (stream "ab")
+                    let streamed = seeded |> delta "a" |> delta "b"
 
                     let before = GC.GetAllocatedBytesForCurrentThread()
-                    let streamed = streamed |> ConversationItems.put (stream "abc")
+                    let streamed = streamed |> delta "c" |> ClientState.conversation
                     let allocated = GC.GetAllocatedBytesForCurrentThread() - before
 
                     Expect.isLessThan
                         allocated
                         (256L * 1024L)
-                        "a delta replaces one map path instead of rebuilding every item"
+                        "a delta updates the transcript and Director without scanning all items"
 
                     Expect.equal
                         (ClientText.materialize streamed.items["stream:turn"].textContent)
@@ -525,7 +523,10 @@ let private existingTests =
                         "the delta text"
 
                     Expect.isTrue
-                        (obj.ReferenceEquals(streamed.items["input:3"], view.items["input:3"]))
+                        (obj.ReferenceEquals(
+                            streamed.items["input:3"],
+                            (ClientState.conversation seeded).items["input:3"]
+                        ))
                         "other items retain their identity"
 
                 testCase "record reads use explicit identity and never interpret display ids"
@@ -1007,8 +1008,8 @@ let private existingTests =
 
                     let partial = answer 0L firstBytes false firstText loading
 
-                    let _, accumulated =
-                        partial.recordProgress["main", item.retained.Value, RecordField.Text]
+                    let accumulated =
+                        partial.recordProgress["main", item.retained.Value, RecordField.Text].text
 
                     match accumulated with
                     | ClientText.Segmented(_, _, text) ->
@@ -1170,6 +1171,7 @@ let private existingTests =
                             4L, 3L, false, "x"
                             3L, 8L, false, ""
                             4L, 8L, true, "x"
+                            4L, 4L, true, "x"
                             4L, 4L, true, "界"
                             4L, 4L, false, "x"
                         ] do

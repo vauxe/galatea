@@ -1005,7 +1005,8 @@ let tests =
                         let _, effects = act (ClientAction.SearchSessions None) typed
 
                         match effects with
-                        | [ ClientEffect.Send(Request.Sessions(_, query)) ] ->
+                        | [ ClientEffect.Send(Request.Sessions(_, query))
+                            ClientEffect.Send(Request.Group(_, GroupRequest.List(Some "project/sub", None))) ] ->
                             Expect.equal query.query (Some "project/sub") "the host receives the trimmed directory text"
                             Expect.isNone query.cursor "the search starts at the first page"
                             Expect.isNone query.directory "the host uses text search for directories"

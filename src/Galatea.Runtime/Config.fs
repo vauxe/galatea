@@ -47,7 +47,6 @@ type HostConfiguration =
         classifierModel: ProviderConfiguration option
         passEnvironment: Set<string>
         model: ProviderConfiguration option
-        maxClients: int
         mcp: McpMountOptions list
         hooks: HooksConfiguration
         permissions: PermissionPolicy
@@ -569,7 +568,6 @@ module Config =
                     model = model
                     classifierModel = classifier
                     passEnvironment = passEnv
-                    maxClients = HostLimits.maxClients
                     permissions = permissions
                     hooks = hooks
                     mcp = mounts

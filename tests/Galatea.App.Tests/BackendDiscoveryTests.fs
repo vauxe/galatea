@@ -4,9 +4,11 @@ open System
 open System.IO
 open System.Net.Sockets
 open System.Text
+open System.Threading
 open Expecto
 open Galatea.App.Transport
 open Galatea.App.Fixtures
+open Galatea.Protocol
 
 let private owner = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
 
@@ -77,47 +79,56 @@ let tests =
             testList
                 "integration"
                 [
-                    testCase "a live v1 greeting rejects attachment without launching a second host" (fun () ->
-                        withDirectorySync "discovery-" (fun directory ->
-                            let path = BackendDiscovery.prepareSocket directory |> ok
-
-                            use listener =
-                                new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-
-                            listener.Bind(UnixDomainSocketEndPoint path)
-                            File.SetUnixFileMode(path, owner)
-                            listener.Listen 1
-
-                            let serve =
+                    testCaseTask
+                        "a mismatched wire version rejects attachment without launching a second host"
+                        (fun () ->
+                            withDirectory "discovery-" (fun directory ->
                                 task {
-                                    use! peer = listener.AcceptAsync()
-                                    use stream = new NetworkStream(peer)
+                                    let path = BackendDiscovery.prepareSocket directory |> ok
 
-                                    do!
-                                        stream.WriteAsync(
-                                            Encoding.UTF8.GetBytes(
-                                                """{"kind":"host","host":{"instance":"old","mode":{"kind":"shared"}}}"""
+                                    use listener =
+                                        new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                                    listener.Bind(UnixDomainSocketEndPoint path)
+                                    File.SetUnixFileMode(path, owner)
+                                    listener.Listen 1
+                                    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                                    let serve =
+                                        task {
+                                            use! peer = listener.AcceptAsync deadline.Token
+                                            use stream = new NetworkStream(peer)
+
+                                            let greeting =
+                                                """{"v":2,"type":"event","event":"host.hello","data":{"instance":"old","mode":{"kind":"shared"}}}"""
                                                 + "\n"
-                                            )
-                                        )
-                                }
 
-                            let result =
-                                SocketClientConnection
-                                    .Connect(directory, Threading.CancellationToken.None)
-                                    .GetAwaiter()
-                                    .GetResult()
+                                            do!
+                                                stream.WriteAsync(
+                                                    Encoding.UTF8.GetBytes(greeting).AsMemory(),
+                                                    deadline.Token
+                                                )
+                                        }
 
-                            serve.GetAwaiter().GetResult()
+                                    let! result = SocketClientConnection.Connect(directory, deadline.Token)
+                                    do! serve
 
-                            match result with
-                            | Error detail ->
-                                Expect.stringContains detail "running host speaks v1" "version-specific diagnosis"
-                            | Ok _ -> failtest "v2 client attached to a v1 host"
+                                    match result with
+                                    | Error detail ->
+                                        Expect.stringContains detail "running host speaks v2" "running version"
 
-                            Expect.isFalse
-                                (File.Exists(BackendDiscovery.supervisorLog directory))
-                                "no background launch"))
+                                        Expect.stringContains
+                                            detail
+                                            $"client requires v{FrameCodec.version}"
+                                            "required version"
+                                    | Ok connection ->
+                                        do! connection.Close()
+                                        failtest "current client attached to a host with a different wire version"
+
+                                    Expect.isFalse
+                                        (File.Exists(BackendDiscovery.supervisorLog directory))
+                                        "no background launch"
+                                }))
                     testCase "socket preparation leaves the stale endpoint in place until publication" (fun () ->
                         withDirectorySync "discovery-" (fun directory ->
                             use _claim = BackendDiscovery.claimSupervisor directory |> ok

@@ -51,7 +51,11 @@ let private conversation: ConversationQuery =
 let private history view : Request =
     Request.ReadHistory("h", { session = "s"; view = view })
 
-let private slice: HistoryRange = { offset = 4L; maximumBytes = 128 }
+let private slice: HistoryRange =
+    {
+        offset = 4294967296L
+        maximumBytes = 128
+    }
 
 let private requests: (string * Request) list =
     [
@@ -65,6 +69,7 @@ let private requests: (string * Request) list =
                 title = "New title"
             }
         )
+        "continue in directory", Request.ContinueSession("continue", directory)
         "sessions", Request.Sessions("s", SessionsQuery.empty)
         "host status continuation", Request.HostStatus("s", Some "opaque", Some 2)
         "explicit message queue",
@@ -277,39 +282,46 @@ let tests =
                 refuses
                     (Some "tools")
                     "$.args.capability_query.session_id must contain a non-whitespace character."
-                    """{"v":2,"type":"request","id":"tools","op":"settings","args":{"kind":"capabilities","capability_query":{"session_id":"  ","page_size":30,"query":""}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"tools","op":"settings","args":{"kind":"capabilities","capability_query":{"session_id":"  ","page_size":30,"query":""}}}""")
 
                 refuses
                     (Some "tools")
                     "$.args.capability_query cannot contain both session_id and profile."
-                    """{"v":2,"type":"request","id":"tools","op":"settings","args":{"kind":"capabilities","capability_query":{"session_id":"s","profile":"reviewer","page_size":30,"query":""}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"tools","op":"settings","args":{"kind":"capabilities","capability_query":{"session_id":"s","profile":"reviewer","page_size":30,"query":""}}}""")
 
             testCase "a missing member names its path and keeps the request id"
             <| fun () ->
                 refuses
                     (Some "m")
                     "$.args.text is required"
-                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"m","op":"session.message","args":{"attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}""")
 
                 refuses
                     (Some "a")
                     "$.args.question is required"
-                    """{"v":2,"type":"request","id":"a","op":"session.answer","args":{"text":"x","session":"s"}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"a","op":"session.answer","args":{"text":"x","session":"s"}}""")
 
                 refuses
                     (Some "c")
                     "$.args.tokens is required"
-                    """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","kind":"budget"}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"c","op":"session.control","args":{"session":"s","kind":"budget"}}""")
 
                 refuses
                     (Some "h")
                     "$.args.view.kind is not a known case"
-                    """{"v":2,"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"content_bytes"}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"content_bytes"}}}""")
 
                 refuses
                     (Some "s")
                     "$.args.expected_version is required"
-                    """{"v":2,"type":"request","id":"s","op":"settings","args":{"kind":"update","sections":[{"kind":"hooks"}]}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"s","op":"settings","args":{"kind":"update","sections":[{"kind":"hooks"}]}}""")
 
             testCase "cancel omits the optional receipt or validates its identity"
             <| fun () ->
@@ -322,90 +334,105 @@ let tests =
                 refuses
                     (Some "c")
                     "$.args.input must contain a non-whitespace character."
-                    """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","input":" ","kind":"cancel"}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"c","op":"session.control","args":{"session":"s","input":" ","kind":"cancel"}}""")
 
                 refuses
                     (Some "c")
                     "$.args.input has the wrong value type"
-                    """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","input":null,"kind":"cancel"}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"c","op":"session.control","args":{"session":"s","input":null,"kind":"cancel"}}""")
 
             testCase "rewind refuses the retired file controls"
             <| fun () ->
                 refuses
                     (Some "c")
                     "$.args.mode is not a known field"
-                    """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","before_input":"i","mode":"force_files","kind":"rewind"}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"c","op":"session.control","args":{"session":"s","before_input":"i","mode":"force_files","kind":"rewind"}}""")
 
                 refuses
                     (Some "h")
                     "$.args.view.kind is not a known case"
-                    """{"v":2,"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"rewind_preview","before_input":"i"}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"rewind_preview","before_input":"i"}}}""")
 
             testCase "an unknown member names its path and keeps the request id"
             <| fun () ->
                 refuses
                     (Some "q")
                     "$.args.extra is not a known field"
-                    """{"v":2,"type":"request","id":"q","op":"host.quit","args":{"extra":1}}"""
+                    (TestJson.currentFrame """{"type":"request","id":"q","op":"host.quit","args":{"extra":1}}""")
 
                 refuses
                     (Some "s")
                     "$.args.extra is not a known field"
-                    """{"v":2,"type":"request","id":"s","op":"session.list","args":{"extra":0,"include_ended":false,"attention_only":false}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"s","op":"session.list","args":{"extra":0,"include_ended":false,"attention_only":false}}""")
 
                 refuses
                     (Some "h")
                     "$.args.view.conversation_query.through is not a known field"
-                    """{"v":2,"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"conversation","conversation_query":{"through":9,"page_size":30}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"conversation","conversation_query":{"through":9,"page_size":30}}}}""")
 
                 refuses
                     (Some "c")
                     "$.args.objective is not a known field"
-                    """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","objective":"x","kind":"cancel"}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"c","op":"session.control","args":{"session":"s","objective":"x","kind":"cancel"}}""")
 
                 refuses
                     (Some "s")
                     "$.args.sections[0].kind is not a known case"
-                    """{"v":2,"type":"request","id":"s","op":"settings","args":{"expected_version":"v","kind":"update","sections":[{"kind":"unknown","unknown_dto":1}]}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"s","op":"settings","args":{"expected_version":"v","kind":"update","sections":[{"kind":"unknown","unknown_dto":1}]}}""")
 
             testCase "an explicit null names its path and keeps the request id"
             <| fun () ->
                 refuses
                     (Some "m")
                     "$.args.text has the wrong value type"
-                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":null,"attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"m","op":"session.message","args":{"text":null,"attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}""")
 
                 refuses
                     (Some "s")
                     "$.args.page_size has the wrong value type"
-                    """{"v":2,"type":"request","id":"s","op":"session.list","args":{"page_size":null,"include_ended":false,"attention_only":false}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"s","op":"session.list","args":{"page_size":null,"include_ended":false,"attention_only":false}}""")
 
                 refuses
                     (Some "m")
                     "$.args.context_only has the wrong value type"
-                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","context_only":null,"attachments":[],"target":{"kind":"selector","selector":"main","setup":{}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"m","op":"session.message","args":{"text":"x","context_only":null,"attachments":[],"target":{"kind":"selector","selector":"main","setup":{}}}}""")
 
                 refuses
                     (Some "c")
                     "$.args.change.tools must be an array"
-                    """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","kind":"bind","change":{"tools":null}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"c","op":"session.control","args":{"session":"s","kind":"bind","change":{"tools":null}}}""")
 
             testCase "an explicit null on an optional text member is refused with its path"
             <| fun () ->
                 refuses
                     (Some "m")
                     "$.args.target.setup.workdir has the wrong value type"
-                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":null}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":null}}}}""")
 
                 refuses
                     (Some "h")
                     "$.args.view.conversation_query.query has the wrong value type"
-                    """{"v":2,"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"conversation","conversation_query":{"query":null,"page_size":30}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"conversation","conversation_query":{"query":null,"page_size":30}}}}""")
 
                 refuses
                     (Some "s")
                     "$.args.workdir has the wrong value type"
-                    """{"v":2,"type":"request","id":"s","op":"settings","args":{"workdir":null,"kind":"get"}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"s","op":"settings","args":{"workdir":null,"kind":"get"}}""")
 
             testCase "encoders omit absent optional members"
             <| fun () ->
@@ -424,7 +451,8 @@ let tests =
                 let decode (effort: string) =
                     Protocol.decode
                         4096
-                        ("""{"v":2,"type":"request","id":"c","op":"session.control","args":{"kind":"bind","session":"s","change":{"""
+                        ((TestJson.currentFrame
+                            """{"type":"request","id":"c","op":"session.control","args":{"kind":"bind","session":"s","change":{""")
                          + effort
                          + "}}}")
 
@@ -477,7 +505,8 @@ let tests =
             testCase "wire framing counts actual UTF-8 bytes at the limit"
             <| fun () ->
                 let raw =
-                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"界🐱","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"m","op":"session.message","args":{"text":"界🐱","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}""")
 
                 let size = System.Text.Encoding.UTF8.GetByteCount raw
 
@@ -493,37 +522,41 @@ let tests =
 
             testCase "the request id is read first and only a valid id correlates"
             <| fun () ->
-                refuses None "$.id is required" """{"v":2,"type":"request","op":"host.quit","args":{}}"""
+                refuses
+                    None
+                    "$.id is required"
+                    (TestJson.currentFrame """{"type":"request","op":"host.quit","args":{}}""")
 
                 refuses
                     None
                     "$.id has the wrong value type"
-                    """{"v":2,"type":"request","id":3,"op":"host.quit","args":{}}"""
+                    (TestJson.currentFrame """{"type":"request","id":3,"op":"host.quit","args":{}}""")
 
                 refuses
                     None
                     "$.id must be nonempty and at most 256 UTF-8 bytes."
-                    """{"v":2,"type":"request","id":" ","op":"host.quit","args":{}}"""
+                    (TestJson.currentFrame """{"type":"request","id":" ","op":"host.quit","args":{}}""")
 
                 refuses
                     (Some "x")
                     "$.op is required and must be a unique string"
-                    """{"v":2,"type":"request","id":"x","args":{}}"""
+                    (TestJson.currentFrame """{"type":"request","id":"x","args":{}}""")
 
                 refuses
                     (Some "x")
                     "$.op is not a known case"
-                    """{"v":2,"type":"request","id":"x","op":"nope","args":{}}"""
+                    (TestJson.currentFrame """{"type":"request","id":"x","op":"nope","args":{}}""")
 
                 refuses
                     (Some "x")
                     "$.args.text is repeated"
-                    """{"v":2,"type":"request","id":"x","op":"session.message","args":{"text":"a","text":"b","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"x","op":"session.message","args":{"text":"a","text":"b","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}""")
 
                 refuses
                     None
                     "$.id is repeated"
-                    """{"v":2,"type":"request","id":"x","op":"host.quit","args":{},"id":"y"}"""
+                    (TestJson.currentFrame """{"type":"request","id":"x","op":"host.quit","args":{},"id":"y"}""")
 
                 refuses None "$ must be an object" "[1]"
 
@@ -532,56 +565,63 @@ let tests =
                 refuses
                     None
                     "$.id is repeated"
-                    """{"v":2,"type":"request","id":"1","op":"host.quit","args":{},"\u0069d":"2"}"""
+                    (TestJson.currentFrame """{"type":"request","id":"1","op":"host.quit","args":{},"\u0069d":"2"}""")
 
                 refuses
                     (Some "m")
                     "$.args.text is repeated"
-                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"a","\u0074ext":"b","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"m","op":"session.message","args":{"text":"a","\u0074ext":"b","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}""")
 
                 refuses
                     None
                     "$.id is required"
-                    """{"v":2,"type":"request","op":"session.message","args":{"text":"a","\u0074ext":"b","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","op":"session.message","args":{"text":"a","\u0074ext":"b","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}""")
 
                 refuses
                     (Some "s")
                     "$.args.sections[0].kind is repeated"
-                    """{"v":2,"type":"request","id":"s","op":"settings","args":{"kind":"update","expected_version":"v","sections":[{"kind":"model","\u006bind":"model"}]}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"s","op":"settings","args":{"kind":"update","expected_version":"v","sections":[{"kind":"model","\u006bind":"model"}]}}""")
 
             testCase "message target variants are closed"
             <| fun () ->
                 refuses
                     (Some "m")
                     "$.args.target.id is not a known field"
-                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{},"id":"s"}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{},"id":"s"}}}""")
 
                 refuses
                     (Some "m")
                     "$.args.workdir is not a known field"
-                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","workdir":"/tmp","attachments":[],"context_only":false,"target":{"kind":"session","id":"s"}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"m","op":"session.message","args":{"text":"x","workdir":"/tmp","attachments":[],"context_only":false,"target":{"kind":"session","id":"s"}}}""")
 
                 refuses
                     (Some "m")
                     "$.args.target.selector has the wrong value type"
-                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":null,"setup":{}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":null,"setup":{}}}}""")
 
             testCase "surrogate escapes are refused in wire property names and values"
             <| fun () ->
                 refuses
                     None
                     "$.id must be valid text."
-                    """{"v":2,"type":"request","id":"\uD800","op":"host.quit","args":{}}"""
+                    (TestJson.currentFrame """{"type":"request","id":"\uD800","op":"host.quit","args":{}}""")
 
                 refuses
                     (Some "m")
                     "$.args contains an invalid property name"
-                    """{"v":2,"type":"request","id":"m","op":"host.quit","args":{"\uD800":0}}"""
+                    (TestJson.currentFrame """{"type":"request","id":"m","op":"host.quit","args":{"\uD800":0}}""")
 
                 refuses
                     (Some "m")
                     "$.args.text has the wrong value type"
-                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"\uDC00","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"m","op":"session.message","args":{"text":"\uDC00","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}""")
 
             testCase "message idle overrides require an idle flag and a positive budget"
             <| fun () ->
@@ -589,36 +629,51 @@ let tests =
                     refuses
                         (Some "m")
                         "$.args idle_overrides requires require_idle to be true."
-                        ("""{"v":2,"type":"request","id":"m","op":"session.message","args":{"target":{"kind":"session","id":"s"},"text":"x","context_only":false,"attachments":[],"""
+                        ((TestJson.currentFrame
+                            """{"type":"request","id":"m","op":"session.message","args":{"target":{"kind":"session","id":"s"},"text":"x","context_only":false,"attachments":[],""")
                          + field
                          + """"idle_overrides":{"max_budget":70}}}""")
 
                 refuses
                     (Some "m")
                     "$.args.idle_overrides.max_budget is outside the allowed range"
-                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","require_idle":true,"idle_overrides":{"max_budget":0},"attachments":[],"context_only":false,"target":{"kind":"session","id":"s"}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"m","op":"session.message","args":{"text":"x","require_idle":true,"idle_overrides":{"max_budget":0},"attachments":[],"context_only":false,"target":{"kind":"session","id":"s"}}}""")
 
             testCase "semantic rules keep their path messages"
             <| fun () ->
+                let unsupportedControl =
+                    TestJson.currentFrame
+                        """{"type":"request","id":"control","op":"session.control","args":{"session":"main","kind":"unknown"}}"""
+                    |> problem
+
+                Expect.equal unsupportedControl.id (Some "control") "unsupported control keeps the request identity"
+                Expect.equal unsupportedControl.code ProblemCode.InvalidRequest "unsupported control is invalid"
+                Expect.stringStarts unsupportedControl.text "$.args.kind is not a known case" "control tag validation"
+
                 refuses
                     (Some "a")
                     "$.args.text must contain a non-whitespace character."
-                    """{"v":2,"type":"request","id":"a","op":"session.answer","args":{"text":" ","session":"s","question":"q"}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"a","op":"session.answer","args":{"text":" ","session":"s","question":"q"}}""")
 
                 refuses
                     (Some "m")
                     "$.args.target.kind is required"
-                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{}}}""")
 
                 refuses
                     (Some "m")
                     "$.args.capture is not a known field"
-                    """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","capture":{},"attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"m","op":"session.message","args":{"text":"x","capture":{},"attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{}}}}""")
 
                 refuses
                     (Some "h")
                     "$.args.view.conversation_query.page_size is outside the allowed range"
-                    """{"v":2,"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"conversation","conversation_query":{"page_size":33}}}}"""
+                    (TestJson.currentFrame
+                        """{"type":"request","id":"h","op":"session.history","args":{"session":"s","view":{"kind":"conversation","conversation_query":{"page_size":33}}}}""")
 
             testCase "focus and side question accept exact UTF-8 bounds and refuse malformed payloads"
             <| fun () ->
@@ -652,8 +707,10 @@ let tests =
 
                 for line in
                     [
-                        """{"v":2,"type":"request","id":"c","op":"session.control","args":{"session":"s","focus":null,"kind":"compact"}}"""
-                        """{"v":2,"type":"request","id":"b","op":"session.btw","args":{"session_id":"s","question":"why","extra":true}}"""
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"c","op":"session.control","args":{"session":"s","focus":null,"kind":"compact"}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"b","op":"session.btw","args":{"session_id":"s","question":"why","extra":true}}""")
                     ] do
                     Expect.isError (Protocol.decode ClientLimits.maxObjectUtf8Bytes line) "strict request"
 
@@ -681,9 +738,12 @@ let tests =
 
                 for invalid in
                     [
-                        """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"instructions":"\uD800"}}}}"""
-                        """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"instructions":null}}}}"""
-                        """{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"x","instructions":"new","attachments":[],"context_only":false,"target":{"kind":"session","id":"persisted"}}}"""
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"instructions":"\uD800"}}}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"m","op":"session.message","args":{"text":"x","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"instructions":null}}}}""")
+                        (TestJson.currentFrame
+                            """{"type":"request","id":"m","op":"session.message","args":{"text":"x","instructions":"new","attachments":[],"context_only":false,"target":{"kind":"session","id":"persisted"}}}""")
                     ] do
                     Expect.isError (Protocol.decode ClientLimits.maxObjectUtf8Bytes invalid) invalid
 
@@ -708,14 +768,16 @@ let tests =
                     refuses
                         (Some "m")
                         (error "$.args.target.setup.")
-                        ("""{"v":2,"type":"request","id":"m","op":"session.message","args":{"text":"hello","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"""
+                        ((TestJson.currentFrame
+                            """{"type":"request","id":"m","op":"session.message","args":{"text":"hello","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{""")
                          + field
                          + "}}}}")
 
                     refuses
                         (Some "b")
                         (error "$.args.change.")
-                        ("""{"v":2,"type":"request","id":"b","op":"session.control","args":{"kind":"bind","session":"main","change":{"""
+                        ((TestJson.currentFrame
+                            """{"type":"request","id":"b","op":"session.control","args":{"kind":"bind","session":"main","change":{""")
                          + field
                          + "}}}")
 
@@ -755,7 +817,9 @@ let tests =
             testCase "line limits and invalid text refuse before decoding"
             <| fun () ->
                 Expect.equal
-                    (Protocol.decode 8 """{"v":2,"type":"request","id":"q","op":"host.quit","args":{}}""")
+                    (Protocol.decode
+                        8
+                        (TestJson.currentFrame """{"type":"request","id":"q","op":"host.quit","args":{}}"""))
                     (Error
                         {
                             owner = ProblemOwner.Host

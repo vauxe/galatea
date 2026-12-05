@@ -102,6 +102,7 @@ type Request =
     | QuitAgent of id: string
     | Message of Message
     | GetSession of id: string * target: string
+    | ContinueSession of id: string * workdir: string
     | Sessions of id: string * query: SessionsQuery
     | Control of id: string * request: ControlRequest
     | Settings of id: string * request: SettingsRequest
@@ -134,6 +135,7 @@ module Request =
         | Request.Message message -> message.id
         | Request.Answer(id, _, _, _)
         | Request.GetSession(id, _)
+        | Request.ContinueSession(id, _)
         | Request.Sessions(id, _)
         | Request.Rename(id, _)
         | Request.Control(id, _)
@@ -338,6 +340,7 @@ module Response =
                  | ControlRequest.Bind(name, _) -> name = target)
             | Request.Settings(_, SettingsRequest.Capabilities q), ServerFrame.Reply(HostReply.Capabilities(_, page)) ->
                 q.session_id = page.session_id
+            | Request.ContinueSession _, ServerFrame.Reply(HostReply.SessionDetail _) -> true
             | Request.GetSession(_, target), ServerFrame.Reply(HostReply.SessionDetail(_, detail)) ->
                 target = detail.session
             | Request.Rename(_, rename), ServerFrame.Reply(HostReply.Renamed(_, target)) -> rename.session_id = target

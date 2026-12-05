@@ -3,67 +3,47 @@ namespace Galatea.App.Backend
 open System
 open System.Threading
 open System.Threading.Tasks
-open Galatea.Agent
-open Galatea.App.Common
 open Galatea.App.Transport
-
-module internal Completion =
-    /// Accepted work is incomplete while a Session of an accepted root waits for the user.
-    let check (roots: Set<SessionId>) (sessions: (Session * SessionState) list) =
-        let waiting =
-            sessions
-            |> List.exists (fun (session, state) ->
-                roots.Contains session.root
-                && match state with
-                   | SessionState.WaitingForUser _ -> true
-                   | _ -> false)
-
-        ResultWorkflow.check
-            (not waiting)
-            "Accepted work is incomplete: a permission prompt is still waiting for an answer."
+open Galatea.TestSupport
 
 module internal TestAgentBackend =
-    /// Waits until the host is idle, then reports accepted work that still needs the user.
-    let waitForCompletion (service: AgentService) (admitted: string list) (cancellation: CancellationToken) =
+    let withClient factory directory exercise (cancellation: CancellationToken) =
         task {
-            let groupWakes () =
-                service.Host.ListGroups()
-                |> List.exists (fun g -> not (service.Host.GroupPendingWakes g.id).IsEmpty)
+            use stop = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            stop.CancelAfter(TimeSpan.FromSeconds 45.)
 
-            let mutable idle = admitted.IsEmpty && not (groupWakes ())
+            let listening =
+                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-            while not idle do
-                cancellation.ThrowIfCancellationRequested()
-                let! settled = service.Host.WhenStepsIdle(TimeSpan.FromSeconds 1.)
-                idle <- settled && not (groupWakes ())
+            let server =
+                AgentBackend.start factory directory None ignore listening.SetResult stop.Token
 
-                if settled && not idle then
-                    do! Task.Delay(10, cancellation)
+            let! result =
+                withAsyncCleanup
+                    (fun () ->
+                        task {
+                            let! _ = Task.WhenAny(listening.Task, server).WaitAsync stop.Token
 
-            let roots =
-                admitted
-                |> List.choose (service.Resolve >> Result.toOption)
-                |> List.map _.root
-                |> Set.ofList
+                            if not listening.Task.IsCompletedSuccessfully then
+                                let! startup = server
 
-            return
-                service.Store.OpenRootSessions()
-                |> List.filter (fun session -> roots.Contains session.id)
-                |> List.collect (fun session -> session :: service.Store.Descendants session.id)
-                |> List.map (fun session -> session, service.State session.id)
-                |> Completion.check roots
+                                return
+                                    startup
+                                    |> Result.bind (fun () -> Error "The test host exited before listening.")
+                            else
+                                match! SocketClientConnection.AttachRunning(directory, stop.Token) with
+                                | Error detail -> return Error detail
+                                | Ok connection ->
+                                    return!
+                                        withAsyncCleanup (fun () -> exercise connection stop.Token) (fun () ->
+                                            task { do! connection.Close() })
+                        })
+                    (fun () ->
+                        task {
+                            do! stop.CancelAsync()
+                            let! _ = server.WaitAsync(TimeSpan.FromSeconds 10.)
+                            return ()
+                        })
+
+            return server.Result |> Result.bind (fun () -> result)
         }
-
-    let standalone factory directory create cancellation =
-        AgentBackend.run
-            directory
-            factory
-            None
-            ignore
-            create
-            (fun service transport ->
-                match transport with
-                | :? InProcessTransport.TestTransport as direct ->
-                    direct.WaitForCompletion <- waitForCompletion service
-                | _ -> ())
-            cancellation

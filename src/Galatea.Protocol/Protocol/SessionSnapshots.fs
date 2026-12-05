@@ -4,12 +4,7 @@ open System
 open System.Text.Json.Serialization
 open Galatea.App.Common
 
-[<RequireQualifiedAccess>]
-type HostMode =
-    | Standalone
-    | Shared
-
-type HostSnapshot = { instance: string; mode: HostMode }
+type HostSnapshot = { instance: string }
 
 type BindingSnapshot =
     {
@@ -167,6 +162,20 @@ type SessionDetail =
 
 module SessionDetail =
     let maxTitleBytes = 4096L
+
+    let internal matchesContinuationDirectory workdir path =
+        HostFilePath.resolveRealPath path = Ok workdir
+
+    let internal verifyContinuation workdir candidate =
+        candidate
+        |> Option.filter (fun (detail: SessionDetail) ->
+            detail.parent.IsNone
+            && detail.root = detail.session
+            && detail.group_id.IsNone
+            && detail.state <> SessionRunState.Closed
+            && (WorkspaceSnapshot.directory detail.workspace
+                |> Option.exists (matchesContinuationDirectory workdir)))
+        |> ResultWorkflow.ofOption ("The selected Session is no longer open and eligible in " + workdir + ".")
 
 type SessionSummary =
     {

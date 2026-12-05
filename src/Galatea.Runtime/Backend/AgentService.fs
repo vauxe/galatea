@@ -18,17 +18,15 @@ type private ReservationAttempt =
     | Wait of Task
     | Refused of string
 
-/// Owns the core host and presentation state for one transport. The service gate orders observations.
-/// The publication owner pairs each prepared presentation with its notifications.
+/// Owns the core host and orders Session projections, revisions and subscription baselines.
 type internal AgentService
     private
     (
         directory: string,
         configuration: ClientSettings.State,
         store: Store,
-        transport: ClientTransport,
-        services: Services,
-        shutdownDrainWait: TimeSpan option
+        transport: SocketInput.SocketTransport,
+        services: Services
     ) as this =
     let ready =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -37,7 +35,6 @@ type internal AgentService
     let instance = transport.Instance
     let groupPublish = obj ()
     let sessionPublish = obj ()
-    let gate = obj ()
     let profileGate = obj ()
 
     let mutable presentation = Presentation.empty
@@ -108,23 +105,14 @@ type internal AgentService
         { detail with revision = revision }
 
     let publishPresentation (notifications, next) =
-        let mutable presented = next.presented
+        presentation <- next
 
-        let notifications =
-            notifications
-            |> List.map (function
-                | ServerFrame.Event(HostEvent.Session detail) ->
-                    let id = SessionId detail.session
-                    let detail = stamp detail
-                    presented <- presented.Add(id, (detail, snd presented[id]))
-                    ServerFrame.Event(HostEvent.Session detail)
-                | frame -> frame)
-
-        let next = { next with presented = presented }
-
-        transport.PublishPrepared(fun () ->
-            Volatile.Write(&presentation, next)
-            notifications)
+        if not (List.isEmpty notifications) then
+            transport.PublishPrepared(fun () ->
+                notifications
+                |> List.map (function
+                    | ServerFrame.Event(HostEvent.Session detail) -> ServerFrame.Event(HostEvent.Session(stamp detail))
+                    | frame -> frame))
 
     let modelProfile = Config.sessionModel >> Result.toOption >> Option.flatten
 
@@ -363,12 +351,7 @@ type internal AgentService
                     this.OnEvent event
         }
 
-    let agent =
-        match shutdownDrainWait with
-        | Some wait -> new Host(store, hostConfig, wait)
-        | None -> new Host(store, hostConfig)
-
-    let drainWait = defaultArg shutdownDrainWait ResourceCleanup.timeout
+    let agent = new Host(store, hostConfig)
 
     /// The allow rules that would cover exactly one call of an adapter tool, as configuration text.
     let suggest adapters (session: Session, directory) name arguments =
@@ -390,13 +373,6 @@ type internal AgentService
                         target = target
                     }))
         |> Option.map (List.map Permissions.format)
-
-    let disposeAgent () =
-        try
-            (agent :> IDisposable).Dispose()
-        finally
-            while not (agent.WhenIdle(drainWait).GetAwaiter().GetResult()) do
-                ()
 
     let rootNames (_, _, names) = names
 
@@ -433,7 +409,6 @@ type internal AgentService
 
     let groupSnapshot id =
         let stepping, active = agent.GroupActivity()
-        let presented = (Volatile.Read(&presentation)).presented
 
         store.ObserveGroup id
         |> Option.map (fun (row, sessions, wakes) ->
@@ -450,19 +425,19 @@ type internal AgentService
                 row.members
                 |> List.map (fun member_ ->
                     let sid = member_.sessionId
-                    let workspace, closed, tasks = sessions[sid]
+                    let memberSession, tasks = sessions[sid]
 
                     let state =
                         SessionState.fromTasks
-                            closed
+                            memberSession.closed
                             (stepping.Contains sid)
                             (tasks |> List.map (fun t -> t.id, t.state))
 
                     member_,
-                    workspace,
+                    memberSession.settings.workspace,
                     Some state,
                     activeMembers.Contains sid,
-                    presented.TryFind sid |> Option.bind (fst >> _.question))
+                    tasks |> List.tryPick (BackendProjection.question context memberSession))
 
             GroupProjection.snapshot row wakes facts)
 
@@ -522,34 +497,6 @@ type internal AgentService
                 summary
 
         Listing.row snapshot state summary
-
-    let snapshotRows () =
-        store.OpenListingSummaries()
-        |> listingFacts agent.SteppingSessions
-        |> List.map (fun ((summary, _, _, _, _, _) as facts) -> summary.session.id, listingRow facts)
-
-    do
-        try
-            presentation <-
-                { presentation with
-                    presented =
-                        snapshotRows ()
-                        |> List.map (fun (id, row) ->
-                            id,
-                            (row.snapshot,
-                             {
-                                 snapshot = SessionSummary.ofDetail row.snapshot
-                                 priority = row.priority
-                                 activity = UnicodeText.prefixUtf8Bytes 512L row.activity
-                                 last_activity = row.lastActivity
-                             }))
-                        |> Map.ofList
-                }
-        // boundary: Release the Host if its initial presentation cannot be read.
-        with _ ->
-            ready.TrySetCanceled() |> ignore
-            disposeAgent ()
-            reraise ()
 
     // Reserve all affected roots together, including both ends of a fork.
     let reservations =
@@ -621,13 +568,11 @@ type internal AgentService
         lock sessionPublish (fun () ->
             observeSession agent false id
             |> Option.iter (fun observed ->
-                let prepared =
-                    Presentation.session (observationContext observed) observed presentation
-
-                lock gate (fun () -> publishPresentation prepared)))
+                Presentation.session (observationContext observed) observed presentation
+                |> publishPresentation))
 
     let close =
-        // Host disposal join background work that can need the shared pool.
+        // Joining host workers can require work from the shared pool.
         lazy
             Task.Factory.StartNew(
                 Action(fun () ->
@@ -638,7 +583,7 @@ type internal AgentService
                             draining.GetAwaiter().GetResult()
                             settingsChanges.Close().GetAwaiter().GetResult()
                         finally
-                            disposeAgent ()
+                            agent.ShutdownAsync().GetAwaiter().GetResult()
                     finally
                         stopping.Dispose()),
                 CancellationToken.None,
@@ -647,31 +592,17 @@ type internal AgentService
             )
 
     member private _.OnEvent event =
-        let updateMembers group current =
-            let prior =
-                (Volatile.Read(&presentation)).presented
-                |> Map.toList
-                |> List.choose (fun (sid, (snap, _)) -> if snap.group_id = Some group then Some sid else None)
-                |> Set.ofList
-
-            let current = Set.ofList current
-
-            Set.union (Set.difference prior current) (Set.difference current prior)
-            |> Set.iter publishSession
-
         let publish event =
             transport.Publish(ServerFrame.Event event)
 
         match event with
-        | Event.GroupUpdated id ->
+        | Event.GroupUpdated(id, members) ->
             lock groupPublish (fun () ->
-                groupSnapshot id
-                |> Option.iter (fun snapshot ->
-                    updateMembers snapshot.group_id (snapshot.members |> List.map (_.session_id >> SessionId))
-                    publish (HostEvent.GroupUpdated snapshot)))
-        | Event.GroupDeleted(GroupId id) ->
+                members |> List.iter publishSession
+                groupSnapshot id |> Option.iter (HostEvent.GroupUpdated >> publish))
+        | Event.GroupDeleted(GroupId id, members) ->
             lock groupPublish (fun () ->
-                updateMembers id []
+                members |> List.iter publishSession
                 publish (HostEvent.GroupDeleted id))
         | Event.GroupMessage row ->
             let m = GroupProjection.wireMessage row
@@ -690,8 +621,10 @@ type internal AgentService
                             None
 
                     let facts = observed |> Option.map observationContext |> Option.defaultValue context
-                    let prepared = Presentation.event facts (fileLength id) event observed presentation
-                    lock gate (fun () -> publishPresentation prepared)
+
+                    Presentation.event facts (fileLength id) event observed presentation
+                    |> publishPresentation
+
                     facts.group)
 
             group
@@ -962,10 +895,7 @@ type internal AgentService
                             target
                             |> traverseOption (GroupId >> groupSnapshot >> ofOption "Group is unavailable.")
 
-                        lock gate (fun () ->
-                            match transport with
-                            | :? GroupSnapshotBoundary as boundary -> boundary.Captured command
-                            | _ -> ())
+                        transport.CaptureGroupSnapshot command
 
                         snapshot |> Result.map GroupReply.Subscribed)
             | Ok request ->
@@ -1011,7 +941,6 @@ type internal AgentService
                     return!
                         GroupCommands.request
                             agent
-                            (fun (row: GroupRecord) -> groupSnapshot row.id |> ofOption "Group is unavailable.")
                             agent.AcquireWorktree
                             (WorktreeHost.discardUnclaimedAsync directory store)
                             prepareMember
@@ -1164,17 +1093,16 @@ type internal AgentService
                 remove ()
                 |> Result.map (fun deleted ->
                     for group in groups do
-                        this.OnEvent(Event.GroupUpdated group)
+                        this.OnEvent(Event.GroupUpdated(group, []))
 
                     lock sessionPublish (fun () ->
-                        lock gate (fun () ->
-                            publishPresentation (
-                                deleted
-                                |> List.map (
-                                    BackendProjection.sessionText >> HostEvent.SessionRemoved >> ServerFrame.Event
-                                ),
-                                Presentation.removeSessions deleted presentation
-                            )))
+                        publishPresentation (
+                            deleted
+                            |> List.map (
+                                BackendProjection.sessionText >> HostEvent.SessionRemoved >> ServerFrame.Event
+                            ),
+                            Presentation.removeSessions deleted presentation
+                        ))
 
                     deleted)
 
@@ -1245,17 +1173,26 @@ type internal AgentService
         |> Option.map (fun observed ->
             Listing.row (observed.Snapshot(observationContext observed)) observed.state observed.summary)
 
-    member this.ReadDetail id =
+    member _.ReadDetail id =
         lock sessionPublish (fun () ->
-            this.ObserveSession id
-            |> Option.map (fun row -> lock gate (fun () -> stamp row.snapshot)))
+            observeSession agent true id
+            |> Option.map (fun observed -> stamp (observed.Snapshot(observationContext observed))))
 
-    /// The publication owner hands this immutable view to new connections.
-    member _.PublishedDetail id =
-        (Volatile.Read(&presentation)).presented.TryFind(SessionId id) |> Option.map fst
+    member _.WithSessionDetail(id, register) =
+        // Register on the socket owner before another Session event can overtake the baseline.
+        lock sessionPublish (fun () ->
+            observeSession agent false (SessionId id)
+            |> Option.map (fun observed -> stamp (observed.Snapshot(observationContext observed)))
+            |> register)
 
-    member _.OpenSessionSnapshots() =
-        Presentation.openSnapshots (Volatile.Read(&presentation))
+    member this.ContinueDetail(workdir, cancellation) =
+        result {
+            let! id =
+                store.LatestStandaloneRoot(SessionDetail.matchesContinuationDirectory workdir, cancellation)
+                |> ofOption ("No open Session in " + workdir + " to continue.")
+
+            return! this.ReadDetail id |> SessionDetail.verifyContinuation workdir
+        }
 
     member _.SessionPage(query: SessionsQuery) =
         let query = SessionsQuery.normalize query
@@ -1322,8 +1259,12 @@ type internal AgentService
             let length file =
                 BackendFiles.observedLength (Path.Combine(store.Directory, file))
 
-            let! sessionsBytes =
-                BackendFiles.treeLength (Path.Combine(store.Directory, "sessions")) cancellation
+            let sessionsBytes =
+                if cursor.IsNone then
+                    BackendFiles.treeLength (Path.Combine(store.Directory, "sessions")) cancellation
+                    |> Result.toOption
+                else
+                    None
 
             let display = UnicodeText.prefixUtf8Bytes (int64 SessionSummary.maxDisplayBytes)
 
@@ -1476,10 +1417,8 @@ type internal AgentService
 
     member private _.Start() = ready.SetResult()
 
-    static member Open(directory, configuration, store: Store, transport, services, ?shutdownDrainWait) =
-        let service =
-            new AgentService(directory, configuration, store, transport, services, shutdownDrainWait)
-
+    static member Open(directory, configuration, store: Store, transport, services) =
+        let service = new AgentService(directory, configuration, store, transport, services)
         service.Start()
         service
 

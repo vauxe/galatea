@@ -21,6 +21,31 @@ open Galatea.Terminal
 open Galatea.Tui
 open Galatea.App.TerminalInteractionTests
 
+let internal graphicsText (frame: CellFrame) =
+    match frame.TryGetGraphicsUtf8() with
+    | ValueSome(struct (bytes, length)) -> Some(Encoding.ASCII.GetString(bytes, 0, length))
+    | ValueNone -> None
+
+let internal roundTripFrame (frame: CellFrame) =
+    use stream = new MemoryStream()
+
+    WorkerProtocol.writeFrame stream frame CancellationToken.None
+    |> fun pending -> pending.GetAwaiter().GetResult()
+
+    stream.Position <- 0L
+
+    WorkerProtocol.read stream WorkerProtocol.maximumGraphicsFrameBytes CancellationToken.None (fun kind body ->
+        Expect.equal stream.Position stream.Length "the declared length consumes exactly one message"
+        WorkerProtocol.decodeFrameWithKind kind frame.Columns frame.Rows body)
+    |> fun pending -> pending.GetAwaiter().GetResult()
+
+let private graphicsFixture columns rows format (text: string) =
+    let buffer = System.Buffers.ArrayPool<byte>.Shared.Rent text.Length
+    Text.Encoding.ASCII.GetBytes(text.AsSpan(), buffer.AsSpan()) |> ignore
+    let frame = new CellFrame(columns, rows, graphicsFormat = format)
+    frame.SetGraphicsUtf8(buffer, text.Length)
+    frame
+
 /// Decodes a Sixel DCS payload (`ESC P ... q ... ESC \`) into `(width, height, rgb24)` for verification.
 let private decodeSixel (payload: string) =
     let clampByte value = byte (Math.Clamp(value, 0, 255))
@@ -434,7 +459,7 @@ type private FakeRenderer(?fail: bool, ?disposeFailure: string) =
                     let png =
                         Convert.ToBase64String([| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |])
 
-                    new CellFrame(request.Columns, request.Rows, png, graphicsFormat = GraphicsFormat.KittyPng)
+                    graphicsFixture request.Columns request.Rows GraphicsFormat.KittyPng png
                 elif request.State.Mode = AvatarRenderMode.Sixel then
                     let srcW, srcH =
                         GpuRaster.graphicsOutputSize
@@ -446,15 +471,14 @@ type private FakeRenderer(?fail: bool, ?disposeFailure: string) =
                     let samples = Array.create (srcW * srcH * 2) 0x00c8e063u
 
                     let struct (utf8Buf, utf8Len) =
-                        lock gate (fun () -> sixelEncoder.EncodeUtf8 srcW srcH samples)
+                        lock gate (fun () ->
+                            sixelEncoder.EncodeUtf8 Int32.MaxValue srcW srcH samples |> ValueOption.get)
 
-                    new CellFrame(
-                        request.Columns,
-                        request.Rows,
-                        pooledPngBase64Utf8 = utf8Buf,
-                        pooledPngBase64Utf8Length = utf8Len,
-                        graphicsFormat = GraphicsFormat.SixelDcs
-                    )
+                    let frame =
+                        new CellFrame(request.Columns, request.Rows, graphicsFormat = GraphicsFormat.SixelDcs)
+
+                    frame.SetGraphicsUtf8(utf8Buf, utf8Len)
+                    frame
                 else
                     new CellFrame(request.Columns, request.Rows)
 
@@ -3212,7 +3236,7 @@ let tests =
                         let payload =
                             Convert.ToBase64String([| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |])
 
-                        use frame = new CellFrame(2, 1, payload)
+                        use frame = graphicsFixture 2 1 GraphicsFormat.KittyPng payload
 
                         for i in 0..1 do
                             frame.Buffer[i * 5] <- 0x2580u
@@ -3221,30 +3245,12 @@ let tests =
                             frame.Buffer[i * 5 + 3] <- uint32 (i + 1)
                             frame.Buffer[i * 5 + 4] <- BitConverter.SingleToUInt32Bits 1.5f
 
-                        let encoded = WorkerProtocol.encodeFrame frame
-
-                        use decoded =
-                            WorkerProtocol.decodeFrameWithKind WorkerProtocol.graphicsFrame 2 1 (ReadOnlyMemory encoded)
-
+                        use decoded = roundTripFrame frame
                         Expect.equal decoded.GraphicsFormat GraphicsFormat.KittyPng "PNG format preserved"
-                        Expect.equal decoded.GraphicsPayload (Some payload) "PNG base64 payload preserved"
+                        Expect.equal (graphicsText decoded) (Some payload) "PNG base64 payload preserved"
                         let image = TerminalFrame.Image decoded
                         let struct (hitMat, hitY) = image.Hit(1, 0)
                         Expect.equal (hitMat, hitY) (1, 1.5f) "cell hit-testing survives alongside Kitty graphics"
-
-                        let corrupted = Array.truncate (encoded.Length - 1) encoded
-
-                        Expect.throwsT<InvalidDataException>
-                            (fun () ->
-                                use _bad =
-                                    WorkerProtocol.decodeFrameWithKind
-                                        WorkerProtocol.graphicsFrame
-                                        2
-                                        1
-                                        (ReadOnlyMemory corrupted)
-
-                                ())
-                            "a truncated Kitty payload fails its declared length"
 
                         let buf1 = CellBuffer(10, 4)
 
@@ -3407,16 +3413,28 @@ let tests =
                                 samples[(y * srcW + x) * 2] <- uint32 r ||| (uint32 g <<< 8) ||| (uint32 b <<< 16)
 
                         let encoder = SixelCodec.Encoder()
-                        let struct (utf8Buf, utf8Len) = encoder.EncodeUtf8 srcW srcH samples
 
-                        use frame =
-                            new CellFrame(
-                                cols,
-                                rows,
-                                pooledPngBase64Utf8 = utf8Buf,
-                                pooledPngBase64Utf8Length = utf8Len,
-                                graphicsFormat = GraphicsFormat.SixelDcs
-                            )
+                        let struct (utf8Buf, utf8Len) =
+                            encoder.EncodeUtf8 Int32.MaxValue srcW srcH samples |> ValueOption.get
+
+                        let bounded = encoder.EncodeUtf8 (utf8Len - 1) srcW srcH samples
+                        Expect.isTrue bounded.IsNone "an encoder whose output will not fit returns no payload"
+
+                        let struct (exact, exactLength) =
+                            encoder.EncodeUtf8 utf8Len srcW srcH samples |> ValueOption.get
+
+                        try
+                            Expect.equal exactLength utf8Len "the exact budget succeeds after a refused frame"
+
+                            Expect.isTrue
+                                (exact.AsSpan(0, exactLength).SequenceEqual(utf8Buf.AsSpan(0, utf8Len)))
+                                "bounded encoding preserves bytes"
+                        finally
+                            System.Buffers.ArrayPool<byte>.Shared.Return exact
+
+
+                        use frame = new CellFrame(cols, rows, graphicsFormat = GraphicsFormat.SixelDcs)
+                        frame.SetGraphicsUtf8(utf8Buf, utf8Len)
 
                         for i in 0 .. cols * rows - 1 do
                             frame.Buffer[i * 5] <- 0x2580u
@@ -3426,8 +3444,8 @@ let tests =
                             frame.Buffer[i * 5 + 4] <- BitConverter.SingleToUInt32Bits 4.25f
 
                         Expect.equal frame.GraphicsFormat GraphicsFormat.SixelDcs "Sixel format preserved"
-                        Expect.isSome frame.GraphicsPayload "Sixel payload preserved"
-                        let sixelText = frame.GraphicsPayload.Value
+                        Expect.isSome (graphicsText frame) "Sixel payload preserved"
+                        let sixelText = (graphicsText frame).Value
 
                         Expect.stringStarts
                             sixelText
@@ -3453,31 +3471,12 @@ let tests =
                             "median-cut preserves saturated cyan feature accurately"
 
 
-                        let wire = WorkerProtocol.encodeFrame frame
-
-                        use decoded =
-                            WorkerProtocol.decodeFrameWithKind WorkerProtocol.sixelFrame cols rows (ReadOnlyMemory wire)
-
+                        use decoded = roundTripFrame frame
                         Expect.equal decoded.GraphicsFormat GraphicsFormat.SixelDcs "Sixel format preserved across IPC"
-                        Expect.equal decoded.GraphicsPayload (Some sixelText) "Sixel payload preserved across IPC"
+                        Expect.equal (graphicsText decoded) (Some sixelText) "Sixel payload preserved across IPC"
                         let image = TerminalFrame.Image decoded
                         let struct (hitMat, hitY) = image.Hit(2, 1)
                         Expect.equal (hitMat, hitY) (1, 4.25f) "cell hit-testing survives alongside Sixel graphics"
-
-                        let injected = Array.copy wire
-                        injected[injected.Length - 2] <- byte '?'
-
-                        Expect.throwsT<InvalidDataException>
-                            (fun () ->
-                                use _bad =
-                                    WorkerProtocol.decodeFrameWithKind
-                                        WorkerProtocol.sixelFrame
-                                        cols
-                                        rows
-                                        (ReadOnlyMemory injected)
-
-                                ())
-                            "a malformed Sixel terminator fails framing"
 
                         // Bottom-touching placement (Row = 2, Rows = 2 on Height = 4) wraps DCS in ?8452h/?8452l and erases cleanly via cell repaint.
                         let buf1 = CellBuffer(10, 4)

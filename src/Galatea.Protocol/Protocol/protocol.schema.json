@@ -6,7 +6,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -73,7 +73,74 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
+            },
+            "type": {
+              "const": "request"
+            },
+            "id": {
+              "allOf": [
+                {
+                  "allOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "maxLength": 256,
+                      "x-maxUtf8Bytes": 256
+                    }
+                  ]
+                },
+                {
+                  "pattern": "\\S"
+                }
+              ]
+            },
+            "op": {
+              "const": "session.continue"
+            },
+            "args": {
+              "type": "object",
+              "properties": {
+                "workdir": {
+                  "allOf": [
+                    {
+                      "allOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "maxLength": 256,
+                          "x-maxUtf8Bytes": 256
+                        }
+                      ]
+                    },
+                    {
+                      "pattern": "\\S"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "workdir"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "v",
+            "type",
+            "id",
+            "op",
+            "args"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -178,7 +245,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -224,7 +291,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -320,7 +387,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -363,7 +430,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -406,7 +473,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -449,7 +516,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -492,7 +559,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -535,7 +602,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -578,7 +645,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -621,7 +688,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -664,7 +731,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -707,7 +774,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -796,7 +863,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -867,7 +934,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -938,7 +1005,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "request"
@@ -1030,7 +1097,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1082,7 +1149,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1153,7 +1220,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1205,7 +1272,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1257,7 +1324,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1341,7 +1408,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1418,7 +1485,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1495,7 +1562,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1543,7 +1610,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1595,7 +1662,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1647,7 +1714,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1714,7 +1781,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1766,7 +1833,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1818,7 +1885,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1870,7 +1937,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1922,7 +1989,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -1988,7 +2055,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -2059,7 +2126,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -2111,7 +2178,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "reply"
@@ -2188,7 +2255,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2212,7 +2279,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2260,7 +2327,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2284,7 +2351,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2308,7 +2375,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2332,7 +2399,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2356,7 +2423,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2415,7 +2482,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2482,7 +2549,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2525,7 +2592,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2552,7 +2619,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2579,7 +2646,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2603,7 +2670,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2651,7 +2718,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2725,7 +2792,7 @@
               "type": "object",
               "properties": {
                 "v": {
-                  "const": 2
+                  "const": 3
                 },
                 "type": {
                   "const": "event"
@@ -2802,7 +2869,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "reply"
@@ -2863,7 +2930,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "event"
@@ -2909,7 +2976,7 @@
           "type": "object",
           "properties": {
             "v": {
-              "const": 2
+              "const": 3
             },
             "type": {
               "const": "event"
@@ -4417,7 +4484,7 @@
               "maximum": 2147483647
             },
             {
-              "minimum": 1,
+              "minimum": 4,
               "maximum": 16384
             }
           ]
@@ -5212,6 +5279,9 @@
         {
           "type": "object",
           "properties": {
+            "query": {
+              "type": "string"
+            },
             "cursor": {
               "allOf": [
                 {
@@ -8374,7 +8444,22 @@
               }
             },
             "next_cursor": {
-              "type": "string"
+              "allOf": [
+                {
+                  "allOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "maxLength": 256,
+                      "x-maxUtf8Bytes": 256
+                    }
+                  ]
+                },
+                {
+                  "pattern": "\\S"
+                }
+              ]
             },
             "kind": {
               "const": "listed"
@@ -8389,15 +8474,15 @@
         {
           "type": "object",
           "properties": {
-            "snapshot": {
-              "$ref": "#/$defs/GroupSnapshot"
+            "group_id": {
+              "type": "string"
             },
             "kind": {
               "const": "saved"
             }
           },
           "required": [
-            "snapshot",
+            "group_id",
             "kind"
           ],
           "additionalProperties": false
@@ -8487,22 +8572,49 @@
       "type": "object",
       "properties": {
         "group_id": {
-          "type": "string"
+          "allOf": [
+            {
+              "allOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "maxLength": 256,
+                  "x-maxUtf8Bytes": 256
+                }
+              ]
+            },
+            {
+              "pattern": "\\S"
+            }
+          ]
         },
         "title": {
-          "type": "string"
+          "allOf": [
+            {
+              "type": "string"
+            },
+            {
+              "maxLength": 512,
+              "x-maxUtf8Bytes": 512
+            }
+          ]
         },
         "archived": {
           "type": "boolean"
         },
-        "coordinator": {
-          "type": "string"
-        },
-        "handles": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+        "member_count": {
+          "allOf": [
+            {
+              "type": "integer",
+              "minimum": -9223372036854775808,
+              "maximum": 9223372036854775807
+            },
+            {
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            }
+          ]
         },
         "updated_at": {
           "type": "integer",
@@ -8514,8 +8626,79 @@
         "group_id",
         "title",
         "archived",
-        "handles",
+        "member_count",
         "updated_at"
+      ],
+      "additionalProperties": false
+    },
+    "GroupMessage": {
+      "type": "object",
+      "properties": {
+        "group_id": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        "id": {
+          "type": "string"
+        },
+        "sender_kind": {
+          "enum": [
+            "user",
+            "agent",
+            "system"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        }
+      },
+      "required": [
+        "group_id",
+        "seq",
+        "id",
+        "sender_kind",
+        "handle",
+        "content",
+        "created_at"
+      ],
+      "additionalProperties": false
+    },
+    "GroupHistory": {
+      "type": "object",
+      "properties": {
+        "group_id": {
+          "type": "string"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupMessage"
+          }
+        },
+        "next_after": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        }
+      },
+      "required": [
+        "group_id",
+        "messages"
       ],
       "additionalProperties": false
     },
@@ -8620,77 +8803,6 @@
       ],
       "additionalProperties": false
     },
-    "GroupMessage": {
-      "type": "object",
-      "properties": {
-        "group_id": {
-          "type": "string"
-        },
-        "seq": {
-          "type": "integer",
-          "minimum": -9223372036854775808,
-          "maximum": 9223372036854775807
-        },
-        "id": {
-          "type": "string"
-        },
-        "sender_kind": {
-          "enum": [
-            "user",
-            "agent",
-            "system"
-          ]
-        },
-        "session_id": {
-          "type": "string"
-        },
-        "handle": {
-          "type": "string"
-        },
-        "content": {
-          "type": "string"
-        },
-        "created_at": {
-          "type": "integer",
-          "minimum": -9223372036854775808,
-          "maximum": 9223372036854775807
-        }
-      },
-      "required": [
-        "group_id",
-        "seq",
-        "id",
-        "sender_kind",
-        "handle",
-        "content",
-        "created_at"
-      ],
-      "additionalProperties": false
-    },
-    "GroupHistory": {
-      "type": "object",
-      "properties": {
-        "group_id": {
-          "type": "string"
-        },
-        "messages": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/GroupMessage"
-          }
-        },
-        "next_after": {
-          "type": "integer",
-          "minimum": -9223372036854775808,
-          "maximum": 9223372036854775807
-        }
-      },
-      "required": [
-        "group_id",
-        "messages"
-      ],
-      "additionalProperties": false
-    },
     "HostStatusSnapshot": {
       "type": "object",
       "properties": {
@@ -8767,7 +8879,6 @@
         "connected_clients",
         "db_bytes",
         "wal_bytes",
-        "sessions_dir_bytes",
         "leaf_tasks_running",
         "leaf_tasks_pending",
         "leaf_tasks_limit",
@@ -8921,44 +9032,12 @@
       "properties": {
         "instance": {
           "type": "string"
-        },
-        "mode": {
-          "$ref": "#/$defs/HostMode"
         }
       },
       "required": [
-        "instance",
-        "mode"
+        "instance"
       ],
       "additionalProperties": false
-    },
-    "HostMode": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "const": "standalone"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "const": "shared"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "additionalProperties": false
-        }
-      ]
     }
   }
 }

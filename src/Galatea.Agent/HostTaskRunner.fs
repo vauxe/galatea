@@ -60,9 +60,8 @@ type internal TaskOutput(path: string) =
                 if file.IsValueCreated then
                     file.Value.Dispose())
 
-type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: CancellationToken, ?owner: ScheduleOwner) =
+type internal HostTaskRunner(store: Store, config: HostConfig, shutdown: CancellationToken, owner: ScheduleOwner) =
     // Host callbacks run outside this gate; token removal and scheduling settlement are atomic in HostRuntime.
-    let owner = owner |> Option.defaultWith ScheduleOwner
     let slots = new SemaphoreSlim(config.maxTasks)
     let tokens = Dictionary<TaskId, CancellationTokenSource * Task>()
     let mutable leafRunning = 0

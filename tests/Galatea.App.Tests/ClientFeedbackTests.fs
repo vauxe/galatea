@@ -189,9 +189,9 @@ let private existingTests =
                                     }
                             )
 
-                        match ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes wire with
+                        match ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes wire with
                         | Ok notification -> event notification state
-                        | Error detail -> failtest detail
+                        | Error detail -> failtest detail.text
 
                     let warned =
                         ready
@@ -405,7 +405,7 @@ let private existingTests =
                             HostEvent.Host
                                 {
                                     instance = "host"
-                                    mode = HostMode.Shared
+
                                 }
                         )
 

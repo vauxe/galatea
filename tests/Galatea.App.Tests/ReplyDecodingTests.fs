@@ -5,7 +5,7 @@ open System.Text.Json.Nodes
 open Expecto
 open Galatea.Protocol
 
-let private decode = ClientProtocol.decode 1_000_000
+let private decode = ClientProtocol.readFrame 1_000_000
 
 let private mutate notification (change: JsonObject -> unit) =
     let node = (TestJson.node notification |> nonNull).AsObject()
@@ -16,15 +16,8 @@ let private objectAt (node: JsonObject) (names: string list) =
     names
     |> List.fold (fun (current: JsonObject) name -> (nonNull (current[name])).AsObject()) node
 
-let private problemOf id text =
-    Ok(
-        ServerFrame.Problem
-            {
-                owner = ProblemOwner.Request id
-                code = ProblemCode.InvalidRequest
-                text = text
-            }
-    )
+let private invalidReply id text =
+    Error(ClientReadError.InvalidReply(id, text))
 
 let private content =
     {
@@ -61,7 +54,7 @@ let private roundTrips =
             HostEvent.Host
                 {
                     instance = "host"
-                    mode = HostMode.Shared
+
                 }
         )
         ServerFrame.Reply(HostReply.Accepted(AdmissionKind.Message, "send", "s", "input", 4L))
@@ -94,6 +87,7 @@ let private roundTrips =
                     (Some "next")
             )
         )
+        ServerFrame.Reply(HostReply.SessionDetail("continue", snapshot))
         ServerFrame.Reply(HostReply.Renamed("rename", "s"))
         for source in
             [
@@ -176,18 +170,18 @@ let private existingTests =
 
                     Expect.equal
                         (invalid [ "x"; "x" ])
-                        (problemOf "draft-tools" "$.result.items.inherited_tools has duplicate entries.")
+                        (invalidReply "draft-tools" "$.result.items.inherited_tools has duplicate entries.")
                         "duplicates are rejected"
 
                     Expect.equal
                         (invalid [ for i in 0..4096 -> string<int> i ])
-                        (problemOf "draft-tools" "$.result.items.inherited_tools is outside the allowed range")
+                        (invalidReply "draft-tools" "$.result.items.inherited_tools is outside the allowed range")
                         "count limit"
 
                     Expect.equal
                         (mutate reply (fun node ->
                             (objectAt node [ "result"; "items" ])["session_id"] <- JsonValue.Create "s"))
-                        (problemOf "draft-tools" "$.result.items cannot contain both session_id and inherited_tools.")
+                        (invalidReply "draft-tools" "$.result.items cannot contain both session_id and inherited_tools.")
                         "a Session reply carries only its current page"
 
                 testCase "record and union fields are required and wrong case fields are refused"
@@ -197,12 +191,12 @@ let private existingTests =
 
                     Expect.equal
                         (mutate input (fun node -> (body node).Remove "source" |> ignore))
-                        (Error "$.data.body.source is required")
+                        (Error(ClientReadError.Connection "$.data.body.source is required"))
                         "input needs a typed source"
 
                     Expect.equal
                         (mutate input (fun node -> (body node)["reasoning"] <- JsonValue.Create "unrelated"))
-                        (Error "$.data.body.reasoning is not a known field")
+                        (Error(ClientReadError.Connection "$.data.body.reasoning is not a known field"))
                         "reasoning belongs to an assistant turn"
 
                     let result = message (MessageContent.Result("c", ToolReply.Started "t"))
@@ -210,7 +204,7 @@ let private existingTests =
                     Expect.equal
                         (mutate result (fun node ->
                             (objectAt node [ "data"; "body"; "reply" ])["outcome"] <- JsonObject()))
-                        (Error "$.data.body.reply.outcome is not a known field")
+                        (Error(ClientReadError.Connection "$.data.body.reply.outcome is not a known field"))
                         "a started result carries its task"
 
                     let task =
@@ -220,7 +214,7 @@ let private existingTests =
 
                     Expect.equal
                         (mutate task (fun node -> (objectAt node [ "data"; "state" ]).Remove "outcome" |> ignore))
-                        (Error "$.data.state.outcome is required")
+                        (Error(ClientReadError.Connection "$.data.state.outcome is required"))
                         "a settled task always carries its outcome"
 
                     Expect.equal
@@ -228,7 +222,10 @@ let private existingTests =
                             let parts = nonNull ((objectAt node [ "data"; "body"; "content" ])["parts"])
                             let image = nonNull (parts[1])
                             image["media_type"] <- null))
-                        (Error "$.data.body.content.parts[1].media_type has the wrong value type")
+                        (Error(
+                            ClientReadError.Connection
+                                "$.data.body.content.parts[1].media_type has the wrong value type"
+                        ))
                         "media metadata is typed inside a list"
 
                 testCase "absent optional members are omitted and explicit null is refused"
@@ -239,31 +236,36 @@ let private existingTests =
 
                     Expect.equal
                         (mutate reply (fun node -> (objectAt node [ "result"; "items"; "saved" ])["auth_file"] <- null))
-                        (problemOf "s" "$.result.items.saved.auth_file has the wrong value type")
+                        (invalidReply "s" "$.result.items.saved.auth_file has the wrong value type")
                         "a malformed reply remains correlated"
 
                     Expect.equal
                         (mutate reply (fun node ->
                             (objectAt node [ "result"; "items"; "saved" ]).Remove "model" |> ignore))
-                        (problemOf "s" "$.result.items.saved.model is required")
+                        (invalidReply "s" "$.result.items.saved.model is required")
                         "required settings do not default"
 
                     Expect.equal
-                        (decode
-                            """{"v":2,"type":"event","event":"session.delta","data":{"session":"s","after":null,"reasoning":false,"text":"delta"}}""")
-                        (Error "$.data.after has the wrong value type")
+                        (decode (
+                            TestJson.currentFrame
+                                """{"type":"event","event":"session.delta","data":{"session":"s","after":null,"reasoning":false,"text":"delta"}}"""
+                        ))
+                        (Error(ClientReadError.Connection "$.data.after has the wrong value type"))
                         "optional union members are absent"
 
                 testCase "unknown variants and duplicate fields are refused"
                 <| fun () ->
                     Expect.equal
-                        (decode """{"v":2,"type":"event","event":"unknown","data":{}}""")
-                        (Error "$.event is not a known case")
+                        (decode (TestJson.currentFrame """{"type":"event","event":"unknown","data":{}}"""))
+                        (Error(ClientReadError.Connection "$.event is not a known case"))
                         "notification tag"
 
                     Expect.equal
-                        (decode """{"v":2,"type":"event","event":"session.detail","event":"turn_finished","data":{}}""")
-                        (Error "$.event is required and must be a unique string")
+                        (decode (
+                            TestJson.currentFrame
+                                """{"type":"event","event":"session.detail","event":"turn_finished","data":{}}"""
+                        ))
+                        (Error(ClientReadError.Connection "$.event is required and must be a unique string"))
                         "duplicate tags cannot change the case"
 
                     let reply =
@@ -275,28 +277,32 @@ let private existingTests =
 
                     Expect.equal
                         (decode (reply.Replace("\"input\":\"m\"", "\"input\":\"m\",\"input\":\"other\"")))
-                        (problemOf "h" "$.result.items.draft.input is repeated")
+                        (invalidReply "h" "$.result.items.draft.input is repeated")
                         "duplicate members in a nested record"
 
                     Expect.equal
                         (decode (reply.Replace("\"input\":\"m\"", "\"input\":\"m\",\"\\u0069nput\":\"other\"")))
-                        (problemOf "h" "$.result.items.draft.input is repeated")
+                        (invalidReply "h" "$.result.items.draft.input is repeated")
                         "escaped duplicate keys retain reply correlation"
 
                     Expect.equal
-                        (decode
-                            """{"v":2,"type":"reply","id":"h","result":{"op":"session.history","items":null},"\u0069d":"other"}""")
-                        (Error "$.id is repeated")
+                        (decode (
+                            TestJson.currentFrame
+                                """{"type":"reply","id":"h","result":{"op":"session.history","items":null},"\u0069d":"other"}"""
+                        ))
+                        (Error(ClientReadError.Connection "$.id is repeated"))
                         "an ambiguous reply id cannot correlate"
 
                     Expect.equal
-                        (decode
-                            """{"v":2,"type":"reply","id":"h","result":{"op":"session.history","\u006b\uD800":0,"items":{}}}""")
-                        (problemOf "h" "$.result contains an invalid property name")
+                        (decode (
+                            TestJson.currentFrame
+                                """{"type":"reply","id":"h","result":{"op":"session.history","\u006b\uD800":0,"items":{}}}"""
+                        ))
+                        (invalidReply "h" "$.result contains an invalid property name")
                         "invalid property text is rejected with the reply id"
 
                     Expect.isError
-                        (ClientProtocol.decode 10 (Protocol.encode (ServerFrame.Reply(HostReply.Quitting "q"))))
+                        (ClientProtocol.readFrame 10 (Protocol.encode (ServerFrame.Reply(HostReply.Quitting "q"))))
                         "line limit"
             ]
     ]
@@ -339,7 +345,7 @@ module private Readiness =
                         Protocol.encode (ServerFrame.Reply(HostReply.Settings("ready", snapshot)))
 
                     Expect.equal
-                        (ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes encoded)
+                        (ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes encoded)
                         (Ok(ServerFrame.Reply(HostReply.Settings("ready", snapshot))))
                         "wire round-trip"
 
@@ -347,9 +353,8 @@ module private Readiness =
                         let root = JsonNode.Parse encoded |> nonNull
                         (nonNull ((nonNull root["result"]).["items"])).AsObject().Remove field |> ignore
 
-                        match ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes (root.ToJsonString()) with
-                        | Ok(ServerFrame.Problem problem) ->
-                            Expect.equal problem.code ProblemCode.InvalidRequest "required metadata"
+                        match ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes (root.ToJsonString()) with
+                        | Error(ClientReadError.InvalidReply(id, _)) -> Expect.equal id "ready" "required metadata"
                         | other -> failtestf "Expected strict rejection: %O" other
 
                     let root = JsonNode.Parse encoded |> nonNull
@@ -359,9 +364,8 @@ module private Readiness =
                     let readiness = nonNull providers["openai"]
                     readiness.AsObject()["secret"] <- JsonValue.Create "forbidden"
 
-                    match ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes (root.ToJsonString()) with
-                    | Ok(ServerFrame.Problem problem) ->
-                        Expect.equal problem.code ProblemCode.InvalidRequest "strict readiness contract"
+                    match ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes (root.ToJsonString()) with
+                    | Error(ClientReadError.InvalidReply(id, _)) -> Expect.equal id "ready" "strict readiness contract"
                     | other -> failtestf "Expected strict rejection: %O" other
             ]
 

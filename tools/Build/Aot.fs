@@ -3,6 +3,7 @@ module Aot
 open System
 open System.IO
 open System.Runtime.InteropServices
+open System.Security.Cryptography
 open System.Text.RegularExpressions
 open System.Threading
 
@@ -149,8 +150,7 @@ let private inspect token repo directory =
         validateMachOLibraries binary deps
         printfn "%d bytes (%.3f MiB)" size mib
 
-let publish repo =
-    let destination = output repo
+let internal publishWith (destination: string) publish inspect =
     let parent = Path.GetDirectoryName destination |> nonNull
     Directory.CreateDirectory parent |> ignore
 
@@ -158,35 +158,25 @@ let publish repo =
         Directory.CreateDirectory(Path.Combine(parent, $".publish-{Guid.NewGuid():N}"))
 
     try
-        TestProcess.runCommand
-            repo
-            "dotnet"
-            [
-                "publish"
-                "src/Galatea.App/Galatea.App.fsproj"
-                "-c"
-                "Release"
-                "-r"
-                rid
-                "-p:PublishAot=true"
-                "-p:RestoreLockedMode=true"
-                "-o"
-                staging.FullName
-            ]
+        let delivery =
+            Directory.CreateDirectory(Path.Combine(staging.FullName, "bin")).FullName
 
-        for path in Directory.GetFileSystemEntries staging.FullName do
+        let symbols = Path.Combine(staging.FullName, "symbols")
+        publish delivery
+
+        for path in Directory.GetFileSystemEntries delivery do
             let name = Path.GetFileName path
 
             if name = "Galatea.App.dbg" || name = "Galatea.App.dSYM" then
-                let symbols = Directory.CreateDirectory(destination + "-symbols")
+                Directory.CreateDirectory symbols |> ignore
+                let target = Path.Combine(symbols, name)
 
                 if Directory.Exists path then
-                    TestProcess.runCommand repo "cp" [ "-R"; path; symbols.FullName ]
-                    Directory.Delete(path, true)
+                    Directory.Move(path, target)
                 else
-                    File.Move(path, Path.Combine(symbols.FullName, name), true)
+                    File.Move(path, target)
 
-        inspect CancellationToken.None repo staging.FullName
+        inspect delivery
         Directory.CreateDirectory destination |> ignore
         rejectLink destination
 
@@ -195,10 +185,51 @@ let publish repo =
         if Directory.GetFileSystemEntries(destination) |> Array.exists ((<>) binary) then
             invalidOp $"Unexpected existing files in {destination}."
 
-        File.Move(Path.Combine(staging.FullName, executableName), binary, true)
+        let candidate = Path.Combine(delivery, executableName)
+
+        // A binary can become current only after its immutable symbol bundle is available.
+        if Directory.Exists symbols then
+            let root = Directory.CreateDirectory(destination + "-symbols").FullName
+            rejectLink root
+
+            let digest =
+                use file = File.OpenRead candidate
+                SHA256.HashData file |> Convert.ToHexStringLower
+
+            let version = Path.Combine(root, digest)
+
+            try
+                Directory.Move(symbols, version)
+            with :? IOException when Directory.Exists version ->
+                rejectLink version
+
+            printfn "Debug symbols: %s" version
+
+        File.Move(candidate, binary, true)
         validate destination
     finally
         staging.Delete true
+
+let publish repo =
+    publishWith
+        (output repo)
+        (fun delivery ->
+            TestProcess.runCommand
+                repo
+                "dotnet"
+                [
+                    "publish"
+                    "src/Galatea.App/Galatea.App.fsproj"
+                    "-c"
+                    "Release"
+                    "-r"
+                    rid
+                    "-p:PublishAot=true"
+                    "-p:RestoreLockedMode=true"
+                    "-o"
+                    delivery
+                ])
+        (inspect CancellationToken.None repo)
 
 let smoke repo =
     if not (OperatingSystem.IsLinux()) then

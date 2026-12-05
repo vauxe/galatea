@@ -198,8 +198,8 @@ let private project context fileLength (view: SessionView) (query: ConversationQ
             tip = position |> Option.map _.tip |> Option.defaultValue view.session.head
             watermark = watermark
             afterOnTip = false
-            checkpoints = Map.empty
-            newestFirst = newestFirst
+            continuation = None
+            newestFirst = newestFirst |> List.map (fun message -> message, None)
         }
         tasks
     |> Result.mapError snd
@@ -798,7 +798,7 @@ let private projectionTests =
                     gen {
                         let! text = Gen.elements [ ""; "plain"; "ünïcödé"; "日本語のテキスト"; "😀 emoji 😀" ]
                         let! repeat = Gen.choose (1, 40)
-                        let! window = Gen.choose (1, 16)
+                        let! window = Gen.choose (4, 16)
                         return String.replicate repeat text, window
                     }
                     |> Arb.fromGen
@@ -811,8 +811,21 @@ let private projectionTests =
                                 BackendProjection.slice (RecordId.create "e") RecordField.Text text offset window
                             with
                             | Error reason -> failtest reason
-                            | Ok slice when slice.complete -> List.rev (slice.text :: acc)
-                            | Ok slice -> collect slice.range_end (slice.text :: acc)
+                            | Ok slice ->
+                                Expect.isTrue
+                                    (ClientProtocol.matchesTextRange
+                                        {
+                                            offset = offset
+                                            maximumBytes = window
+                                        }
+                                        None
+                                        slice)
+                                    "each slice is accepted by the actual client"
+
+                                if slice.complete then
+                                    List.rev (slice.text :: acc)
+                                else
+                                    collect slice.range_end (slice.text :: acc)
 
                         String.concat "" (collect 0L []) = text)
                 )
@@ -1052,7 +1065,7 @@ let private projectionTests =
 
                 let decoded =
                     Protocol.encode notification
-                    |> ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes
+                    |> ClientProtocol.readFrame ClientLimits.maxObjectUtf8Bytes
 
                 Expect.equal decoded (Ok notification) "a projected question is readable over HTTP"
 
@@ -1335,30 +1348,33 @@ let private projectionTests =
                             query = Some "X"
                         }
 
-                    let read cursor =
-                        BackendProjection.readPage store context (fun _ -> None) root.id { query with cursor = cursor }
+                    let read source query =
+                        BackendProjection.readPage source context (fun _ -> None) root.id query
                         |> Result.defaultWith (snd >> failtest)
 
-                    let first = read None
+                    let first = read store query
                     Expect.isSome first.cursor "byte budget shortened the page"
 
-                    let decoded, _ =
-                        BackendProjection.decodeCursor store.HistoryCursorTag first.cursor.Value
-                        |> Result.defaultWith (snd >> failtest)
+                    let cursor = first.cursor.Value
+                    let decode = BackendProjection.decodeCursor store.HistoryCursorTag
+                    Expect.isError (decode (cursor.Split('.', 2)[0])) "cursor requires a tag"
+                    let decoded, _ = decode cursor |> Result.defaultWith (snd >> failtest)
 
                     Expect.equal
                         (decoded.position.checkpoint |> Option.map _.message)
                         (Some result.message.id)
                         "lookahead already passed the issuer, but the returned page still owes the call"
 
+                    use reopened = Store.Open directory
+
                     let rec collect (page: ConversationPage) acc =
                         let items = (page.messages |> List.map _.id) @ acc
 
                         match page.cursor with
-                        | Some cursor -> collect (read (Some cursor)) items
+                        | Some cursor -> collect (read reopened { query with cursor = Some cursor }) items
                         | None -> items
 
-                    Expect.equal (collect first []) expected "every match and its issuer appears once")
+                    Expect.equal (collect first []) expected "every match and its issuer survives reopening")
 
             testCaseTask "conversation snapshots deliver isolated input after attachment"
             <| fun () ->
@@ -1613,6 +1629,65 @@ let private projectionTests =
                         let bounded = read search
                         Expect.equal (ids bounded) (ids newest) "recent search does not decode the older history"
                         Expect.equal bounded.cursor newest.cursor "bounded search preserves the exact cursor"
+                    })
+
+            testCaseTask "conversation search resumes a tool match across the scan boundary"
+            <| fun () ->
+                Fixtures.withDirectory "history-search-scan-boundary" (fun directory ->
+                    task {
+                        use store = Store.Open directory
+
+                        let root =
+                            store.CreateSession(settings, None, None, at) |> Result.defaultWith failtest
+
+                        let append body = store.Append(root.id, body, at)
+
+                        let call =
+                            {
+                                id = "tool"
+                                name = "probe"
+                                arguments = "{}"
+                            }
+
+                        let issuer = append (turn "issuing turn" [ call ])
+
+                        let matched =
+                            append (
+                                MessageBody.Result(
+                                    call.id,
+                                    TaskReply.Finished(Outcome.Returned [ Part.Text "needle" ])
+                                )
+                            )
+
+                        for _ in 1..4095 do
+                            append (user "later") |> ignore
+
+                        let search =
+                            { conversation 8 with
+                                query = Some "needle"
+                            }
+
+                        let read query =
+                            BackendProjection.readPage store context (fun _ -> None) root.id query
+                            |> Result.defaultWith (snd >> failtest)
+
+                        let first = read search
+
+                        Expect.equal
+                            (first.messages |> List.map _.id)
+                            [ BackendProjection.messageText matched.message.id ]
+                            "first match"
+
+                        Expect.isSome first.cursor "the issuing turn is older than the scan boundary"
+
+                        let second = read { search with cursor = first.cursor }
+
+                        Expect.equal
+                            (second.messages |> List.map _.id)
+                            [ BackendProjection.messageText issuer.message.id ]
+                            "older issuer"
+
+                        Expect.isNone second.cursor "the continuation finished"
                     })
 
             testCase "a streaming step names the message it follows until its turn is stored"
@@ -1947,15 +2022,14 @@ let private backendWithWorkspace configure directory workdir (model: FakeModel) 
                 |> Task.FromResult
 
         let! outcome =
-            TestAgentBackend.standalone
+            TestAgentBackend.withClient
                 factory
                 directory
-                (fun _ ->
-                    InProcessTransport.create (fun connection _ _ ->
-                        task {
-                            do! body (Client connection) workdir
-                            return Ok()
-                        }))
+                (fun connection _ ->
+                    task {
+                        do! body (Client connection) workdir
+                        return Ok()
+                    })
                 CancellationToken.None
 
         Expect.equal outcome (Ok()) "backend run"
@@ -2591,7 +2665,7 @@ let private e2eTests =
                             )
 
                         let at = int64 prefix.Length
-                        let! first = read at 3
+                        let! first = read at 4
 
                         match first with
                         | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice)) ->
@@ -2601,11 +2675,11 @@ let private e2eTests =
                             Expect.isFalse slice.complete "more data is available"
                         | other -> failtestf "Expected saved text slice, got %O" other
 
-                        let! second = read (at + 2L) 1
+                        let! second = read (at + 2L) 4
 
                         match second with
                         | ServerFrame.Reply(HostReply.History(_, _, HistoryReply.RecordText slice)) ->
-                            Expect.equal slice.text "😀" "return one whole scalar to advance a short window"
+                            Expect.equal slice.text "😀" "the minimum window fits one whole scalar"
                             Expect.equal slice.range_end (at + 6L) "four bytes were consumed"
                         | other -> failtestf "Expected saved text slice, got %O" other
 
@@ -3431,57 +3505,6 @@ let private e2eTests =
                                              | _ -> false))
                                         "the reopened host starts from the installed summary"
                                 })
-                    })
-
-            testCaseTask "an in-process wire subscription receives the first stored message and streamed delta"
-            <| fun () ->
-                Fixtures.withDirectory "wire-subscribe" (fun directory ->
-                    task {
-                        use deadline = new CancellationTokenSource(within)
-
-                        let requests =
-                            [
-                                Request.Subscribe("follow", Some "main")
-                                message "first" "main" directory "first message"
-                            ]
-                            |> List.map ClientProtocol.encode
-
-                        let! result = BackendFixture.run directory requests deadline.Token
-
-                        let received =
-                            result
-                            |> Result.defaultWith failtest
-                            |> List.map (
-                                ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes
-                                >> Result.defaultWith failtest
-                            )
-
-                        let session, input =
-                            received
-                            |> List.pick (function
-                                | ServerFrame.Reply(HostReply.Accepted(_, _, session, input, _)) ->
-                                    Some(session, input)
-                                | _ -> None)
-
-                        Expect.contains
-                            (received
-                             |> List.choose (function
-                                 | ServerFrame.Reply(HostReply.Subscribed(_, target)) -> target
-                                 | _ -> None))
-                            session
-                            "the subscription resolves to the canonical Session"
-
-                        Expect.isTrue
-                            (received
-                             |> List.exists (function
-                                 | ServerFrame.Event(HostEvent.Message message) -> message.id = input
-                                 | _ -> false))
-                            "the first committed input is emitted"
-
-                        Expect.contains
-                            received
-                            (ServerFrame.Event(HostEvent.Delta(session, Some input, false, "first message")))
-                            "the first streamed delta follows that input"
                     })
 
             testCaseTask "redelivering a message with the same request ID stores it once"
@@ -4887,10 +4910,12 @@ let private e2eTests =
                     backend directory (FakeModel()) (fun _ _ ->
                         task {
                             let! refused =
-                                TestAgentBackend.standalone
+                                AgentBackend.start
                                     (fun _ _ _ -> failtest "the second host must not compose services")
                                     directory
-                                    (fun _ -> failtest "the second host must not create a transport")
+                                    None
+                                    (fun () -> failtest "the second host must not initialize")
+                                    (fun () -> failtest "the second host must not listen")
                                     CancellationToken.None
 
                             Expect.equal refused (Error BackendDiscovery.supervisorBusy) "the directory is in use"
@@ -4932,7 +4957,7 @@ let private summaryTests =
     testList
         "session summaries/unit"
         [
-            testCase "listings and handshake omit context estimates across stored histories and states"
+            testCase "listings omit context estimates and the handshake leaves discovery to requests"
             <| fun () ->
                 Fixtures.withDirectorySync "session-summaries" (fun directory ->
                     let config = Config.parse """{}""" |> Result.defaultWith failtest
@@ -5030,7 +5055,7 @@ let private summaryTests =
 
                         append session 4. (MessageBody.Result(call.id, reply)) |> ignore
 
-                    use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+                    use transport = SocketInput.create directory HostLimits.maxClients ignore
 
                     let services: Services =
                         {
@@ -5052,31 +5077,38 @@ let private summaryTests =
                             close = fun () -> Task.CompletedTask
                         }
 
-                    use service =
-                        AgentService.Open(
-                            directory,
-                            ClientSettings.State(directory, config),
-                            store,
-                            transport,
-                            services
-                        )
+                    let startupSql = ConcurrentQueue<string>()
 
-                    for session in
-                        [
-                            empty
-                            multi
-                            compacted
-                            rewound
-                            queuedOnly
-                            permission
-                            ask
-                            closed
-                            running
-                        ] do
-                        let published =
-                            service.PublishedDetail(BackendProjection.sessionText session.id) |> Option.get
+                    let opened, _ =
+                        traceStoreQueries startupSql.Enqueue store (fun () ->
+                            AgentService.Open(
+                                directory,
+                                ClientSettings.State(directory, config),
+                                store,
+                                transport,
+                                services
+                            ))
 
-                        Expect.isNone published.context.estimated_tokens "startup metadata omits context estimates"
+                    use service = opened
+
+                    Expect.isFalse
+                        (startupSql
+                         |> Seq.exists (fun sql ->
+                             sql.Contains("FROM sessions WHERE closed=0", StringComparison.OrdinalIgnoreCase)))
+                        "startup does not project every open Session"
+
+                    service.WithSessionDetail(
+                        BackendProjection.sessionText closed.id,
+                        fun detail ->
+                            let detail = detail |> Option.get
+
+                            Expect.equal
+                                detail.session
+                                (BackendProjection.sessionText closed.id)
+                                "subscription observes the selected Session"
+
+                            Expect.isSome detail.context.estimated_tokens "subscription loads context on demand"
+                    )
 
                     let runtime = service.Host.Runtime
 
@@ -5525,7 +5557,7 @@ let private summaryTests =
                     Expect.hasLength rows 9 "every stored Session has a row"
 
                     let handshake =
-                        AgentRequests.snapshots service transport.Mode ()
+                        AgentRequests.snapshots service ()
                         |> List.choose (function
                             | ServerFrame.Event(HostEvent.SummaryUpdated entry) -> Some entry.snapshot
                             | _ -> None)
@@ -5533,10 +5565,14 @@ let private summaryTests =
                     let openRows =
                         rows
                         |> List.filter (fun row -> row.snapshot.state <> SessionRunState.Closed)
-                        |> List.sortBy (fun row -> -row.last_activity, row.snapshot.session)
                         |> List.map _.snapshot
 
-                    Expect.sequenceEqual handshake openRows "handshake uses open Session metadata"
+                    Expect.isEmpty handshake "handshake does not enumerate Sessions"
+
+                    Expect.sequenceEqual
+                        ((list SessionsQuery.empty).entries |> List.map _.snapshot)
+                        openRows
+                        "an explicit listing obtains the same open Session metadata"
 
                     for row in rows do
                         let id = SessionId row.snapshot.session
@@ -5622,7 +5658,7 @@ let private configTests =
                         File.WriteAllText(configPath, original)
                         let config = Config.parse original |> Result.defaultWith failtest
                         use store = Store.Open(Config.storeDirectory directory)
-                        use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+                        use transport = SocketInput.create directory HostLimits.maxClients ignore
                         use resume = new ManualResetEventSlim()
 
                         let suggesting =
@@ -6354,7 +6390,7 @@ let private hostStatusTests =
                                 let files = store.SessionDirectory session.id
                                 Directory.CreateDirectory files |> ignore
                                 File.WriteAllText(Path.Combine(files, "saved"), content)
-                                tracker.Record(session.id, workspaceFile, File.ReadAllBytes workspaceFile)
+                                tracker.PrepareRecord (session.id, workspaceFile, File.ReadAllBytes workspaceFile) ()
 
                             root.id, child.id
 
@@ -6527,7 +6563,7 @@ let private hostStatusTests =
                                         (FileInfo(Path.Combine(storeDirectory, "galatea.sqlite-wal")).Length)
                                         "WAL bytes"
 
-                                    Expect.equal status.sessions_dir_bytes 14L "archive and live output bytes"
+                                    Expect.equal status.sessions_dir_bytes (Some 14L) "archive and live output bytes"
                                     Expect.hasLength status.sessions 2 "the closed archive is omitted"
                                     Expect.equal rootStatus.selector "live" "root selector"
                                     Expect.isNone rootStatus.parent "root has no parent"
@@ -6569,7 +6605,12 @@ let private hostStatusTests =
                                     Expect.isFalse stopped.Task.IsCompleted "refusal preserves the running task"
 
                                     Expect.isError
-                                        (tracker.VerifyUnchanged(closedChild, workspaceFile))
+                                        (tracker.WithWriteFile(
+                                            closedChild,
+                                            workspaceFile,
+                                            false,
+                                            fun _ _ _ bytes -> Ok bytes
+                                        ))
                                         "archive observation exists"
 
                                     let! archived =
@@ -6590,7 +6631,12 @@ let private hostStatusTests =
 
                                     for closed in [ closedRoot; closedChild ] do
                                         Expect.isOk
-                                            (tracker.VerifyUnchanged(closed, workspaceFile))
+                                            (tracker.WithWriteFile(
+                                                closed,
+                                                workspaceFile,
+                                                false,
+                                                fun _ _ _ bytes -> Ok bytes
+                                            ))
                                             "FileTracker cleared"
 
                                         let files =
@@ -6616,7 +6662,7 @@ let private hostStatusTests =
                                     let! status = readStatus "after"
                                     Expect.isEmpty status.sessions "only deleted Sessions were present"
                                     Expect.equal status.leaf_tasks_running 0 "leaf released"
-                                    Expect.equal status.sessions_dir_bytes 0L "all Session files removed"
+                                    Expect.equal status.sessions_dir_bytes (Some 0L) "all Session files removed"
                                 })
                     })
         ]
@@ -6631,7 +6677,7 @@ let private asyncDeletionTests =
                     task {
                         let config = Config.parse "{}" |> Result.defaultWith failtest
                         use store = Store.Open(Config.storeDirectory directory)
-                        use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+                        use transport = SocketInput.create directory HostLimits.maxClients ignore
                         let model = FakeModel()
 
                         let release =
@@ -6706,13 +6752,9 @@ let private asyncDeletionTests =
 
                         let group =
                             match created with
-                            | Ok(ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved snapshot))) ->
-                                Expect.exists
-                                    snapshot.members
-                                    (fun member_ -> member_.session_id = target)
-                                    "worker joined"
-
-                                snapshot.group_id
+                            | Ok(ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved id))) ->
+                                Expect.equal (store.GroupOf deleting.id) (Some(GroupId id)) "worker joined"
+                                id
                             | other -> failtestf "Expected created Group, got %O" other
 
                         let checkMembership id =
@@ -7082,7 +7124,7 @@ let private sideQuestionTransportTests =
 
             let group =
                 match created with
-                | ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved snapshot)) -> snapshot.group_id
+                | ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved group)) -> group
                 | other -> failtestf "expected a Group, got %O" other
 
             match! send (Request.Group("Group-details", GroupRequest.Subscribe(Some group))) with
@@ -7204,38 +7246,14 @@ let private sideQuestionTransportTests =
                                             })
                             })
                 ]
-            testList
-                "e2e"
-                [
-                    testCaseTask "standalone keeps sending while a side question is active"
-                    <| fun () ->
-                        Fixtures.withDirectory "side-standalone" (fun root ->
-                            task {
-                                let model = FakeModel()
-                                let query, entered, release = discovery root
 
-                                let! result =
-                                    TestAgentBackend.standalone
-                                        (factory model query)
-                                        (Path.Combine(root, "host"))
-                                        (fun _ ->
-                                            InProcessTransport.create (fun connection _ _ ->
-                                                task {
-                                                    do! exercise model root entered release connection
-                                                    return Ok()
-                                                }))
-                                        CancellationToken.None
-
-                                Expect.equal result (Ok()) "standalone disconnected cleanly"
-                            })
-                ]
         ]
 
 let private subscriptionTests =
     testList
         "session subscriptions/integration"
         [
-            testCaseTask "an open-only handshake and explicit subscriptions isolate first-turn details"
+            testCaseTask "a bounded handshake and explicit subscriptions isolate first-turn details"
             <| fun () ->
                 Fixtures.withDirectory "subscriptions" (fun root ->
                     task {
@@ -7358,15 +7376,24 @@ let private subscriptionTests =
                                                                     Some entry.snapshot.session
                                                                 | _ -> None)
 
-                                                        Expect.equal
+                                                        Expect.isEmpty
                                                             (sessionIds a)
-                                                            [ BackendProjection.sessionText other.id ]
-                                                            "A receives only open Sessions"
+                                                            "A does not receive an unsolicited directory"
 
-                                                        Expect.equal
+                                                        Expect.isEmpty
                                                             (sessionIds b)
-                                                            (sessionIds a)
-                                                            "B receives the same open metadata"
+                                                            "B does not receive an unsolicited directory"
+
+                                                        let! baseline =
+                                                            a.Ask(Request.Sessions("baseline", SessionsQuery.empty))
+
+                                                        match baseline with
+                                                        | ServerFrame.Reply(HostReply.Sessions(_, page)) ->
+                                                            Expect.equal
+                                                                (page.entries |> List.map _.snapshot.session)
+                                                                [ BackendProjection.sessionText other.id ]
+                                                                "explicit listing reads only open Sessions"
+                                                        | frame -> failtestf "Expected Sessions, got %O" frame
 
                                                         let! receipt =
                                                             a.Ask(message "m1" "first-root" root "first user input")
@@ -7562,17 +7589,16 @@ let private withShellHost (model: FakeModel) (config: string) body =
                 }
 
             let! result =
-                TestAgentBackend.standalone
+                TestAgentBackend.withClient
                     factory
                     data
-                    (fun _ ->
-                        InProcessTransport.create (fun connection _ _ ->
-                            task {
-                                let client = Client connection
-                                let! _ = client.Subscribe(Some "main")
-                                do! body data work client
-                                return Ok()
-                            }))
+                    (fun connection _ ->
+                        task {
+                            let client = Client connection
+                            let! _ = client.Subscribe(Some "main")
+                            do! body data work client
+                            return Ok()
+                        })
                     CancellationToken.None
 
             Expect.isOk result "composed host"
@@ -8198,113 +8224,112 @@ let private planModeTests =
                             }
 
                         let! result =
-                            TestAgentBackend.standalone
+                            TestAgentBackend.withClient
                                 factory
                                 data
-                                (fun _ ->
-                                    InProcessTransport.create (fun connection _ _ ->
-                                        task {
-                                            let client = Client connection
-                                            let! _ = client.Subscribe(Some "main")
-                                            let! first = client.Ask(message "first" "main" workdir "normal")
-                                            let session, _, sequence = acceptedOf first
-                                            let! _ = client.Idle(session, sequence + 3L)
+                                (fun connection _ ->
+                                    task {
+                                        let client = Client connection
+                                        let! _ = client.Subscribe(Some "main")
+                                        let! first = client.Ask(message "first" "main" workdir "normal")
+                                        let session, _, sequence = acceptedOf first
+                                        let! _ = client.Idle(session, sequence + 3L)
 
-                                            let bind id mode =
-                                                client.Ask(
-                                                    Request.Control(
-                                                        id,
-                                                        ControlRequest.Bind(
-                                                            session,
-                                                            { BindingRequest.empty with
-                                                                permission_mode = Some mode
-                                                            }
-                                                        )
+                                        let bind id mode =
+                                            client.Ask(
+                                                Request.Control(
+                                                    id,
+                                                    ControlRequest.Bind(
+                                                        session,
+                                                        { BindingRequest.empty with
+                                                            permission_mode = Some mode
+                                                        }
                                                     )
                                                 )
+                                            )
 
-                                            let! bound = bind "plan" SessionPermissionMode.Plan
-                                            acceptedOf bound |> ignore
-                                            let! planned = client.Ask(toSession "planned" session "plan")
-                                            let _, _, planSequence = acceptedOf planned
-                                            let! snapshot = client.Idle(session, planSequence + 5L)
+                                        let! bound = bind "plan" SessionPermissionMode.Plan
+                                        acceptedOf bound |> ignore
+                                        let! planned = client.Ask(toSession "planned" session "plan")
+                                        let _, _, planSequence = acceptedOf planned
+                                        let! snapshot = client.Idle(session, planSequence + 5L)
 
-                                            Expect.equal
-                                                snapshot.binding.permission_mode
-                                                SessionPermissionMode.Plan
-                                                "Plan binding is projected"
+                                        Expect.equal
+                                            snapshot.binding.permission_mode
+                                            SessionPermissionMode.Plan
+                                            "Plan binding is projected"
 
-                                            let request = model.Requests[2]
+                                        let request = model.Requests[2]
 
-                                            Expect.stringContains
-                                                request.instructions
-                                                "## plan_mode"
-                                                "binding invalidates the cached prefix"
+                                        Expect.stringContains
+                                            request.instructions
+                                            "## plan_mode"
+                                            "binding invalidates the cached prefix"
 
-                                            let names = request.tools |> List.map _.name
+                                        let names = request.tools |> List.map _.name
 
-                                            for name in [ "read"; "web_fetch"; "shell" ] do
-                                                Expect.contains names name "root keeps read-only exploration tools"
+                                        for name in [ "read"; "web_fetch"; "shell" ] do
+                                            Expect.contains names name "root keeps read-only exploration tools"
 
-                                            Expect.isFalse
-                                                (List.contains "edit" names || List.contains "write" names)
-                                                "edits are hidden"
+                                        Expect.isFalse
+                                            (List.contains "edit" names || List.contains "write" names)
+                                            "edits are hidden"
 
-                                            let shell = request.tools |> List.find (fun tool -> tool.name = "shell")
+                                        let shell = request.tools |> List.find (fun tool -> tool.name = "shell")
 
-                                            Expect.isFalse
-                                                (shell.schema.Contains "\"network\"")
-                                                "Plan shell omits network"
+                                        Expect.isFalse
+                                            (shell.schema.Contains "\"network\"")
+                                            "Plan shell omits network"
 
-                                            Expect.stringContains
-                                                shell.description
-                                                "read-only"
-                                                "read-only adapter advertised"
+                                        Expect.stringContains
+                                            shell.description
+                                            "read-only"
+                                            "read-only adapter advertised"
 
-                                            let! entries = historyOf client "plan-history" session
-                                            let history = entries |> List.map _.text |> String.concat "\n"
-                                            Expect.stringContains history "readable" "offline shell can explore"
+                                        let! entries = historyOf client "plan-history" session
+                                        let history = entries |> List.map _.text |> String.concat "\n"
+                                        Expect.stringContains history "readable" "offline shell can explore"
 
-                                            Expect.stringContains
-                                                history
-                                                "Exit code: 0"
-                                                "shell fixture completed its read and caught write refusal"
+                                        Expect.stringContains
+                                            history
+                                            "Exit code: 0"
+                                            "shell fixture completed its read and caught write refusal"
 
-                                            Expect.stringContains
-                                                history
-                                                "cannot spawn writable child Sessions"
-                                                "writable child refused"
+                                        Expect.stringContains
+                                            history
+                                            "cannot spawn writable child Sessions"
+                                            "writable child refused"
 
-                                            Expect.isFalse
-                                                (File.Exists(Path.Combine(workdir, "forbidden")))
-                                                "neither shell nor write adapter can create the file"
+                                        Expect.isFalse
+                                            (File.Exists(Path.Combine(workdir, "forbidden")))
+                                            "neither shell nor write adapter can create the file"
 
-                                            let! rebound = bind "auto" SessionPermissionMode.Auto
-                                            acceptedOf rebound |> ignore
-                                            model.Reply("back to normal", [])
-                                            let! last = client.Ask(toSession "last" session "normal again")
-                                            let _, _, sequence = acceptedOf last
-                                            let! _ = client.Idle(session, sequence + 1L)
+                                        let! rebound = bind "auto" SessionPermissionMode.Auto
+                                        acceptedOf rebound |> ignore
+                                        model.Reply("back to normal", [])
+                                        let! last = client.Ask(toSession "last" session "normal again")
+                                        let _, _, sequence = acceptedOf last
+                                        let! _ = client.Idle(session, sequence + 1L)
 
-                                            let lastRequest =
-                                                model.Requests
-                                                |> List.find (fun request ->
-                                                    match (List.last request.messages).body with
-                                                    | MessageBody.Input(Source.User, [ Part.Text "normal again" ]) ->
-                                                        true
-                                                    | _ -> false)
+                                        let lastRequest =
+                                            model.Requests
+                                            |> List.find (fun request ->
+                                                match (List.last request.messages).body with
+                                                | MessageBody.Input(Source.User, [ Part.Text "normal again" ]) ->
+                                                    true
+                                                | _ -> false)
 
-                                            Expect.isFalse
-                                                (lastRequest.instructions.Contains "## plan_mode")
-                                                "leaving Plan refreshes the prefix"
+                                        Expect.isFalse
+                                            (lastRequest.instructions.Contains "## plan_mode")
+                                            "leaving Plan refreshes the prefix"
 
-                                            Expect.contains
-                                                (lastRequest.tools |> List.map _.name)
-                                                "write"
-                                                "write is available again"
+                                        Expect.contains
+                                            (lastRequest.tools |> List.map _.name)
+                                            "write"
+                                            "write is available again"
 
-                                            return Ok()
-                                        }))
+                                        return Ok()
+                                    })
                                 CancellationToken.None
 
                         Expect.isOk result "the composed backend ran"
@@ -8318,7 +8343,7 @@ let private batchStorageTests =
                 File.WriteAllText(Path.Combine(directory, "config.json"), "{}")
                 let config = Config.parse "{}" |> Result.defaultWith failtest
                 use store = Store.Open(Config.storeDirectory directory)
-                use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+                use transport = SocketInput.create directory HostLimits.maxClients ignore
                 let model = FakeModel()
 
                 let services: Services =
@@ -8345,6 +8370,52 @@ let private batchStorageTests =
     testList
         "batch storage regressions/integration"
         [
+            testCaseTask "continue selects the latest eligible root through a canonical workspace"
+            <| fun () ->
+                withService "continue-workspace" (fun directory store service send ->
+                    task {
+                        let work = Directory.CreateDirectory(Path.Combine(directory, "workspace")).FullName
+                        let other = Directory.CreateDirectory(Path.Combine(directory, "other")).FullName
+                        let alias = Path.Combine(directory, "alias")
+                        Directory.CreateSymbolicLink(alias, work) |> ignore
+
+                        let create path title offset =
+                            store.CreateSession(
+                                { settings with
+                                    workspace = Workspace.Dir(path, WorkspaceAccess.ReadWrite)
+                                },
+                                None,
+                                Some title,
+                                at.AddSeconds offset
+                            )
+                            |> Result.defaultWith failtest
+
+                        create work "previous" 1. |> ignore
+                        let expected = create alias "latest" 2.
+                        create other "unrelated" 3. |> ignore
+                        let grouped = create work "grouped" 4.
+                        let closed = create work "closed" 5.
+                        service.CloseSession closed.id |> ignore
+
+                        service.Host.CreateGroup(
+                            GroupId "g",
+                            "Group",
+                            [ GroupMemberEdit.Add(GroupMemberSession.Existing grouped.id, "agent", true) ]
+                        )
+                        |> Result.defaultWith failtest
+                        |> ignore
+
+                        let! reply = send (Request.ContinueSession("continue", work))
+
+                        match reply with
+                        | ServerFrame.Reply(HostReply.SessionDetail("continue", detail)) ->
+                            Expect.equal
+                                detail.session
+                                (BackendProjection.sessionText expected.id)
+                                "canonical alias is eligible"
+                        | other -> failtestf "Expected an eligible Session, got %O" other
+                    })
+
             testCaseTask "idle admission refuses competing work and commits binding, budget and receipt together"
             <| fun () ->
                 withService "idle-admission" (fun directory store service send ->
@@ -8748,7 +8819,7 @@ let private batchStorageTests =
                         let opening = store.Append(root.id, user "root prompt", at)
 
                         let child =
-                            store.CreateAgentSession(
+                            store.SeedAgentChild(
                                 settings,
                                 root.id,
                                 opening.message.id,
@@ -8870,7 +8941,11 @@ let private batchStorageTests =
                             (Directory.Exists(store.SessionDirectory createdId))
                             "the staged attachment and directory were removed"
 
-                        Expect.isEmpty (service.OpenSessionSnapshots()) "the provisional root never published"
+                        service.WithSessionDetail(
+                            BackendProjection.sessionText createdId,
+                            fun detail ->
+                                Expect.isNone detail "the provisional root cannot supply a subscription baseline"
+                        )
 
                         let existing =
                             store.CreateSession(

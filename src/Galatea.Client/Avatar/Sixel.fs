@@ -17,22 +17,6 @@ module internal SixelCodec =
     // Gentle 4-row vertical micro-dither preserves long horizontal Sixel RLE runs across anime cel flats.
     let private rowDither = [| 0; 1; 0; -1 |]
 
-    let private ensureCapacity (buf: byte array byref) (pos: int) (needed: int) =
-        if pos + needed > buf.Length then
-            let mutable cap = max 4096 (buf.Length * 2)
-
-            while cap < pos + needed do
-                cap <- cap * 2
-
-            let grown = ArrayPool<byte>.Shared.Rent cap
-            Buffer.BlockCopy(buf, 0, grown, 0, pos)
-            ArrayPool<byte>.Shared.Return buf
-            buf <- grown
-
-    let inline private putByte (buf: byte array) (pos: int byref) (value: byte) =
-        buf[pos] <- value
-        pos <- pos + 1
-
     let private putInt (buf: byte array) (pos: int byref) (value: int) =
         if value < 10 then
             buf[pos] <- byte (int '0' + value)
@@ -58,17 +42,68 @@ module internal SixelCodec =
 
             pos <- pos + written
 
-    let inline private putRun (buf: byte array) (pos: int byref) (ch: byte) (runLen: int) =
-        if runLen >= 4 then
-            buf[pos] <- byte '!'
-            pos <- pos + 1
-            putInt buf &pos runLen
-            buf[pos] <- ch
-            pos <- pos + 1
-        else
-            for _ = 1 to runLen do
-                buf[pos] <- ch
-                pos <- pos + 1
+    let private digits value =
+        if value < 10 then 1
+        elif value < 100 then 2
+        elif value < 1000 then 3
+        elif value < 10000 then 4
+        elif value < 100000 then 5
+        elif value < 1000000 then 6
+        else 7
+
+    type private Output(limit, initialCapacity) =
+        let mutable buffer = ArrayPool<byte>.Shared.Rent(min limit initialCapacity)
+        let mutable position = 0
+        let mutable fits = true
+
+        let reserve count =
+            if count > limit - position then
+                fits <- false
+            elif fits && position + count > buffer.Length then
+                let grown =
+                    ArrayPool<byte>.Shared.Rent(min limit (max (position + count) (buffer.Length * 2)))
+
+                Buffer.BlockCopy(buffer, 0, grown, 0, position)
+                ArrayPool<byte>.Shared.Return buffer
+                buffer <- grown
+
+            fits
+
+        member _.Fits = fits
+
+        member _.Byte value =
+            if reserve 1 then
+                buffer[position] <- value
+                position <- position + 1
+
+        member _.Number value =
+            if reserve (digits value) then
+                putInt buffer &position value
+
+        member _.Run(ch, length) =
+            if length >= 4 then
+                if reserve (digits length + 2) then
+                    buffer[position] <- byte '!'
+                    position <- position + 1
+                    putInt buffer &position length
+                    buffer[position] <- ch
+                    position <- position + 1
+            elif reserve length then
+                buffer.AsSpan(position, length).Fill ch
+                position <- position + length
+
+        member _.Take() =
+            if fits then
+                let value = ValueSome(struct (buffer, position))
+                buffer <- Array.empty
+                value
+            else
+                ValueNone
+
+        interface IDisposable with
+            member _.Dispose() =
+                if buffer.Length > 0 then
+                    ArrayPool<byte>.Shared.Return buffer
 
     type Encoder() =
         let counts = Array.zeroCreate<int> 32768
@@ -147,7 +182,7 @@ module internal SixelCodec =
                 boxSpread[idx] <- db
 
         /// Encodes samples at their own size; callers supply pixels already sized to the terminal cells.
-        member _.EncodeUtf8 (srcWidth: int) (srcHeight: int) (samples: uint32 array) =
+        member _.EncodeUtf8 limit (srcWidth: int) (srcHeight: int) (samples: uint32 array) =
             if srcWidth < 1 || srcHeight < 1 || int64 srcWidth * int64 srcHeight > 8_388_608L then
                 invalidArg "srcWidth" "Sixel source dimensions must be positive and at most 8,388,608 pixels."
 
@@ -311,115 +346,110 @@ module internal SixelCodec =
             if planes.Length < paletteCount * dstW then
                 planes <- Array.zeroCreate<byte>(paletteCount * dstW)
 
-            let initialCap = max 8192 (totalPixels / 3 + 8192)
-            let mutable outBuf = ArrayPool<byte>.Shared.Rent initialCap
-            let mutable outPos = 0
+            use output = new Output(limit, max 8192 (totalPixels / 3 + 8192))
 
-            try
-                ensureCapacity &outBuf outPos (paletteCount * 20 + 64)
+            // DCS 0;1;0 q " 1;1;Ph;Pv (P2=1 keeps unused bottom bits of a partial final band transparent)
+            for value in "\u001bP0;1;0q\"1;1;"B do
+                output.Byte value
 
-                // DCS 0;1;0 q " 1;1;Ph;Pv (P2=1 keeps unused bottom bits of a partial final band transparent)
-                let prefix = "\u001bP0;1;0q\"1;1;"B
+            output.Number dstW
+            output.Byte(byte ';')
+            output.Number dstH
 
-                for i = 0 to prefix.Length - 1 do
-                    putByte outBuf &outPos prefix[i]
+            for c = 0 to paletteCount - 1 do
+                output.Byte(byte '#')
+                output.Number c
+                output.Byte(byte ';')
+                output.Byte(byte '2')
+                output.Byte(byte ';')
+                output.Number(palPacked[c] >>> 16)
+                output.Byte(byte ';')
+                output.Number((palPacked[c] >>> 8) &&& 255)
+                output.Byte(byte ';')
+                output.Number(palPacked[c] &&& 255)
 
-                putInt outBuf &outPos dstW
-                putByte outBuf &outPos (byte ';')
-                putInt outBuf &outPos dstH
+            let bandCount = (dstH + 5) / 6
+            let mutable band = 0
 
-                for c = 0 to paletteCount - 1 do
-                    putByte outBuf &outPos (byte '#')
-                    putInt outBuf &outPos c
-                    putByte outBuf &outPos (byte ';')
-                    putByte outBuf &outPos (byte '2')
-                    putByte outBuf &outPos (byte ';')
-                    putInt outBuf &outPos (palPacked[c] >>> 16)
-                    putByte outBuf &outPos (byte ';')
-                    putInt outBuf &outPos ((palPacked[c] >>> 8) &&& 255)
-                    putByte outBuf &outPos (byte ';')
-                    putInt outBuf &outPos (palPacked[c] &&& 255)
+            while band < bandCount && output.Fits do
+                let yStart = band * 6
+                let rowsInBand = min 6 (dstH - yStart)
 
-                let bandCount = (dstH + 5) / 6
+                if stamp = Int32.MaxValue then
+                    Array.Clear(seenStamp)
+                    stamp <- 1
+                else
+                    stamp <- stamp + 1
 
-                for band = 0 to bandCount - 1 do
-                    let yStart = band * 6
-                    let rowsInBand = min 6 (dstH - yStart)
+                let curStamp = stamp
+                let mutable activeCount = 0
 
-                    if stamp = Int32.MaxValue then
-                        Array.Clear(seenStamp)
-                        stamp <- 1
-                    else
-                        stamp <- stamp + 1
+                for dy = 0 to rowsInBand - 1 do
+                    let bit = 1uy <<< dy
+                    let rowBase = (yStart + dy) * dstW
 
-                    let curStamp = stamp
-                    let mutable activeCount = 0
+                    for x = 0 to dstW - 1 do
+                        let c = int lut555[int pixelBins[rowBase + x]]
 
-                    for dy = 0 to rowsInBand - 1 do
-                        let bit = 1uy <<< dy
-                        let rowBase = (yStart + dy) * dstW
-
-                        for x = 0 to dstW - 1 do
-                            let c = int lut555[int pixelBins[rowBase + x]]
-
-                            if seenStamp[c] <> curStamp then
-                                seenStamp[c] <- curStamp
-                                activeColors[activeCount] <- c
-                                activeCount <- activeCount + 1
-                                Array.Clear(planes, c * dstW, dstW)
+                        if seenStamp[c] <> curStamp then
+                            seenStamp[c] <- curStamp
+                            activeColors[activeCount] <- c
+                            activeCount <- activeCount + 1
+                            Array.Clear(planes, c * dstW, dstW)
+                            minX[c] <- x
+                            maxX[c] <- x
+                        else
+                            if x < minX[c] then
                                 minX[c] <- x
+
+                            if x > maxX[c] then
                                 maxX[c] <- x
-                            else
-                                if x < minX[c] then
-                                    minX[c] <- x
 
-                                if x > maxX[c] then
-                                    maxX[c] <- x
+                        let pIdx = c * dstW + x
+                        planes[pIdx] <- planes[pIdx] ||| bit
 
-                            let pIdx = c * dstW + x
-                            planes[pIdx] <- planes[pIdx] ||| bit
+                Array.Sort(activeColors, 0, activeCount)
+                let mutable ai = 0
 
-                    Array.Sort(activeColors, 0, activeCount)
+                while ai < activeCount && output.Fits do
+                    let c = activeColors[ai]
+                    let xStart = minX[c]
+                    let xEnd = maxX[c]
 
-                    for ai = 0 to activeCount - 1 do
-                        let c = activeColors[ai]
-                        let xStart = minX[c]
-                        let xEnd = maxX[c]
-                        ensureCapacity &outBuf outPos ((xEnd - xStart) + 32)
+                    if ai > 0 then
+                        output.Byte(byte '$')
 
-                        if ai > 0 then
-                            putByte outBuf &outPos (byte '$')
+                    output.Byte(byte '#')
+                    output.Number c
 
-                        putByte outBuf &outPos (byte '#')
-                        putInt outBuf &outPos c
+                    if xStart > 0 then
+                        output.Run(byte '?', xStart)
 
-                        if xStart > 0 then
-                            putRun outBuf &outPos (byte '?') xStart
+                    let planeOff = c * dstW
+                    let mutable curCh = 63uy + planes[planeOff + xStart]
+                    let mutable runLen = 1
+                    let mutable x = xStart + 1
 
-                        let planeOff = c * dstW
-                        let mutable curCh = 63uy + planes[planeOff + xStart]
-                        let mutable runLen = 1
+                    while x <= xEnd && output.Fits do
+                        let nextCh = 63uy + planes[planeOff + x]
 
-                        for x = xStart + 1 to xEnd do
-                            let nextCh = 63uy + planes[planeOff + x]
+                        if nextCh = curCh then
+                            runLen <- runLen + 1
+                        else
+                            output.Run(curCh, runLen)
+                            curCh <- nextCh
+                            runLen <- 1
 
-                            if nextCh = curCh then
-                                runLen <- runLen + 1
-                            else
-                                putRun outBuf &outPos curCh runLen
-                                curCh <- nextCh
-                                runLen <- 1
+                        x <- x + 1
 
-                        putRun outBuf &outPos curCh runLen
+                    output.Run(curCh, runLen)
+                    ai <- ai + 1
 
-                    if band < bandCount - 1 then
-                        ensureCapacity &outBuf outPos 4
-                        putByte outBuf &outPos (byte '-')
+                if band < bandCount - 1 then
+                    output.Byte(byte '-')
 
-                ensureCapacity &outBuf outPos 4
-                putByte outBuf &outPos 0x1buy
-                putByte outBuf &outPos (byte '\\')
-                struct (outBuf, outPos)
-            with _ ->
-                ArrayPool<byte>.Shared.Return outBuf
-                reraise ()
+                band <- band + 1
+
+            output.Byte 0x1buy
+            output.Byte(byte '\\')
+            output.Take()

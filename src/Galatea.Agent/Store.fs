@@ -50,7 +50,7 @@ type internal SessionObservationMessages =
         queued: Message list
     }
 
-type internal RootStaging(sessions: string) =
+type internal SessionStaging(sessions: string) =
     static let marker = ".galatea-root-transaction"
     static let stagingParent sessions = Path.Combine(sessions, ".staging")
     let parent = stagingParent sessions
@@ -69,15 +69,19 @@ type internal RootStaging(sessions: string) =
 
     member _.Path = path
 
-    member _.CopyForkFiles(source, messages) =
+    member this.CopyForkFiles(source, messages, ?cancellation: CancellationToken) =
+        let cancellation = defaultArg cancellation CancellationToken.None
+
         let copy (origin, target) =
+            cancellation.ThrowIfCancellationRequested()
             File.Copy(origin, target)
             use copied = File.OpenHandle(target)
             RandomAccess.FlushToDisk copied
 
         copyForkFiles copy source path (forkFiles messages)
+        this.Flush()
 
-    member _.Move(target) =
+    member _.Flush() =
         let rec syncTree folder =
             for child in Directory.EnumerateDirectories folder do
                 syncTree child
@@ -85,6 +89,8 @@ type internal RootStaging(sessions: string) =
             syncDirectory folder
 
         syncTree path
+
+    member _.Move(target) =
         Directory.Move(path, target)
         owned <- Some target
         syncDirectory sessions
@@ -898,14 +904,14 @@ type Store
 
             createSession transaction settings parent title now id selector origin budget false inherited)
 
-    member internal _.StageRoot() =
-        new RootStaging(Path.Combine(directory, "sessions"))
+    member internal _.StageSession() =
+        new SessionStaging(Path.Combine(directory, "sessions"))
 
-    member internal this.RecoverRootDirectories() =
-        RootStaging.Recover(Path.Combine(directory, "sessions"), fun id -> read (fun tx -> (sessionIn tx id).IsSome))
+    member internal this.RecoverSessionDirectories() =
+        SessionStaging.Recover(Path.Combine(directory, "sessions"), fun id -> read (fun tx -> (sessionIn tx id).IsSome))
 
     member internal this.CreateRootInput
-        (settings, id, selector, title, budget, now, stage: RootStaging, body, client, attached)
+        (settings, id, selector, title, budget, now, stage: SessionStaging, body, client, attached)
         =
         writeResult (fun tx ->
             createSession tx settings None title now (Some id) (Some selector) None budget false Set.empty
@@ -925,7 +931,7 @@ type Store
             result)
 
     member internal this.CreateRootFork
-        (settings: Settings, id, selector, title, activated, now, stage: RootStaging, messages)
+        (settings: Settings, id, selector, title, activated, now, stage: SessionStaging, messages)
         =
 
         writeResult (fun tx ->
@@ -967,42 +973,38 @@ type Store
                 Ok activated
             | _ -> Error "Tool activation requires an open root Session.")
 
-    member private this.WithForkTransaction (target, directoryExistsError) action =
-        let destination = this.SessionDirectory target
-        let mutable createdDirectory = false
-        let mutable committed = false
+    member internal this.WithChildFork(parent, origin, context, cancellation, commit) =
+        match context with
+        | SpawnContext.Fresh -> commit None
+        | SpawnContext.Fork ->
+            let branch =
+                read (fun tx ->
+                    match sessionIn tx parent with
+                    | None -> Error "The parent Session does not exist."
+                    | Some _ when not (isOnBranch tx parent None true origin) ->
+                        Error "The calling turn is no longer active."
+                    | Some _ -> Ok(pathIn tx parent (Some origin) true false))
 
-        try
-            let result =
-                this.WriteTransaction(fun tx ->
-                    let copyFork context parent origin =
-                        if context = SpawnContext.Fork then
-                            let path = pathIn tx parent (Some origin) true false
-                            let files = forkFiles path
+            branch
+            |> Result.bind (fun messages ->
+                use stage = this.StageSession()
+                stage.CopyForkFiles(this.SessionDirectory parent, messages, cancellation)
+                commit (Some(stage, messages)))
 
-                            if not files.IsEmpty then
-                                if Directory.Exists destination then
-                                    raise (IOException directoryExistsError)
+    member internal this.CommitChildSession
+        (
+            settings: Settings,
+            parent,
+            origin,
+            prompt,
+            autoClose,
+            now,
+            fork: (SessionStaging * Message list) option,
+            childId,
+            ?reviewedMount
+        ) =
 
-                                Directory.CreateDirectory destination |> ignore
-                                createdDirectory <- true
-                                copyForkFiles File.Copy (this.SessionDirectory parent) destination files
-
-                            appendChildFork tx target path
-
-                    action tx copyFork)
-
-            committed <- Result.isOk result
-            result
-        finally
-            if createdDirectory && not committed then
-                Directory.Delete(destination, true)
-
-    member internal this.SpawnChildSession
-        (settings: Settings, parent, origin, prompt, autoClose, now, context, childId, ?reviewedMount)
-        =
-
-        this.WithForkTransaction (childId, "The child Session directory already exists.") (fun tx copyFork ->
+        writeResult (fun tx ->
             let mountAllowed owner =
                 match reviewedMount, settings.workspace with
                 | Some reviewed, Workspace.Worktree(wt, WorkspaceAccess.ReadOnly) ->
@@ -1028,22 +1030,16 @@ type Store
                     autoClose
                     Set.empty
                 |> Result.map (fun child ->
-                    copyFork context parent origin
+                    fork
+                    |> Option.iter (fun (stage, messages) ->
+                        appendChildFork tx childId messages
+                        stage.Move(this.SessionDirectory childId))
 
                     queueFromAgent tx child.id origin parent prompt now |> ignore
                     (sessionIn tx child.id).Value))
-
-    member this.CreateAgentSession(settings, parent, origin, prompt, now, context, ?id) =
-        this.SpawnChildSession(
-            settings,
-            parent,
-            origin,
-            prompt,
-            false,
-            now,
-            context,
-            defaultArg id (SessionId(newId ()))
-        )
+        |> Result.map (fun child ->
+            fork |> Option.iter (fun (stage, _) -> stage.Committed())
+            child)
 
     member _.Session(id) =
         read (fun transaction -> sessionIn transaction id)
@@ -1086,32 +1082,23 @@ type Store
 
     member this.Descendants(id) = this.DirectChildren id
 
-    member _.UpdateSession(SessionId id as session, change: Session -> Session) =
+    member internal _.SetTitle(SessionId id, title: string option) =
         write (fun transaction ->
-            match sessionIn transaction session with
-            | None -> None
-            | Some current ->
-                let changed = change current
+            execute
+                transaction
+                "UPDATE sessions SET title=@title WHERE id=@id"
+                [ "@title", optional title; "@id", box id ]
+                =
+                1)
 
-                let next =
-                    { changed with
-                        settings = sessionSettings current.parent changed.settings
-                    }
-
-                execute
-                    transaction
-                    "UPDATE sessions SET title = @title, settings = @settings, spent = @spent, budget = @budget, closed = @closed WHERE id = @id;"
-                    [
-                        "@title", optional next.title
-                        "@settings", box (StoreJson.encodeSettings next.settings)
-                        "@spent", box (StoreJson.encodeUsage next.spent)
-                        "@budget", optional next.budget
-                        "@closed", box (if next.closed then 1L else 0L)
-                        "@id", box id
-                    ]
-                |> ignore
-
-                Some next)
+    member internal _.SetBudget(SessionId id, budget: int64 option) =
+        write (fun transaction ->
+            query
+                transaction
+                "UPDATE sessions SET budget=@budget WHERE id=@id RETURNING root_id"
+                [ "@budget", optional budget; "@id", box id ]
+                (fun row -> SessionId(row.GetString 0))
+            |> List.tryHead)
 
     member internal _.AddSpend(SessionId id, usage) =
         write (fun transaction ->
@@ -1453,7 +1440,7 @@ type Store
         Security.Cryptography.HMACSHA256.HashData(historyCursorKey, payload)
 
     member internal _.ReadConversation(id, after, position, around, pageSize, select, project, ?issuedCursor) =
-        read (fun transaction ->
+        let page transaction =
             let issued = defaultArg issuedCursor false
 
             let changed =
@@ -1479,10 +1466,26 @@ type Store
                 match afterOnTip with
                 | None -> changed
                 | Some attached ->
-                    let window =
-                        conversationWindow transaction session after position attached around pageSize select
+                    conversationWindow transaction session after position attached around pageSize select
+                    |> Result.map (fun window -> project window (pageTasks transaction id))
 
-                    Ok(project window (pageTasks transaction id)))
+        match select with
+        | None -> read page
+        | Some _ ->
+            let admitted =
+                lock historyGate (fun () -> not historyShutdown.IsCancellationRequested && historySlots.Wait(0))
+
+            if not admitted then
+                Error "Conversation search is busy. Retry when an active history read completes."
+            else
+                try
+                    use connection = openReader directory
+                    use transaction = connection.BeginTransaction(deferred = true)
+                    let result = page transaction
+                    transaction.Commit()
+                    result
+                finally
+                    historySlots.Release() |> ignore
 
     member internal _.RewindInputs(SessionId id as session, head) =
         read (fun transaction ->
@@ -1693,8 +1696,31 @@ type Store
             |> readSummaries tx
             |> List.map fst)
 
-    member internal _.OpenListingSummaries() =
-        read (fun tx -> listDetails tx "WHERE closed=0" [])
+    member internal _.LatestStandaloneRoot(matchesDirectory, cancellation: CancellationToken) =
+        // The directory comparison can touch the filesystem. Its reader never holds the Store's shared read gate.
+        cancellation.ThrowIfCancellationRequested()
+        use connection = openReader directory
+        use command = connection.CreateCommand()
+
+        command.CommandText <-
+            """SELECT id, settings FROM sessions
+               WHERE closed=0 AND parent_id IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM group_members WHERE session_id=sessions.id)
+               ORDER BY last_activity_at DESC, id"""
+
+        use rows = command.ExecuteReader()
+        let mutable selected = None
+
+        while selected.IsNone && rows.Read() do
+            cancellation.ThrowIfCancellationRequested()
+
+            if
+                (StoreJson.decodeSettings (rows.GetString 1)).directory
+                |> Option.exists matchesDirectory
+            then
+                selected <- Some(SessionId(rows.GetString 0))
+
+        selected
 
     member internal _.ListingPage
         (
@@ -1995,11 +2021,6 @@ type Store
 
             previous)
 
-    member internal _.ApplyRecovery(session, plan, now) =
-        write (fun transaction ->
-            applyRecovery transaction (sessionIn transaction session |> Option.get) plan now
-            |> ignore)
-
     member internal _.Recover(session, plan, now) =
         write (fun transaction ->
             let current = sessionIn transaction session |> Option.get
@@ -2097,15 +2118,6 @@ type Store
         match failures with
         | [] -> Ok()
         | first :: _ -> Error first
-
-    /// Deletes a Session, its descendants, and their files.
-    member internal this.Delete(id) =
-        lock writeGate (fun () ->
-            let ids = id :: (this.Descendants id |> List.map _.id)
-
-            match this.DeleteDirectories ids with
-            | Ok() -> this.DeleteRows id
-            | Error failure -> raise failure)
 
     interface IDisposable with
         member _.Dispose() =

@@ -54,7 +54,7 @@ let private withTeamAsync respond body =
             let config = Config.parse json |> ok
             let configuration = ClientSettings.State(data, config)
             use store = Store.Open(Config.storeDirectory data)
-            use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+            use transport = SocketInput.create data HostLimits.maxClients ignore
             let! composed = Composition.services data configuration CancellationToken.None
 
             let adapter =
@@ -127,7 +127,7 @@ let private withTeamAsync respond body =
                         |> Result.defaultWith (fun err -> failtestf "%O" err)
 
                     let! reply = AgentRequests.handle service wire CancellationToken.None
-                    let decoded = Protocol.encode (ok reply) |> ClientProtocol.decode 1048576 |> ok
+                    let decoded = Protocol.encode (ok reply) |> ClientProtocol.readFrame 1048576 |> ok
                     Expect.isTrue (Response.matches wire decoded) "correlated wire reply"
                     return decoded
                 }
@@ -439,10 +439,23 @@ let private writers =
                 Expect.equal (store.Path alpha) history "history intact"
             })
 
-let private onlyGroupMember =
+let private groupReceipt =
     function
-    | ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved group)) -> group.group_id, List.exactlyOne group.members
+    | ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved id)) -> id
     | other -> failtestf "Expected a saved Group, got %O" other
+
+let private readGroup request id =
+    task {
+        match! request (Request.Group("read-" + id, GroupRequest.Subscribe(Some id))) with
+        | ServerFrame.Reply(HostReply.Group(_, GroupReply.Subscribed(Some group))) -> return group
+        | other -> return failtestf "Expected a Group subscription, got %O" other
+    }
+
+let private onlyGroupMember request reply =
+    task {
+        let! group = readGroup request (groupReceipt reply)
+        return group.group_id, List.exactlyOne group.members
+    }
 
 let private presetEffort =
     testCaseTask "an omitted preset effort inherits the project default and a saved clear survives relaunch"
@@ -467,7 +480,7 @@ let private presetEffort =
                     (store.Session(SessionId member_.session_id)).Value.settings
 
                 let! opened = launch "template"
-                let group, lead = onlyGroupMember opened
+                let! group, lead = onlyGroupMember request opened
                 Expect.equal (settings lead).effort (Some "high") "omitting the key inherits the project effort"
                 Expect.equal (settings lead).instructions (Some "") "the profile supplies an empty system prompt"
 
@@ -498,7 +511,7 @@ let private presetEffort =
                     "saved JSON null"
 
                 let! reopened = launch "cleared"
-                let _, clone = onlyGroupMember reopened
+                let! _, clone = onlyGroupMember request reopened
                 Expect.equal (settings clone).profile (Some "lead") "the saved member retains its profile"
                 Expect.equal (settings clone).instructions (Some "") "relaunch uses the empty profile prompt"
                 Expect.isNone (settings clone).effort "the saved clear overrides the same project default"
@@ -515,7 +528,7 @@ let private presetDefaultPrompt =
                 let! opened =
                     request (Request.Group("attach", GroupRequest.Create("Team", [ memberSpec ])))
 
-                let group, _ = onlyGroupMember opened
+                let! group, _ = onlyGroupMember request opened
 
                 let instructions id =
                     service.Host.PreviewRequest(id).Value.request.instructions
@@ -529,7 +542,7 @@ let private presetDefaultPrompt =
                 let! reopened =
                     request (Request.Group("launch", GroupRequest.CreateFromPreset("ordinary", repo)))
 
-                let _, member_ = onlyGroupMember reopened
+                let! _, member_ = onlyGroupMember request reopened
                 let clone = (store.Session(SessionId member_.session_id)).Value
                 Expect.notEqual clone.id root.id "the preset created a fresh Session"
                 Expect.isNone clone.parent "cloned member is a Root"
@@ -610,10 +623,7 @@ let private team =
                 let! created =
                     request (Request.Group("create", GroupRequest.CreateFromPreset(preset.name, repo)))
 
-                let group =
-                    match created with
-                    | ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved team)) -> team
-                    | other -> failtestf "%O" other
+                let! group = readGroup request (groupReceipt created)
 
                 let! copied =
                     request (Request.GroupPreset("copy", GroupPresetRequest.SaveGroup("from-team", group.group_id)))
@@ -749,10 +759,7 @@ let private peerRelay =
 
                 let! created = request (Request.Group("create", GroupRequest.Create("Peers", specs)))
 
-                let group =
-                    match created with
-                    | ServerFrame.Reply(HostReply.Group(_, GroupReply.Saved group)) -> group
-                    | other -> failtestf "%O" other
+                let! group = readGroup request (groupReceipt created)
 
                 groupId <- group.group_id
 

@@ -2006,7 +2006,8 @@ let tests =
                                         exchange
                                             client
                                             1024
-                                            ("{\"v\":2,\"type\":\"request\",\"op\":\"session.message\",\"id\":\"one\",\"args\":{\"text\":\"hello\",\"attachments\":[\"attachment.txt\"],\"context_only\":false,\"target\":{\"kind\":\"selector\",\"selector\":\"main\",\"setup\":{\"workdir\":"
+                                            ((TestJson.currentFrame
+                                                "{\"type\":\"request\",\"op\":\"session.message\",\"id\":\"one\",\"args\":{\"text\":\"hello\",\"attachments\":[\"attachment.txt\"],\"context_only\":false,\"target\":{\"kind\":\"selector\",\"selector\":\"main\",\"setup\":{\"workdir\":")
                                              + TestJson.text (root)
                                              + "}}}}")
                                             timeout.Token
@@ -2126,10 +2127,12 @@ let tests =
                                         (exchange
                                             otherClient
                                             1024
-                                            "{\"v\":2,\"type\":\"request\",\"id\":\"still-connected\",\"op\":\"session.list\",\"args\":{\"include_ended\":false,\"attention_only\":false}}"
+                                            (ClientProtocol.encode (
+                                                Request.Sessions("still-connected", SessionsQuery.empty)
+                                            ))
                                             timeout.Token)
 
-                                    let stillConnected = awaited8 |> ok |> ClientProtocol.decode 1_048_576 |> ok
+                                    let stillConnected = awaited8 |> ok |> ClientProtocol.readFrame 1_048_576 |> ok
 
                                     match stillConnected with
                                     | ServerFrame.Reply(HostReply.Sessions("still-connected", _)) -> ()
@@ -2269,12 +2272,14 @@ let tests =
                                                                 exchange
                                                                     client
                                                                     1024
-                                                                    "{\"v\":2,\"type\":\"request\",\"id\":\"mine\",\"op\":\"session.list\",\"args\":{\"include_ended\":false,\"attention_only\":false}}"
+                                                                    (ClientProtocol.encode (
+                                                                        Request.Sessions("mine", SessionsQuery.empty)
+                                                                    ))
                                                                     timeout.Token
 
                                                             let response = awaited16 |> ok
 
-                                                            match ClientProtocol.decode 1048576 response |> ok with
+                                                            match ClientProtocol.readFrame 1048576 response |> ok with
                                                             | ServerFrame.Reply(HostReply.Sessions("mine", _)) ->
                                                                 return ()
                                                             | value ->

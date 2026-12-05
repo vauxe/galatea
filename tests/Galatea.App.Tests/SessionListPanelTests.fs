@@ -1406,7 +1406,7 @@ module private PanelInteraction =
             |> Map.toSeq
             |> Seq.pick (fun (id, pending) ->
                 match pending.request with
-                | Request.Group(_, GroupRequest.List None) -> Some id
+                | Request.Group(_, GroupRequest.List(None, None)) -> Some id
                 | _ -> None)
 
         ClientTransition.update
@@ -1812,12 +1812,11 @@ module private PanelInteraction =
 
                     let group =
                         {
-                            coordinator = None
                             group_id = "group-1"
                             title = "Group"
 
                             archived = false
-                            handles = []
+                            member_count = 0L
                             updated_at = 0L
                         }
 

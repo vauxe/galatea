@@ -293,8 +293,13 @@ let private print options =
 let private printHostStatus (status: HostStatusSnapshot) =
     let uptime = TimeSpan.FromMilliseconds(float status.uptime_ms).ToString("c")
 
+    let sessionBytes =
+        status.sessions_dir_bytes
+        |> Option.map (fun bytes -> $"{bytes} B")
+        |> Option.defaultValue "unavailable"
+
     Console.WriteLine(
-        $"Host PID {status.pid} | uptime {uptime} | clients {status.connected_clients} | leaf slots {status.leaf_tasks_running}/{status.leaf_tasks_limit} ({status.leaf_tasks_pending} pending) | storage db {status.db_bytes} B, wal {status.wal_bytes} B, sessions {status.sessions_dir_bytes} B"
+        $"Host PID {status.pid} | uptime {uptime} | clients {status.connected_clients} | leaf slots {status.leaf_tasks_running}/{status.leaf_tasks_limit} ({status.leaf_tasks_pending} pending) | storage db {status.db_bytes} B, wal {status.wal_bytes} B, sessions {sessionBytes}"
     )
 
 let private printStatusSessions previous (sessions: HostSessionStatus list) =

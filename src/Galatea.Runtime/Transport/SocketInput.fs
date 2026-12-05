@@ -106,7 +106,8 @@ module internal SocketInput =
             queue.Writer.TryComplete() |> ignore
             pump.GetAwaiter().GetResult()
 
-    type private SocketTransport(directory: string, maximumClients: int, ready: unit -> unit, admissions: Admissions) =
+    type SocketTransport internal (directory: string, maximumClients: int, ready: unit -> unit, admissions: Admissions)
+        =
         let instance = Guid.NewGuid().ToString("N")
         let publications = Publications()
         let lifecycle = obj ()
@@ -116,11 +117,10 @@ module internal SocketInput =
 
         let shutdown = new CancellationTokenSource()
 
-        let clients =
-            Dictionary<ClientOutput, string option * ChannelSubscription<NotificationLine>>()
+        let clients = Dictionary<ClientOutput, string option * ChannelSubscription>()
 
         let subscribing =
-            Dictionary<GroupRequest, ChannelSubscription<NotificationLine>>(HashIdentity.Reference)
+            Dictionary<GroupRequest, ChannelSubscription>(HashIdentity.Reference)
 
         let finished =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -166,8 +166,7 @@ module internal SocketInput =
 
                 let send = NotificationLine.encode >> writer.Post
 
-                let subscription =
-                    ChannelSubscription(writer.Post, _.sourceBytes, writer.Disconnect)
+                let subscription = ChannelSubscription(writer.Post, writer.Disconnect)
 
                 let problem code id text =
                     send (
@@ -211,14 +210,16 @@ module internal SocketInput =
                                 publications.Run(fun () ->
                                     subscription.Complete(response, NotificationLine.encode response))
                             | _, ServerFrame.Reply(HostReply.Subscribed(_, target)) ->
-                                publications.Run(fun () ->
-                                    let _, channel = clients[writer]
-                                    clients[writer] <- target, channel
-                                    send response
+                                let register detail =
+                                    publications.Run(fun () ->
+                                        let _, channel = clients[writer]
+                                        clients[writer] <- target, channel
+                                        send response
+                                        detail |> Option.iter (HostEvent.Session >> ServerFrame.Event >> send))
 
-                                    target
-                                    |> Option.bind handlers.sessionDetail
-                                    |> Option.iter (HostEvent.Session >> ServerFrame.Event >> send))
+                                match target with
+                                | Some id -> handlers.withSessionDetail (id, register)
+                                | None -> register None
                             | _, ServerFrame.Reply(HostReply.Quitting _) ->
                                 publications.Run(fun () ->
                                     send response
@@ -479,40 +480,36 @@ module internal SocketInput =
 
                 if started then finished.Task else Task.FromResult())
 
-        interface GroupSnapshotBoundary with
-            member _.Captured command =
-                publications.Run(fun () ->
-                    match subscribing.TryGetValue command with
-                    | true, subscription -> subscription.SnapshotCaptured()
-                    | _ -> ())
+        member _.CaptureGroupSnapshot command =
+            publications.Run(fun () ->
+                match subscribing.TryGetValue command with
+                | true, subscription -> subscription.SnapshotCaptured()
+                | _ -> ())
 
-        interface ClientTransport with
-            member _.Instance = instance
-            member _.Mode = HostMode.Shared
+        member _.Instance = instance
 
-            member _.Clients =
-                let count, _, _ = admissions.Snapshot()
-                count
+        member _.Clients =
+            let count, _, _ = admissions.Snapshot()
+            count
 
-            member _.ReadPublication read = publications.Run read
+        member _.PublishPrepared prepare =
+            publications.Run(fun () -> prepare () |> List.iter publish)
 
-            member _.PublishPrepared prepare =
-                publications.Run(fun () -> prepare () |> List.iter publish)
+        member _.Publish notification =
+            publications.Run(fun () -> publish notification)
 
-            member _.Publish notification =
-                publications.Run(fun () -> publish notification)
+        member _.Run(handlers, cancellation) =
+            lock lifecycle (fun () ->
+                ObjectDisposedException.ThrowIf(disposed, listener)
 
-            member _.Run(handlers, cancellation) =
-                lock lifecycle (fun () ->
-                    ObjectDisposedException.ThrowIf(disposed, listener)
+                if started then
+                    invalidOp "The host socket transport has already started."
 
-                    if started then
-                        invalidOp "The host socket transport has already started."
+                started <- true
+                run handlers cancellation)
 
-                    started <- true
-                    run handlers cancellation)
+        member _.Complete() = complete ()
 
-            member _.Complete() = complete ()
 
         interface IDisposable with
             member _.Dispose() =
@@ -525,8 +522,5 @@ module internal SocketInput =
                         shutdown.Dispose()
                         publications.Complete())
 
-    let createWithAdmissions directory maximumClients ready admissions =
-        new SocketTransport(directory, maximumClients, ready, admissions) :> ClientTransport
-
     let create directory maximumClients ready =
-        createWithAdmissions directory maximumClients ready (Admissions())
+        new SocketTransport(directory, maximumClients, ready, Admissions())

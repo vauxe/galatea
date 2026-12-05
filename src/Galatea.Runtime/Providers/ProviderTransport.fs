@@ -35,6 +35,7 @@ type internal ProviderBody = { json: JsonObject; hasImages: bool }
 module internal ProviderHttpStream =
     let responseHeadersTimeout = TimeSpan.FromSeconds 120.
     let bodyInactivityTimeout = TimeSpan.FromSeconds 180.
+    let responseTimeout = TimeSpan.FromMinutes 15.
 
     /// Error bodies are diagnostics; they share the per-event bound and a failed read leaves them empty.
     let private failureDetails inactivity maxBytes (content: HttpContent) cancellation =
@@ -42,8 +43,6 @@ module internal ProviderHttpStream =
             try
                 return! HttpBody.readUtf8With (Some inactivity) maxBytes content cancellation
             with
-            | :? OperationCanceledException when cancellation.IsCancellationRequested ->
-                return raise (OperationCanceledException cancellation)
             | :? HttpRequestException
             | :? IOException
             | :? InvalidDataException
@@ -54,8 +53,6 @@ module internal ProviderHttpStream =
     let private send
         (client: HttpClient)
         headerTimeout
-        inactivity
-        (model: RequestModel)
         (url: string)
         (headers: (string * string) list)
         (body: ProviderBody)
@@ -101,15 +98,7 @@ module internal ProviderHttpStream =
                     HttpBody.withDeadline (Some headerTimeout) cancellation (fun token ->
                         client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token))
 
-                if response.IsSuccessStatusCode then
-                    return Ok response
-                else
-                    use failed = response
-
-                    let! details =
-                        failureDetails inactivity model.maxEventBytes failed.Content cancellation
-
-                    return Error(ProviderErrors.statusFailure (RequestModel.kind model) failed details |> fst)
+                return Ok response
         }
 
     /// Posts `body` and passes each parsed event to `onEvent` until it stops or the stream ends.
@@ -118,6 +107,7 @@ module internal ProviderHttpStream =
         (clock: TimeProvider)
         headerTimeout
         inactivity
+        totalTimeout
         (model: RequestModel)
         (url: string)
         (headers: (string * string) list)
@@ -126,12 +116,26 @@ module internal ProviderHttpStream =
         (cancellation: CancellationToken)
         : Task<Result<unit, Fault>> =
         task {
+            use deadline = new CancellationTokenSource(totalTimeout, clock)
+
+            use lifetime =
+                CancellationTokenSource.CreateLinkedTokenSource(cancellation, deadline.Token)
+
+            let requestToken = lifetime.Token
             let inactivity = inactivity, clock
             let mutable submitted = false
 
             try
-                match! send client (headerTimeout, clock) inactivity model url headers body cancellation with
+                match! send client (headerTimeout, clock) url headers body requestToken with
                 | Error failure -> return Error failure
+                | Ok response when not response.IsSuccessStatusCode ->
+                    use failed = response
+
+                    let! details =
+                        failureDetails inactivity model.maxEventBytes failed.Content requestToken
+
+                    cancellation.ThrowIfCancellationRequested()
+                    return Error(ProviderErrors.statusFailure (RequestModel.kind model) failed details |> fst)
                 | Ok response ->
                     submitted <- true
                     use response = response
@@ -162,7 +166,7 @@ module internal ProviderHttpStream =
 
                     if hasType "application/json" then
                         let! complete =
-                            HttpBody.readUtf8With (Some inactivity) model.maxResponseBytes response.Content cancellation
+                            HttpBody.readUtf8With (Some inactivity) model.maxResponseBytes response.Content requestToken
 
                         onJson complete |> ignore
                     elif
@@ -176,7 +180,7 @@ module internal ProviderHttpStream =
                                 model.maxResponseBytes
                                 response.Content
                                 onData
-                                cancellation
+                                requestToken
                     else
                         failure.Value <- Some(Fault.malformed "Expected application/json or text/event-stream.")
 
@@ -187,6 +191,12 @@ module internal ProviderHttpStream =
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                 return raise (OperationCanceledException cancellation)
+            | :? OperationCanceledException when deadline.IsCancellationRequested ->
+                return
+                    Error
+                        { Fault.create ProviderErrorKind.Unavailable "Provider response exceeded the total deadline." with
+                            submitted = submitted
+                        }
             | TransportFailure.Recognized reason -> return Error { reason with submitted = submitted }
         }
 
@@ -196,6 +206,7 @@ module internal ProviderHttpStream =
             TimeProvider.System
             responseHeadersTimeout
             bodyInactivityTimeout
+            responseTimeout
             model
             url
             headers

@@ -182,7 +182,7 @@ type internal CompanionView
     do
         if defaultArg discoverOnCreate true then
             companionsDirectory
-            |> Option.map CompanionCatalog.discover
+            |> Option.map (CompanionCatalog.discover CancellationToken.None)
             |> Option.defaultValue ([], [])
             |> setPacks
 

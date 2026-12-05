@@ -447,7 +447,7 @@ let tests =
                 Expect.isTrue
                     (effects
                      |> List.exists (function
-                         | ClientEffect.Send(Request.Group(_, GroupRequest.List None)) -> true
+                         | ClientEffect.Send(Request.Group(_, GroupRequest.List(Some "review", None))) -> true
                          | _ -> false))
                     "refreshes the Group list"
 

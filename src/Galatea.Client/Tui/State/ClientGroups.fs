@@ -180,44 +180,89 @@ module internal ClientGroups =
     let manage operation (state: ClientSnapshot) =
         send state.selected (state.panel |> Option.map _.scope) operation state
 
+    let private isGroupList (pending: PendingRequest) =
+        match pending.request with
+        | Request.Group(_, GroupRequest.List _) -> true
+        | _ -> false
+
     let groupListPending (state: ClientSnapshot) =
-        state.pending
-        |> Map.exists (fun _ pending ->
-            match pending.request with
-            | Request.Group(_, GroupRequest.List _) -> true
-            | _ -> false)
+        state.pending |> Map.exists (fun _ -> isGroupList)
 
-    let list (state: ClientSnapshot) =
-        let needsGroups (panel: ClientPanel) =
-            panel.sessions |> Option.exists (fun browser -> not browser.attentionOnly)
+    let private listFor query (state: ClientSnapshot) =
+        let changed = query <> state.groupListQuery
 
-        if
-            state.connected
-            && PanelRouter.exists needsGroups state
-            && not (groupListPending state)
-        then
+        if state.connected && (changed || not (groupListPending state)) then
+            let state =
+                if changed then
+                    let directory =
+                        state.groupDirectory
+                        |> Map.toSeq
+                        |> Seq.choose (fun (id, entry) ->
+                            match entry with
+                            | GroupDirectoryEntry.Listed(_, view) ->
+                                view |> Option.map (fun detail -> id, GroupDirectoryEntry.Unlisted detail)
+                            | _ -> Some(id, entry))
+                        |> Map.ofSeq
+
+                    { state with
+                        groupDirectory = directory
+                        pending = state.pending |> Map.filter (fun _ -> isGroupList >> not)
+                    }
+                else
+                    state
+
             let id, next = requestId state
 
-            let next =
+            sendBackground
+                state.selected
+                None
+                RequestContext.Default
+                (Request.Group(id, GroupRequest.List(query, None)))
                 { next with
+                    groupListQuery = query
                     groupListError = None
                     groupRead = Some GroupListRead.Empty
                 }
-
-            sendBackground state.selected None RequestContext.Default (Request.Group(id, GroupRequest.List None)) next
         else
             state, []
 
-    let matchingGroups (query: string) (groups: GroupSummary list) =
-        let matches (text: string) =
-            text.Contains(query, StringComparison.OrdinalIgnoreCase)
+    let list (state: ClientSnapshot) =
+        let browsers = Option.toList state.panel @ List.map fst state.coveredPanels
 
-        groups
-        |> List.filter (fun group ->
-            matches group.title
-            || matches group.group_id
-            || List.exists matches group.handles)
-        |> List.sortBy (fun group -> -group.updated_at, group.group_id)
+        match
+            browsers
+            |> List.tryPick (fun panel -> panel.sessions |> Option.filter (fun b -> not b.attentionOnly))
+        with
+        | Some browser -> listFor (HubModel.query browser).query state
+        | None -> state, []
+
+    let refilter query (state: ClientSnapshot) =
+        if query = state.groupListQuery then
+            state, []
+        else
+            listFor query state
+
+    let matchingGroups (query: string option) (state: ClientSnapshot) =
+        let matches (text: string) =
+            query
+            |> Option.forall (fun value -> text.Contains(value, StringComparison.OrdinalIgnoreCase))
+
+        let matchesTitleOrId (row: GroupSummary) =
+            matches row.title || matches row.group_id
+
+        state.groupDirectory.Values
+        |> Seq.choose (fun entry ->
+            match entry with
+            | GroupDirectoryEntry.Listed(row, _) when query = state.groupListQuery || matchesTitleOrId row -> Some row
+            | GroupDirectoryEntry.Viewed view when
+                matches view.snapshot.title
+                || matches view.snapshot.group_id
+                || List.exists (fun (member_: GroupMember) -> matches member_.handle) view.snapshot.members
+                ->
+                Some(GroupSummary.ofSnapshot view.snapshot)
+            | _ -> None)
+        |> Seq.sortBy (fun row -> -row.updated_at, row.group_id)
+        |> List.ofSeq
 
     let historyFailure cid (state: ClientSnapshot) =
         state.feedback.conditions.TryFind(operationOwner cid ClientOperation.GroupHistory)
@@ -823,37 +868,17 @@ module internal ClientGroups =
     let private listPage (summaries: GroupSummary list) continued (state: ClientSnapshot) =
         let read = state.groupRead |> Option.defaultValue GroupListRead.Empty
 
-        let rows =
-            match read.partial, summaries with
-            | Some prior, first :: rest when prior.group_id = first.group_id ->
-                { first with
-                    handles = prior.handles @ first.handles
-                }
-                :: rest
-            | partial, rows -> Option.toList partial @ rows
-
-        // The final row can continue on the next page. Publish only complete rosters.
-        let rows, partial =
-            match continued, List.rev rows with
-            | true, last :: rest -> List.rev rest, Some last
-            | _ -> rows, None
-
         let next =
-            (state, rows)
+            (state, summaries)
             ||> List.fold (fun current row ->
                 updateDirectory row.group_id (GroupDirectoryEntry.Listed(row, current.groupView row.group_id)) current)
 
         let members =
-            (read.members, rows) ||> List.fold (fun ids row -> ids.Add row.group_id)
+            (read.members, summaries) ||> List.fold (fun ids row -> ids.Add row.group_id)
 
         if continued then
             { next with
-                groupRead =
-                    Some
-                        { read with
-                            members = members
-                            partial = partial
-                        }
+                groupRead = Some { read with members = members }
             }
         else
             let directory =
@@ -883,7 +908,7 @@ module internal ClientGroups =
             let completed = PanelRouter.complete pending id next
 
             match pending.request, response with
-            | Request.Group(_, GroupRequest.List _), GroupReply.Listed(summaries, nextCursor) ->
+            | Request.Group(_, GroupRequest.List(query, _)), GroupReply.Listed(summaries, nextCursor) ->
                 let next = listPage summaries nextCursor.IsSome next
 
                 match nextCursor with
@@ -895,7 +920,7 @@ module internal ClientGroups =
                         next.selected
                         None
                         RequestContext.Default
-                        (Request.Group(id, GroupRequest.List(Some cursor)))
+                        (Request.Group(id, GroupRequest.List(query, Some cursor)))
                         next
             | _, GroupReply.History page -> receiveHistory id page completed
             | _, GroupReply.Posted message ->
@@ -908,34 +933,39 @@ module internal ClientGroups =
                     },
                 []
             | _, GroupReply.Deleted cid -> delete cid completed |> closeDeletedDetail cid, []
-            | Request.Group(_, GroupRequest.Edit _), GroupReply.Saved snapshot when not (deleted snapshot.group_id next) ->
-                let cid = snapshot.group_id
-                // A subscribed group receives the current snapshot before the edit receipt.
-                let next =
-                    if next.subscribedGroup = Some cid then
-                        next
-                    else
-                        mergeSnapshot snapshot next
-
-                let saved = (next.groupView cid).Value.snapshot
-
+            | Request.Group(_, GroupRequest.Edit _), GroupReply.Saved cid when not (deleted cid next) ->
                 next
                 |> PanelRouter.reply pending id (fun panel ->
                     { panel with
                         request = None
                         notice = None
-                        state = editorPanel saved
+                        state =
+                            match next.groupView cid with
+                            | Some group -> editorPanel group.snapshot
+                            | None -> panel.state
                     })
                 |> catchUp cid
-            | Request.Group(_, (GroupRequest.Create _ | GroupRequest.CreateFromPreset _)), GroupReply.Saved snapshot when
-                not (deleted snapshot.group_id next)
+            | Request.Group(_, (GroupRequest.Create _ | GroupRequest.CreateFromPreset _)), GroupReply.Saved cid when
+                not (deleted cid next)
                 ->
-                let next = mergeSnapshot snapshot completed
-
                 if ownsPage then
-                    show snapshot.group_id next |> catchUp snapshot.group_id
+                    completed
+                    |> PanelRouter.update (fun panel ->
+                        { panel with
+                            state = PanelPage.GroupEditor(GroupDetail.Loading cid)
+                            notice = None
+                        }),
+                    []
                 else
-                    next, []
+                    { completed with
+                        pending =
+                            completed.pending
+                            |> Map.filter (fun _ pending ->
+                                match pending.request with
+                                | Request.Group(_, GroupRequest.List _) -> false
+                                | _ -> true)
+                    }
+                    |> list
             | _ -> completed, []
         | None -> state, []
 

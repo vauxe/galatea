@@ -96,8 +96,10 @@ type internal HostControl(ports: HostControlPorts) =
                 current))
 
     member _.CreateRootInput
-        (settings, id, selector, title, budget, stage: RootStaging, source, parts, client, requireIdle, length)
+        (settings, id, selector, title, budget, stage: SessionStaging, source, parts, client, requireIdle, length)
         =
+        stage.Flush()
+
         ports.runtime.Admit(fun () ->
             let attached = requireIdle && source = Source.User
 
@@ -124,7 +126,7 @@ type internal HostControl(ports: HostControlPorts) =
                 stored))
 
     member _.CreateRootFork(settings, id, selector, title, activated, source, messages, length) =
-        use stage = ports.store.StageRoot()
+        use stage = ports.store.StageSession()
         stage.CopyForkFiles(ports.store.SessionDirectory source, messages)
 
         ports.runtime.Admit(fun () ->
@@ -385,7 +387,7 @@ type internal HostControl(ports: HostControlPorts) =
                         | _ -> [], [], [])
 
                 notices |> List.iter (Event.GroupMessage >> publish)
-                groups |> List.iter (Event.GroupUpdated >> publish)
+                groups |> List.iter (fun group -> publish (Event.GroupUpdated(group, [])))
                 seals |> List.iter (fst >> ports.stopClosed)
                 seals
         )
@@ -552,7 +554,7 @@ type internal HostControl(ports: HostControlPorts) =
                             closed, stops, notices, ports.store.GroupOf id)))
             |> Result.map (fun (closed, stops, notices, group) ->
                 notices |> List.iter (Event.GroupMessage >> publish)
-                group |> Option.iter (Event.GroupUpdated >> publish)
+                group |> Option.iter (fun id -> publish (Event.GroupUpdated(id, [])))
 
                 for stop in stops do
                     stop ()

@@ -1,25 +1,25 @@
 # Client protocol
 
-Galatea uses protocol version 2 between the shared host and its clients. The [JSON Schema](../src/Galatea.Protocol/Protocol/protocol.schema.json) describes the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
+Galatea uses protocol version 3 between the shared host and its clients. The [JSON Schema](../src/Galatea.Protocol/Protocol/protocol.schema.json) describes the complete set of wire operations, variants, required fields and optional fields. Each object is closed. The decoder also checks duplicate keys, UTF-8 byte limits and operation-specific preconditions.
 
 ## Access modes
 
-Attached terminal and print clients exchange UTF-8 NDJSON over the user-private Unix socket. In-process connections pass the same typed requests, replies and events directly. Every connected client acts as the host user. See [shared host connections](configuration.md#shared-host-connections) for discovery and socket paths.
+Attached terminal and print clients exchange UTF-8 NDJSON over the user-private Unix socket. Every connected client acts as the host user. See [shared host connections](configuration.md#shared-host-connections) for discovery and socket paths.
 
 ## Synchronization
 
 The first nonblank line from a compatible host is a connection-level event.
 
 ```json
-{"v":2,"type":"event","event":"host.hello","data":{"instance":"example","mode":{"kind":"shared"}}}
+{"v":3,"type":"event","event":"host.hello","data":{"instance":"example"}}
 ```
 
 Client requests carry an opaque ID, an operation and its arguments. A reply repeats that ID and carries exactly one of a typed result or an error. Events have their own discriminator and no request ID.
 
 ```json
-{"v":2,"type":"request","id":"sub","op":"session.subscribe","args":{"session_id":"main"}}
-{"v":2,"type":"reply","id":"sub","result":{"op":"session.subscribe","session_id":"canonical-id"}}
-{"v":2,"type":"reply","id":"read","error":{"code":"refused","text":"Session is unavailable."}}
+{"v":3,"type":"request","id":"sub","op":"session.subscribe","args":{"session_id":"main"}}
+{"v":3,"type":"reply","id":"sub","result":{"op":"session.subscribe","session_id":"canonical-id"}}
+{"v":3,"type":"reply","id":"read","error":{"code":"refused","text":"Session is unavailable."}}
 ```
 
 Clients check the reply variant and target before completing a pending request. A mismatched message or Group post receipt leaves admission unknown. Explicit retry sends the same request ID and payload. Errors with a readable, unambiguous request ID go to that requester. An uncorrelated connection error uses a host event. Slow clients that exceed the bounded output queue or write timeout disconnect and can repair their view after reconnecting.
@@ -30,6 +30,7 @@ Clients check the reply variant and target before completing a pending request. 
 |---|---|
 | `session.list` | Page through summaries with optional filters and a keyset cursor. |
 | `session.get` | Read a single Session detail by canonical ID in `args.target`. |
+| `session.continue` | Find the most recently active open standalone root in the absolute `args.workdir` and return its detail. |
 | `session.subscribe` | Follow one detail stream on this connection. |
 | `session.message`, `session.answer`, `session.control` | Admit an input, resolve a question or change a Session. |
 | `session.rename`, `session.delete` | Set the display title or delete a subtree. |
@@ -43,14 +44,14 @@ Each connection can follow one Session and one Group independently. Use `canonic
 
 ### Host status and deletion
 
-`host.status` returns host metrics and a bounded page of open Sessions and unfinished tasks. Pass optional `cursor` and `page_size` to continue across open Sessions or across a single Session's unfinished tasks while keeping every reply within the wire frame budget. Bound reads, edits, controls and deletion address Sessions by exact ID. Root creation and forks appear in listings and status after atomic commit and publication. `session.delete` accepts `session_id` and `force`. Deleting an active subtree requires force; once destructive cleanup begins, finalization runs under host lifetime so client disconnection cannot orphan reclaimed checkouts. The result includes its canonical ID and the number of deleted Sessions.
+`host.status` returns host metrics and a bounded page of open Sessions and unfinished tasks. The first page reports Session directory usage when the bounded scan succeeds. Continuations omit that measurement. Pass optional `cursor` and `page_size` to continue across open Sessions or across a single Session's unfinished tasks while keeping every reply within the wire frame budget. Bound reads, edits, controls and deletion address Sessions by exact ID. Root creation and forks appear in listings and status after atomic commit and publication. `session.delete` accepts `session_id` and `force`. Deleting an active subtree requires force; once destructive cleanup begins, finalization runs under host lifetime so client disconnection cannot orphan reclaimed checkouts. The result includes its canonical ID and the number of deleted Sessions.
 
 ### Messages
 
 A message supplies text, an attachment list, a context-only flag and a typed target. A new root uses a selector and creation settings. Subsequent submissions can use its canonical ID.
 
 ```json
-{"v":2,"type":"request","id":"m1","op":"session.message","args":{"text":"Run the tests.","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":"/work/project"}}}}
+{"v":3,"type":"request","id":"m1","op":"session.message","args":{"text":"Run the tests.","attachments":[],"context_only":false,"target":{"kind":"selector","selector":"main","setup":{"workdir":"/work/project"}}}}
 ```
 
 An attachment can supply the entire message. Paths resolve in the Session working directory and must remain readable until admission. One request accepts up to 32 attachment paths, 64 MiB total and 20 MiB per image. The host validates the input before publishing a newly created Session. It stores supported images as native image parts. Channel posts accept text only.
@@ -77,7 +78,7 @@ The `profile` operation lists, gets, saves or deletes reusable single-Session te
 
 ## Groups
 
-The `group` operation creates, lists, reads, edits and subscribes to Groups. A Group has a canonical ID and named member handles. The `group.preset` operation manages reusable team configurations. List and history endpoints support bounded reads.
+The `group` operation creates, lists, reads, edits and subscribes to Groups. A Group has a canonical ID and named member handles. The `group.preset` operation manages reusable team configurations. Directory pages contain whole summaries with member counts. The optional `query` matches titles, IDs and member handles case-insensitively. A page may contain no matches and still carry a cursor for the remaining groups. Create and edit receipts carry the Group ID. Subscribe to read members and current detail.
 
 ### Dispatch and ordering
 
@@ -89,21 +90,21 @@ The `worktree` operation lists managed checkouts, applies a sealed checkout to a
 
 ## Notifications
 
-Global `session.updated` events carry a list entry. A `session.removed` event identifies the deleted Session. Binding, questions, todos, context, stored messages, tasks and provisional text belong to the detail stream.
+Read the initial directory with `session.list`. Global `session.updated` events carry changes after the connection is established. A `session.removed` event identifies the deleted Session. Binding, questions, todos, context, stored messages, tasks and provisional text belong to the detail stream.
 
 ### Session snapshots
 
-A list entry contains a `summary`, activity label, priority and last activity time. Its summary contains the canonical ID, selector, optional title and parent, Group membership, preview, run state and workspace. Display titles and previews each fit in 512 UTF-8 bytes. Pagination uses the ordering tuple of priority, last activity and Session ID. The cursor survives changes above the boundary. A bounded page can contain fewer rows than the requested page size.
+A list entry contains a `summary`, activity label, priority and last activity time. Its summary contains the canonical ID, selector, optional title and parent, Group membership, preview, run state and workspace. Display titles and previews each fit in 512 UTF-8 bytes. Pagination uses the ordering tuple of priority, last activity and Session ID. The cursor survives changes above the boundary. The directory is live: a row that moves ahead of the cursor appears on a refreshed first page. A bounded page can contain fewer rows than the requested page size.
 
 Use `session.get` to read one detail without changing subscriptions. Detail carries the active head, binding, budget, todos, question and context. It is also the baseline for the selected Session's live stream.
 
 ### Messages and tasks
 
-Committed messages carry their parent and arrival sequence. Their bodies distinguish input, assistant, result, summary and notice. Large content has bounded previews and can be read in slices. Task records describe the call, state and result. A provisional `session.delta` follows a message anchor and is replaced by the committed assistant message.
+Committed messages carry their parent and arrival sequence. Their bodies distinguish input, assistant, result, summary and notice. Large content has bounded previews and can be read in UTF-8 slices of 4 to 16,384 bytes. Task records describe the call, state and result. A provisional `session.delta` follows a message anchor and is replaced by the committed assistant message.
 
 ## History
 
-`session.history` takes a Session and a tagged view. A record-text field selects a named field such as `{"kind":"text"}` or a numbered part such as `{"kind":"part","index":0}`. Conversation pages return active-path messages and referenced tasks from one bounded transaction. A backward cursor anchors to both the initial tip and exclusive boundary. If rewind removes the anchor, the host refuses the stale cursor. A forward read verifies that its sequence still belongs to the active branch or ordinary queue.
+`session.history` takes a Session and a tagged view. A record-text field selects a named field such as `{"kind":"text"}` or a numbered part such as `{"kind":"part","index":0}`. Conversation pages return active-path messages and referenced tasks from one bounded transaction. A backward cursor anchors to both the initial tip and exclusive boundary. Text search scans up to 4,096 new records per page. A cursor can accompany an empty page when older records remain. When replaying a tool-result checkpoint, the host reads up to 4,096 additional records. A tool result spanning more records than that checkpoint budget requires the separate Session query tool. If rewind removes the anchor, the host refuses the stale cursor. A forward read verifies that its sequence still belongs to the active branch or ordinary queue.
 
 On reconnect, clients compare the detail head with retained history and page forward to fill gaps. A rewind to an earlier retained head drops the abandoned suffix and provisional text. Other views read a UTF-8-aligned record slice, an input draft, the context breakdown or a host-redacted request preview. See [context breakdown](agent.md#context-breakdown).
 
@@ -113,7 +114,7 @@ On reconnect, clients compare the detail head with retained history and page for
 
 ## Local access
 
-Socket lines are capped at 1 MiB before decoding. Blank lines are ignored. Invalid UTF-8 and oversized lines cannot establish a usable connection. An incompatible v1 handshake reports a version mismatch. Stop the old host before attaching a v2 client to that directory.
+Socket lines are capped at 1 MiB before decoding. Blank lines are ignored. Invalid UTF-8 and oversized lines cannot establish a usable connection. An incompatible host handshake reports a version mismatch. Stop the old host before attaching a new client to that directory.
 
 ## Wire codec flow
 

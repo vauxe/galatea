@@ -54,6 +54,10 @@ let rec private write (w: Utf8JsonWriter) (value: obj | null) =
 let text value =
     JsonCodec.writeString JsonCodec.compact (fun w -> write w (box value))
 
+/// Supply the current envelope version while preserving the raw fixture fields.
+let currentFrame (json: string) =
+    json.Insert(1, $"\"v\":{FrameCodec.version},")
+
 let bytes value =
     JsonCodec.writeBytes JsonCodec.compact (fun w -> write w (box value))
 

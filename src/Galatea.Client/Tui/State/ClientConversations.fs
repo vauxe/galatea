@@ -24,9 +24,11 @@ module internal ClientConversations =
             gitBranchRequest = None
             items = Map.empty
             displayOrder = System.Collections.Immutable.ImmutableList<string>.Empty
+            unreadBodies = Set.empty
             cursor = None
             historyLoaded = false
             historyThrough = None
+            historyRepair = None
             historyRequest = None
             desiredHistoryTarget = None
             reveal = None
@@ -42,12 +44,11 @@ module internal ClientConversations =
             capabilities = None
         }
 
-    let change target (transform: ConversationState -> ConversationState) state =
-        let current =
-            state.conversations.TryFind target |> Option.defaultValue (fresh state.workdir)
+    let private current target state =
+        state.conversations.TryFind target
+        |> Option.defaultWith (fun () -> fresh state.workdir)
 
-        let changed = transform current
-
+    let private commit target (current: ConversationState) (changed: ConversationState) state =
         let changed =
             if current.workdir <> changed.workdir || current.session <> changed.session then
                 { changed with
@@ -65,12 +66,16 @@ module internal ClientConversations =
                 presentationUpdates = state.presentationUpdates.Add target
             }
 
+    let change target (transform: ConversationState -> ConversationState) state =
+        let before = current target state
+        commit target before (transform before) state
+
     let tryItem id (view: ConversationState) = view.items.TryFind id
 
     let mapItem id changeItem (view: ConversationState) =
-        { view with
-            items = view.items |> Map.change id (Option.map changeItem)
-        }
+        match view.items.TryFind id with
+        | Some item -> ConversationItems.put (changeItem item) view
+        | None -> view
 
     let keyFor session state =
         state.conversations
@@ -210,10 +215,56 @@ module internal ClientConversations =
                 else
                     entry
 
-    let add target entry state =
-        change
-            target
-            (fun view ->
+    let private writeEntries historical target entries (state: ClientSnapshot) =
+        let before = current target state
+
+        let update =
+            if historical then
+                ConversationItems.set
+            else
+                ConversationItems.put
+
+        let after, changed =
+            ((before, []), entries)
+            ||> List.fold (fun (view, changed) entry ->
                 let entry = sharedShell view entry
-                ConversationItems.put (mergeItem (view.items.TryFind entry.id) entry) view)
-            state
+                let existing = view.items.TryFind entry.id
+                let merged = mergeItem existing entry
+
+                match existing with
+                | Some shown when
+                    obj.ReferenceEquals(shown, merged)
+                    || (ClientText.length shown.textContent = ClientText.length merged.textContent
+                        && shown = merged)
+                    ->
+                    view, changed
+                | _ -> update merged view, merged :: changed)
+
+        let changed = changed |> List.distinctBy _.id
+
+        let after =
+            if historical then
+                ConversationItems.placeHistory before changed after
+            else
+                after
+
+        let next = commit target before after state
+
+        if
+            not changed.IsEmpty
+            && obj.ReferenceEquals(before.items, state.director.items.entries)
+        then
+            { next with
+                director =
+                    { next.director with
+                        items = DirectorItems.append after.items changed state.director.items
+                    }
+            }
+        else
+            next
+
+    let addEntries target entries = writeEntries false target entries
+
+    let mergeHistory target entries = writeEntries true target entries
+
+    let add target entry = addEntries target [ entry ]

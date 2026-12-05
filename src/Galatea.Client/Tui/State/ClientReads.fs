@@ -1,12 +1,17 @@
 namespace Galatea.Tui
 
-open System.Text
 open Galatea.Protocol
 
 /// Retained reads own chunk progression, source validation, and deferred copying.
 module internal ClientReads =
     open ClientConversations
     open ClientRequests
+
+    let private textRange offset =
+        {
+            offset = offset
+            maximumBytes = HistoryRange.maxBytes
+        }
 
     let private copySourceField (field: CopyContent) = field.source
 
@@ -34,7 +39,7 @@ module internal ClientReads =
                 && read.field = field
                 ->
                 state.recordProgress.TryFind(target, read.source, field)
-                |> Option.map fst
+                |> Option.map _.nextOffset
                 |> Option.orElse (Some read.offset)
             | _ -> None)
 
@@ -88,15 +93,7 @@ module internal ClientReads =
                     id,
                     {
                         session = session
-                        view =
-                            HistoryReadView.RecordText(
-                                read.source.record,
-                                read.field,
-                                {
-                                    offset = read.offset
-                                    maximumBytes = 16384
-                                }
-                            )
+                        view = HistoryReadView.RecordText(read.source.record, read.field, textRange read.offset)
                     }
                 )
 
@@ -127,7 +124,7 @@ module internal ClientReads =
         | Some(_, Some source) ->
             let offset =
                 state.recordProgress.TryFind(target, source, field)
-                |> Option.map fst
+                |> Option.map _.nextOffset
                 |> Option.defaultValue 0L
 
             loadRecordText
@@ -292,7 +289,10 @@ module internal ClientReads =
                 if active >= capacity then
                     state, []
                 else
-                    let items = state.conversations[target].items |> Map.toSeq |> Seq.map snd
+                    let view = state.conversations[target]
+
+                    let items =
+                        Set.union view.unreadBodies view.expanded |> Seq.choose view.items.TryFind
 
                     let loading =
                         state.pending
@@ -405,9 +405,8 @@ module internal ClientReads =
         let displayId, field = read.source.entry, read.field
         let key = pending.target, read.source, field
 
-        let offset, previous =
-            next.recordProgress.TryFind key
-            |> Option.defaultValue (0L, ClientText.ofString "")
+        let progress = next.recordProgress.TryFind key
+        let offset = progress |> Option.map _.nextOffset |> Option.defaultValue 0L
 
         let copyField = pendingCopyField pending.target read.source field next
 
@@ -432,13 +431,8 @@ module internal ClientReads =
         elif
             slice.record <> read.source.record
             || slice.field <> field
-            || slice.range_start <> read.offset
-            || slice.range_start <> offset
-            || slice.range_end < offset
-            || slice.total_bytes < slice.range_end
-            || slice.range_end - offset <> int64 (Encoding.UTF8.GetByteCount slice.text)
-            || slice.complete <> (slice.range_end = slice.total_bytes)
-            || (not slice.complete && slice.range_end = offset)
+            || read.offset <> offset
+            || not (ClientProtocol.matchesTextRange (textRange offset) (progress |> Option.map _.totalBytes) slice)
         then
             let next = failedBody pending read next
 
@@ -453,6 +447,11 @@ module internal ClientReads =
             },
             []
         else
+            let previous =
+                progress
+                |> Option.map _.text
+                |> Option.defaultWith (fun () -> ClientText.ofString "")
+
             let accumulated = ClientText.append slice.text previous
 
             if slice.complete then
@@ -492,7 +491,15 @@ module internal ClientReads =
             else
                 let continuing =
                     { next with
-                        recordProgress = next.recordProgress.Add(key, (slice.range_end, accumulated))
+                        recordProgress =
+                            next.recordProgress.Add(
+                                key,
+                                {
+                                    nextOffset = slice.range_end
+                                    totalBytes = slice.total_bytes
+                                    text = accumulated
+                                }
+                            )
                     }
 
                 loadRecordText

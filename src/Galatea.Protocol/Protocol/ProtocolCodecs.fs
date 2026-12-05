@@ -204,7 +204,7 @@ let hostStatusSnapshot: J.Codec<HostStatusSnapshot> =
     |> J.req "connected_clients" J.int _.connected_clients
     |> J.req "db_bytes" J.int64 _.db_bytes
     |> J.req "wal_bytes" J.int64 _.wal_bytes
-    |> J.req "sessions_dir_bytes" J.int64 _.sessions_dir_bytes
+    |> J.opt "sessions_dir_bytes" J.int64 _.sessions_dir_bytes
     |> J.req "leaf_tasks_running" J.int _.leaf_tasks_running
     |> J.req "leaf_tasks_pending" J.int _.leaf_tasks_pending
     |> J.req "leaf_tasks_limit" J.int _.leaf_tasks_limit
@@ -256,7 +256,7 @@ let historyRange: J.Codec<HistoryRange> =
             maximumBytes = maximumBytes
         })
     |> J.req "offset" nonnegative (fun (x: HistoryRange) -> x.offset)
-    |> J.req "maximum_bytes" (sizedPage 16384) _.maximumBytes
+    |> J.req "maximum_bytes" (J.intRange HistoryRange.minBytes HistoryRange.maxBytes |> J.refine) _.maximumBytes
     |> J.objectCodec
     |> J.named "HistoryRange"
 
@@ -1409,22 +1409,9 @@ let historyReply: J.Codec<HistoryReply> =
          | HistoryReply.RecordText slice -> writeRecordText slice)
     |> J.named "HistoryReply"
 
-let hostMode: J.Codec<HostMode> =
-    let standaloneCase, writeStandalone =
-        J.record () |> J.case "standalone" (fun () -> HostMode.Standalone)
-
-    let sharedCase, writeShared =
-        J.record () |> J.case "shared" (fun () -> HostMode.Shared)
-
-    J.tagged "kind" [ standaloneCase; sharedCase ] (function
-        | HostMode.Standalone -> writeStandalone ()
-        | HostMode.Shared -> writeShared ())
-    |> J.named "HostMode"
-
 let hostSnapshot: J.Codec<HostSnapshot> =
-    J.record (fun instance mode -> { instance = instance; mode = mode })
+    J.record (fun instance -> { instance = instance })
     |> J.req "instance" J.string (fun (x: HostSnapshot) -> x.instance)
-    |> J.req "mode" hostMode _.mode
     |> J.objectCodec
     |> J.named "HostSnapshot"
 
@@ -1976,20 +1963,18 @@ let groupSnapshot: J.Codec<GroupSnapshot> =
     |> J.named "GroupSnapshot"
 
 let groupSummary: J.Codec<GroupSummary> =
-    J.record (fun group_id title archived coordinator handles updated_at ->
+    J.record (fun group_id title archived member_count updated_at ->
         {
             group_id = group_id
             title = title
             archived = archived
-            coordinator = coordinator
-            handles = handles
+            member_count = member_count
             updated_at = updated_at
         })
-    |> J.req "group_id" J.string (fun (x: GroupSummary) -> x.group_id)
-    |> J.req "title" J.string _.title
+    |> J.req "group_id" identity (fun (x: GroupSummary) -> x.group_id)
+    |> J.req "title" displayText _.title
     |> J.req "archived" J.bool _.archived
-    |> J.opt "coordinator" J.string _.coordinator
-    |> J.req "handles" (J.list J.string) _.handles
+    |> J.req "member_count" nonnegative _.member_count
     |> J.req "updated_at" J.int64 _.updated_at
     |> J.objectCodec
     |> J.named "GroupSummary"
@@ -2102,8 +2087,9 @@ let groupEdit: J.Codec<GroupEdit> =
 
 let groupRequest: J.Codec<GroupRequest> =
     let listCase, writeList =
-        J.record (fun cursor -> cursor)
-        |> J.opt "cursor" identity id
+        J.record (fun query cursor -> query, cursor)
+        |> J.opt "query" J.string fst
+        |> J.opt "cursor" identity snd
         |> J.case "list" GroupRequest.List
 
     let createCase, writeCreate =
@@ -2166,7 +2152,7 @@ let groupRequest: J.Codec<GroupRequest> =
             subscribeCase
         ]
         (function
-         | GroupRequest.List cursor -> writeList cursor
+         | GroupRequest.List(query, cursor) -> writeList (query, cursor)
          | GroupRequest.Create(title, members) -> writeCreate (title, members)
          | GroupRequest.CreateFromPreset(name, workdir) -> writeCreateFromPreset (name, workdir)
          | GroupRequest.Edit(group_id, changes) -> writeEdit (group_id, changes)
@@ -2181,13 +2167,11 @@ let groupReply: J.Codec<GroupReply> =
     let listedCase, writeListed =
         J.record (fun groups next_cursor -> (groups, next_cursor))
         |> J.req "groups" (J.list groupSummary) (fun (groups, _) -> groups)
-        |> J.opt "next_cursor" J.string (fun (_, next_cursor) -> next_cursor)
+        |> J.opt "next_cursor" identity (fun (_, next_cursor) -> next_cursor)
         |> J.case "listed" GroupReply.Listed
 
     let savedCase, writeSaved =
-        J.record (fun snapshot -> snapshot)
-        |> J.req "snapshot" groupSnapshot id
-        |> J.case "saved" GroupReply.Saved
+        J.record id |> J.req "group_id" J.string id |> J.case "saved" GroupReply.Saved
 
     let deletedCase, writeDeleted =
         J.record (fun group_id -> group_id)
@@ -2227,7 +2211,7 @@ let groupReply: J.Codec<GroupReply> =
         ]
         (function
          | GroupReply.Listed(groups, next_cursor) -> writeListed (groups, next_cursor)
-         | GroupReply.Saved snapshot -> writeSaved snapshot
+         | GroupReply.Saved group -> writeSaved group
          | GroupReply.Deleted group_id -> writeDeleted group_id
          | GroupReply.Posted message -> writePosted message
          | GroupReply.Continued group_id -> writeContinued group_id

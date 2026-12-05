@@ -167,11 +167,18 @@ module internal HubActions =
             && (cursor
                 |> Option.forall (fun value -> HubModel.cursor panel.request.IsSome browser = Some value))
             ->
-            querySessions
+            let query =
                 { HubModel.query browser with
                     cursor = cursor
                 }
-                state
+
+            let next, sessions = querySessions query state
+
+            if cursor.IsNone && not browser.attentionOnly then
+                let next, groups = ClientGroups.refilter query.query next
+                next, sessions @ groups
+            else
+                next, sessions
         | _ -> state, []
 
     let sessionSearchMatches query (current: SessionListEntry) (model: HubModel) =

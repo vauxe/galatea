@@ -44,6 +44,9 @@ module Protocol =
             | Request.GetSession(_, target) ->
                 let! _ = RequestChecks.identity "$.args.target" target
                 return request
+            | Request.ContinueSession(_, workdir) ->
+                do! check (System.IO.Path.IsPathFullyQualified workdir) "$.args.workdir must be absolute."
+                return request
             | Request.Subscribe(_, session) ->
                 let! _ = traverseOption (RequestChecks.identity "$.session_id") session
                 return request

@@ -746,7 +746,7 @@ let private rendererTests =
 
                                     let struct (material, _) = image.Hit(0, 0)
                                     Expect.equal material -1 "transparent background not clickable"
-                                    Expect.isNone image.GraphicsPayload "cell frame"
+                                    Expect.isFalse image.HasGraphics "cell frame"
                                     Expect.equal cells[0, 0].Text " " "transparent margin is space"
 
                                     Expect.equal
@@ -799,17 +799,11 @@ let private rendererTests =
 
                 let reload =
                     { source with
-                        Pack =
-                            { pack with
-                                DisplayName = "different metadata"
-                                Faces = Map.empty
-                            }
+                        Pack = fixture.Load()
                         DissolveProgress = 0.38f
                     }
 
-                Expect.isTrue
-                    (same reload)
-                    "equivalent asset identity and dissolve step ignore catalog metadata and maps"
+                Expect.isTrue (same reload) "the same loaded assets and dissolve step are equivalent"
 
                 Expect.equal (hash source) (hash reload) "equal render inputs have the same hash"
                 let before = GC.GetAllocatedBytesForCurrentThread()
@@ -832,22 +826,33 @@ let private rendererTests =
                         })
                     "source face affects the dissolve"
 
-                Expect.isFalse
-                    (same
-                        { reload with
-                            Pack = { pack with AssetRevision = "updated" }
-                        })
-                    "revised in place"
+                use relocated = new PackFixture()
+                Expect.isFalse (same { reload with Pack = relocated.Load() }) "same revision at another path"
 
-                Expect.isFalse
-                    (same
-                        { reload with
-                            Pack =
-                                { pack with
-                                    RootDirectory = fixture.Root + "-moved"
-                                }
-                        })
-                    "same revision at another path"
+                fixture.Manifest(manifest.Replace("Whale", "Updated Whale"))
+                Expect.isFalse (same { reload with Pack = fixture.Load() }) "revised in place"
+
+                use renderer = new CompanionRenderer()
+
+                let steady =
+                    { source with
+                        PreviousFaceKey = None
+                        DissolveProgress = 1.f
+                    }
+
+                let equivalent =
+                    { steady with
+                        Pose = PoseSlot.Duty
+                        DissolveProgress = 0.f
+                    }
+
+                Expect.equal equivalent steady "a missing pose and absent dissolve source resolve the same way"
+                let frame = renderer.Render steady
+
+                Expect.isTrue
+                    (obj.ReferenceEquals(frame, renderer.Render equivalent))
+                    "the same visual key hits the cache"
+
             testCase "asset revisions refresh both bitmap and frame caches at the same paths"
             <| fun () ->
                 use fixture = new PackFixture()
@@ -1220,12 +1225,7 @@ let private rendererTests =
 
                 let cheerful = renderer.Render { req with FaceKey = "cheerful" } |> cellStyles
 
-                let noFace =
-                    renderer.Render
-                        { req with
-                            Pack = { req.Pack with Faces = Map.empty }
-                        }
-                    |> cellStyles
+                let noFace = renderer.Render { req with FaceKey = "missing" } |> cellStyles
 
                 let missingSuffix =
                     renderer.Render
@@ -1331,10 +1331,8 @@ let private rendererTests =
 
                     Expect.equal (cellStyles hidden) (cellStyles plain) "emotes off"
 
-                let pack =
-                    { req.Pack with
-                        Overlays = Map.ofList [ EmoteOverlay.Sparkle, Path.Combine(fixture.Root, "green.png") ]
-                    }
+                fixture.Manifest(manifest.Replace("\"overlays\":{}", "\"overlays\":{\"sparkle\":\"green.png\"}"))
+                let pack = fixture.Load()
 
                 Expect.notEqual
                     (renderer.Render
@@ -1351,7 +1349,7 @@ let private incrementalTests =
     testList
         "incremental frames"
         [
-            testCase "a different pack with the same asset revision invalidates dirty reuse"
+            testCase "updated pack assets invalidate dirty reuse"
             <| fun () ->
                 use fixture = new PackFixture()
                 use renderer = new CompanionRenderer()
@@ -1362,16 +1360,10 @@ let private incrementalTests =
                         Mode = CellDisplay.Pixel
                     }
 
-                let updated =
-                    { request with
-                        Pack =
-                            { request.Pack with
-                                Poses =
-                                    request.Pack.Poses.Add(PoseSlot.Natural, Path.Combine(fixture.Root, "green.png"))
-                            }
-                    }
-
                 let original = renderer.Render request |> cellStyles
+                fixture.Manifest(manifest.Replace("\"natural\":\"pose.png\"", "\"natural\":\"green.png\""))
+                let updated = { request with Pack = fixture.Load() }
+
                 let rendered = renderer.Render updated |> cellStyles
                 Expect.equal renderer.IncrementalFrames 0L "pack mismatch requires a cold encode"
                 Expect.equal rendered (cold.Render updated |> cellStyles) "new pack matches a cold render"
@@ -1570,7 +1562,7 @@ let tests =
 
                         let image = renderer.Render req
                         Expect.equal (image.Width, image.Height) (17, 6) "terminal dimensions"
-                        Expect.isNone image.GraphicsPayload "large cells still use text"
+                        Expect.isFalse image.HasGraphics "large cells still use text"
 
                         Expect.throwsT<ArgumentException>
                             (fun () ->

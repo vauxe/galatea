@@ -113,9 +113,6 @@ module internal Recovery =
 
     let internal close = reconcile "The Session closed before this task finished."
 
-    let internal apply (store: Store) (session: SessionId) (plan: RecoveryPlan) (now: DateTimeOffset) =
-        store.ApplyRecovery(session, plan, now)
-
     let internal recover (store: Store) (sessions: Session list) (now: DateTimeOffset) =
         for session in sessions do
             store.Recover(session.id, plan, now) |> ignore

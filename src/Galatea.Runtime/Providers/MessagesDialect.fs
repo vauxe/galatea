@@ -93,7 +93,7 @@ module internal MessagesDialect =
     let private block (value: Block) : JsonNode =
         match value with
         | Block.Text value -> node [ "type", text "text"; "text", text value ]
-        | Block.Image(mediaType, data) ->
+        | Block.Image(mediaType, data, _) ->
             node
                 [
                     "type", text "image"
@@ -118,12 +118,12 @@ module internal MessagesDialect =
         | MessageBody.Input _
         | MessageBody.Summary _
         | MessageBody.Notice _ ->
-            Blocks.ofInput images message.session message.body
+            Blocks.ofInput model.imageDetail images message.session message.body
             |> Option.defaultValue []
             |> List.map (fun value -> "user", block value)
         | MessageBody.Result(callId, reply) ->
             let blocks =
-                Blocks.ofReply images message.session reply
+                Blocks.ofReply model.imageDetail images message.session reply
                 |> List.filter ((<>) (Block.Text ""))
 
             let content =

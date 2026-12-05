@@ -261,6 +261,7 @@ module internal ClientSettings =
                 |> Option.map (fun _ -> DiscoveryIdentity.ChatGpt(registration.clientId, registration.subject)))
 
     type State(directory: string, startup: HostConfiguration, readConfig) =
+        let configFile = obj ()
         let gate = obj ()
         let path = Config.configurationPath directory
         let mutable current = startup
@@ -268,7 +269,6 @@ module internal ClientSettings =
 
         let mutable generation = 0L
         let mutable revision = 0L
-        let mutable readEpoch = 0L
         let mutable currentVersion = None
 
         let mutable catalogs: (ProviderDefinition * DiscoveryIdentity * Map<string, int64>) list =
@@ -293,37 +293,24 @@ module internal ClientSettings =
                             None))
 
         let publish version next =
-            readEpoch <- readEpoch + 1L
-
             if currentVersion <> Some version then
                 currentVersion <- Some version
                 revision <- revision + 1L
 
-            if next.document.providers <> current.document.providers then
-                catalogs <- []
-                generation <- generation + 1L
+                if next.document.providers <> current.document.providers then
+                    catalogs <- []
+                    generation <- generation + 1L
 
-            Volatile.Write(&current, next)
+                Volatile.Write(&current, next)
 
-        let rec read () =
-            let expected = lock gate (fun () -> readEpoch)
-
-            match readConfig directory with
-            | Error reason ->
-                lock gate (fun () -> readEpoch <- readEpoch + 1L)
-                Error reason
-            | Ok(configuration, version) ->
-                let observed =
+        let read () =
+            // Keep disk observations and commits in file order while leaving catalog and credential reads independent.
+            lock configFile (fun () ->
+                readConfig directory
+                |> Result.map (fun (configuration, version) ->
                     lock gate (fun () ->
-                        if readEpoch <> expected then
-                            None
-                        else
-                            publish version configuration
-                            Some(configuration, version, revision, loadedMcp))
-
-                match observed with
-                | Some value -> Ok value
-                | None -> read ()
+                        publish version configuration
+                        current, version, revision, loadedMcp)))
 
         let replace (saved: HostConfiguration, previous, expected, mounts) edit =
             result {
@@ -351,24 +338,24 @@ module internal ClientSettings =
                     |> Result.mapError SettingsWriteError.Refused
 
                 let commit publishFile =
-                    result {
-                        use! _claim = claimConfig directory
+                    lock configFile (fun () ->
+                        result {
+                            use! _claim = claimConfig directory
 
-                        let latest =
-                            BoundedIO.readDirectFile ClientLimits.maxObjectUtf8Bytes "configuration" path
+                            let latest =
+                                BoundedIO.readDirectFile ClientLimits.maxObjectUtf8Bytes "configuration" path
 
-                        let versionMatches = Config.version latest = previous
+                            let versionMatches = Config.version latest = previous
 
-                        return!
-                            lock gate (fun () ->
-                                if not versionMatches || revision <> expected then
-                                    readEpoch <- readEpoch + 1L
-                                    Error SettingsWriteError.Conflict
-                                else
-                                    publishFile ()
-                                    publish version next
-                                    Ok())
-                    }
+                            return!
+                                lock gate (fun () ->
+                                    if not versionMatches || revision <> expected then
+                                        Error SettingsWriteError.Conflict
+                                    else
+                                        publishFile ()
+                                        publish version next
+                                        Ok())
+                        })
 
                 do! SafeFs.replaceFile path bytes (File.GetUnixFileMode path) commit
                 return view

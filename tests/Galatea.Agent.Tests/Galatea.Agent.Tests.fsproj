@@ -7,6 +7,7 @@
 
   <ItemGroup>
     <Compile Include="../TestSupport.fs" Link="TestSupport.fs" />
+    <Compile Include="../StoreFixture.fs" Link="StoreFixture.fs" />
     <Compile Include="ContextTests.fs" />
     <Compile Include="PermissionsTests.fs" />
     <Compile Include="StoreTests.fs" />

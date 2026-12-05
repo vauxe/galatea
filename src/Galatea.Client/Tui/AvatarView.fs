@@ -272,7 +272,15 @@ type internal AvatarView
         | Some completed ->
             use owned = completed
 
-            if
+            if completed.Cells.IsUnavailable then
+                if FrameRequest.viewport current = FrameRequest.viewport completed.Request then
+                    image <- None
+                    acceptedSettled <- None
+                    renderFps <- 0
+                    renderMs <- 0.
+                    fpsWindow.Reset()
+                    measurements |> Option.iter _.Clear()
+            elif
                 current.State.Visual = animation.Visual
                 && FrameAcceptance.accepts current completed.Request
             then

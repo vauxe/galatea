@@ -193,18 +193,12 @@ module internal SafeFs =
             then
                 fail "remove temporary file" (Marshal.GetLastPInvokeError())
 
-    let private replace parent name (bytes: byte[]) mode commit syncParent =
-        let result, published =
-            withTemporary parent 0o600 (fun output _ publish ->
-                output.Write bytes
-                output.Flush true
-                File.SetUnixFileMode(output.SafeFileHandle, mode)
-                commit (fun () -> publish name))
-
-        if published then
-            syncParent parent
-
-        result
+    let private replace parent name (bytes: byte[]) mode commit =
+        withTemporary parent 0o600 (fun output _ publish ->
+            output.Write bytes
+            output.Flush true
+            File.SetUnixFileMode(output.SafeFileHandle, mode)
+            commit (fun () -> publish name))
 
     let syncWorkspaceParent parent =
         let fd =
@@ -219,7 +213,8 @@ module internal SafeFs =
         elif Marshal.GetLastPInvokeError() <> 13 then
             fail "open directory for sync" (Marshal.GetLastPInvokeError())
 
-    let replaceAt syncParent parent name bytes mode commit =
+    /// The caller syncs the pinned parent after leaving its commit gate.
+    let replaceAt parent name bytes mode commit =
         // An empty mode probe lets the kernel apply the current umask and directory defaults.
         // Never change the host's process-wide umask or write content into the probe.
         let finalMode =
@@ -228,15 +223,19 @@ module internal SafeFs =
                 withTemporary parent 0o666 (fun _ created _ -> enum<UnixFileMode>(int created.mode &&& 0o666))
                 |> fst)
 
-        replace parent name bytes finalMode commit syncParent
+        replace parent name bytes finalMode commit |> fst
 
     let replaceFile (path: string) bytes mode commit =
         withSyncDirectory (Path.GetDirectoryName path |> nonNull) (fun parent ->
-            replaceAt sync parent (Path.GetFileName path) bytes (Some mode) commit)
+            let result, published = replace parent (Path.GetFileName path) bytes mode commit
 
-    let writePrivate (path: string) bytes =
-        withSyncDirectory (Path.GetDirectoryName path |> nonNull) (fun parent ->
-            replace parent (Path.GetFileName path) bytes (enum 0o600) (fun publish -> publish ()) sync)
+            if published then
+                sync parent
+
+            result)
+
+    let writePrivate path bytes =
+        replaceFile path bytes (enum 0o600) (fun publish -> publish ())
 
     let delete (path: string) =
         withSyncDirectory (Path.GetDirectoryName path |> nonNull) (fun parent ->

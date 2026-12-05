@@ -62,25 +62,35 @@ let private call id =
         arguments = "{\"command\":\"make\"}"
     }
 
+let private assistantTurn calls =
+    {
+        model = "m"
+        parts = [ Part.Text "working" ]
+        calls = calls
+        reasoning = Some "thinking"
+        native = Some "opaque"
+        usage =
+            { Usage.zero with
+                input = 10L
+                output = 2L
+            }
+        stop =
+            (if List.isEmpty calls then
+                 StopReason.Natural
+             else
+                 StopReason.ToolUse)
+    }
+
 let private assistant calls =
-    MessageBody.Assistant
-        {
-            model = "m"
-            parts = [ Part.Text "working" ]
-            calls = calls
-            reasoning = Some "thinking"
-            native = Some "opaque"
-            usage =
-                { Usage.zero with
-                    input = 10L
-                    output = 2L
-                }
-            stop =
-                (if List.isEmpty calls then
-                     StopReason.Natural
-                 else
-                     StopReason.ToolUse)
+    MessageBody.Assistant(assistantTurn calls)
+
+let private appendGroupReply (store: Store) (wake: GroupWake) text =
+    let turn =
+        { assistantTurn [] with
+            parts = if text = "" then [] else [ Part.Text text ]
         }
+
+    store.AppendGroupReply(wake.sessionId, wake.inputId, None, turn, now)
 
 let private bodies (path: Message list) = path |> List.map _.body
 
@@ -101,7 +111,7 @@ let private forkRoot (store: Store) (session: Session) =
     let id = Guid.NewGuid().ToString("N")
 
     let messages = store.ActiveBranch session.id
-    use stage = store.StageRoot()
+    use stage = store.StageSession()
     stage.CopyForkFiles(store.SessionDirectory session.id, messages)
 
     store.CreateRootFork(
@@ -454,15 +464,14 @@ let private storageRegressions =
                     }
 
                 Expect.isError
-                    (store.SpawnChildSession(
+                    (store.SeedAgentChild(
                         mounted,
                         SessionId "missing",
                         MessageId "origin",
                         "",
-                        false,
                         now,
                         SpawnContext.Fork,
-                        SessionId "child"
+                        id = SessionId "child"
                     ))
                     "mount with missing parent refused")
 
@@ -747,7 +756,10 @@ let private storageRegressions =
                      WHEN OLD.id = 'root' BEGIN SELECT RAISE(ABORT, 'refuse'); END;"""
 
                 command.ExecuteNonQuery() |> ignore
-                Expect.throwsT<SqliteException> (fun () -> store.Delete root.id |> ignore) "the final delete failed"
+
+                Expect.throwsT<SqliteException>
+                    (fun () -> store.DeleteSeededSession root.id |> ignore)
+                    "the final delete failed"
 
                 for session in [ root; child; leaf ] do
                     Expect.isSome (store.Session session.id) "every row survived the rollback"
@@ -767,7 +779,7 @@ let private storageRegressions =
                 command.CommandText <- "DROP TRIGGER refuse_delete;"
                 command.ExecuteNonQuery() |> ignore
 
-                let deleted = store.Delete root.id
+                let deleted = store.DeleteSeededSession root.id
 
                 Expect.equal
                     (Set.ofList deleted)
@@ -1112,7 +1124,7 @@ let private admissionAndPagingTests =
                 let rootInput = store.Append(root.id, user "root prompt", now)
 
                 let delegateTo (parent: Session) origin prompt =
-                    store.CreateAgentSession(settings, parent.id, origin, prompt, now, SpawnContext.Fresh)
+                    store.SeedAgentChild(settings, parent.id, origin, prompt, now, SpawnContext.Fresh)
                     |> Result.defaultWith failtest
 
                 let preview (session: Session) =
@@ -1130,14 +1142,7 @@ let private admissionAndPagingTests =
                 for result in
                     [
                         store.CreateSession(settings, Some child.id, None, now, origin = reply.message.id)
-                        store.CreateAgentSession(
-                            settings,
-                            child.id,
-                            reply.message.id,
-                            "nested",
-                            now,
-                            SpawnContext.Fork
-                        )
+                        store.SeedAgentChild(settings, child.id, reply.message.id, "nested", now, SpawnContext.Fork)
                     ] do
                     Expect.equal result (Error "Only a Root Session can create a child.") "grandchild refused"
 
@@ -1151,6 +1156,54 @@ let private admissionAndPagingTests =
                 store.AttachQueued child.id |> ignore
                 Expect.equal (preview child) expected "a new follow-up cannot supersede the original prompt"
                 Expect.equal (preview root) (Some [ Part.Text "root prompt" ]) "root preview is unchanged")
+
+        testCase "conversation search continues across an empty bounded page"
+        <| fun () ->
+            withDirectory (fun directory ->
+                use store = Store.Open directory
+                let session = created store (settings, None, None, now, None)
+                let old = store.Append(session.id, user "old match", now)
+
+                for _ in 1..4096 do
+                    store.Append(session.id, user "later text", now) |> ignore
+
+                let mutable scanned = 0
+
+                let select (stored: StoredMessage) =
+                    scanned <- scanned + 1
+                    stored.message.body = user "old match"
+
+                let read position =
+                    store.ReadConversation(session.id, 0L, position, None, 16, Some select, fun window _ -> window)
+                    |> Result.defaultWith failtest
+
+                let first = read None
+                Expect.isEmpty first.newestFirst "the scanned records contain no match"
+                Expect.equal scanned 4096 "scanned rows are bounded independently of reply size"
+
+                let boundary, checkpoint =
+                    first.continuation
+                    |> Option.defaultWith (fun () -> failtest "expected continuation")
+
+                let second =
+                    read (
+                        Some
+                            {
+                                tip = first.tip
+                                watermark = first.watermark
+                                afterOnTip = first.afterOnTip
+                                before = boundary
+                                checkpoint = checkpoint
+                            }
+                    )
+
+                Expect.equal
+                    (second.newestFirst |> List.map (fun (stored, _) -> stored.message.id))
+                    [ old.message.id ]
+                    "finds the older record"
+
+                Expect.isNone second.continuation "the complete history was searched"
+                Expect.equal scanned 4097 "a normal continuation does not rescan the first page")
 
         testCase "conversation paging reads a bounded window and only page tasks"
         <| fun () ->
@@ -1186,14 +1239,16 @@ let private admissionAndPagingTests =
                         None,
                         2,
                         None,
-                        fun window tasks -> window, tasks (List.take 2 window.newestFirst)
+                        fun window tasks -> window, tasks (window.newestFirst |> List.take 2 |> List.map fst)
                     )
                     |> Result.defaultWith failtest
 
                 Expect.hasLength window.newestFirst 3 "page plus one lookahead"
 
                 Expect.equal
-                    (window.newestFirst |> List.take 2 |> List.map _.message.id)
+                    (window.newestFirst
+                     |> List.take 2
+                     |> List.map (fun (stored, _) -> stored.message.id))
                     [ queued.message.id; recent.turn ]
                     "queued input is newest"
 
@@ -1212,12 +1267,17 @@ let private admissionAndPagingTests =
 
                 let page = read 0L
                 Expect.equal page.watermark first.sequence "the attached head sets the snapshot"
-                Expect.equal (page.newestFirst |> List.map _.message.id) [ first.message.id ] "only visible input"
+
+                Expect.equal
+                    (page.newestFirst |> List.map (fun (stored, _) -> stored.message.id))
+                    [ first.message.id ]
+                    "only visible input"
+
                 let attached = store.Append(session.id, user "next visible", now)
                 let incremental = read page.watermark
 
                 Expect.equal
-                    (incremental.newestFirst |> List.map _.message.id)
+                    (incremental.newestFirst |> List.map (fun (stored, _) -> stored.message.id))
                     [ attached.message.id ]
                     "attachment is delivered after the previous snapshot"
 
@@ -1258,7 +1318,7 @@ let private admissionAndPagingTests =
                 let page = read 0L None
 
                 Expect.equal
-                    (page.newestFirst |> List.map _.message.id)
+                    (page.newestFirst |> List.map (fun (stored, _) -> stored.message.id))
                     [
                         current.message.id
                         queued.message.id
@@ -1270,7 +1330,7 @@ let private admissionAndPagingTests =
                 let after = read queued.sequence None
 
                 Expect.equal
-                    (after.newestFirst |> List.map _.message.id)
+                    (after.newestFirst |> List.map (fun (stored, _) -> stored.message.id))
                     [ current.message.id; streamed.message.id ]
                     "a nonmatching sequence does not stop attached traversal"
 
@@ -1290,7 +1350,7 @@ let private admissionAndPagingTests =
                 let older = read 0L (Some position)
 
                 Expect.equal
-                    (older.newestFirst |> List.map _.message.id)
+                    (older.newestFirst |> List.map (fun (stored, _) -> stored.message.id))
                     [ queued.message.id; streamed.message.id; baseMessage.message.id ]
                     "queued boundary leads into the attached segment"
 
@@ -1574,17 +1634,22 @@ let private unifiedStoreTests =
                 let pending = issueTask store (SessionId "a") (call "pending") TaskState.Approved
                 let observed, facts, wakes = (store.ObserveGroup id).Value
                 Expect.equal (observed.members |> List.map _.handle) [ "a"; "b" ] "membership order"
-                let workspace, closed, tasks = facts[SessionId "a"]
-                Expect.equal (workspace, closed) (settings.workspace, false) "member facts"
+                let memberSession, tasks = facts[SessionId "a"]
+
+                Expect.equal
+                    (memberSession.settings.workspace, memberSession.closed)
+                    (settings.workspace, false)
+                    "member facts"
+
                 Expect.equal (tasks |> List.map _.id) [ pending.id ] "unfinished member task"
                 Expect.equal wakes (store.GroupPendingWakes id) "both attached and pending wakes"
 
-                let reply =
-                    store.SettleGroupWake(first.inputId, true, None, Some(MessageId "reply", "answer"), now).Value
+                let _, post = appendGroupReply store first "answer"
+                let reply = post |> Option.defaultWith (fun () -> failtest "expected a Group reply")
 
                 let a, _ = (claimWake store (SessionId "a")).Value
                 Expect.equal a.triggerSeq reply.seq "serial handoff sees committed reply"
-                store.SettleGroupWake(a.inputId, false, None, None, now) |> ignore
+                store.CancelGroupWake(a.inputId, now) |> ignore
                 Expect.isEmpty (store.GroupPendingWakes id) "settlement drained chain"
 
                 let count table =
@@ -1680,7 +1745,7 @@ let private unifiedStoreTests =
                 let selected = store.ReadGroupHistory(g, 0L, Some [ messages[6].seq ], 1)
                 Expect.equal selected [ messages[6] ] "read numbered post"
                 Expect.equal (store.GetGroup g).Value.members.Head.deliveredSeq through "read did not acknowledge"
-                store.SettleGroupWake(first.inputId, true, None, None, now) |> ignore
+                appendGroupReply store first "" |> ignore
                 let next, input = claim ()
 
                 Expect.stringContains
@@ -1688,7 +1753,7 @@ let private unifiedStoreTests =
                     messages[int through].content
                     "next claim resumes with first omitted message"
 
-                store.SettleGroupWake(next.inputId, true, None, None, now) |> ignore
+                appendGroupReply store next "" |> ignore
                 Expect.isNone ((claimWake store (s))) "no redundant model turn")
 
         testCase "byte-limited wake delivers its complete trigger and retains trailing wakes"
@@ -1730,7 +1795,7 @@ let private unifiedStoreTests =
                 | other -> failtestf "Unexpected input %O" other
 
                 Expect.equal wake.attachedSeq (Some target.seq) "cursor stops at the included trigger"
-                store.SettleGroupWake(wake.inputId, true, None, None, now) |> ignore
+                appendGroupReply store wake "" |> ignore
 
                 Expect.equal
                     (store.GroupPendingWakes(group) |> List.map _.triggerSeq)
@@ -1768,7 +1833,7 @@ let private unifiedStoreTests =
                 post now wake "later trigger"
                 let first, _ = (claimWake store (sid)).Value
                 Expect.equal first.triggerSeq 65L "scheduler selected the later post first"
-                store.SettleGroupWake(first.inputId, true, None, None, now) |> ignore
+                appendGroupReply store first "" |> ignore
                 let second, input = (claimWake store (sid)).Value
 
                 match input.message.body with
@@ -1802,19 +1867,19 @@ let private unifiedStoreTests =
                 Expect.hasLength (store.GroupPendingWakes g) 7 "owned row and six newer triggers"
                 let body = String.replicate 5000 "🌙"
 
-                let reply =
-                    store.SettleGroupWake(wake.inputId, true, None, Some(MessageId "final", body), now).Value
+                let stored, post = appendGroupReply store wake body
+                let reply = post |> Option.defaultWith (fun () -> failtest "expected a Group reply")
+                let (MessageId mid) = stored.message.id
 
                 Expect.isLessThanOrEqual (System.Text.Encoding.UTF8.GetByteCount reply.content) 16384 "16 KiB post"
-                Expect.stringContains reply.content "Session reader, message final" "full reply reference"
+                Expect.stringContains reply.content $"Session reader, message {mid}" "full reply reference"
                 Expect.isFalse (reply.content.Contains('�')) "UTF-8 boundary"
 
-                Expect.isNone
-                    (store.SettleGroupWake(wake.inputId, true, None, Some(MessageId "final", body), now))
-                    "settlement is idempotent"
+                let _, repeated = appendGroupReply store wake body
+                Expect.isNone repeated "a settled wake cannot post twice"
 
                 let next, _ = (claimWake store (s)).Value
-                store.SettleGroupWake(next.inputId, true, None, None, now) |> ignore
+                appendGroupReply store next "" |> ignore
                 Expect.isEmpty (store.GroupPendingWakes g) "covered wakes coalesced without empty calls")
 
         testCase "a serial handoff already consumed by a parallel turn still references its trigger"
@@ -1843,8 +1908,8 @@ let private unifiedStoreTests =
                 |> ignore
 
                 let independent, _ = (claimWake store (b)).Value
-                store.SettleGroupWake(independent.inputId, true, None, None, now) |> ignore
-                store.SettleGroupWake(first.inputId, true, None, None, now) |> ignore
+                appendGroupReply store independent "" |> ignore
+                appendGroupReply store first "" |> ignore
                 let last, input = (claimWake store (b)).Value
                 Expect.equal last.triggerSeq initial.seq "empty reply propagated the existing trigger"
 
@@ -1910,7 +1975,7 @@ let private unifiedStoreTests =
                         (m.handle = "owner" || m.handle = "dir")
                         "worktree visibility"
 
-                    store.SettleGroupWake(wake.inputId, true, None, None, now) |> ignore
+                    appendGroupReply store wake "" |> ignore
 
                 let before = group.members |> List.last
 
@@ -1996,7 +2061,7 @@ let private unifiedStoreTests =
                 store.Append(parent.id, MessageBody.Notice "later", now) |> ignore
 
                 let child =
-                    store.CreateAgentSession(settings, parent.id, turn.message.id, "do work", now, SpawnContext.Fork)
+                    store.SeedAgentChild(settings, parent.id, turn.message.id, "do work", now, SpawnContext.Fork)
                     |> Result.defaultWith failtest
 
                 Expect.equal child.lineage (SessionLineage.Child(parent.id, turn.message.id)) "precise origin"
@@ -2038,7 +2103,7 @@ let private unifiedStoreTests =
 
                 Expect.throwsT<FileNotFoundException>
                     (fun () ->
-                        store.CreateAgentSession(
+                        store.SeedAgentChild(
                             settings,
                             parent.id,
                             turn.message.id,
@@ -2330,7 +2395,7 @@ let tests =
                                 "[[1,1]]"
                                 "both predicates search past an embedded NUL"
 
-                            store.Delete root.id |> ignore
+                            store.DeleteSeededSession root.id |> ignore
 
                             Expect.equal
                                 (query "SELECT count(*) FROM messages_fts")
@@ -3161,7 +3226,7 @@ let tests =
                             let origin = store.Append(parent.id, assistant [], now).message.id
 
                             let child =
-                                store.CreateAgentSession(
+                                store.SeedAgentChild(
                                     settings,
                                     parent.id,
                                     origin,
@@ -3259,18 +3324,21 @@ let tests =
                                     notices = [ running.id, [ Part.Text "recovery notice" ] ]
                                 }
 
-                            Expect.throwsT<SqliteException>
-                                (fun () -> Recovery.apply store session.id plan now)
-                                "notice write fails"
+                            let recover () =
+                                store.Recover(session.id, (fun _ _ -> plan), now) |> ignore
+
+                            Expect.throwsT<SqliteException> recover "notice write fails"
 
                             Expect.equal (store.Task running.id).Value.state TaskState.Running "settlement rolled back"
                             Expect.equal (store.Path session.id) before "inserted result and head update rolled back"
                             Expect.hasLength (store.Log session.id) before.Length "no detached result remains"
+                            Expect.hasLength (store.RecoveryCandidates()) 1 "failed recovery left its marker"
 
                             command.CommandText <- "DROP TRIGGER refuse_notice;"
                             command.ExecuteNonQuery() |> ignore
-                            Recovery.apply store session.id plan now
+                            recover ()
                             Expect.hasLength (store.Path session.id) (before.Length + 2) "retry commits both messages"
+                            Expect.isEmpty (store.RecoveryCandidates()) "successful recovery cleared its marker"
 
                             Expect.equal
                                 (store.Task running.id).Value.state
@@ -3382,7 +3450,10 @@ let tests =
                             let files = store.SessionDirectory child.id
                             Directory.CreateDirectory files |> ignore
 
-                            Expect.sequenceEqual (store.Delete root.id) [ root.id; child.id ] "deleted subtree IDs"
+                            Expect.sequenceEqual
+                                (store.DeleteSeededSession root.id)
+                                [ root.id; child.id ]
+                                "deleted subtree IDs"
 
                             Expect.isNone (store.Session root.id) "root removed"
                             Expect.isNone (store.Session child.id) "child removed"
@@ -3770,7 +3841,7 @@ let tests =
 
                                 let origin = store.Append(parent.id, MessageBody.Notice "spawn", now).message.id
 
-                                store.CreateAgentSession(
+                                store.SeedAgentChild(
                                     { settings with
                                         workspace = Workspace.Dir("/work/child", WorkspaceAccess.ReadWrite)
                                     },

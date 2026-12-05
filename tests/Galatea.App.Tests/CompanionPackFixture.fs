@@ -49,7 +49,9 @@ type PackFixture() =
         writePng (Path.Combine(root, "blue.png")) 16 12 Colors.blue false
 
     member _.Root = root
-    member _.Load() = CompanionPack.load root |> ok
+
+    member _.Load() =
+        CompanionPack.load CancellationToken.None root |> ok
 
     member _.Manifest(text: string) =
         File.WriteAllText(Path.Combine(root, "pack.json"), text)

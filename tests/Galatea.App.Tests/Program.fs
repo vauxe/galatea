@@ -77,7 +77,6 @@ let private run argv =
                 ReplyDecodingTests.tests
                 ReflectionGateTests.tests
                 ProtocolSchemaTests.tests
-                InProcessTransportTests.tests
                 SocketInputTests.tests
                 MaintenanceTests.tests
                 BoundedIOTests.tests

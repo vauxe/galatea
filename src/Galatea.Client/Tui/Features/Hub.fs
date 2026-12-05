@@ -147,7 +147,7 @@ module internal Hub =
             None
 
     let private groupLabel (group: GroupSummary) =
-        let label = $"{group.title} · {group.handles.Length} members"
+        let label = $"{group.title} · {group.member_count} members"
         if group.archived then label + " · Archived" else label
 
     let private sessionEntries query browser index =
@@ -160,8 +160,7 @@ module internal Hub =
         let dispatch = renderDispatch frame
         let query = browser.filter.Text.Trim()
         let canAct = browser.confirmation.IsNone
-        let groups = state.groupSummaries
-        let matching = ClientGroups.matchingGroups query groups
+        let groups = ClientGroups.matchingGroups (HubModel.query browser).query state
 
         let newGroup label = Some(HubRowId.NewGroup), label
 
@@ -182,9 +181,9 @@ module internal Hub =
                 [ newGroup "+ New group…"; Some HubRowId.Presets, "Create from preset…" ]
             else
                 [
-                    for group in matching do
+                    for group in groups do
                         Some(HubRowId.Group group.group_id), groupLabel group
-                    if matching.IsEmpty then
+                    if groups.IsEmpty then
                         None, "No matching groups."
                     newGroup "+ New group…"
                     Some HubRowId.Presets, "Create from preset…"

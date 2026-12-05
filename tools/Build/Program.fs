@@ -29,25 +29,18 @@ let private testProjects = lazy (TestSuites.discover repo (projects "tests/"))
 let private tests kinds =
     TestSuites.run repo testProjects.Value kinds
 
-let private audit () =
+let private restore freshAudit =
     dotnet
         [
-            "list"
+            "restore"
             solution
-            "package"
-            "--vulnerable"
-            "--include-transitive"
-            "--no-restore"
-        ]
-
-    dotnet
-        [
-            "list"
-            "tools/Build/Build.fsproj"
-            "package"
-            "--vulnerable"
-            "--include-transitive"
-            "--no-restore"
+            "--locked-mode"
+            if freshAudit then
+                "--force"
+                "--no-http-cache"
+                "-p:NuGetAudit=true"
+                "-p:NuGetAuditMode=all"
+                "-p:NuGetAuditLevel=low"
         ]
 
 type private TargetSpec =
@@ -66,7 +59,7 @@ let private targets =
             Name = "restore"
             Description = "Locked NuGet restore for the solution"
             Dependencies = []
-            Action = fun () -> dotnet [ "restore"; solution; "--locked-mode" ]
+            Action = fun () -> restore false
         }
         {
             Name = "tools"
@@ -96,7 +89,7 @@ let private targets =
             Name = "audit"
             Description = "Check solution and build project packages for vulnerabilities"
             Dependencies = [ "restore" ]
-            Action = audit
+            Action = ignore
         }
         {
             Name = "lint"
@@ -205,13 +198,14 @@ let private printList () =
         printfn "%-14s %s%s" target.Name target.Description deps
 
 let private execute names =
-    let completed = HashSet<string>(StringComparer.Ordinal)
+    let scheduled = HashSet<string>(StringComparer.Ordinal)
     let active = HashSet<string>(StringComparer.Ordinal)
+    let plan = ResizeArray<TargetSpec>()
     let timings = ResizeArray<string * TimeSpan>()
     let total = Stopwatch.StartNew()
 
-    let rec run targetName =
-        if not (completed.Contains targetName) then
+    let rec schedule targetName =
+        if not (scheduled.Contains targetName) then
             let target =
                 match targetsByName.TryGetValue targetName with
                 | true, spec -> spec
@@ -221,17 +215,26 @@ let private execute names =
                 failwithf "Cyclic target dependency involving '%s'." targetName
 
             for dependency in target.Dependencies do
-                run dependency
+                schedule dependency
 
-            printfn "==> %s" target.Name
-            let timer = Stopwatch.StartNew()
-            target.Action()
-            timer.Stop()
-            timings.Add(target.Name, timer.Elapsed)
             active.Remove targetName |> ignore
-            completed.Add targetName |> ignore
+            scheduled.Add targetName |> ignore
+            plan.Add target
 
-    List.iter run names
+    List.iter schedule names
+
+    for target in plan do
+        printfn "==> %s" target.Name
+        let timer = Stopwatch.StartNew()
+
+        if target.Name = "restore" && scheduled.Contains "audit" then
+            restore true
+        else
+            target.Action()
+
+        timer.Stop()
+        timings.Add(target.Name, timer.Elapsed)
+
     total.Stop()
     printfn ""
     printfn "Target summary:"

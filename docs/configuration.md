@@ -15,7 +15,7 @@ dotnet run --project tools/Build -- --target publish-aot aot-smoke
 artifacts/publish-aot/linux-x64/galatea setup
 ```
 
-`publish-aot` builds `avatar-native` and `sqlite-native`, uses locked NuGet restore and checks the delivery directory. Copy the single `galatea` file. Debug symbols are stored separately under `artifacts/publish-aot/<rid>-symbols/`. On Linux, the target checks every library resolved by `ldd` and reports the highest required GLIBC symbol version. On macOS, it checks every library reported by `otool -L` against `/usr/lib/` and `/System/Library/Frameworks/`. The executable supplies .NET, SQLite, the avatar bridge, wgpu and the renderer assets. The OS supplies system libraries, ICU, the sandbox and graphics drivers. Install optional companion art or supply a PMX model as described in [Terminal avatar](avatar.md).
+`publish-aot` builds `avatar-native` and `sqlite-native`, uses locked NuGet restore and checks the delivery directory. Copy the single `galatea` file. Debug symbols are stored separately under `artifacts/publish-aot/<rid>-symbols/<executable-sha256>/`. On Linux, the target checks every library resolved by `ldd` and reports the highest required GLIBC symbol version. On macOS, it checks every library reported by `otool -L` against `/usr/lib/` and `/System/Library/Frameworks/`. The executable supplies .NET, SQLite, the avatar bridge, wgpu and the renderer assets. The OS supplies system libraries, ICU, the sandbox and graphics drivers. Install optional companion art or supply a PMX model as described in [Terminal avatar](avatar.md).
 
 Run `dotnet run --project tools/Build -- --target aot-smoke` independently to qualify an existing artifact. It copies the executable to a fresh directory with isolated application data and a PATH containing only system helpers. See [measured results and platform limits](status.md#standalone-executable).
 
@@ -122,7 +122,7 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 | `galatea restore <source>` | Restores a backup into a data directory that has no store. |
 | `galatea auth <action> [auth-file]` | Manages a ChatGPT registration: `login`, `consent`, `status`, `models`, `logout`. |
 
-`galatea status --watch` refreshes every second on one connection until `Ctrl+C` or `SIGTERM` (clearing an interactive terminal each tick). Both text and `--json` modes follow `host.status` continuation pages so large hosts stay within the 1 MiB socket line limit; `--json` emits one merged compact [status object](client.md#host-status-and-deletion) per refresh. The client count includes the status connection, and the Session byte total sums regular files under `agent/sessions` while skipping symlinks (erroring past 1,000,000 entries or 64 levels).
+`galatea status --watch` refreshes every second on one connection until `Ctrl+C` or `SIGTERM` (clearing an interactive terminal each tick). Both text and `--json` modes follow `host.status` continuation pages so large hosts stay within the 1 MiB socket line limit. `--json` emits one merged compact [status object](client.md#host-status-and-deletion) per refresh. The client count includes the status connection. The first page measures regular files under `agent/sessions`, skipping symlinks. When the scan exceeds 1,000,000 entries or reaches 64 levels, Session directory usage is unavailable.
 
 `galatea delete` removes Session directories (attachments and task outputs) before committing removal of stored messages and tasks while leaving workspace files and other Session trees untouched, printing the count of deleted Sessions. If directory cleanup fails (for example, due to a permission error), closed database records stay addressable so retrying `galatea delete` completes cleanup.
 
@@ -130,7 +130,7 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 
 Interactive launches require a terminal on both stdin and stdout; use print mode (`galatea -p [prompt]` or `galatea --print [prompt]`) for redirected input or output. Redirected stdin must be valid UTF-8 and precedes the positional prompt when both are supplied. Combined input must be non-whitespace within 64 KiB; pass `--` before a positional prompt starting with a dash.
 
-By default, print mode creates a new root Session. Pass `--continue` (`-c`) to reuse the most recently active open standalone root in the canonical working directory (skipping grouped roots, exiting with code 2 if none matches), or `--resume <selector>` (`-r`) to target a specific open Session (explicitly naming a grouped Session returns a refusal directing input to the Group). The two flags are mutually exclusive. Interactive continuation resolves the target on a short connection before attaching on a fresh one so the terminal receives the normal host greeting, open Session snapshots, and startup notices.
+By default, print mode creates a new root Session. Pass `--continue` (`-c`) to reuse the most recently active open standalone root in the canonical working directory. The host skips grouped roots and the command exits with code 2 if none matches. Use `--resume <selector>` (`-r`) to target a specific open Session. In print mode, explicitly naming a grouped Session returns a refusal directing input to the Group. The two flags are mutually exclusive. Interactive continuation resolves the target and attaches on the same connection.
 
 In print mode, `--workdir` selects an existing directory, `--max-budget` sets a positive token budget, and `--provider`, `--model`, `--effort`, and `--permission-mode auto|ask|plan|bypass` override Session settings. For resumed Sessions, print mode submits `require_idle: true` and any overrides atomically on the `message` request (`idle_overrides`) so a busy Session is refused without altering its settings or budget.
 
@@ -138,7 +138,7 @@ In print mode, `--workdir` selects an existing directory, `--max-budget` sets a 
 |---|---|
 | `text` (default) | Assistant text as it streams, appending any unstreamed committed suffix on turn commit (failing if committed text diverges). |
 | `json` | One result built from verified committed assistant messages (including `record_text` reads when chunked) with `session_id`, `selector`, `status` (`ok` or `error`), `text`, cumulative root `tokens_charged`, and `error`. |
-| `stream-json` | One compact [protocol v2 frame](client.md#synchronization) per line through the submitted input’s matching `turn_finished` event. |
+| `stream-json` | One compact [protocol frame](client.md#synchronization) per line through the submitted input’s matching `turn_finished` event. |
 
 Diagnostics write to stderr. A selected Session that is already running a turn, queued, or waiting for input is refused atomically with exit code 2 without modifying settings or cancelling another client's turn. Once admitted, the print turn runs in isolation until its matching `turn_finished` notification arrives (so later inputs from other clients cannot merge into the print result). A print turn that opens a question or approval prompt cancels its own receipt and exits with code 2 once attached. `Ctrl+C` and `SIGTERM` request receipt-scoped cancellation once the host acknowledges the submitted receipt. Print mode leaves the shared host running.
 
@@ -154,11 +154,11 @@ Image paste invokes `powershell.exe` on WSL2, `osascript` on macOS, `wl-paste` o
 
 ### Background host
 
-One host serves each application data directory. Background, foreground, and standalone hosts all acquire `supervisor.lock` before opening the store and run [startup recovery](agent.md#host-startup-and-recovery) on flagged Sessions.
+One host serves each application data directory. The host acquires `supervisor.lock` before opening the store and runs [startup recovery](agent.md#host-startup-and-recovery) on flagged Sessions.
 
 When no shared host is running, interactive launches, `-p`, `list`, `worktrees`, and `delete` start `galatea host --background`. The host detaches from the terminal session and logs to `supervisor.log`. After an initial startup grace period for the first client connection, it exits as soon as no admitted clients remain and all running Sessions, unfinished tasks, worktree seals/reclaims, and Group work have drained, or immediately on `galatea stop`. An explicit foreground `galatea host` stays alive until stopped.
 
-The background host inherits its environment at launch. Closing the last idle client stops the background host automatically so the next launch picks up updated environment variables; if background work is still running, run `galatea stop` or choose **Stop tasks & exit** before relaunching.
+The background host inherits its environment at launch. Closing the last idle client stops the background host automatically so the next launch picks up updated environment variables. If background work is still running, run `galatea stop` or choose **Stop tasks & exit** before relaunching. Stop the running host before installing a build with a different wire version.
 
 When leaving an interactive client with running work, `/exit` offers **Leave running** (disconnect and keep work alive) or **Stop tasks & exit** (shut down the host and all its Sessions). Running `/stop-host` also shuts down the host.
 

@@ -1815,6 +1815,7 @@ static WGPUBindGroup bind_compute(Renderer *r, WGPUComputePipeline pipeline, con
 /* Bytes per supersampled target pixel: 28 single-sample, 48 MSAA, at most 6 bloom chain, 8 resolved. */
 #define TARGET_BYTES 90u
 #define FRAME_BUDGET (512u * 1024u * 1024u)
+#define VIEWPORT_UNAVAILABLE (-1)
 
 static size_t staging_bytes(size_t pixels, size_t out_pixels, int output_mode) {
   size_t cell_bytes = pixels / 128 * 20;
@@ -1854,13 +1855,13 @@ static int resize(Renderer *r, int width, int height, int requested_scale, int o
     return 1;
   size_t target = pixels * scale * scale;
   if (target * TARGET_BYTES + fixed > FRAME_BUDGET)
-    return fail(r, "Avatar frame targets exceed the 512 MiB budget.");
+    return VIEWPORT_UNAVAILABLE;
   if (width * scale > (int)r->limits.maxTextureDimension2D ||
       height * scale > (int)r->limits.maxTextureDimension2D ||
       target * 8 > r->limits.maxStorageBufferBindingSize ||
       out_pixels * 8 > r->limits.maxStorageBufferBindingSize ||
       bytes > r->limits.maxBufferSize)
-    return fail(r, "Frame exceeds GPU limits.");
+    return VIEWPORT_UNAVAILABLE;
   clear_targets(r);
   r->width = width;
   r->height = height;
@@ -2011,9 +2012,10 @@ static int submit(Renderer *r, int grid_width, int grid_height, int requested_sc
   if (r->readback) return fail(r, "A readback is already pending.");
   if (r->software_adapter && output_mode <= 1) requested_scale = 1;
   if (!descriptor) return fail(r, "Missing frame parameters.");
-  if (atomic_load(&r->lifecycle.failed) ||
-      !resize(r, grid_width, grid_height, requested_scale, out_width, out_height, output_mode))
-    return 0;
+  if (atomic_load(&r->lifecycle.failed)) return 0;
+  /* A viewport that cannot fit leaves the device and the previous targets usable. */
+  int resized = resize(r, grid_width, grid_height, requested_scale, out_width, out_height, output_mode);
+  if (resized <= 0) return resized;
   /* Scene passes run on the supersampled target; downsampling restores the 8x16 grid. */
   int width = r->target_width, height = r->target_height;
   float frame[48] = {0};

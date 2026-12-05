@@ -127,11 +127,11 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
         | GroupPostChange.RelayPaused notice ->
             publish (Event.GroupMessage message)
             publish (Event.GroupMessage notice)
-            publish (Event.GroupUpdated message.groupId)
+            publish (Event.GroupUpdated(message.groupId, []))
         | GroupPostChange.Posted ->
             try
                 publish (Event.GroupMessage message)
-                publish (Event.GroupUpdated message.groupId)
+                publish (Event.GroupUpdated(message.groupId, []))
             finally
                 runtime.Run wakeReady
 
@@ -579,7 +579,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
             |> Option.iter (fun (group, message) ->
                 try
                     message |> Option.iter (Event.GroupMessage >> publish)
-                    publish (Event.GroupUpdated group)
+                    publish (Event.GroupUpdated(group, []))
                 finally
                     runtime.Run(fun () ->
                         for ready in store.ReadyGroupSessions() do
@@ -597,15 +597,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
                 let message =
                     match active.post with
                     | GroupTurnPost.Settled -> None
-                    | post ->
-                        let posted =
-                            match post with
-                            | GroupTurnPost.Published seq
-                            | GroupTurnPost.WaitRequested seq -> Some seq
-                            | _ -> None
-
-                        let success = not token.IsCancellationRequested && active.finalReply.IsSome
-                        store.SettleGroupWake(wake.inputId, success, posted, active.finalReply, now ())
+                    | _ -> store.CancelGroupWake(wake.inputId, now ())
 
                 settled <- Some(wake.groupId, message)
             | _ -> ()
@@ -733,7 +725,6 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
                                                             {
                                                                 wake = w
                                                                 post = GroupTurnPost.Unposted
-                                                                finalReply = None
                                                             }
 
                                                         runtime.AddOrdinaryPreference id |> ignore
@@ -763,7 +754,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
 
                                 match message.message.body with
                                 | MessageBody.Input(Source.Peer(PeerOrigin.Group group), _) ->
-                                    publish (Event.GroupUpdated group)
+                                    publish (Event.GroupUpdated(group, []))
                                 | _ -> ()
 
                             let needsStep =
@@ -888,7 +879,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
                 openOrActive = openOrActive
                 sealStopped = sealStopped true
                 stopClosed = stopClosed
-                waitForIdle = fun timeout pending -> HostRuntime.WaitForIdle(timeout, pending)
+                waitForIdle = fun timeout pending -> HostRuntime.WaitForIdle(Some timeout, pending)
                 cancel = cancel
                 stopTask = stopTask
                 interruptSuspended = interruptSuspended
@@ -939,6 +930,41 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
         context.ForgetInstructions sid
         runtime.Update(HostState.invalidateReportedInput sid)
 
+    let pendingWork () =
+        runtime.Run(fun () ->
+            if runtime.Stopped then
+                [||]
+            else
+                Array.concat [ runtime.PendingWorkSnapshot(); worktrees.Pending(); control.PendingDeletes() ])
+
+    let shutdownCompleted =
+        lazy
+            (task {
+                let cancellationError =
+                    try
+                        runtime.Close(fun () -> runtime.Run ignore)
+                        shutdown.Cancel()
+                        None
+                    with :? AggregateException as failure ->
+                        Some(Runtime.ExceptionServices.ExceptionDispatchInfo.Capture failure)
+
+                try
+                    let! _ = HostRuntime.WaitForIdle(None, pendingWork)
+
+                    runtime.Run(fun () ->
+                        for turn in runtime.SuspendedTurnValues() do
+                            turn.settled.TrySetResult() |> ignore
+
+                        runtime.ClearSuspendedTurns()
+                        runtime.Complete())
+                finally
+                    shutdown.Dispose()
+                    (taskRunner :> IDisposable).Dispose()
+
+                cancellationError |> Option.iter (fun failure -> failure.Throw())
+            }
+            :> Task)
+
     do
         loopEntry.SetResult(fun id token progressed input -> runLoop id token progressed input :> Task)
         runtime.Run wakeReady
@@ -961,8 +987,11 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
                         invalidateGroupInstructions m.sessionId
 
                     row)))
-        |> Result.map (fun row ->
-            publish (Event.GroupUpdated id)
+        |> Result.map (fun (row: GroupRecord) ->
+            publish (
+                Event.GroupUpdated(id, List.map (fun (member_: GroupMemberRecord) -> member_.sessionId) row.members)
+            )
+
             row)
 
     member this.EditGroup(id, edit: GroupEdit) =
@@ -983,14 +1012,17 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
                                 None)
                         |> Set.ofSeq
 
-                    let before =
-                        store.GetGroup id |> Option.map eligible |> Option.defaultValue Set.empty
+                    let before = store.GetGroup id
+                    let beforeEligible = before |> Option.map eligible |> Option.defaultValue Set.empty
+
+                    let members (group: GroupRecord) =
+                        group.members |> Seq.map _.sessionId |> Set.ofSeq
 
                     store.EditGroup(id, edit, now ())
                     |> Result.map (fun (row, notices) ->
-                        let after = eligible row
+                        let afterEligible = eligible row
 
-                        Set.union (before - after) (after - before)
+                        Set.union (beforeEligible - afterEligible) (afterEligible - beforeEligible)
                         |> Set.iter invalidateGroupInstructions
 
                         let revoked =
@@ -1005,13 +1037,16 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
                             | GroupMemberEdit.Remove sid -> runtime.RemoveOrdinaryPreference sid |> ignore
                             | _ -> ()
 
-                        row, notices, revoked)))
-            |> Result.map (fun (row, notices, revoked) ->
+                        let oldMembers = before |> Option.map members |> Option.defaultValue Set.empty
+                        let newMembers = members row
+                        let changed = Set.union (oldMembers - newMembers) (newMembers - oldMembers)
+                        row, notices, revoked, Set.toList changed)))
+            |> Result.map (fun (row, notices, revoked, changed) ->
                 for sid, input in revoked do
                     control.Interrupt(sid, Some input)
 
                 notices |> List.iter (Event.GroupMessage >> publish)
-                publish (Event.GroupUpdated id)
+                publish (Event.GroupUpdated(id, changed))
                 row))
 
     member _.DeleteGroup(id) =
@@ -1025,16 +1060,17 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
                         invalidateGroupInstructions m.sessionId
                         runtime.RemoveOrdinaryPreference m.sessionId |> ignore
 
+                    (members |> List.map _.sessionId),
                     [
                         for KeyValue(sid, { wake = wake }) in runtime.GroupTurnEntries() do
                             if wake.groupId = id then
                                 yield sid, wake.inputId
                     ]))
-            |> Result.map (fun revoked ->
+            |> Result.map (fun (members, revoked) ->
                 for sid, input in revoked do
                     control.Interrupt(sid, Some input)
 
-                publish (Event.GroupDeleted id)))
+                publish (Event.GroupDeleted(id, members))))
 
     member _.PostGroupMessage(id, content, dispatch, ?postId) =
         runtime.Admit(fun () -> store.PostGroupMessage(id, None, content, dispatch, now (), ?postId = postId))
@@ -1044,7 +1080,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
         runtime.Admit(fun () -> store.ContinueGroup(id, now ()))
         |> Result.map (fun sid ->
             try
-                publish (Event.GroupUpdated id)
+                publish (Event.GroupUpdated(id, []))
             finally
                 wake sid)
 
@@ -1053,8 +1089,8 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
     member _.GetGroup(id) = store.GetGroup id
     member _.ListGroups() = store.ListGroups()
 
-    member _.GroupSummariesFrom(start, inclusive, limit) =
-        store.GroupSummariesFrom(start, inclusive, limit)
+    member _.GroupSummariesFrom(cursor, query, limit) =
+        store.GroupSummariesFrom(cursor, query, limit)
 
     member _.GroupOf(id) = store.GroupOf id
 
@@ -1199,9 +1235,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
     member _.Bind(id, change) = control.Bind(id, change)
 
     member _.SetBudget(id, budget) =
-        runtime.RequireAdmission(fun () ->
-            store.UpdateSession(id, fun current -> { current with budget = budget })
-            |> Option.iter (fun current -> runtime.BudgetChanged current.root))
+        runtime.RequireAdmission(fun () -> store.SetBudget(id, budget) |> Option.iter runtime.BudgetChanged)
 
     member _.Answer(id, allow, ?beforeApprove) =
         control.Answer(id, allow, ?beforeApprove = beforeApprove)
@@ -1283,7 +1317,7 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
     /// Drains accepted steps, including approved calls, until only background work or user prompts remain.
     member _.WhenStepsIdle(timeout: TimeSpan) =
         HostRuntime.WaitForIdle(
-            timeout,
+            Some timeout,
             fun () ->
                 runtime.Run(fun () ->
                     if runtime.State.stepping.IsEmpty then
@@ -1318,50 +1352,25 @@ type Host internal (store: Store, config: HostConfig, shutdownDrainWait: TimeSpa
 
     /// Waits until no Session loop or task of this host is running.
     member _.WhenIdle(timeout: TimeSpan) =
-        HostRuntime.WaitForIdle(
-            timeout,
-            fun () ->
-                runtime.Run(fun () ->
-                    if runtime.Stopped then
-                        [||]
-                    else
-                        Array.concat [ runtime.PendingWorkSnapshot(); worktrees.Pending(); control.PendingDeletes() ])
-        )
+        HostRuntime.WaitForIdle(Some timeout, pendingWork)
+
+    /// Stops the host and joins its workers before the caller releases their dependencies.
+    member internal _.ShutdownAsync() =
+        runtime.TrySeal() |> ignore
+        shutdownCompleted.Value
 
     interface IDisposable with
-        member this.Dispose() =
+        member _.Dispose() =
             if runtime.TrySeal() then
-                try
-                    runtime.Close(fun () -> runtime.Run ignore)
-                    shutdown.Cancel()
-                finally
-                    let idle = this.WhenIdle(shutdownDrainWait).GetAwaiter().GetResult()
+                let completed = shutdownCompleted.Value
 
-                    let release () =
-                        runtime.Run(fun () ->
-                            for turn in runtime.SuspendedTurnValues() do
-                                turn.settled.TrySetResult() |> ignore
+                if completed.IsCompleted then
+                    completed.GetAwaiter().GetResult()
+                elif shutdownDrainWait > TimeSpan.Zero then
+                    use deadline = new CancellationTokenSource()
+                    let expired = Task.Delay(shutdownDrainWait, deadline.Token)
+                    let first = Task.WhenAny(completed, expired).GetAwaiter().GetResult()
+                    deadline.Cancel()
 
-                            runtime.ClearSuspendedTurns()
-                            runtime.Complete())
-
-                        shutdown.Dispose()
-                        (taskRunner :> IDisposable).Dispose()
-
-                    if idle then
-                        release ()
-                    else
-                        Task.Run(
-                            Func<Task>(fun () ->
-                                task {
-                                    let mutable idle = false
-
-                                    while not idle do
-                                        let! stopped = this.WhenIdle(shutdownDrainWait)
-                                        idle <- stopped
-
-                                    release ()
-                                }
-                                :> Task)
-                        )
-                        |> ignore
+                    if Object.ReferenceEquals(first, completed) then
+                        completed.GetAwaiter().GetResult()
