@@ -7,6 +7,7 @@ open System.Diagnostics
 open System.IO
 open System.IO.Compression
 open System.IO.Pipes
+open System.Runtime.ExceptionServices
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -684,6 +685,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                         return raise (TimeoutException "Avatar worker rendering timed out.")
                 with error ->
                     lock lifecycle (fun () -> closeLocked true CancellationToken.None |> ignore)
+                    ExceptionDispatchInfo.Throw error
                     return raise error
             finally
                 lock lifecycle (fun () -> rendering <- false)

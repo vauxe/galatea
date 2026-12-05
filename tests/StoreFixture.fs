@@ -1,5 +1,6 @@
 namespace Galatea.Agent
 
+open System.Runtime.ExceptionServices
 open System.Threading
 open StoreSql
 open StoreSessions
@@ -61,4 +62,6 @@ module internal StoreFixture =
 
             match store.DeleteDirectories ids with
             | Ok() -> store.DeleteRows id
-            | Error failure -> raise failure
+            | Error failure ->
+                ExceptionDispatchInfo.Throw failure
+                raise failure

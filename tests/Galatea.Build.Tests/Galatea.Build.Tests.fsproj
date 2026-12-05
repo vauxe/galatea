@@ -10,6 +10,7 @@
     <Compile Include="TestInfrastructureTests.fs" />
     <Compile Include="DocChecksTests.fs" />
     <Compile Include="LocalInstallTests.fs" />
+    <Compile Include="../StringComparisonGate.fs" Link="StringComparisonGate.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>

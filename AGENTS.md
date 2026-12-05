@@ -31,6 +31,7 @@ This file defines the development workflow for Galatea. See [CONTRIBUTING.md](CO
 - Give mutable state and resources one owner each, and bound all queues and I/O.
 - Keep decisions pure, group transactional reads and writes together, and build views from explicit snapshots whose closures do not read mutable state.
 - Favor small modules in F# compile order, limit mutual recursion to small groups, and use concrete owner types for resource lifetimes.
+- Use `PascalCase` for types, discriminated union cases, and new public type members (especially across assembly or .NET boundaries), and `camelCase` for module-bound functions, parameters, and local values. Match record field casing to the owning subsystem (`camelCase` in `Galatea.Agent`, `Galatea.Runtime`, `Galatea.App`, and `Galatea.Client/Tui`; `PascalCase` in `Galatea.Client/Avatar`, `Galatea.Client/Terminal`, and `tools/Build`). Keep existing `Galatea.Protocol` wire DTO field names for continuity, and use `camelCase` for new Protocol records instead of `snake_case` because codecs map wire keys explicitly.
 - Keep one definition per contract and reuse it in codecs without shadow DTOs. Add pre-release version fields only for a defined compatibility baseline.
 - Require measurements to justify caches or custom parsers. Add public APIs and configuration only for concrete consumers.
 
@@ -103,8 +104,8 @@ Read [Testing](docs/testing.md) when adding tests or changing the runner. It own
 
 ## Formatting and CI
 
-- `Directory.Build.props` treats compiler warnings as errors.
-- Keep project references aligned with the [dependency graph](ARCHITECTURE.md#responsibilities-and-dependencies). Use explicit `StringComparison` with `StartsWith` and `EndsWith`. Add catch-all handlers only to clean up before rethrowing, or at an owning operation or lifecycle boundary with a colocated `// boundary: <reason>` comment.
+- `Directory.Build.props` treats compiler warnings as errors, enables `<Nullable>enable</Nullable>` and `<ReflectionFree>true</ReflectionFree>`, and opts into selected compiler warnings via `<WarnOn>`. Scope any required `#nowarn` with a matching `#warnon`.
+- Keep project references aligned with the [dependency graph](ARCHITECTURE.md#responsibilities-and-dependencies). Use explicit `StringComparison` with `string.StartsWith` and `string.EndsWith` (single-`char` and span overloads are unaffected). Add catch-all handlers only to clean up before rethrowing, or at an owning operation or lifecycle boundary with a colocated `// boundary: <reason>` comment. Preserve original stack traces when rethrowing: use `reraise ()` in synchronous handlers, and `ExceptionDispatchInfo.Throw` in computation expressions or cross-scope rethrows.
 - Application and build dependencies use NuGet Central Package Management with committed `packages.lock.json` files. The Build project restores itself in locked mode.
 - `.config/dotnet-tools.json` pins Fantomas.
 

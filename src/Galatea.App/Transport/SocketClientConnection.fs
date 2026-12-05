@@ -3,6 +3,7 @@ namespace Galatea.App.Transport
 open System
 open System.IO
 open System.Net.Sockets
+open System.Runtime.ExceptionServices
 open System.Text
 open System.Threading
 open System.Threading.Channels
@@ -146,6 +147,7 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                                     // boundary: A failed write may have left a partial frame on this connection.
                                     with error ->
                                         disconnect ()
+                                        ExceptionDispatchInfo.Throw error
                                         return raise error
                                 }
                         )

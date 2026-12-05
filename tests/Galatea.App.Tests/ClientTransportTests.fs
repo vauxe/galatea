@@ -3,6 +3,7 @@ module Galatea.App.ClientTransportTests
 open System
 open System.Diagnostics
 open System.IO
+open System.Runtime.CompilerServices
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -103,6 +104,9 @@ let private waitBackend (server: Task<Result<unit, string>>) path =
         return Expect.isTrue (Fixtures.hasSharedHost path) "server became available"
     }
 
+[<MethodImpl(MethodImplOptions.NoInlining)>]
+let private throwCancelledRequest (failure: OperationCanceledException) = raise failure
+
 let tests =
     testList
         "client transports"
@@ -110,6 +114,32 @@ let tests =
             testList
                 "unit"
                 [
+                    testCaseTask "respond preserves the original request cancellation and stack trace"
+                    <| fun () ->
+                        task {
+                            let cancellation = CancellationToken(true)
+                            let failure = OperationCanceledException(cancellation)
+                            let request = Request.Sessions("cancelled", SessionsQuery.empty)
+
+                            try
+                                let! _ =
+                                    ClientHandlers.respond
+                                        (fun _ _ -> throwCancelledRequest failure)
+                                        request
+                                        cancellation
+
+                                failtest "Expected request cancellation to escape respond"
+                            with :? OperationCanceledException as observed ->
+                                Expect.isTrue
+                                    (obj.ReferenceEquals(observed, failure))
+                                    "respond rethrows the same exception"
+
+                                Expect.stringContains
+                                    (observed.StackTrace |> Option.ofObj |> Option.defaultValue "")
+                                    (nameof throwCancelledRequest)
+                                    "the stack trace retains the original throw site"
+                        }
+
                     testCaseTask "a refusal and an unexpected fault carry stable problem codes"
                     <| fun () ->
                         task {

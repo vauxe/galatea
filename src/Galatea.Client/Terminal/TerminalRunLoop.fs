@@ -473,7 +473,7 @@ type internal TerminalRunLoop<'Layout>
 
                     do! stopTerminal ()
                     do! reader
-                    readerError |> Option.iter raise
+                    readerError |> Option.iter ExceptionDispatchInfo.Throw
                 with
                 | :? OperationCanceledException when run.Cancellation.IsCancellationRequested -> ()
                 // boundary: UI event loop captures primary failure so reader stop and terminal restore run first.

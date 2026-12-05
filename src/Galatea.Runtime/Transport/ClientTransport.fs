@@ -3,6 +3,7 @@ namespace Galatea.App.Transport
 
 open System
 open System.IO
+open System.Runtime.ExceptionServices
 open Galatea.App.Common
 open System.Threading
 open System.Threading.Channels
@@ -38,8 +39,12 @@ module internal ClientHandlers =
                 | Ok notification -> return notification
                 | Error detail -> return problem ProblemCode.Refused detail
             with
-            | :? Microsoft.Data.Sqlite.SqliteException as failure -> return raise failure
-            | :? OperationCanceledException as failure when cancellation.IsCancellationRequested -> return raise failure
+            | :? Microsoft.Data.Sqlite.SqliteException as failure ->
+                ExceptionDispatchInfo.Throw failure
+                return raise failure
+            | :? OperationCanceledException as failure when cancellation.IsCancellationRequested ->
+                ExceptionDispatchInfo.Throw failure
+                return raise failure
             // boundary: One request's unexpected fault answers that request; the shared host keeps serving.
             | failure ->
                 return problem ProblemCode.Internal ("The host could not complete the request: " + failure.Message)

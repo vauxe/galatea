@@ -288,7 +288,7 @@ type internal CompanionView
 
                             idle.TrySetException error |> ignore)
 
-                        return raise error
+                        ExceptionDispatchInfo.Throw error
                 })
         )
 

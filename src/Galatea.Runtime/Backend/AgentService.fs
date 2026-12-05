@@ -2,6 +2,7 @@ namespace Galatea.App.Backend
 
 open System
 open System.IO
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Protocol
@@ -1016,6 +1017,7 @@ type internal AgentService
                         return! tools.reload mounts (this.PublishTools(Some mounts)) cancellation
                     with :? OperationCanceledException as failure ->
                         do! this.RefreshShell(tools, CancellationToken.None)
+                        ExceptionDispatchInfo.Throw failure
                         return raise failure
                 }
 

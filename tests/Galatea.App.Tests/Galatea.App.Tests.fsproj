@@ -38,6 +38,7 @@
     <Compile Include="MaintenanceTests.fs" />
     <Compile Include="ClientTransportTests.fs" />
     <Compile Include="RequestDecodingTests.fs" />
+    <Compile Include="../StringComparisonGate.fs" Link="StringComparisonGate.fs" />
     <Compile Include="ReflectionGateTests.fs" />
     <Compile Include="ProtocolSchemaTests.fs" />
     <Compile Include="SocketInputTests.fs" />

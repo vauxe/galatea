@@ -2396,7 +2396,7 @@ let private e2eTests =
                                 let result =
                                     store.QueryHistory(current, sql, 30000, CancellationToken.None)
                                     |> Result.defaultWith failtest
-                                    |> Json.read<JsonElement>
+                                    |> JsonElement.Parse
 
                                 let rows = result.GetProperty("rows")
                                 Expect.equal (rows.GetArrayLength()) 1 "only the active result matches"

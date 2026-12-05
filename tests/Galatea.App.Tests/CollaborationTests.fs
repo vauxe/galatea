@@ -3,6 +3,7 @@ module Galatea.App.CollaborationTests
 open System
 open System.Collections.Concurrent
 open System.IO
+open System.Runtime.ExceptionServices
 open System.Text
 open System.Threading
 open System.Threading.Tasks
@@ -2299,7 +2300,7 @@ let private subscriptionBoundary =
                                                 }
                                         )
                                     ]
-                            failed = raise
+                            failed = ExceptionDispatchInfo.Throw
                             stop = deadline.Cancel
                         },
                         deadline.Token

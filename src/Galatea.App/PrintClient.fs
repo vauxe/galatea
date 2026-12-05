@@ -3,6 +3,7 @@ namespace Galatea.App
 open System
 open System.Collections.Generic
 open System.IO
+open System.Runtime.ExceptionServices
 open System.Text
 open System.Threading
 open System.Threading.Tasks
@@ -80,6 +81,7 @@ module internal CliRequest =
                     with failure ->
                         stop.Cancel()
                         let! _ = receiving
+                        ExceptionDispatchInfo.Throw failure
                         return raise failure
                 }
 

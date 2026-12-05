@@ -151,6 +151,7 @@ module McpToolAdapters =
                     return response
                 with failure ->
                     response.Dispose()
+                    ExceptionDispatchInfo.Throw failure
                     return raise failure
             }
 

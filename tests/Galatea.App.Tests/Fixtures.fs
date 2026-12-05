@@ -7,6 +7,7 @@ open System.Diagnostics
 open System.IO
 open System.Net
 open System.Net.Sockets
+open System.Runtime.ExceptionServices
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -108,6 +109,7 @@ let internal connectSocket (path: string) (cancellation: CancellationToken) =
             return new NetworkStream(socket, ownsSocket = true)
         with error ->
             socket.Dispose()
+            ExceptionDispatchInfo.Throw error
             return raise error
     }
 

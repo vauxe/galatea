@@ -4,6 +4,7 @@ open System
 open System.ComponentModel
 open System.Diagnostics
 open System.IO
+open System.Runtime.ExceptionServices
 open System.Runtime.InteropServices
 open System.Text
 open System.Threading
@@ -481,6 +482,7 @@ end run"""
                     | :? IOException as failure ->
                         streamCancel.Cancel()
                         helper.Stop()
+                        ExceptionDispatchInfo.Throw failure
                         return raise failure
                 }
 

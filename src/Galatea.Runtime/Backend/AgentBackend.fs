@@ -2,6 +2,7 @@ namespace Galatea.App.Backend
 
 open System
 open System.Buffers.Binary
+open System.Runtime.ExceptionServices
 open System.Security.Cryptography
 open System.Text
 open System.IO
@@ -452,7 +453,7 @@ module internal AgentRequests =
                                 stored)
                         finally
                             if not committed then
-                                BackendFiles.discard owned |> Option.iter raise
+                                BackendFiles.discard owned |> Option.iter ExceptionDispatchInfo.Throw
                 with
                 | :? IOException
                 | :? UnauthorizedAccessException as error -> Error error.Message
@@ -1023,7 +1024,7 @@ module internal AgentBackend =
             // boundary: An idle watcher fault must stop and join its transport.
             | failure ->
                 stop ()
-                return raise failure
+                ExceptionDispatchInfo.Throw failure
         }
 
     /// A background host may exit after its first connection, or after the initial listening grace.

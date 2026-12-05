@@ -4,6 +4,7 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Net.Sockets
+open System.Runtime.ExceptionServices
 open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Channels
@@ -436,9 +437,9 @@ module internal SocketInput =
                         stop.Dispose()
 
                 if fatal.Task.IsCompletedSuccessfully then
-                    raise fatal.Task.Result
+                    ExceptionDispatchInfo.Throw fatal.Task.Result
 
-                failure |> Option.iter raise
+                failure |> Option.iter ExceptionDispatchInfo.Throw
             }
 
         let run handlers (cancellation: CancellationToken) =

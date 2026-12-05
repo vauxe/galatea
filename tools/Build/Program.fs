@@ -83,7 +83,7 @@ let private targets =
             Name = "format-check"
             Description = "Check Fantomas formatting for src, tests, and tools"
             Dependencies = [ "tools" ]
-            Action = fun () -> dotnet [ "fantomas"; "--check"; "src"; "tests"; "tools" ]
+            Action = fun () -> dotnet [ "fantomas"; "check"; "src"; "tests"; "tools" ]
         }
         {
             Name = "audit"

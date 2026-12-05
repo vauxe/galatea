@@ -6,9 +6,9 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <RestoreLockedMode Condition="'$(CI)' == 'true'">true</RestoreLockedMode>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <OtherFlags>$(OtherFlags) --reflectionfree</OtherFlags>
+    <ReflectionFree>true</ReflectionFree>
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
     <Nullable>enable</Nullable>
-    <WarnOn>$(WarnOn);1182</WarnOn>
+    <WarnOn>$(WarnOn);1182;3390</WarnOn>
   </PropertyGroup>
 </Project>
